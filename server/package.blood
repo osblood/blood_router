@@ -9,6 +9,8 @@ Package {
         Dep { name: "rpcbin" },
         Dep { name: "command_line" },
         Dep { name: "json_wire", source: .Path { path: "../lib/json_wire" } },
+        Dep { name: "oschema" },
+        Dep { name: "openrpc" },
         Dep { name: "store", caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },

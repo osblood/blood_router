@@ -33,6 +33,7 @@ namespace router
 @derive(std.Json) pub struct Manifest {
     pub name: str = "",
     pub display: str = "",
+    pub description: str = "",
     pub status: str = "ok",
     pub forge_org: str = "",
     pub forge_repo: str = "",

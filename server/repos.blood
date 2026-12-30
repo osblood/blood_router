@@ -1,0 +1,163 @@
+/// What the checkouts on this Hero declare: the documents of a service that was never started here, made of its schemas.
+/// Reading them all takes long, so it is done only when somebody asks (`location_rescan_repos`).
+namespace router
+
+/// What a service serves goes before what it only loads.
+priv const MACROS: [str; 6] = ["serve_service!", "openrpc_api!", "osis_methods!", "openrpc_types!", "openrpc_from_oschema!", "oschema_load!"]
+/// The macro names its schemas near its begin.
+priv const NEAR: u64 = 2000
+
+/// A service, with an OpenRPC document for each domain.
+pub struct DeclaredRepo { pub name: str, pub version: str = "", pub about: str = "", pub docs: Vec<(str, str)> = [] }
+
+/// The name a service has in the sockets folder: that of its rpc socket, else of the first it names.
+pub fn module_name(m: Manifest, s: ManifestService) -> str {
+    let at: Option<str> = .None
+    for want in ["rpc", "rpc_bin"] { if at is .None { for x in s.sockets { if x.name == want { at = .Some(socket_path(x, m.name)); break } } } }
+    if at is .None { for x in s.sockets { let p = socket_path(x, m.name); if !p.is_empty() { at = .Some(p); break } } }
+    let parts = (at ?? "").split("/")
+    if parts.len() < 2 { return m.name.clone() }
+    let folder = parts[parts.len() - 2].clone()
+    let file = parts[parts.len() - 1].clone()
+    if file.ends_with(".sock") { file = file[0..file.len() - 5].clone() }
+    if folder.is_empty() { m.name.clone() } else if file == "rpc" || file == "rpc_bin" || file.is_empty() || file == folder { folder } else { "${folder}_$file" }
+}
+
+priv fn in_quotes(s: str) -> Option<str> {
+    let from = s.find("\"") ?? s.len()
+    if from == s.len() { return .None }
+    let rest = s[from + 1..s.len()].clone()
+    let to = rest.find("\"") ?? rest.len()
+    if to == rest.len() { .None } else { .Some(rest[0..to].clone()) }
+}
+
+/// The folders the calls of one macro name: `spec = ".."`, else the first argument.
+priv fn literals(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let at = text[from..text.len()].find(name) ?? text.len()
+        if at == text.len() { return out }
+        from += at + name.len()
+        let i = from
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\t' || text.byte(i) == '\r') { i += 1 }
+        if i >= text.len() || !(text.byte(i) == '(' || text.byte(i) == '{' || text.byte(i) == '[') { continue }
+        let end = std.num.min(text.len(), i + NEAR)
+        while !text.is_char_boundary(end) { end -= 1 }
+        let body = std.text.trim(text[i + 1..end]).clone()
+        let spec = body.find("spec") ?? body.len()
+        let after = if spec < body.len() { std.text.trim(body[spec + 4..body.len()]).clone() } else { "" }
+        if after.starts_with("=") { if in_quotes(after) is .Some(x) { out.push(x) } } else if body.starts_with("\"") { if in_quotes(body) is .Some(x) { out.push(x.clone()) } }
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+/// It has a folder with schemas for each domain.
+priv fn has_domains(root: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(root) ?? [] {
+        let path = "$root/${e.name}"
+        if is_folder(path) { for f in std.sys.Fs.list(path) ?? [] { if f.name.ends_with(".oschema") { return true } } }
+    }
+    false
+}
+
+priv fn sources(folder: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        if is_folder(path) { sources(path, depth + 1, mut out) } else if e.name.ends_with(".rs") { out.push(path) }
+    }
+}
+
+/// Where the schemas of a service are: what its Rust code names, else the usual folder.
+priv fn schemas_of(repo: str, s: ManifestService) -> Option<str> needs { std.sys.Fs } {
+    let path = std.text.trim(s.path).clone()
+    if path.starts_with("./") { path = path[2..path.len()].clone() }
+    let home = "$repo/$path"
+    if path.is_empty() || !is_folder(home) || !(s.purpose.is_empty() || s.purpose.contains("rpc")) { return .None }
+    let files: Vec<str> = []
+    sources("$home/src", 0, mut files)
+    files.sort_by() { a, b => std.text.cmp(a, b) }
+    let texts = [std.sys.Fs.read_text(f) ?? "" for f in files]
+    for m in MACROS { for t in texts { for x in literals(t, m) { let at = "$home/$x"; if has_domains(at) { return .Some(std.sys.Fs.resolve(at) ?? at) } } } }
+    for x in ["oschema", "schema", "schemas"] { let at = "$home/$x"; if has_domains(at) { return .Some(std.sys.Fs.resolve(at) ?? at) } }
+    .None
+}
+
+/// What the manifest says of the service whose folder has these schemas, else of the repository.
+priv fn manifest_line(m: Manifest, repo: str, root: str) -> str needs { std.sys.Fs } {
+    let whole = std.sys.Fs.resolve(repo) ?? repo
+    let end = root.len()
+    while end > 0 && root.byte(end - 1) != '/' { end -= 1 }
+    let folder = if end > whole.len() + 1 && root.starts_with("$whole/") { root[whole.len() + 1..end - 1].clone() } else { "" }
+    for s in m.services {
+        let path = std.text.trim(s.path).clone()
+        while path.starts_with("./") || path.starts_with("/") { path = path[(if path.starts_with("/") { 1 } else { 2 })..path.len()].clone() }
+        while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        if path == folder { return if s.description.is_empty() { m.description.clone() } else { s.description.clone() } }
+    }
+    m.description.clone()
+}
+
+/// The documents of all domains. Where one domain is wrong, the others are still read when they need nothing of it.
+priv fn documents(root: str, name: str, mut bad: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let whole = read_domains(root, name, []) catch { Unread { why } => {
+        bad.push("$name: $why")
+        let out: Vec<(str, str)> = []
+        for e in std.sys.Fs.list(root) ?? [] { for x in read_domains(root, name, [e.name.clone()]) ?? [] { out.push(x.clone()) } }
+        out
+    } }
+    whole.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+    whole
+}
+
+pub struct Unread { pub why: str }
+
+priv fn read_domains(root: str, name: str, only: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { Unread } {
+    let s = oschema.load(root, name, only) catch {
+        oschema.Wrong { file, line, what, .. } => fail Unread { why: "$file:$line: $what" },
+        std.sys.IoError { path, .. } => fail Unread { why: "cannot read $path" },
+        std.Malformed { .. } => fail Unread { why: "a schema in $root is not UTF-8" },
+    }
+    let intents: Vec<Option<openrpc.Intent>> = [.None for _ in 0..s.domains.len()]
+    intents = openrpc.intents_as_written(s, root) ?? intents
+    [(s.domains[i].name.clone(), canonical(std.json.Value.parse(openrpc.openrpc(s, s.domains[i], intents[i])) ?? std.json.Value.Null)) for i in 0..s.domains.len()]
+}
+
+priv fn has_domain(x: DeclaredRepo, d: str) -> bool { for (n, _) in x.docs { if n == d { return true } }; false }
+
+/// Every service of every checkout that has schemas. `bad`: what could not be read.
+pub fn read_repos(all: Vec<Manifest>, mut bad: Vec<str>) -> Vec<DeclaredRepo> needs { std.sys.Fs } {
+    let out: Map<str, DeclaredRepo> = Map.new()
+    for m in all {
+        if m.file.is_empty() { continue }
+        let repo = m.file[0..m.file.len() - "/hero_repo.toml".len()].clone()
+        let seen: Vec<str> = []
+        for s in m.services {
+            let .Some(root) = schemas_of(repo, s) else { continue }
+            if seen.contains(root) { continue }
+            seen.push(root.clone())
+            let name = module_name(m, s)
+            let x = out.get(name) ?? DeclaredRepo { name: name.clone(), about: manifest_line(m, repo, root) }
+            let docs = documents(root, name, mut bad)
+            for (d, doc) in docs {
+                if has_domain(x, d) { continue }
+                if x.version.is_empty() { x.version = raw_text(sub(std.json.Value.parse(doc) ?? std.json.Value.Null, "info"), "version") }
+                x.docs.push((d.clone(), doc.clone()))
+            }
+            out.insert(name, x)
+        }
+    }
+    let found = [x.clone() for (_, x) in out.entries() if !x.docs.is_empty()]
+    found.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    found
+}
+
+test "the name and the schemas of a service" {
+    let m = Manifest { name: "hero_x" }
+    assert module_name(m, ManifestService {}) == "hero_x"
+    assert module_name(m, ManifestService { sockets: [ManifestSocket { name: "web" }, ManifestSocket { name: "rpc_bin" }] }) == "hero_x"
+    assert module_name(m, ManifestService { sockets: [ManifestSocket { path: "my_fs/hub.sock" }] }) == "my_fs_hub"
+    assert literals("// serve_service! is\nserve_service! {\n  name = \"a\", spec = \"x/oschema\" }\nserve_service!(\"y\")", "serve_service!") == ["x/oschema", "y"]
+}

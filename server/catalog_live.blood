@@ -122,7 +122,24 @@ pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, 
     fn location_rescan_repos(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } {
         rpcbin.Caller.who().require_admin()?
         local_only(loc.location)?
-        rpcbin.not_made("location_rescan_repos")?
+        // Reading takes seconds: the catalog is only closed to others for the writing.
+        let bad: Vec<str> = []
+        let found = router.read_repos(router.read_manifests(router.Box.facts().home, "development").all, mut bad)
+        let at = rfc_now()
+        provide { OnShelf } {
+            try {
+                sql.tx_write() { tx => provide { sql.InTx(tx.id()) } {
+                    let _ = sql"DELETE FROM declared".exec()?
+                    for x in found {
+                        let (name, version, about, text) = (x.name.clone(), x.version.clone(), x.about.clone(), object_text(x.docs))
+                        let _ = sql"INSERT INTO declared (service, version, about, docs) VALUES ($name, $version, $about, $text)".exec()?
+                    }
+                    say("repos_read_at", at)?
+                } }?
+            } catch { e => fail store.broken(e) }
+        }
+        Shelf.look(true)?
+        shown(LOCAL)?
     }
     fn catalog_service_declare(req: ServiceDeclare) -> CatalogLocation fails { rpcbin.Fault } {
         rpcbin.Caller.who().require_admin()?
@@ -139,7 +156,7 @@ pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, 
         let at = rfc_now()
         provide { OnShelf } {
             try {
-                let _ = sql"INSERT INTO declared (service, version, docs) VALUES ($name, $version, $text) ON CONFLICT (service) DO UPDATE SET version = excluded.version, docs = excluded.docs".exec()?
+                let _ = sql"INSERT INTO declared (service, version, about, docs) VALUES ($name, $version, '', $text) ON CONFLICT (service) DO UPDATE SET version = excluded.version, about = excluded.about, docs = excluded.docs".exec()?
                 say("repos_read_at", at)?
             } catch { e => fail store.broken(e) }
         }

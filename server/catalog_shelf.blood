@@ -6,7 +6,7 @@
 namespace router.catalog
 
 /// Another number makes the file anew.
-priv const LAYOUT: i64 = 1
+priv const LAYOUT: i64 = 2
 
 priv const TABLES: str = "
 CREATE TABLE hero (
@@ -72,7 +72,7 @@ CREATE TABLE param (method INTEGER NOT NULL, place INTEGER NOT NULL, method_name
 CREATE TABLE result (method INTEGER PRIMARY KEY, method_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
 CREATE TABLE type_info (type INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL, values_json TEXT NOT NULL);
 CREATE TABLE seen (service TEXT PRIMARY KEY, stamp TEXT NOT NULL, skipped TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE declared (service TEXT PRIMARY KEY, version TEXT NOT NULL, docs TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE declared (service TEXT PRIMARY KEY, version TEXT NOT NULL, about TEXT NOT NULL, docs TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE said (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE VIEW field_name AS SELECT DISTINCT name, type FROM field;
 CREATE VIEW offer AS

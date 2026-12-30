@@ -47,7 +47,7 @@ pub layer Gates.Kept(all: std.sync.Mutex<Doorkeeper>): Gates {
     fn is_open(cookie: str, at: i64) -> bool { all.with { mut d => (d.open.get(mark_of_code(cookie)) ?? 0) > at } }
     fn look(at: i64) -> Option<(str, str)> { all.with { mut d => if d.look_until > at { .Some((d.look.clone(), d.hosts.clone())) } else { .None } } }
     fn keep_look(look: str, hosts: str, at: i64) { all.with { mut d => d.look = look.clone(); d.hosts = hosts.clone(); d.look_until = at + LOOK_SECS } }
-    fn opened(address: str) { all.with { mut d => d.ports.push(address.clone()) } }
+    fn opened(address: str) { all.with { mut d => d.ports.push(address.clone()); d.ports.sort_by() { a, b => std.text.cmp(a, b) } } }
     fn ports() -> Vec<str> { all.with { mut d => d.ports.clone() } }
 }
 

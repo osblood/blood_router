@@ -10,7 +10,7 @@ PORT := 19988
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps restart compare compare_answers compare_mcp compare_flows compare_pages live stop logs clean
+.PHONY: all build run start steps restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -37,6 +37,7 @@ restart: ## its own restart: not together with other tests
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@$(MAKE) -s -j4 compare_answers compare_mcp compare_flows compare_pages
+	@$(MAKE) -s compare_repos
 
 compare_answers:
 	@BIN=$(BIN) OURS=$(SERVICE) ../compatibility_test/run.sh
@@ -46,6 +47,9 @@ compare_flows:
 	@../compatibility_test/flows.sh $(SERVICE)
 compare_pages:
 	@OURS=$(SERVICE) ../compatibility_test/door.sh
+
+compare_repos: ## what the checkouts declare: with the last reading of hero_router, which may be of an older checkout
+	@OURS=$(SERVICE) ../compatibility_test/repos.sh
 
 live: ## in the place of hero_router for some seconds: keys and other Heroes are away then. First: start
 	@./live.sh
