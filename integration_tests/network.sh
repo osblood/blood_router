@@ -101,11 +101,39 @@ is "a name that is no address of this machine" "$(at -o /dev/null -w '%{http_cod
 
 far remoting access_grant_delete "{\"sid\":\"$OWN\"}" >/dev/null
 
-# Pairing. We become an admin of the other one with a password of it, with an invite, and as the person who owns this Hero.
 text() { python3 -c 'import json,sys
 v = json.load(sys.stdin)
 for k in sys.argv[1:]: v = v[int(k)] if isinstance(v, list) else v[k]
 print(v)' "$@"; }
+# Messages: from us to the other one, on topics with a name of this test.
+T=test.$MARK
+b() { printf %s "$1" | base64 -w0; }
+send() { call messages message_publish "{\"req\":{\"destination\":\"$1\",\"topic\":\"$2\",\"payload\":\"$(b "$3")\",\"reply_timeout_secs\":${4:-0}}}"; }
+take() { far messages message_receive "{\"req\":{\"topic\":\"$T\",\"timeout_secs\":${1:-0},\"peek\":${2:-false}}}"; }
+state() { call messages message_status "{\"message_id\":\"$1\"}"; }
+is "a topic of the router itself" "$(call messages topic_subscribe '{"topic":"hero.rpc"}')$(send "$FAR" hero.drop.x y)" "a.count('is reserved: the router reads it itself') == 2"
+is "not to an address" "$(send "400::1" "$T" x)" "'not an IPv6 address (400::1)' in a"
+is "somebody asks for a topic" "$(far messages topic_subscribe "{\"topic\":\"$T\"}")" "a == ['$T']"
+is "and we may not write there" "$(send "$FAR" "$T" x 10)" "'destination router refused the message (no grant for topic)' in a"
+ID=$(send "$FAR" "$T" x | text message_id); sleep 1
+is "it says so later when nobody waits" "$(state "$ID")" "a['state'] == 'refused' and a['reason'].endswith('(no grant for topic)') and a['bytes_total'] == 1"
+is "nobody at the router in Rust has the topic, and it says nothing" "$(send "$THEM" "$T" x 3)" "a['replied'] is False and len(a['message_id']) == 16"
+WRITE=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"messages\",\"method\":\"*\"}]}}" | tr -d '"')
+ID=$(send "$FAR" "$T" "hello there" | text message_id); sleep 1
+is "with the right it arrives" "$(state "$ID")" "a['state'] in ('received', 'read') and a['bytes_acked'] == 11 and a['deadline'] > a['created']"
+is "to look at it" "$(take 2 true)" "a['found'] and a['message']['message_id'] == '$ID' and a['message']['source_pubkey'] == '$US' and a['message']['topic'] == '$T' and a['message']['payload'] == '$(b "hello there")'"
+is "to take it" "$(take 2)" "a['found'] and a['message']['message_id'] == '$ID'"
+is "once" "$(take)" "a['found'] is False"
+is "a question and its answer" "$( (sleep 1; Q=$(take 5 | text message message_id); far messages message_reply "{\"req\":{\"message_id\":\"$Q\",\"payload\":\"$(b "an answer")\"}}" >/dev/null) & send "$FAR" "$T" "a question" 15; wait)" "a['replied'] and a['reply'] == '$(b "an answer")'"
+is "an answer to nothing" "$(far messages message_reply '{"req":{"message_id":"0123456789abcdef","payload":""}}')" "'-32002' in a"
+EVENTS=$(curl -sSN -m 5 --unix-socket "$HOME/hero/var/sockets/local/$OTHER/rpc.sock" "http://localhost/local/$OTHER/api/messages/events?topic=$T" 2>/dev/null & sleep 1.5; send "$FAR" "$T" "live" >/dev/null; wait)
+is "who watches sees it at once" "$(printf %s "$EVENTS" | python3 -c 'import json,sys; print(json.dumps([json.loads(l[6:]) for l in sys.stdin if l.startswith("data: ")]))')" "len(a) == 1 and a[0]['payload'] == '$(b live)' and a[0]['source_pubkey'] == '$US'"
+is "and then it does not wait" "$(take)" "a['found'] is False"
+is "the counts" "$(far messages topic_list)" "any(t['topic'] == '$T' and t['delivered'] >= 3 and t['refused'] >= 2 and t['queued'] == 0 for t in a)"
+is "a topic that is given up" "$(far messages topic_unsubscribe "{\"topic\":\"$T\"}")$(send "$FAR" "$T" x 10)" "a.startswith('[]') and 'unavailable: no subscriber for topic' in a"
+far remoting access_grant_delete "{\"sid\":\"$WRITE\"}" >/dev/null
+
+# Pairing. We become an admin of the other one with a password of it, with an invite, and as the person who owns this Hero.
 con() { call remoting pairing_connect "{\"req\":{\"pubkey\":\"$1\",\"secret\":\"$2\",\"device\":\"test device\"}}"; }
 mine() { rpc $O/hero_router/api/remoting/rpc "$(q access_mine)"; }
 is "nothing to pair with before a password" "$(far remoting pairing_code_show)$(con "$FAR" 0123456789ABCDEFGHJKMNPQRSTVWXYZ)" "'code' not in a.split('}')[0].replace('null','') .replace('\"code\"','') and 'pairing refused: check that the pairing secret is valid' in a"

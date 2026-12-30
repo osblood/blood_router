@@ -146,6 +146,19 @@ pub fn send_only(to: str, topic: str, payload: [u8]) -> str needs { Node, Box, s
 /// So long another Hero may take for one step of a stream. It answers after 20 seconds when there is nothing new.
 pub const STEP_SECS: u64 = 30
 
+/// Sends a message: its number, and the answer when one was awaited and came: from where, and what.
+pub fn send_letter(to: str, topic: str, payload: [u8], wait_secs: u64) -> (str, Option<(str, Vec<u8>)>) needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let wait = if wait_secs > 0 { ",\"reply_timeout\":$wait_secs" } else { "" }
+    let v = node_call("message", "message_push", "{\"req\":{\"message\":{\"dst\":${to_json(to)},\"topic\":\"${b64(topic)}\",\"payload\":\"${base64(payload)}\"}$wait}}", (wait_secs + 10).to_i64() * 1000)?
+    let r = sub(v, "reply")
+    let id = raw_text(v, "id")
+    if r is .Object { .. } { return (if id.is_empty() { raw_text(r, "id") } else { id }, .Some((raw_text(r, "src_ip"), from_base64(raw_text(r, "payload")) ?? []))) }
+    (id, .None)
+}
+
+/// What the node knows of a message it sent.
+pub fn letter_info(id: str) -> Option<std.json.Value> needs { Node, Box, std.sys.Net, std.tasks.Tasks } { (try node_call("message", "message_info_get", "{\"id\":${json_text(id)}}", 10000)).ok() }
+
 /// The request to the node for a step of a stream of another Hero.
 pub fn step_request(f: Far, op: str, wait_secs: Option<u64>) -> str {
     let step = "{\"v\":1,\"kind\":\"stream\",\"op\":\"$op\",\"session\":${json_text(f.session)}}"

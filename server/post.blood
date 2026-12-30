@@ -1,0 +1,155 @@
+/// Messages from other Heroes that wait here for a program to take them: one queue for each topic that somebody asked for.
+namespace router.messages
+
+/// Bounds of a topic: how many wait, how many of one sender, how long, and how long a topic that nobody asks for stays.
+priv const MOST: u64 = 1000
+priv const MOST_OF_ONE: u64 = 100
+priv const WAIT_SECS: i64 = 60
+priv const IDLE_SECS: i64 = 300
+/// Of a topic that nobody has any more, senders are told so for this long.
+priv const GONE_SECS: i64 = 600
+priv const MOST_GONE: u64 = 64
+priv const MOST_SOURCES: u64 = 16384
+priv const MOST_SENT: u64 = 4096
+
+priv struct Kept { priv m: ReceivedMessage, priv at: i64 }
+priv struct Queue { priv all: std.VecDeque<Kept> = std.VecDeque.new(), priv asked: i64, priv delivered: u64 = 0, priv expired: u64 = 0, priv refused: u64 = 0 }
+
+/// A message of ours, and why the other Hero did not take it.
+pub struct Sent { pub to: str, pub bytes: u64, pub at: i64, pub until: i64, pub why: Option<str> = .None }
+
+pub struct Mail {
+    pub queues: Map<str, Queue> = Map.new(), pub gone: Map<str, i64> = Map.new(),
+    pub sources: Map<str, (str, i64)> = Map.new(), pub sent: Map<str, Sent> = Map.new(), pub waiting: u64 = 0,
+}
+
+/// Why a message is not taken: a word of what kind, and more of it.
+pub struct No { pub kind: str, pub why: str }
+
+pub shareable service Post {
+    fn open(topic: str, at: i64) -> Vec<str>
+    fn shut(topic: str, at: i64) -> Vec<str>
+    fn list(at: i64) -> Vec<TopicInfo>
+    /// The next one of this topic, or of any for "".
+    fn take(topic: str, peek: bool, at: i64) -> Option<ReceivedMessage>
+    /// `followed`: it went to those who follow the topic, and does not wait.
+    fn put(m: ReceivedMessage, followed: bool, at: i64) -> Option<No>
+    fn count_refused(topic: str)
+    /// Topics to ask the node for: those that are open, and those whose senders must hear that they are not.
+    fn topics(at: i64) -> (Vec<str>, Vec<str>)
+    fn source(id: str) -> Option<str>
+    fn note_sent(id: str, s: Sent)
+    fn sent(id: str) -> Option<Sent>
+    /// Whether answers may come that nobody waits for.
+    fn hopes(at: i64) -> bool
+    fn note_no(id: str, from: str, why: str)
+    fn is_followed(topic: str) -> bool
+    /// So many may wait at the same time. `false`: no more.
+    fn sit() -> bool
+    fn stand()
+}
+
+priv const MOST_WAITING: u64 = 24
+
+pub fn channel_of(topic: str) -> str { "messages/$topic" }
+
+priv fn Mail.sweep(mut m: Mail, at: i64, bus: std.sync.Mutex<rpcbin.BusState>) {
+    let idle: Vec<str> = []
+    for k in [k.clone() for (k, _) in m.queues.entries()] {
+        let .Some(q) = m.queues.remove(k) else { continue }
+        loop {
+            let old = if q.all.front() is .Some(x) { x.at + WAIT_SECS <= at } else { false }
+            if !old { break }
+            if q.all.pop_front() is .Some(x) { let _ = m.sources.remove(x.m.message_id); q.expired += 1 }
+        }
+        if rpcbin.is_followed(bus, channel_of(k)) { q.asked = at }
+        if q.asked + IDLE_SECS <= at { idle.push(k.clone()) } else { let _ = m.queues.insert(k.clone(), q) }
+    }
+    for k in idle { m.leave(k, at) }
+    for k in [k.clone() for (k, t) in m.gone.entries() if t + GONE_SECS <= at] { let _ = m.gone.remove(k) }
+}
+
+priv fn Mail.leave(mut m: Mail, topic: str, at: i64) {
+    if m.gone.len() >= MOST_GONE {
+        let (oldest, when): (str, i64) = ("", std.i64.MAX)
+        for (k, t) in m.gone.entries() { if t < when { oldest = k.clone(); when = t } }
+        let _ = m.gone.remove(oldest)
+    }
+    let _ = m.gone.insert(topic.clone(), at)
+}
+
+priv fn Mail.names(m: Mail) -> Vec<str> { let out = [k.clone() for (k, _) in m.queues.entries()]; out.sort(); out }
+
+pub layer Post.Kept(all: std.sync.Mutex<Mail>, bus: std.sync.Mutex<rpcbin.BusState>): Post {
+    fn open(topic: str, at: i64) -> Vec<str> {
+        all.with { mut m =>
+            m.sweep(at, bus)
+            let _ = m.gone.remove(topic)
+            let q = m.queues.remove(topic) ?? Queue { asked: at }
+            q.asked = at
+            let _ = m.queues.insert(topic.clone(), q)
+            m.names()
+        }
+    }
+    fn shut(topic: str, at: i64) -> Vec<str> {
+        all.with { mut m =>
+            if m.queues.remove(topic) is .Some(q) { for i in 0..q.all.len() { if q.all.get(i) is .Some(x) { let _ = m.sources.remove(x.m.message_id) } }; m.leave(topic, at) }
+            m.names()
+        }
+    }
+    fn list(at: i64) -> Vec<TopicInfo> {
+        all.with { mut m =>
+            m.sweep(at, bus)
+            let out = [TopicInfo { topic: k.clone(), queued: q.all.len(), delivered: q.delivered, expired: q.expired, refused: q.refused } for (k, q) in m.queues.entries()]
+            out.sort_by() { a, b => std.text.cmp(a.topic, b.topic) }
+            out
+        }
+    }
+    fn take(topic: str, peek: bool, at: i64) -> Option<ReceivedMessage> {
+        all.with { mut m =>
+            m.sweep(at, bus)
+            for k in if topic.is_empty() { m.names() } else { [topic.clone()].to_vec() } {
+                let .Some(q) = m.queues.remove(k) else { continue }
+                q.asked = at
+                let out: Option<ReceivedMessage> = if q.all.front() is .Some(x) { .Some(x.m.clone()) } else { .None }
+                if out is .Some(_) && !peek { let _ = q.all.pop_front(); q.delivered += 1 }
+                let _ = m.queues.insert(k.clone(), q)
+                if out is .Some(_) { return out }
+            }
+            .None
+        }
+    }
+    fn put(x: ReceivedMessage, followed: bool, at: i64) -> Option<No> {
+        all.with { mut m =>
+            m.sweep(at, bus)
+            let .Some(q) = m.queues.remove(x.topic) else { return .Some(No { kind: "unavailable", why: "no subscriber for topic" }) }
+            let why = ""
+            if followed { q.delivered += 1 } else {
+                let mine: u64 = 0
+                for i in 0..q.all.len() { if q.all.get(i) is .Some(k) { if k.m.source_pubkey == x.source_pubkey { mine += 1 } } }
+                why = if mine >= MOST_OF_ONE { "sender queue quota exceeded" } else if q.all.len() >= MOST { "topic queue is full" } else { "" }
+                if why.is_empty() { q.all.push_back(Kept { m: x.clone(), at }) } else { q.refused += 1 }
+            }
+            let _ = m.queues.insert(x.topic.clone(), q)
+            if !why.is_empty() { return .Some(No { kind: "busy", why }) }
+            if m.sources.len() >= MOST_SOURCES { for k in [k.clone() for (k, (_, t)) in m.sources.entries() if t + IDLE_SECS <= at] { let _ = m.sources.remove(k) } }
+            let _ = m.sources.insert(x.message_id.clone(), (x.source.clone(), at))
+            .None
+        }
+    }
+    fn count_refused(topic: str) { all.with { mut m => if m.queues.remove(topic) is .Some(q) { q.refused += 1; let _ = m.queues.insert(topic.clone(), q) } } }
+    fn topics(at: i64) -> (Vec<str>, Vec<str>) { all.with { mut m => m.sweep(at, bus); (m.names(), [k.clone() for (k, _) in m.gone.entries()]) } }
+    fn source(id: str) -> Option<str> { all.with { mut m => if m.sources.lookup(id) is .Some((ip, _)) { .Some(ip) } else { .None } } }
+    fn note_sent(id: str, s: Sent) {
+        all.with { mut m =>
+            if m.sent.len() >= MOST_SENT { let edge = s.at - IDLE_SECS; for k in [k.clone() for (k, x) in m.sent.entries() if x.at < edge] { let _ = m.sent.remove(k) }; if m.sent.len() >= MOST_SENT { m.sent.clear() } }
+            let _ = m.sent.insert(id.clone(), Sent { to: s.to.clone(), bytes: s.bytes, at: s.at, until: s.until, why: s.why.clone() })
+        }
+    }
+    fn sent(id: str) -> Option<Sent> { all.with { mut m => if m.sent.get_view(id) is .Some(s) { .Some(Sent { to: s.to.clone(), bytes: s.bytes, at: s.at, until: s.until, why: s.why.clone() }) } else { .None } } }
+    fn hopes(at: i64) -> bool { all.with { mut m => for (_, s) in m.sent.entries() { if s.until + 5 > at && s.why is .None { return true } }; false } }
+    fn note_no(id: str, from: str, why: str) { all.with { mut m => if m.sent.remove(id) is .Some(s) { if s.to == from { s.why = .Some(why.clone()) }; let _ = m.sent.insert(id.clone(), s) } } }
+    fn is_followed(topic: str) -> bool { rpcbin.is_followed(bus, channel_of(topic)) }
+    fn sit() -> bool { all.with { mut m => let room = m.waiting < MOST_WAITING; if room { m.waiting += 1 }; room } }
+    fn stand() { all.with { mut m => m.waiting -= 1 } }
+}

@@ -85,7 +85,7 @@ priv const AI_WAITS: [str; 14] = ["aimodels/ai_chat", "aimodels/ai_embed", "aimo
 priv const AI_WRITES: [str; 6] = ["aimodels/ai_connection_set", "aimodels/ai_connection_delete", "aimodels/ai_model_set", "aimodels/ai_model_delete", "aimodels/ai_alias_set", "aimodels/ai_alias_delete"]
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { router.messages.Post, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         let_in(methods[index].full, who)?
         if short(methods[index].full).starts_with("signing/") {
@@ -115,6 +115,7 @@ priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.
             if router.servicedir.Desk.get(id) is .None { fail store.refused("No such job") }
             return rpcbin.Follow { topic: router.servicedir.job_topic(id) }
         }
+        if short(methods[index].full) == "messages/topic_watch" { return router.messages.follow(rpcbin.narrow_param<str>(query, "topic")?)? }
         if short(methods[index].full) == "aimodels/ai_chat_follow" || short(methods[index].full) == "aimodels/ai_media_follow" { return rpcbin.Follow { topic: router.aimodels.call_topic(rpcbin.narrow_param<str>(query, "call_id")?) } }
         rpcbin.no_stream()?
     }
@@ -128,7 +129,7 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { router.messages.Post, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
     provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.aimodels.AimodelsRows.Checked, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
@@ -178,7 +179,9 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
     defer rpcbin.Bus.close(move bus)
     let vaults: std.sync.Mutex<router.vault.Memory> = std.sync.Mutex.new(router.vault.no_memory())
     let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
-    let code = serve_with_bus(server, bus, watch, vaults, turns)
+    let mail: std.sync.Mutex<router.messages.Mail> = std.sync.Mutex.new(router.messages.Mail {})
+    let code = serve_with_bus(server, bus, watch, vaults, turns, mail)
+    let _ = std.sync.Mutex.into_inner(move mail)
     let _ = std.sync.Mutex.into_inner(move turns)
     let _ = std.sync.Mutex.into_inner(move vaults)
     code
@@ -190,10 +193,10 @@ priv fn hand(n: u64) needs { router.aimodels.Windows, router.servicedir.Desk, rp
 }
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
-priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>) -> u8
+priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>, mail: std.sync.Mutex<router.messages.Mail>) -> u8
     needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
-    provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
+    provide { rpcbin.Live.On(bus.state, bus.due), router.messages.Post.Kept(mail, bus.state), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
             let around = fork { watch_vaults(vaults) }
             let sleepers = fork { router.lazy.watch() }
@@ -202,6 +205,7 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             let keys = fork { router.signing.watch(turns) }
             let counts = fork { router.usage.watch() }
             let heroes = fork { answer_heroes() }
+            let letters = fork { router.messages.postman() }
             let others = fork { router.remoting.rounds() }
             let sampler = fork { router.servicedir.sample() }
             let hands = [fork { hand(n) } for n in 0..router.servicedir.HANDS + router.aimodels.HANDS]
@@ -211,6 +215,7 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             std.tasks.Task.cancel(move sampler)
             std.tasks.Task.cancel(move heroes)
             std.tasks.Task.cancel(move others)
+            std.tasks.Task.cancel(move letters)
             std.tasks.Task.cancel(move counts)
             router.usage.keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("usage: $text") }
             std.tasks.Task.cancel(move keys)

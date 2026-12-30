@@ -196,16 +196,19 @@ pub fn call_at(h: FarHero, name: str, domain: str, lines: str, body: [u8]) -> ht
     call_far(h.pubkey, name, domain, lines, v)
 }
 
+/// Why this names no other router.
+pub fn no_router(given: str) -> str {
+    let at = std.text.trim(given)
+    if at.contains(":") { "routers are addressed by their 64-hex mycelium public key, not an IPv6 address ($at); ask the other router's operator for its key (Nodes panel or mycelium.node_status)" } else { "destination is neither a 64-hex public key nor a mycelium IPv6 address: $given" }
+}
+
 /// A call whose body says for which Hero it is. `.None`: it is for this one.
 pub fn call_to(v: std.json.Value, name: str, domain: str, lines: str) -> Option<http.Response>
     needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let .Some(d) = v.get_view("destination") else { return .None }
     let .Some(given) = d.as_str() else { return .None }
-    let .Some(key) = hex_key(given, 64) else {
-        let at = std.text.trim(given)
-        return .Some(far_error(400, if at.contains(":") { "routers are addressed by their 64-hex mycelium public key, not an IPv6 address ($at); ask the other router's operator for its key (Nodes panel or mycelium.node_status)" } else { "destination is neither a 64-hex public key nor a mycelium IPv6 address: $given" }))
-    }
+    let .Some(key) = hex_key(given, 64) else { return .Some(far_error(400, no_router(given))) }
     if is_us(key) { return .None }
     let parts = ["${json_text(m.key)}:${m.node.encode()}" for m in members(v) if m.key != "destination"]
     let left = std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? std.json.Value.Null

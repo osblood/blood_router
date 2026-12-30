@@ -1,16 +1,179 @@
-/// What the domain `messages` does: messages between Heroes, over the network. There is no network here yet, so every
-/// method answers what hero_router answers when its network is off.
+/// What the domain `messages` does: a message to another Hero on a topic, and those that others send here. For this Hero itself
+/// and its admins only. Topics that a manifest gives to a service (`[[services.topics]]`) are not served: no repo has one.
 namespace router.messages
 
-priv fn off() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32000, text: "mycelium transport is disabled" } }
+priv const OFF: str = "mycelium transport is disabled"
+/// Topics that the router reads itself, with all that begins with their name and a dot.
+priv const RESERVED: [str; 3] = ["hero.rpc", "hero.droppool", "hero.drop"]
+priv const NO_GRANT: str = "hero.router.bus.refused:v1\n"
+priv const NO_MORE: str = "hero.router.bus.refused:v1:"
+priv const MOST_BYTES: u64 = 16777216
+/// How long until the topics are looked at again when there was nothing.
+priv const PAUSE_NS: u64 = 100000000
 
-pub layer MessagesApi.Live: MessagesApi {
-    fn message_publish(req: PublishInput) -> PublishResult fails { rpcbin.Fault } { fail off() }
-    fn message_receive(req: ReceiveInput) -> ReceiveResult fails { rpcbin.Fault } { fail off() }
-    fn message_reply(req: ReplyInput) -> bool fails { rpcbin.Fault } { fail off() }
-    fn message_status(message_id: str) -> MessageStatus fails { rpcbin.Fault } { fail off() }
-    fn topic_list() -> std.Vec<TopicInfo> fails { rpcbin.Fault } { fail off() }
-    fn topic_subscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { fail off() }
-    fn topic_unsubscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { fail off() }
-    fn topic_watch(topic: str) -> rpcbin.Follow fails { rpcbin.Fault } { fail off() }
+priv fn failed(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32000, text: text.clone() } }
+priv fn unknown(id: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: id.clone() } }
+
+priv fn is_on() needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { if router.node_here() is .None { fail failed(OFF) } }
+
+priv fn not_reserved(topic: str) fails { rpcbin.Fault } {
+    let t = std.text.trim(topic)
+    for r in RESERVED { if t == r || t.starts_with("$r.") { fail rpcbin.Fault { status: 1, code: -32001, text: "topic $r is reserved: the router reads it itself; use another topic" } } }
+}
+priv fn good_topic(topic: str) fails { rpcbin.Fault } {
+    if topic.is_empty() { fail failed("topic must not be empty") }
+    if topic.len() > 255 { fail failed("topic exceeds 255 bytes") }
+}
+
+priv fn bytes_in(payload: str) -> Vec<u8> fails { rpcbin.Fault } {
+    let .Some(b) = router.from_base64(payload) else { fail store.refused("payload is not valid base64") }
+    if b.len() > MOST_BYTES { fail failed("payload exceeds the 16 MiB engine cap") }
+    b
+}
+
+/// Why the other router did not take a message, when that is what it answers.
+priv fn refusal_in(payload: [u8]) -> Option<str> {
+    if payload.len > 512 { return .None }
+    let text = std.text.from_utf8(payload.to_vec()) ?? ""
+    if text == NO_GRANT { return .Some("destination router refused the message (no grant for topic)") }
+    if !text.starts_with(NO_MORE) { return .None }
+    let rest = std.text.trim(text[NO_MORE.len()..text.len()])
+    if rest.is_empty() { return .Some("destination router refused the message") }
+    let at = rest.find(":") ?? rest.len()
+    let more = if at < rest.len() { std.text.trim(rest[at + 1..rest.len()]).clone() } else { "" }
+    .Some("destination router refused the message (${std.text.trim(rest[0..at])}${if more.is_empty() { "" } else { ": $more" }})")
+}
+
+pub layer MessagesApi.Live: MessagesApi needs { Post, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn message_publish(req: PublishInput) -> PublishResult fails { rpcbin.Fault } {
+        is_on()?
+        let .Some(to) = router.hex_key(req.destination, 64) else { fail store.refused(router.no_router(req.destination)) }
+        let payload = bytes_in(req.payload)?
+        not_reserved(req.topic)?
+        good_topic(req.topic)?
+        let at = router.now()
+        let (id, answer) = router.send_letter(to, req.topic, payload, req.reply_timeout_secs) catch { router.Lost { text, .. } => fail failed(text) }
+        let sent = Sent { to: to.clone(), bytes: payload.len(), at, until: at + router.Node.rules().push_secs.to_i64() }
+        if answer is .Some((_, back)) {
+            if refusal_in(back) is .Some(why) { sent.why = .Some(why.clone()); Post.note_sent(id, sent); fail failed(why) }
+            Post.note_sent(id, sent)
+            return PublishResult { message_id: id, replied: true, reply: router.base64(back) }
+        }
+        Post.note_sent(id, sent)
+        PublishResult { message_id: id }
+    }
+    fn message_receive(req: ReceiveInput) -> ReceiveResult fails { rpcbin.Fault } {
+        is_on()?
+        not_reserved(req.topic)?
+        let end = std.sys.Clock.now() + req.timeout_secs * 1000000000
+        if Post.take(req.topic, req.peek, router.now()) is .Some(m) { return ReceiveResult { found: true, message: m } }
+        // Who waits holds a thread, so only some may.
+        if req.timeout_secs == 0 || !Post.sit() { return ReceiveResult { message: ReceivedMessage { message_id: "" } } }
+        defer Post.stand()
+        scope {
+            let until = std.tasks.scope_token()
+            while std.sys.Clock.now() < end {
+                if until.wait_timeout(PAUSE_NS) { break }
+                if Post.take(req.topic, req.peek, router.now()) is .Some(m) { return ReceiveResult { found: true, message: m } }
+            }
+        }
+        ReceiveResult { message: ReceivedMessage { message_id: "" } }
+    }
+    fn message_reply(req: ReplyInput) -> bool fails { rpcbin.Fault } {
+        is_on()?
+        let payload = bytes_in(req.payload)?
+        let .Some(ip) = Post.source(req.message_id) else { fail unknown(req.message_id) }
+        router.answer_letter(req.message_id, ip, payload) catch { router.Lost { text, .. } => fail failed(text) }
+        true
+    }
+    fn message_status(message_id: str) -> MessageStatus fails { rpcbin.Fault } {
+        is_on()?
+        if router.hex_key(message_id, 16) is .None { fail unknown(message_id) }
+        let known = Post.sent(message_id)
+        if known is .Some(s) { if s.why is .Some(why) { return MessageStatus { message_id: message_id.clone(), state: .Refused, bytes_total: s.bytes, created: rpcbin.Time { secs: s.at }, deadline: rpcbin.Time { secs: s.until }, reason: .Some(why.clone()) } } }
+        let .Some(v) = router.letter_info(message_id) else { fail unknown(message_id) }
+        status_of(message_id, v)
+    }
+    fn topic_list() -> std.Vec<TopicInfo> fails { rpcbin.Fault } { is_on()?; Post.list(router.now()) }
+    fn topic_subscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { is_on()?; good_topic(topic)?; not_reserved(topic)?; Post.open(topic, router.now()) }
+    fn topic_unsubscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { is_on()?; Post.shut(topic, router.now()) }
+    fn topic_watch(topic: str) -> rpcbin.Follow fails { rpcbin.Fault } { follow(topic)? }
+}
+
+/// Who follows a topic has asked for it.
+pub fn follow(topic: str) -> rpcbin.Follow needs { Post, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    is_on()?
+    good_topic(topic)?
+    not_reserved(topic)?
+    let _ = Post.open(topic, router.now())
+    rpcbin.Follow { topic: channel_of(topic) }
+}
+
+priv fn number_in(v: std.json.Value, k: str) -> i64 { if v.get_view(k) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+
+priv fn status_of(id: str, v: std.json.Value) -> MessageStatus {
+    let total = number_in(v, "msg_len").to_u64()
+    let state = router.raw_text(v, "state")
+    let (now_, acked): (MessageDeliveryState, u64) = match state {
+        "received" => (.Received, total),
+        "read" => (.Read, total),
+        "aborted" => (.Aborted, 0u64),
+        "pending" => (.Pending, 0u64),
+        _ => (.Sending, number_in(v, "acked").to_u64()),
+    }
+    MessageStatus { message_id: id.clone(), state: now_, bytes_total: total, bytes_acked: acked, created: rpcbin.Time { secs: number_in(v, "created") }, deadline: rpcbin.Time { secs: number_in(v, "deadline") } }
+}
+
+/// Tells a sender that its message was not taken. Not too often: somebody else could send in the name of many.
+priv fn turn_down(l: router.Letter, n: Option<No>) needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let at = router.signing.clock_ms()
+    let (kind, one, most, all, many): (str, i64, i64, i64, i64) = if n is .None { ("grant", 500, 5, 50, 40) } else { ("busy", 10, 200, 2, 1000) }
+    if !router.Node.may("$kind ${l.from}", one, most, at) || !router.Node.may(kind, all, many, at) { return () }
+    router.answer_letter(l.id, l.ip, std.bytes.of_str(if n is .Some(x) { "$NO_MORE${x.kind}:${x.why}\n" } else { NO_GRANT })) ?? ()
+}
+
+priv fn take_in(l: router.Letter) needs { Post, rpcbin.Live, router.Node, router.usage.Tally, router.remoting.Known, router.catalog.Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let v = router.remoting.check(l.from, router.CONTRACT, "messages", .Some(l.topic.clone()))?
+    router.usage.Tally.note(router.usage.Call { direction: .In, key: l.from.clone(), ip: l.ip.clone(), target: "${router.CONTRACT}/messages/${l.topic}", status: if v.allowed { 200 } else { 403 }, ms: 0, bytes_in: l.payload.len(), reason: if v.allowed { .None } else { .Some(v.reason.clone()) } }, router.now())
+    if !v.allowed { Post.count_refused(l.topic); turn_down(l, .None); return () }
+    let person: Option<str> = if router.users.named(l.from, router.now())? is .Some(p) { .Some(p.upper()) } else { .None }
+    let m = ReceivedMessage { message_id: l.id.clone(), source: l.ip.clone(), source_pubkey: l.from.clone(), source_person: person, topic: l.topic.clone(), payload: router.base64(l.payload) }
+    let followed = Post.is_followed(l.topic)
+    if Post.put(m, followed, router.now()) is .Some(n) { turn_down(l, .Some(n)); return () }
+    if followed { rpcbin.Live.publish(channel_of(l.topic), "message.received", std.json.encode(m)) }
+}
+
+/// Brings in what comes for the topics that somebody asked for, until its task is cancelled.
+pub fn postman() needs { Post, rpcbin.Live, router.Node, router.usage.Tally, router.remoting.Known, router.catalog.Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let round: u64 = 0
+    scope {
+        let until = std.tasks.scope_token()
+        let found = false
+        while !until.wait_timeout(if found { 0 } else { PAUSE_NS }) {
+            found = false
+            round += 1
+            let (open, gone) = Post.topics(router.now())
+            // Those that nobody has any more are asked for once in a while.
+            if round % 10 == 0 { open.append_move(gone) }
+            let hopes = Post.hopes(router.now())
+            if open.is_empty() && !hopes { continue }
+            if router.node_here() is .None { continue }
+            for t in open {
+                let l = router.next_letter(t, 0) catch { router.Lost { .. } => continue }
+                if l is .Some(x) { found = true; take_in(x) catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("messages: $text") } }
+            }
+            if !hopes { continue }
+            let l = router.next_letter("", 0) catch { router.Lost { .. } => continue }
+            if l is .Some(x) { found = true; if refusal_in(x.payload) is .Some(why) { Post.note_no(x.id, x.from, why) } }
+        }
+    }
+}
+
+test "what a refusal says" {
+    assert (refusal_in(std.bytes.of_str(NO_GRANT)) ?? "") == "destination router refused the message (no grant for topic)"
+    assert (refusal_in(std.bytes.of_str("${NO_MORE}busy:topic queue is full\n")) ?? "") == "destination router refused the message (busy: topic queue is full)"
+    assert (refusal_in(std.bytes.of_str("${NO_MORE}busy\n")) ?? "") == "destination router refused the message (busy)"
+    assert refusal_in(std.bytes.of_str("hello")) is .None
+    for t in ["hero.rpc", " hero.drop.x", "hero.droppool"] { assert (try not_reserved(t)) is .Err(_) }
+    assert (try not_reserved("hero.dropped")) is .Ok(_)
 }
