@@ -180,6 +180,80 @@ is "to connect again is good" "$(call users user_connect_out "{\"name\":\"test-f
 is "a device that was removed" "$(far users user_device_remove "{\"req\":{\"user_key\":\"$PERSON\",\"router_key\":\"$US\"}}")$(call users user_connect_to "{\"router_key\":\"$FAR\"}")" "'this device was removed from this person; pair it again' in a"
 is "no connecting without a key of a router" "$(call users user_connect '{"req":{"certificate":"x","statement":"x","signature":"x"}}')" "'carries no router key to connect' in a"
 is "words of nobody" "$(rpc $O/hero_router/api/users/rpc "$(q user_connect '{"req":{"certificate":"x","statement":"hero-connect v1\nmycelium=1","signature":"x"}}')")" "a['error']['code'] == -32001"
+
+# A new device of this person: a link key shown on one side and scanned on the other.
+CERT=$(call signing person_certificate "{\"person\":\"$PERSON\"}")
+bond() { far signing bond_list | python3 -c "import json,sys; print(json.dumps(next(b for b in json.load(sys.stdin) if b['bond_id'] == '$1')))"; }
+offer() { far signing bond_offer "{\"req\":{\"role\":\"joiner\",\"device\":\"test phone\"}}"; }
+connect() { call signing bond_connect "{\"req\":{\"link_key\":\"$1\",\"role\":\"approver\",\"device\":\"test desk\",\"person\":\"$PERSON\"}}"; }
+LINK=$(offer); KEY=$(printf %s "$LINK" | text link_key); B=$(printf %s "$LINK" | text bond_id)
+is "a link key is shown" "$LINK" "a['link_key'].startswith('hero-link:v1:$FAR:') and len(a['bond_id']) == 32"
+is "a link key that is not whole" "$(connect "${KEY%?}")" "'copied incompletely' in a"
+V=$(connect "$KEY")
+is "scanned, and it asks for a yes" "$V" "a['stage'] == 'enrolled' and a['action'] == 'confirm' and a['peer_device'] == 'test phone' and len(a['code']) == 6"
+is "the same six digits there" "$(bond "$B")" "a['code'] == '$(printf %s "$V" | text code)' and a['person'] == '$PERSON' and a['action'] == 'wait'"
+is "a link key works once" "$(connect "$KEY")" "'already used here' in a"
+is "no yes without a person" "$(call signing bond_confirm "{\"req\":{\"bond_id\":\"$B\",\"approve\":true}}")" "'needs confirm = true' in a"
+is "a yes" "$(call signing bond_confirm "{\"req\":{\"bond_id\":\"$B\",\"approve\":true,\"confirm\":true,\"heroes\":[{\"name\":\"test desk\",\"router_key\":\"$US\"}]}}")" "a['stage'] == 'done' and a['working_expires_at'] != ''"
+V=$(bond "$B"); W1=$(printf %s "$V" | text working_id)
+is "the other device has its key" "$V$(far signing working_get "{\"id\":\"$W1\"}")" "'\"stage\": \"done\"' in a and '$US' in a and '\"status\":\"active\"' in a.replace(': ', ':')"
+
+# The other way round: the side with the master shows the key.
+LINK=$(call signing bond_offer "{\"req\":{\"role\":\"approver\",\"device\":\"test desk\",\"person\":\"$PERSON\"}}"); B=$(printf %s "$LINK" | text bond_id)
+is "scanned by the new device" "$(far signing bond_connect "{\"req\":{\"link_key\":\"$(printf %s "$LINK" | text link_key)\",\"device\":\"test phone\"}}")" "a['stage'] == 'enrolled' and a['role'] == 'joiner'"
+is "it waits" "$(far signing bond_sync "{\"bond_id\":\"$B\"}")" "a['stage'] == 'enrolled'"
+is "said yes" "$(call signing bond_confirm "{\"req\":{\"bond_id\":\"$B\",\"approve\":true,\"confirm\":true,\"validity_secs\":3600}}")" "a['stage'] == 'approved'"
+V=$(far signing bond_sync "{\"bond_id\":\"$B\"}"); W2=$(printf %s "$V" | text working_id)
+is "it asks, and has it" "$V" "a['stage'] == 'done' and a['working_expires_at'] != ''"
+is "both know" "$(call signing bond_sync "{\"bond_id\":\"$B\"}")" "a['stage'] == 'done'"
+
+LINK=$(offer); B=$(printf %s "$LINK" | text bond_id); connect "$(printf %s "$LINK" | text link_key)" >/dev/null; W=$(bond "$B" | text working_id)
+is "a no" "$(call signing bond_confirm "{\"req\":{\"bond_id\":\"$B\",\"reason\":\"not mine\"}}")" "a['stage'] == 'refused' and a['reason'] == 'not mine'"
+is "is told, and the key is gone" "$(bond "$B")$(far signing working_get "{\"id\":\"$W\"}")" "'not mine' in a and 'not found' in a"
+LINK=$(offer); B=$(printf %s "$LINK" | text bond_id); connect "$(printf %s "$LINK" | text link_key)" >/dev/null
+is "one can stop" "$(call signing bond_cancel "{\"bond_id\":\"$B\"}")$(bond "$B")" "a.count('cancelled') >= 2 and 'cancelled by test desk' in a"
+
+# A guest Hero: a key for an hour, asked for by the one that starts it.
+LINK=$(far signing bond_offer "{\"req\":{\"role\":\"joiner\",\"device\":\"test pool\",\"guest\":true,\"site\":\"test site\",\"site_url\":\"https://test.example\"}}"); B=$(printf %s "$LINK" | text bond_id)
+is "a guest bond" "$(connect "$(printf %s "$LINK" | text link_key)")" "a['guest'] and a['stage'] == 'open' and a['site_url'] == 'https://test.example'"
+E=$(far signing working_enroll_remote "{\"req\":{\"certificate\":$(printf %s "$CERT" | python3 -c 'import json,sys; t=sys.stdin.read(); print(t if t.startswith("\"") else json.dumps(t))'),\"label\":\"test_guest_$MARK\",\"guest\":true}}"); W3=$(printf %s "$E" | text working_id)
+is "its request is handed over" "$(far signing bond_enrollment_set "{\"req\":{\"bond_id\":\"$B\",\"enrollment\":$(printf %s "$E" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["enrollment"]))')}}")" "a['stage'] == 'enrolled'"
+is "and read" "$(call signing bond_sync "{\"bond_id\":\"$B\"}")" "a['stage'] == 'enrolled' and a['action'] == 'confirm'"
+is "a yes for a guest" "$(call signing bond_confirm "{\"req\":{\"bond_id\":\"$B\",\"approve\":true,\"confirm\":true}}")" "a['stage'] == 'approved'"
+is "it works as a guest" "$(far signing working_activate_guest "{\"certificate\":$(bond "$B" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["certificate"]))')}")" "'$W3' in str(a)"
+call signing bond_cancel "{\"bond_id\":\"$B\"}" >/dev/null
+
+# A key asked for through a sealed talk.
+pin() { far signing remote_master_add "{\"req\":{\"label\":\"test person\",\"certificate\":$(printf %s "$CERT" | python3 -c 'import json,sys; t=sys.stdin.read(); print(t if t.startswith("\"") else json.dumps(t))'),\"router_pubkey\":\"$1\"}}" >/dev/null; }
+far signing remote_master_remove "{\"fingerprint\":\"$PERSON\"}" >/dev/null; pin "$US"
+TALK=$(call remoting access_grant_set "{\"data\":{\"subject\":\"$FAR\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"signing\",\"method\":\"*\"}]}}" | tr -d '"')
+W4=$(far signing remote_device_create "{\"req\":{\"master_fingerprint\":\"$PERSON\",\"provider\":\"software_vault\",\"label\":\"test_talk_$MARK\",\"tags\":[\"test\"],\"validity_secs\":7200}}" | tr -d '"')
+IN=$(call signing remote_incoming_list | python3 -c "import json,sys; print(json.dumps(next(r for r in json.load(sys.stdin) if r['label'] == 'test_talk_$MARK')))")
+is "a request came, with a code" "$IN" "a['peer'] == '$FAR' and a['status'] == 'pending' and len(a['sas']) == 9"
+is "not decided yet" "$(far signing remote_device_sync "{\"working_id\":\"$W4\"}")" "a['status'] == 'pending_approval' and 'not decided' in a['message']"
+is "the master says yes" "$(call signing remote_incoming_decide "{\"req\":{\"id\":\"$(printf %s "$IN" | text id)\",\"approve\":true,\"confirm\":true}}")" "a is True"
+is "the device believes its signature" "$(far signing remote_device_sync "{\"working_id\":\"$W4\"}")$(far signing working_get "{\"id\":\"$W4\"}")" "'approved by the master' in a and 'active' in a"
+is "a decision is made once" "$(call signing remote_incoming_decide "{\"req\":{\"id\":\"$(printf %s "$IN" | text id)\",\"confirm\":true}}")" "'already decided' in a"
+call remoting access_grant_delete "{\"sid\":\"$TALK\"}" >/dev/null
+W5=$(far signing remote_device_create "{\"req\":{\"master_fingerprint\":\"$PERSON\",\"provider\":\"software_vault\",\"label\":\"test_shut_$MARK\"}}" | tr -d '"')
+is "without a right nobody asks for a key" "$(far signing remote_device_send "{\"working_id\":\"$W5\"}")" "a['status'] == 'pending_approval' and 'has no access to hero_router/signing/remote_hello' in a['message']"
+far signing working_delete "{\"id\":\"$W5\"}" >/dev/null
+
+# A policy for other Heroes.
+is "a policy is signed" "$(call signing policy_sign "{\"req\":{\"profile\":\"test_$MARK\",\"master_id\":\"$M\"}}")" "len(str(a)) > 20"
+SIGNS=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"signing\",\"method\":\"policy_push\"}]}}" | tr -d '"')
+call signing policy_targets_set "{\"req\":{\"targets\":[{\"destination\":\"$FAR\"},{\"destination\":\"$US\"}]}}" >/dev/null
+is "one that does not know the master refuses it" "$(call signing policy_distribute "{\"req\":{\"profile\":\"test_$MARK\"}}")" "not a[0]['ok'] and 'unknown master' in a[0]['error'] and 'node itself' in a[1]['error']"
+COPY=$(call signing master_export "{\"req\":{\"id\":\"$M\",\"passphrase\":\"test pass\",\"secret\":\"a long test secret of many words\"}}")
+M2=$(far signing master_import "{\"req\":{\"envelope_b64\":$COPY,\"secret\":\"a long test secret of many words\"}}" | tr -d '"')
+is "one that knows it takes it" "$(call signing policy_distribute "{\"req\":{\"profile\":\"test_$MARK\"}}")$(far signing policy_status "{\"profile\":\"test_$MARK\"}")" "'\"ok\":true' in a and '\"has_remote_layer\":true' in a"
+is "but not twice" "$(call signing policy_distribute "{\"req\":{\"profile\":\"test_$MARK\"}}")" "'is not newer' in a[0]['error']"
+call signing policy_targets_set "{\"req\":{\"targets\":[]}}" >/dev/null
+far remoting access_grant_delete "{\"sid\":\"$SIGNS\"}" >/dev/null
+far signing master_delete "{\"id\":\"$M2\"}" >/dev/null
+for w in "$W1" "$W2" "$W3" "$W4"; do far signing working_revoke "{\"req\":{\"id\":\"$w\",\"reason\":\"retired\"}}" >/dev/null; is "a test key is gone" "$(far signing working_delete "{\"id\":\"$w\"}")" "a is True"; done
+far signing remote_master_remove "{\"fingerprint\":\"$PERSON\"}" >/dev/null
+
 CODE=$(far remoting pairing_code_new | text code)
 is "a new password lets it in again" "$(con "$FAR" "$CODE" >/dev/null; call users user_connect_to "{\"router_key\":\"$FAR\"}")" "a['admitted'] and a['admin']"
 far users user_delete "{\"sid\":\"$THERE\"}" >/dev/null

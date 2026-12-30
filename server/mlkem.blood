@@ -1,0 +1,219 @@
+/// ML-KEM-768 (FIPS 203): one side shows a key, the other answers with a sealed secret only the first can open, also for
+/// somebody with a quantum computer. No step takes longer or shorter for another secret.
+namespace router.mlkem
+
+priv const Q: u64 = 3329
+priv const RANK: u64 = 3
+
+pub const KEY_BYTES: u64 = 1184
+pub const SEALED_BYTES: u64 = 1088
+
+/// The key one shows, and what opens the answer.
+pub struct Pair { pub shown: Vec<u8>, priv secret: Vec<Vec<u64>>, priv hash: Vec<u8>, priv other: Vec<u8> }
+
+/// n / 3329 without a division, whose time depends on n. Right for every n here, all below 2^26.
+priv fn share(n: u64) -> u64 { (n * 330282857) >> 40 }
+priv fn rest(n: u64) -> u64 { n - share(n) * Q }
+
+priv fn power(e: u64) -> u64 { let (out, base, left) = (1u64, 17u64, e); while left > 0 { if left & 1 == 1 { out = out * base % Q }; base = base * base % Q; left >>= 1 }; out }
+/// Seven bits, read from the other side.
+priv fn turned(i: u64) -> u64 { let out: u64 = 0; for b in 0u64..7 { out |= ((i >> b) & 1) << (6 - b) }; out }
+priv fn roots() -> Vec<u64> { [power(turned(i)) for i in 0u64..128] }
+
+priv fn plus(mut a: Vec<u64>, b: Vec<u64>) { for i in 0u64..256 { a[i] = rest(a[i] + b[i]) } }
+
+priv fn forth(mut f: Vec<u64>, z: Vec<u64>) {
+    let (k, len) = (1u64, 128u64)
+    while len >= 2 {
+        let from: u64 = 0
+        while from < 256 {
+            for j in from..from + len {
+                let t = rest(z[k] * f[j + len])
+                f[j + len] = rest(f[j] + Q - t)
+                f[j] = rest(f[j] + t)
+            }
+            k += 1
+            from += 2 * len
+        }
+        len /= 2
+    }
+}
+
+priv fn back(mut f: Vec<u64>, z: Vec<u64>) {
+    let (k, len) = (127u64, 2u64)
+    while len <= 128 {
+        let from: u64 = 0
+        while from < 256 {
+            for j in from..from + len {
+                let t = f[j]
+                f[j] = rest(t + f[j + len])
+                f[j + len] = rest(z[k] * (f[j + len] + Q - t))
+            }
+            k -= 1
+            from += 2 * len
+        }
+        len *= 2
+    }
+    for i in 0u64..256 { f[i] = rest(f[i] * 3303) }
+}
+
+/// a * b, both gone forth, added to `out`.
+priv fn times(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, z: Vec<u64>) {
+    for i in 0u64..128 {
+        // The square of each root times 17: those of the upper half, and their negatives.
+        let g = if i % 2 == 0 { z[64 + i / 2] } else { Q - z[64 + i / 2] }
+        let (a0, a1, b0, b1) = (a[2 * i], a[2 * i + 1], b[2 * i], b[2 * i + 1])
+        out[2 * i] = rest(out[2 * i] + a0 * b0 + rest(a1 * b1) * g)
+        out[2 * i + 1] = rest(out[2 * i + 1] + a0 * b1 + a1 * b0)
+    }
+}
+
+priv fn zero() -> Vec<u64> { Vec.filled(256, 0u64) }
+
+/// `bits` of each number, the lowest first.
+priv fn packed(f: Vec<u64>, bits: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32 * bits)
+    let (held, n) = (0u64, 0u64)
+    for x in f {
+        held |= x << n
+        n += bits
+        while n >= 8 { out.push((held & 255).to_u8()); held >>= 8; n -= 8 }
+    }
+    out
+}
+priv fn unpacked(b: [u8], bits: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(256)
+    let (held, n) = (0u64, 0u64)
+    for x in b {
+        held |= x.to_u64() << n
+        n += 8
+        while n >= bits { out.push(held & ((1 << bits) - 1)); held >>= bits; n -= bits }
+    }
+    out
+}
+priv fn small(f: Vec<u64>, bits: u64) -> Vec<u64> { [share((x << bits) + Q / 2) & ((1 << bits) - 1) for x in f] }
+priv fn wide(f: Vec<u64>, bits: u64) -> Vec<u64> { [(x * Q + (1 << (bits - 1))) >> bits for x in f] }
+
+/// A place of the public matrix: numbers below 3329 out of an endless stream.
+priv fn place(seed: [u8], x: u64, y: u64) -> Vec<u64> {
+    let s = router.keccak.shake128()
+    s.write(seed)
+    s.write([x.to_u8(), y.to_u8()])
+    let out: Vec<u64> = Vec.with_capacity(258)
+    while out.len() < 256 {
+        let b = s.read(168)
+        for i in 0u64..56 {
+            let (b0, b1, b2) = (b[3 * i].to_u64(), b[3 * i + 1].to_u64(), b[3 * i + 2].to_u64())
+            for d in [b0 + ((b1 & 15) << 8), (b1 >> 4) + (b2 << 4)] { if d < Q && out.len() < 256 { out.push(d) } }
+        }
+    }
+    out
+}
+
+/// Small numbers, from -2 to 2.
+priv fn noise(seed: [u8], n: u64) -> Vec<u64> {
+    let s = router.keccak.shake256()
+    s.write(seed)
+    s.write([n.to_u8()])
+    let out: Vec<u64> = Vec.with_capacity(256)
+    for b in s.read(128) {
+        for half in [b.to_u64() & 15, b.to_u64() >> 4] { out.push(rest(Q + (half & 1) + ((half >> 1) & 1) - ((half >> 2) & 1) - (half >> 3))) }
+    }
+    out
+}
+
+/// The pair that follows from 64 random bytes.
+pub fn pair_from(seed: [u8]) -> Pair {
+    let z = roots()
+    let g = seed[0..32].to_vec()
+    g.push(RANK.to_u8())
+    let both = router.keccak.sha3_512(g)
+    let secret: Vec<Vec<u64>> = []
+    for i in 0..RANK { let s = noise(both[32..64], i); forth(mut s, z); secret.push(s) }
+    let shown: Vec<u8> = []
+    for i in 0..RANK {
+        let t = noise(both[32..64], RANK + i)
+        forth(mut t, z)
+        for j in 0..RANK { times(mut t, place(both[0..32], j, i), secret[j], z) }
+        shown.append_move(packed(t, 12))
+    }
+    shown.append_move(both[0..32].to_vec())
+    let hash = router.keccak.sha3_256(shown)
+    Pair { shown, secret, hash, other: seed[32..64].to_vec() }
+}
+
+priv fn close(shown: [u8], text: [u8], chance: [u8]) -> Vec<u8> {
+    let z = roots()
+    let seed = shown[1152..1184].to_vec()
+    let r: Vec<Vec<u64>> = []
+    for i in 0..RANK { let x = noise(chance, i); forth(mut x, z); r.push(x) }
+    let out: Vec<u8> = []
+    for i in 0..RANK {
+        let u = zero()
+        for j in 0..RANK { times(mut u, place(seed, i, j), r[j], z) }
+        back(mut u, z)
+        plus(mut u, noise(chance, RANK + i))
+        out.append_move(packed(small(u, 10), 10))
+    }
+    let v = zero()
+    for i in 0..RANK { times(mut v, unpacked(shown[384 * i..384 * (i + 1)], 12), r[i], z) }
+    back(mut v, z)
+    plus(mut v, noise(chance, 2 * RANK))
+    plus(mut v, wide(unpacked(text, 1), 1))
+    out.append_move(packed(small(v, 4), 4))
+    out
+}
+
+/// A secret for whoever has this key, with 32 random bytes: what to send, and the secret. None when that is not a key.
+pub fn seal_to(shown: [u8], chance: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if shown.len() != KEY_BYTES || chance.len() != 32 { return .None }
+    for x in unpacked(shown[0..1152], 12) { if x >= Q { return .None } }
+    let g = chance.to_vec()
+    g.append_move(router.keccak.sha3_256(shown))
+    let both = router.keccak.sha3_512(g)
+    .Some((close(shown, chance, both[32..64]), both[0..32].to_vec()))
+}
+
+/// The secret in an answer. A wrong answer gives another secret, never a word that it was wrong.
+pub fn Pair.open(p: Pair, sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() != SEALED_BYTES { return .None }
+    let z = roots()
+    let m = zero()
+    for i in 0..RANK {
+        let u = wide(unpacked(sealed[320 * i..320 * (i + 1)], 10), 10)
+        forth(mut u, z)
+        times(mut m, p.secret[i], u, z)
+    }
+    back(mut m, z)
+    let v = wide(unpacked(sealed[960..1088], 4), 4)
+    let text = packed(small([rest(v[i] + Q - m[i]) for i in 0u64..256], 1), 1)
+    let g = text.clone()
+    g.append_copy(p.hash)
+    let both = router.keccak.sha3_512(g)
+    let s = router.keccak.shake256()
+    s.write(p.other)
+    s.write(sealed)
+    let wrong = s.read(32)
+    let again = close(p.shown, text, both[32..64])
+    let differ: u64 = 0
+    for i in 0..SEALED_BYTES { differ |= (again[i] ^ sealed[i]).to_u64() }
+    // 0 when nothing differs, else 255.
+    let mask = (((differ + 255) >> 8) * 255).to_u8()
+    .Some([both[i] ^ (mask & (both[i] ^ wrong[i])) for i in 0u64..32])
+}
+
+test "ML-KEM-768 gives the hash that Go's test gives over a hundred rounds" {
+    // The same as `TestAccumulated` in Go's crypto/mlkem: keys, answers, secrets, and what a wrong answer gives.
+    let (s, o) = (router.keccak.shake128(), router.keccak.shake128())
+    for _ in 0u64..100 {
+        let p = pair_from(s.read(64))
+        o.write(p.shown)
+        let Some((sealed, secret)) = seal_to(p.shown, s.read(32)) else { assert false; return () }
+        o.write(sealed)
+        o.write(secret)
+        assert p.open(sealed) == std.Option.Some(secret)
+        o.write(p.open(s.read(SEALED_BYTES)) ?? [])
+    }
+    assert rpcbin.hex(o.read(32)) == "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415"
+    assert seal_to(Vec.filled(KEY_BYTES, 255u8), Vec.filled(32, 1u8)) is .None && seal_to([1u8], Vec.filled(32, 1u8)) is .None
+}

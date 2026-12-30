@@ -2,7 +2,7 @@
 namespace router.signing
 
 pub struct Opened { pub until_ms: i64, pub secret: Secret }
-pub struct Held { pub open: Map<str, Opened> = Map.new(), pub count: u64 = 1, pub last: str = "", pub rules: Rules = Rules {} }
+pub struct Held { pub open: Map<str, Opened> = Map.new(), pub count: u64 = 1, pub last: str = "", pub rules: Rules = Rules {}, pub bonds: Map<str, Bond> = Map.new(), pub lines: Map<str, Line> = Map.new() }
 
 /// What this Hero allows, read when it starts.
 @derive(Copy) pub struct Rules { pub production: bool = true, pub vault: bool = true }
@@ -22,6 +22,14 @@ pub shareable service Ring {
     fn write(path: str, e: AuditEvent) -> AuditEvent fails { rpcbin.Fault }
     /// Starts the log again with this event, which says how it ended. Gives the hash it ended with.
     fn restart(path: str, e: AuditEvent) -> str fails { rpcbin.Fault }
+    /// The devices that are being linked.
+    fn bond(id: str) -> Option<Bond>
+    fn bonds() -> Vec<Bond>
+    fn put_bond(b: Bond)
+    fn drop_bond(id: str)
+    /// The sealed talks other Heroes began with this one. One that is taken out is put back after use.
+    fn take_line(id: str) -> Option<Line>
+    fn put_line(l: Line, now_ms: i64)
 }
 
 priv fn shut(mut h: Held, id: str) { if h.open.remove(id) is .Some(o) { let seed = o.secret.seed.clone(); let _ = seed.len() } }
@@ -58,6 +66,22 @@ pub layer Ring.Kept(all: std.sync.Mutex<Held>): Ring needs { std.sys.Fs } {
             keep_text(path, "${std.json.encode(out)}\n")?
             h.last = hash_of(out)
             before
+        }
+    }
+    fn bond(id: str) -> Option<Bond> { all.with { mut h => if h.bonds.get_view(id) is .Some(b) { .Some(b.to_owned()) } else { .None } } }
+    fn bonds() -> Vec<Bond> { all.with { mut h => [b.clone() for (_, b) in h.bonds.entries()] } }
+    fn put_bond(b: Bond) { all.with { mut h => let _ = h.bonds.insert(b.id.clone(), b.clone()) } }
+    fn drop_bond(id: str) { all.with { mut h => let _ = h.bonds.remove(id) } }
+    fn take_line(id: str) -> Option<Line> { all.with { mut h => h.lines.remove(id) } }
+    fn put_line(l: Line, now_ms: i64) {
+        all.with { mut h =>
+            for id in [id.clone() for (id, x) in h.lines.entries() if x.until_ms <= now_ms] { let _ = h.lines.remove(id) }
+            while h.lines.len() >= LINES_MOST {
+                let (oldest, at) = ("", 0i64)
+                for (id, x) in h.lines.entries() { if oldest.is_empty() || x.until_ms < at { oldest = id.clone(); at = x.until_ms } }
+                let _ = h.lines.remove(oldest)
+            }
+            let _ = h.lines.insert(l.id.clone(), l.clone())
         }
     }
 }

@@ -25,9 +25,23 @@ priv fn shown_chain(r: ChainRow) -> ChainKey {
 }
 
 /// Whether a call waits for the one before it. Two that write the same key at once would lose one of the two.
-pub fn takes_turn(method: str, reads: bool) -> bool { !reads || method == "working_list" || method == "chain_key_list" }
+/// One that waits for another Hero takes its turns itself, for the work here only.
+pub fn takes_turn(method: str, reads: bool) -> bool {
+    match method { "policy_distribute" | "bond_connect" | "bond_sync" | "bond_confirm" | "bond_cancel" | "remote_device_create" | "remote_device_send" | "remote_device_sync" => return false, "bond_list" => return true, _ => {} }
+    !reads || method == "working_list" || method == "chain_key_list"
+}
 
-pub layer SigningApi.Live: SigningApi needs { Ring, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// The key of this Hero on the network between Heroes.
+priv fn here() -> str needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { let Some(f) = router.node_here() else { fail rpcbin.Fault { status: 1, code: -32603, text: "the local router reports no mycelium pubkey" } }; f.key.lower() }
+/// The Hero that asks, for what only another Hero asks.
+priv fn caller_far(method: str) -> str needs { rpcbin.Caller } fails { rpcbin.Fault } {
+    let who = rpcbin.Caller.who()
+    if who.box { fail rpcbin.Fault { status: 1, code: -32001, text: "$method is a wire entry point for peers" } }
+    let Some(k) = who.router_key else { fail rpcbin.Fault { status: 1, code: -32001, text: "$method is a wire entry point for peers" } }
+    k.lower()
+}
+
+pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { Ring, router.Node, router.usage.Tally, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { [MasterSummary { id: m.id.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), label: m.label.clone(), unlocked: is_open(m.id) } for m in masters()] }
     fn master_get(id: str) -> MasterIdentity fails { rpcbin.Fault } {
         let m = master_of(id)?
@@ -111,26 +125,71 @@ pub layer SigningApi.Live: SigningApi needs { Ring, rpcbin.Caller, router.vault.
     fn policy_targets_list() -> std.Vec<DistributionTarget> fails { rpcbin.Fault } { [DistributionTarget { destination: t.destination.clone(), label: t.label.clone() } for t in targets()?] }
     fn policy_targets_set(req: PolicyTargetsParams) -> bool fails { rpcbin.Fault } { set_targets(asker()?, req.targets)?; true }
     fn policy_distribute(req: PolicyDistributeParams) -> std.Vec<DistributeResult> fails { rpcbin.Fault } {
-        let p = own_policy(req.profile)? ?? no_policy()
-        if p.signature.is_empty() || p.signed_by.is_empty() { fail barred("local policy is unsigned; run policy_sign first") }
-        if targets()?.is_empty() { fail wrong("no distribution targets; set them with policy_targets_set") }
-        rpcbin.not_made("policy_distribute")?
+        let by = asker()?
+        spread_policy(turns, by, req.profile, here()?)?
     }
-    fn remote_hello(req: RemoteHello) -> RemoteHelloReply fails { rpcbin.Fault } { rpcbin.not_made("remote_hello")? }
-    fn remote_call(req: RemoteCallMsg) -> RemoteCallMsg fails { rpcbin.Fault } { rpcbin.not_made("remote_call")? }
-    fn remote_device_create(req: RemoteDeviceCreateParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("remote_device_create")? }
-    fn remote_device_send(working_id: str) -> RemoteDeviceStatus fails { rpcbin.Fault } { rpcbin.not_made("remote_device_send")? }
-    fn remote_device_sync(working_id: str) -> RemoteDeviceStatus fails { rpcbin.Fault } { rpcbin.not_made("remote_device_sync")? }
-    fn remote_incoming_list() -> std.Vec<RemoteIncoming> fails { rpcbin.Fault } { rpcbin.not_made("remote_incoming_list")? }
-    fn remote_incoming_decide(req: RemoteDecideParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("remote_incoming_decide")? }
-    fn bond_offer(req: BondOfferParams) -> BondOffer fails { rpcbin.Fault } { rpcbin.not_made("bond_offer")? }
-    fn bond_connect(req: BondConnectParams) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_connect")? }
-    fn bond_sync(bond_id: str) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_sync")? }
-    fn bond_confirm(req: BondConfirmParams) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_confirm")? }
-    fn bond_enrollment_set(req: BondEnrollmentSetParams) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_enrollment_set")? }
-    fn bond_cancel(bond_id: str) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_cancel")? }
-    fn bond_list() -> std.Vec<BondView> fails { rpcbin.Fault } { rpcbin.not_made("bond_list")? }
-    fn bond_wire(req: BondWireReq) -> BondWireReply fails { rpcbin.Fault } { rpcbin.not_made("bond_wire")? }
+    fn remote_hello(req: RemoteHello) -> RemoteHelloReply fails { rpcbin.Fault } {
+        let (reply, line) = answer_talk(req, caller_far("remote_hello")?, here()?) catch { NoTalk {} => fail rpcbin.Fault { status: 1, code: -32001, text: "handshake_failed" }, rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+        Ring.put_line(line, clock_ms())
+        reply
+    }
+    fn remote_call(req: RemoteCallMsg) -> RemoteCallMsg fails { rpcbin.Fault } {
+        let peer = caller_far("remote_call")?
+        let refused = rpcbin.Fault { status: 1, code: -32001, text: "session_refused" }
+        let Some(line) = Ring.take_line(req.sid) else { fail refused }
+        // One of another Hero is as unknown as one that never was; its owner keeps it. A message that does not open costs nothing either.
+        if line.peer != peer { Ring.put_line(line, clock_ms()); fail refused }
+        let text = line.open(req) catch { NoTalk {} => { Ring.put_line(line, clock_ms()); fail refused.clone() } }
+        let out = line.close(hear_question(peer, line.code, text)) catch { NoTalk {} => fail refused.clone(), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+        Ring.put_line(line, clock_ms())
+        out
+    }
+    fn remote_device_create(req: RemoteDeviceCreateParams) -> str fails { rpcbin.Fault } {
+        let (by, own) = (asker()?, here()?)
+        let id = turns.with { mut n => n += 1; create_far(by, req, own)? }
+        // It is made, also when it cannot be sent now: `remote_device_send` sends it again.
+        let _ = send_far(turns, id, own)?
+        id
+    }
+    fn remote_device_send(working_id: str) -> RemoteDeviceStatus fails { rpcbin.Fault } { send_far(turns, working_id, here()?)? }
+    fn remote_device_sync(working_id: str) -> RemoteDeviceStatus fails { rpcbin.Fault } { let by = asker()?; sync_far(turns, by, working_id, here()?)? }
+    fn remote_incoming_list() -> std.Vec<RemoteIncoming> fails { rpcbin.Fault } {
+        [RemoteIncoming { id: r.id.clone(), peer: r.peer.clone(), master_fingerprint: r.master_fingerprint.clone(), working_public_key: r.working_public_key.clone(), provider: r.provider.clone(), label: r.label.clone(), tags: r.tags.clone(),
+            validity_secs: r.validity_secs, sas: r.sas.clone(), created_at: r.created_at.clone(), status: r.status.clone(), decided_at: r.decided_at.clone(), reason: r.reason.clone() } for r in incoming()]
+    }
+    fn remote_incoming_decide(req: RemoteDecideParams) -> bool fails { rpcbin.Fault } { decide_incoming(asker()?, req)?; true }
+    fn bond_offer(req: BondOfferParams) -> BondOffer fails { rpcbin.Fault } { box_only("bond_offer")?; offer_bond(here()?, req)? }
+    fn bond_connect(req: BondConnectParams) -> BondView fails { rpcbin.Fault } {
+        box_only("bond_connect")?
+        let own = here()?
+        let (id, to, hello) = turns.with { mut n => n += 1; scan_bond(own, req)? }
+        drive_bond(turns, to, hello)?
+        turns.with { mut n => n += 1; bond_view(id)? }
+    }
+    fn bond_sync(bond_id: str) -> BondView fails { rpcbin.Fault } {
+        box_only("bond_sync")?
+        let (to, next) = turns.with { mut n => n += 1; next_word(bond_id)? }
+        if next is .Some(m) { drive_bond(turns, to, m)? }
+        turns.with { mut n => n += 1; bond_view(bond_id)? }
+    }
+    fn bond_confirm(req: BondConfirmParams) -> BondView fails { rpcbin.Fault } {
+        box_only("bond_confirm")?
+        let by = asker()?
+        let (to, next) = turns.with { mut n => n += 1; decide_bond(by, req)? }
+        // An approval that got lost stays in the bond, and `bond_sync` sends it again.
+        if next is .Some(m) { let _ = try { drive_bond(turns, to, m)?; true } catch { rpcbin.Fault { .. } => false } }
+        turns.with { mut n => n += 1; bond_view(req.bond_id)? }
+    }
+    fn bond_enrollment_set(req: BondEnrollmentSetParams) -> BondView fails { rpcbin.Fault } { box_only("bond_enrollment_set")?; hand_enrollment(req.bond_id, req.enrollment)? }
+    fn bond_cancel(bond_id: str) -> BondView fails { rpcbin.Fault } {
+        box_only("bond_cancel")?
+        let (to, next) = turns.with { mut n => n += 1; cancel_bond(bond_id)? }
+        // The other side ends by itself too.
+        if next is .Some(m) { let _ = try { drive_bond(turns, to, m)?; true } catch { rpcbin.Fault { .. } => false } }
+        turns.with { mut n => n += 1; bond_view(bond_id)? }
+    }
+    fn bond_list() -> std.Vec<BondView> fails { rpcbin.Fault } { box_only("bond_list")?; bond_views() }
+    fn bond_wire(req: BondWireReq) -> BondWireReply fails { rpcbin.Fault } { hear_bond(caller_far("bond_wire")?, req)? }
     fn chain_key_create(req: ChainKeyCreateReq) -> ChainKeyCreated fails { rpcbin.Fault } { let made = make_chain(asker()?, req)?; ChainKeyCreated { key: shown_chain(made.row), mnemonic: made.words.clone() } }
     fn chain_key_import(req: ChainKeyImportReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(take_chain(asker()?, req)?) }
     fn chain_key_list(chain: str) -> std.Vec<ChainKey> fails { rpcbin.Fault } { sweep_chain(asker()?)?; let only = std.text.trim(chain); [shown_chain(r) for r in chain_keys() if only.is_empty() || r.chain == only] }

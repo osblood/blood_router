@@ -1,0 +1,636 @@
+/// Linking a new device of a person, with a key to scan or to paste that works once. One device shows it, the other scans
+/// it; then the one with the person's master says yes to a key of the other. The link key only opens the bond between the
+/// two routers: it gives no right on either. All of it is in memory, and gone with the program.
+namespace router.signing
+
+priv const LINK: str = "hero-link:v1:"
+priv const WIRE_V: u32 = 1
+priv const OFFER_SECS: u64 = 300
+priv const LONGEST_OFFER: u64 = 600
+priv const BOND_SECS: u64 = 900
+/// How long one still sees how a bond ended.
+priv const SEEN_SECS: u64 = 600
+priv const TRIES_MOST: u64 = 5
+priv const LINKS_MOST: u64 = 16
+priv const GUESTS_WAITING: u64 = 256
+priv const GUESTS_APPROVED: u64 = 4096
+priv const GUEST_BOND_SECS: u64 = 43200
+priv const GUEST_KEY_SECS: u64 = 3600
+priv const GUEST_POLL_SECS: u64 = 5
+priv const MONTH: u64 = 2592000
+priv const YEAR: u64 = 31536000
+
+priv const APPROVER: str = "approver"
+priv const JOINER: str = "joiner"
+
+/// A bond as one side of it knows it. `role` is empty until it is decided, `stage` is one of the words of `BondView`.
+pub struct Bond {
+    pub id: str, pub shows: bool, pub role: str = "", pub stage: str = "offered", pub device: str = "", pub peer_device: str = "", pub own_key: str = "", pub peer_key: str = "",
+    /// Of the link key; gone when the other side proved that it has it.
+    pub secret: Vec<u8> = [],
+    pub code: str = "", pub ends: u64 = 0, pub wrong: u64 = 0, pub master: str = "", pub person: str = "", pub certificate: str = "", pub enrollment: str = "", pub provider: str = "",
+    pub wallet: str = "", pub heroes: Vec<BondHero> = [], pub grown: str = "", pub working_id: str = "", pub key_ends: str = "", pub reason: str = "",
+    pub guest: bool = false, pub site: str = "", pub site_url: str = "", pub approved_once: bool = false, pub delivered: bool = false, pub asked_at: u64 = 0,
+}
+
+priv fn is_final(stage: str) -> bool { match stage { "done" | "refused" | "cancelled" | "expired" | "failed" => true, _ => false } }
+
+priv fn Bond.view(b: Bond) -> BondView {
+    BondView {
+        bond_id: b.id.clone(), side: if b.shows { "shower" } else { "scanner" }, role: b.role.clone(), stage: b.stage.clone(),
+        action: if b.stage == "offered" && b.shows { "show_link" } else if b.stage == "enrolled" && b.role == APPROVER { "confirm" } else if is_final(b.stage) { "" } else { "wait" },
+        device: b.device.clone(), peer_device: b.peer_device.clone(), peer_router_key: b.peer_key.clone(), code: b.code.clone(), person: b.person.clone(), expires_at: as_time(b.ends), wallet_pubkey: b.wallet.clone(),
+        heroes: b.heroes.clone(), working_id: b.working_id.clone(), working_expires_at: b.key_ends.clone(), reason: b.reason.clone(), guest: b.guest, site: b.site.clone(), site_url: b.site_url.clone(),
+        certificate: if b.guest && b.shows { if b.grown.is_empty() { b.certificate.clone() } else { b.grown.clone() } } else { "" },
+    }
+}
+
+// The link key.
+
+pub struct Link { pub key: str, pub secret: Vec<u8>, pub ends: u64, pub device: str }
+
+priv fn short_check(body: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str(body))[..])[0..8].clone() }
+priv fn url64(b: Vec<u8>) -> str { router.base64(b).replace("+", "-").replace("/", "_").replace("=", "") }
+priv fn from_url64(x: str) -> Option<Vec<u8>> {
+    if x.contains("=") || x.contains("+") || x.contains("/") || x.len() % 4 == 1 { return .None }
+    router.from_base64("${x.replace("-", "+").replace("_", "/")}${"=".repeat((4 - x.len() % 4) % 4)}")
+}
+priv fn bond_id(secret: Vec<u8>) -> str { let x = std.bytes.of_str("hero-bond-id v1\n"); x.append_copy(secret); rpcbin.hex(std.crypto.sha256(x)[..])[0..32].clone() }
+
+pub fn Link.text(l: Link) -> str {
+    let body = "$LINK${l.key.lower()}:${url64(l.secret)}:${l.ends}:${url64(std.bytes.of_str(l.device))}"
+    "$body:${short_check(body)}"
+}
+
+pub fn read_link(text: str) -> Link fails { rpcbin.Fault } {
+    let x = std.text.join([w.clone() for w in text.split_whitespace()], "")
+    if !x.starts_with(LINK) { fail not_link(if x.starts_with("hero-link:") { "unsupported version" } else { "it does not start with hero-link:v1:" }) }
+    let parts = [p.clone() for p in x[LINK.len()..x.len()].clone().split(":")]
+    if parts.len() != 5 { fail not_link("wrong number of fields") }
+    if parts[4].lower() != short_check(x[0..x.len() - parts[4].len() - 1]) { fail not_link("the check does not match (copied incompletely?)") }
+    let Some(key) = router.hex_key(parts[0], 64) else { fail not_link("the router key is not 64 hex") }
+    let Some(secret) = from_url64(parts[1]) else { fail not_link("unreadable secret") }
+    if secret.len() != 32 { fail not_link("the secret is not 32 bytes") }
+    let ends = std.text.parse_u64(parts[2]) catch { _ => fail not_link("unreadable expiry") }
+    let Some(name) = from_url64(parts[3]) else { fail not_link("unreadable device") }
+    let device = std.text.from_utf8(name) catch { _ => fail not_link("the device name is not UTF-8") }
+    Link { key, secret, ends, device: device_name(device)? }
+}
+priv fn not_link(why: str) -> rpcbin.Fault { wrong("not a hero-link v1 key: $why") }
+
+/// What only somebody with the secret can say, about this bond between these two.
+priv fn proof(secret: Vec<u8>, what: str, id: str, shower: str, scanner: str) -> Vec<u8> { std.crypto.hmac_sha256(secret, std.bytes.of_str("$what\n$id\n$shower\n$scanner\n"))[..].to_vec() }
+priv fn hello_proof(secret: Vec<u8>, id: str, shower: str, scanner: str) -> Vec<u8> { proof(secret, "hero-bond v1 hello", id, shower, scanner) }
+/// The six digits on both screens.
+priv fn code_for(secret: Vec<u8>, id: str, shower: str, scanner: str) -> str {
+    let m = proof(secret, "hero-bond v1 code", id, shower, scanner)
+    let n = ((m[0].to_u64() << 24) | (m[1].to_u64() << 16) | (m[2].to_u64() << 8) | m[3].to_u64()) % 1000000
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n, 6, std.text.Char('0'))
+    out
+}
+priv fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+// What both sides check.
+
+priv fn is_control(c: std.text.Char) -> bool { c < 32 || (c >= 127 && c < 160) }
+priv fn has_blank(x: str) -> bool { for c in x.chars() { if std.text.is_whitespace(c) { return true } }; false }
+pub fn first(x: str, most: u64) -> str { let (out, n) = ("", 0u64); for c in x.chars() { if n == most { break }; out.push_char(c); n += 1 }; out }
+
+priv fn device_name(x: str) -> str fails { rpcbin.Fault } {
+    let name = std.text.trim(x).clone()
+    if name.is_empty() { fail wrong("a device name is required") }
+    if name.len() > 64 { fail wrong("a device name is at most 64 bytes") }
+    if has_control(name) { fail wrong("a device name may not hold control characters") }
+    name
+}
+priv fn site_of(name: str, address: str) -> (str, str) fails { rpcbin.Fault } {
+    let (site, url) = (std.text.trim(name).clone(), std.text.trim(address).clone())
+    if site.is_empty() || site.len() > 64 || has_control(site) { fail wrong("site is the website's name, 1..=64 bytes without control characters") }
+    if url.len() > 200 || !url.starts_with("https://") || url.len() == 8 || has_control(url) || has_blank(url) { fail wrong("site_url is the website's address, beginning https://, at most 200 bytes") }
+    (site, url)
+}
+priv fn role_of(x: str) -> str fails { rpcbin.Fault } {
+    match std.text.trim(x).lower() { "" | "auto" => "", "approver" => APPROVER, "joiner" => JOINER, other => fail wrong("role must be approver, joiner or empty, not ${std.json.encode(other)}") }
+}
+priv fn other_role(x: str) -> str { if x == APPROVER { JOINER } else { APPROVER } }
+priv fn provider_of(x: str) -> str fails { rpcbin.Fault } {
+    let kind = if std.text.trim(x).is_empty() { "software_vault" } else { std.text.trim(x).clone() }
+    if word(choice<KeyProvider>(kind, .SoftwareTestOnly)) != kind { fail store.refused("unknown provider $kind") }
+    kind
+}
+priv fn heroes_of(all: Vec<BondHero>) -> Vec<BondHero> fails { rpcbin.Fault } {
+    if all.len() > 64 { fail wrong("at most 64 Heroes") }
+    let out: Vec<BondHero> = []
+    for h in all {
+        let Some(key) = router.hex_key(h.router_key, 64) else { fail wrong("Hero ${std.json.encode(h.name)}: router key must be 64 hex") }
+        let name = ""
+        for c in std.text.trim(h.name).chars() { if !is_control(c) { name.push_char(c) } }
+        out.push(BondHero { name: first(name, 64), router_key: key })
+    }
+    out
+}
+priv fn wallet_of(x: str) -> str fails { rpcbin.Fault } {
+    let w = std.text.trim(x).clone()
+    if w.len() > 128 || has_control(w) || has_blank(w) { fail wrong("unreadable wallet public key") }
+    w
+}
+
+/// The master that says yes: the one named, or the only one here. Its id, the person and the certificate.
+priv struct Holder { priv id: str = "", priv person: str = "", priv certificate: str = "" }
+priv fn holder(person: str) -> Holder needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let m = if std.text.trim(person).is_empty() {
+        let all = [m.clone() for m in masters() if is_active(m)]
+        if all.is_empty() { fail barred("this device holds no person's master, so it cannot approve") }
+        if all.len() > 1 { fail wrong("this device holds several persons; name the person to approve for") }
+        all[0].clone()
+    } else { let Some(m) = master_named(person) else { fail missing("person ${std.text.trim(person)}") }; m }
+    if !is_active(m) { fail barred("that person's master is not active") }
+    Holder { id: m.id.clone(), person: m.public_fingerprint.lower(), certificate: cert_text(m.id)? }
+}
+/// For a role that may still become the one that says yes.
+priv fn holder_for(role: str, person: str) -> Holder needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if role == JOINER { return Holder {} }
+    if role == APPROVER || !std.text.trim(person).is_empty() { return holder(person)? }
+    holder("") catch { rpcbin.Fault { .. } => Holder {} }
+}
+
+priv fn person_in(person: str, certificate: str) -> str fails { rpcbin.Fault } {
+    let Some(p) = router.hex_key(person, 40) else { fail wrong("person must be a 40-hex master fingerprint") }
+    let c = router.pgp.parse_cert(certificate) catch { router.pgp.Bad { why } => fail wrong("not an OpenPGP certificate: crypto failure: openpgp: parse a certificate: $why") }
+    if c.secret { fail wrong("a secret key was sent; only the public certificate may travel") }
+    if c.key.id != p { fail barred("the certificate is not that person's") }
+    p
+}
+/// An enrollment for this person; made on this device, unless it is of a guest Hero elsewhere.
+priv fn asks_for(person: str, device: Option<str>, text: str) -> Enrollment fails { rpcbin.Fault } {
+    if text.len() > 16384 { fail wrong("an enrollment is at most 16384 bytes") }
+    let e = std.json.decode<Enrollment>(text) catch { e => fail wrong("unreadable enrollment: $e") }
+    if e.master_fingerprint.lower() != person { fail barred("the enrollment is for another person") }
+    if device is .Some(d) { if e.source_device.lower() != d { fail barred("the enrollment names another device than the bonded one") } }
+    e
+}
+
+priv fn for_bond(b: Bond) -> Asker { Asker { id: "bond-${b.id[0..12]}", peer: b.peer_key.clone() } }
+priv fn message(id: str, op: str) -> BondWireReq { BondWireReq { v: WIRE_V, bond_id: id.clone(), op: op.clone() } }
+priv fn cancel_word(id: str, why: str) -> BondWireReq { let m = message(id, "cancel"); m.reason = first(why, 200); m }
+priv fn approved_word(b: Bond) -> BondWireReq { let m = message(b.id, "approved"); m.certificate = b.grown.clone(); m.heroes = b.heroes.clone(); m }
+
+/// It ended. What is left says how, and holds nothing secret; a key that waits for an answer that never comes is deleted.
+priv fn finish(mut b: Bond, stage: str, reason: str, now: u64) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    b.stage = stage.clone()
+    b.reason = first(reason, 200)
+    router.wipe(mut b.secret)
+    b.secret = []
+    b.certificate = ""
+    b.enrollment = ""
+    b.grown = ""
+    b.ends = now + SEEN_SECS
+    if stage != "done" && b.role == JOINER && !b.working_id.is_empty() {
+        // One that is not there any more is as good as deleted.
+        let _ = try { delete_working(for_bond(b), b.working_id)?; true } catch { rpcbin.Fault { .. } => false }
+        b.working_id = ""
+    }
+}
+
+/// Ends what ran out of time, and forgets what ended long ago.
+priv fn sweep_bonds(now: u64) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for b in Ring.bonds() {
+        if b.ends > now { continue }
+        if is_final(b.stage) { Ring.drop_bond(b.id); continue }
+        let x = b.clone()
+        finish(mut x, "expired", "the bond ran out of time", now)
+        Ring.put_bond(x)
+    }
+}
+
+/// Room for one more. Guests never take the room of a device, nor the other way round.
+priv fn room(guest: bool) needs { Ring } fails { rpcbin.Fault } {
+    let (links, waiting, approved) = (0u64, 0u64, 0u64)
+    for b in Ring.bonds() { if is_final(b.stage) { continue }; if !b.guest { links += 1 } else if b.approved_once { approved += 1 } else { waiting += 1 } }
+    if !guest && links >= LINKS_MOST { fail barred("at most $LINKS_MOST bonds may be open at once; cancel one") }
+    if guest && waiting >= GUESTS_WAITING { fail barred("at most $GUESTS_WAITING guest sign-ins may wait for an approval at once; try again in a few minutes") }
+    if guest && approved >= GUESTS_APPROVED { fail barred("at most $GUESTS_APPROVED guest sign-ins may be open at once; try again later") }
+}
+
+priv fn bond_named(id: str) -> Bond needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    sweep_bonds(clock())
+    let Some(b) = Ring.bond(std.text.trim(id)) else { fail missing("bond ${std.text.trim(id)}") }
+    b
+}
+pub fn bond_view(id: str) -> BondView needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } { bond_named(id)?.view() }
+pub fn bond_views() -> Vec<BondView> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    sweep_bonds(clock())
+    let all = Ring.bonds()
+    all.sort_by() { a, b => if a.ends < b.ends { .Less } else if a.ends > b.ends { .Greater } else { std.text.cmp(a.id, b.id) } }
+    [b.view() for b in all]
+}
+
+// The side that shows the key.
+
+pub fn offer_bond(own: str, r: BondOfferParams) -> BondOffer needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (role, provider, now) = (role_of(r.role)?, provider_of(r.provider)?, clock())
+    let device = device_name(r.device)?
+    let (site, site_url) = if r.guest {
+        if role != JOINER { fail wrong("a guest offer has role joiner: the scanner approves") }
+        if !std.text.trim(r.wallet_pubkey).is_empty() { fail wrong("a guest offer hands no wallet key") }
+        site_of(r.site, r.site_url)?
+    } else {
+        if !std.text.trim(r.site).is_empty() || !std.text.trim(r.site_url).is_empty() { fail wrong("site and site_url belong to a guest offer") }
+        ("", "")
+    }
+    let secs = if r.ttl_secs == 0 { OFFER_SECS } else { r.ttl_secs.to_u64() }
+    if secs < 60 || secs > LONGEST_OFFER { fail wrong("ttl_secs must be 60..=$LONGEST_OFFER (0 = $OFFER_SECS)") }
+    // Who would say yes must be able to now, not only when the other comes.
+    let h = holder_for(role, r.person)?
+    let wallet = wallet_of(r.wallet_pubkey)?
+    let l = Link { key: own.clone(), secret: router.random(32)?, ends: now + secs, device: device.clone() }
+    let id = bond_id(l.secret)
+    sweep_bonds(now)
+    room(r.guest)?
+    Ring.put_bond(Bond { id: id.clone(), shows: true, role, device, own_key: own.clone(), secret: l.secret.clone(), ends: l.ends, master: h.id.clone(), person: h.person.clone(), certificate: h.certificate.clone(), provider, wallet,
+        guest: r.guest, site, site_url })
+    BondOffer { bond_id: id, link_key: l.text(), expires_at: as_time(l.ends) }
+}
+
+/// A message of the side that scanned. `peer` is the router key the network proved.
+pub fn hear_bond(peer: str, m: BondWireReq) -> BondWireReply needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if m.v != WIRE_V { fail wrong("bond wire v${m.v} is not spoken here") }
+    let Some(from) = router.hex_key(peer, 64) else { fail barred("a bond message needs a verified router key") }
+    let now = clock()
+    sweep_bonds(now)
+    // The same answer for one that never was and one that is over.
+    let Some(b) = Ring.bond(std.text.trim(m.bond_id)) else { fail missing("no such bond (unknown or expired)") }
+    if !b.shows { fail missing("no such bond (unknown or expired)") }
+    let said: std.Result<BondWireReply, rpcbin.Fault> = try { .Ok(if m.op == "hello" { greeted(mut b, from, m, now)? } else { heard(mut b, from, m, now)? }) } catch { rpcbin.Fault { status, code, text, data } => .Err(rpcbin.Fault { status, code, text, data }) }
+    Ring.put_bond(b)
+    match said { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn reply_of(b: Bond) -> BondWireReply { BondWireReply { v: WIRE_V, bond_id: b.id.clone(), stage: b.stage.clone(), role: b.role.clone(), guest: b.guest, site: b.site.clone(), site_url: b.site_url.clone() } }
+
+/// The first word: only once, and only from somebody with the secret.
+priv fn greeted(mut b: Bond, peer: str, m: BondWireReq, now: u64) -> BondWireReply needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if b.stage == "expired" { fail missing("no such bond (unknown or expired)") }
+    if b.secret.is_empty() || b.stage != "offered" { fail barred("this link key was already used") }
+    if peer == b.own_key { fail barred("a device cannot link to itself") }
+    if !std.crypto.ct_eq(hello_proof(b.secret, b.id, b.own_key, peer), router.from_hex(std.text.trim(m.proof)) ?? []) {
+        b.wrong += 1
+        if b.wrong >= TRIES_MOST { finish(mut b, "failed", "too many wrong link keys", now) }
+        fail barred("wrong link key")
+    }
+    // From here the link key is spent, whatever comes next.
+    welcome(mut b, peer, m, now) catch { rpcbin.Fault { status, code, text, data } => { finish(mut b, "failed", text, now); fail rpcbin.Fault { status, code, text, data } } }
+}
+
+priv fn welcome(mut b: Bond, peer: str, m: BondWireReq, now: u64) -> BondWireReply needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (name, theirs) = (device_name(m.device)?, role_of(m.role)?)
+    let role = if b.role.is_empty() && theirs.is_empty() {
+        let (we, they) = (!b.master.is_empty(), !std.text.trim(m.certificate).is_empty())
+        if we && they { fail wrong("both devices hold a master; choose which one approves") }
+        if !we && !they { fail wrong("neither device holds a master; one must approve") }
+        if we { APPROVER } else { JOINER }
+    } else {
+        if b.role == theirs { fail wrong("both devices want to be $theirs") }
+        if b.role.is_empty() { other_role(theirs) } else { b.role.clone() }
+    }
+    let r = reply_of(b)
+    if role == APPROVER {
+        if b.master.is_empty() { fail barred("the shown device holds no person's master, so it cannot approve") }
+        r.certificate = b.certificate.clone()
+        b.stage = "open"
+    } else {
+        b.person = person_in(m.person, m.certificate)?
+        b.master = ""
+        b.stage = "open"
+        if b.guest {
+            // The guest Hero makes the key, not this one: who asked for the bond hands its enrollment when it knows the person.
+            b.certificate = std.text.trim(m.certificate).clone()
+        } else {
+            join(mut b, m.certificate)?
+            b.stage = "enrolled"
+            r.enrollment = b.enrollment.clone()
+            r.wallet_pubkey = b.wallet.clone()
+            b.enrollment = ""
+        }
+    }
+    b.role = role
+    b.code = code_for(b.secret, b.id, b.own_key, peer)
+    b.peer_key = peer.clone()
+    b.peer_device = name
+    router.wipe(mut b.secret)
+    b.secret = []
+    b.wrong = 0
+    b.ends = now + BOND_SECS
+    r.person = b.person.clone()
+    r.role = b.role.clone()
+    r.device = b.device.clone()
+    r.code = b.code.clone()
+    r.stage = b.stage.clone()
+    r
+}
+
+/// This device makes its key for the person of the certificate.
+priv fn join(mut b: Bond, certificate: str) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let made = enroll_here(for_bond(b), WorkingEnrollRemoteParams { certificate: certificate.clone(), label: "${first(b.device, 40)} (link ${b.id[0..8]})", provider: b.provider.clone() }, b.own_key)?
+    b.working_id = made.working_id.clone()
+    b.enrollment = made.enrollment.clone()
+}
+
+/// The certificate came: the key of this bond works from now. Or why not.
+priv fn joined(mut b: Bond, certificate: str, heroes: Vec<BondHero>, now: u64) -> Option<str> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let got: std.Result<WorkingActivateRemoteResult, str> = try { .Ok(activate(for_bond(b), certificate, false)?) } catch { rpcbin.Fault { text, .. } => .Err("activation failed: $text") }
+    let why = match got {
+        .Ok(r) => { if r.working_ids.contains(b.working_id) { "" } else { "the certificate does not bind this bond's key" } },
+        .Err(e) => e.clone(),
+    }
+    if !why.is_empty() { finish(mut b, "failed", why, now); return .Some(why) }
+    b.heroes = heroes.clone()
+    b.key_ends = if (try working_of(b.working_id)) is .Ok(w) { w.expires_at.clone() } else { "" }
+    finish(mut b, "done", "", now)
+    .None
+}
+
+priv fn heard(mut b: Bond, peer: str, m: BondWireReq, now: u64) -> BondWireReply needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if b.peer_key.is_empty() || b.peer_key != peer { fail barred("this bond is not bound to your router key") }
+    let r = reply_of(b)
+    let approves = b.role == APPROVER
+    if m.op == "enroll" && b.stage == "open" && approves {
+        let _ = asks_for(b.person, .Some(peer.clone()), m.enrollment)?
+        b.wallet = wallet_of(m.wallet_pubkey)?
+        b.enrollment = m.enrollment.clone()
+        b.stage = "enrolled"
+    } else if m.op == "poll" {
+        if b.stage == "enrolled" && !approves && b.guest { r.enrollment = b.enrollment.clone() }
+        if b.stage == "approved" && approves { r.certificate = b.grown.clone(); r.heroes = b.heroes.clone() }
+    } else if m.op == "approved" && b.stage == "enrolled" && !approves {
+        if b.guest { guest_approved(mut b, m.certificate, now) } else { let _ = joined(mut b, m.certificate, heroes_of(m.heroes)?, now) }
+    } else if m.op == "done" && b.stage == "approved" && approves { finish(mut b, "done", "", now)
+    } else if m.op == "refused" && b.stage == "enrolled" && !approves { finish(mut b, "refused", if std.text.trim(m.reason).is_empty() { "the approver refused" } else { std.text.trim(m.reason).clone() }, now)
+    } else if m.op == "cancel" { if !is_final(b.stage) { finish(mut b, "cancelled", "cancelled by ${b.peer_device}", now) }
+    } else { fail barred("${std.json.encode(m.op)} does not fit a bond that is ${b.stage}") }
+    r.stage = b.stage.clone()
+    r.reason = b.reason.clone()
+    r.expires_at = b.key_ends.clone()
+    r
+}
+
+/// The approval of a guest Hero's key: checked, and kept for who asked for the bond. Nothing here uses it.
+priv fn guest_approved(mut b: Bond, certificate: str, now: u64) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let until: std.Result<u64, str> = try {
+        let _ = person_in(b.person, certificate)?
+        let e = asks_for(b.person, .None, b.enrollment)?
+        match router.pgp.signing_key(read_cert(certificate)?, e.subkey_fingerprint, now) {
+            .Ok(k) => { if !k.guest { .Err("authorization denied: the approval of a guest bond carries no guest mark") } else if k.until is .Some(t) { .Ok(t) } else { .Err("authorization denied: a guest key's approval has no end") } },
+            .Err(why) => .Err("authorization denied: $why"),
+        }
+    } catch { rpcbin.Fault { text, .. } => .Err(text) }
+    match until {
+        .Ok(t) => {
+            b.grown = std.text.trim(certificate).clone()
+            b.key_ends = as_time(t)
+            b.enrollment = ""
+            b.stage = "approved"
+            if !b.approved_once { b.approved_once = true; b.ends = now + GUEST_BOND_SECS }
+        },
+        .Err(why) => finish(mut b, "failed", "the approval does not hold: $why", now),
+    }
+}
+
+/// Who asked for a guest bond hands the enrollment of the guest Hero. One waits at a time.
+pub fn hand_enrollment(id: str, text: str) -> BondView needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    sweep_bonds(clock())
+    let none = missing("no guest bond ${std.text.trim(id)}")
+    let Some(b) = Ring.bond(std.text.trim(id)) else { fail none }
+    if !b.shows || !b.guest { fail none }
+    match b.stage {
+        "open" | "approved" => {},
+        "offered" => fail barred("the approver has not opened this bond yet"),
+        "enrolled" => fail barred("an enrollment already waits for approval; one at a time"),
+        s => fail barred("the bond is $s"),
+    }
+    let _ = asks_for(b.person, .None, std.text.trim(text))?
+    b.enrollment = std.text.trim(text).clone()
+    b.grown = ""
+    b.key_ends = ""
+    b.stage = "enrolled"
+    Ring.put_bond(b)
+    b.view()
+}
+
+// The side that scans it.
+
+/// Reads a link key: the id of the bond, to whom, and the first word to send there.
+pub fn scan_bond(own: str, r: BondConnectParams) -> (str, str, BondWireReq) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (role, provider, now) = (role_of(r.role)?, provider_of(r.provider)?, clock())
+    let l = read_link(r.link_key)?
+    if l.ends <= now { fail barred("this link key has expired; show a new one") }
+    if l.ends > now + LONGEST_OFFER + SKEW_SECS { fail wrong("this link key claims an expiry too far ahead") }
+    if l.key == own { fail barred("a device cannot link to itself") }
+    let (device, wallet, h) = (device_name(r.device)?, wallet_of(r.wallet_pubkey)?, holder_for(role, r.person)?)
+    let id = bond_id(l.secret)
+    sweep_bonds(now)
+    if Ring.bond(id) is .Some(_) { fail barred("this link key was already used here") }
+    room(false)?
+    let m = message(id, "hello")
+    m.proof = rpcbin.hex(hello_proof(l.secret, id, l.key, own))
+    m.role = role.clone()
+    m.device = device.clone()
+    // One that is not decided but could say yes sends its certificate too; the other uses it only when it is the one that joins.
+    m.person = h.person.clone()
+    m.certificate = h.certificate.clone()
+    Ring.put_bond(Bond { id: id.clone(), shows: false, role, device, peer_device: l.device.clone(), own_key: own.clone(), peer_key: l.key.clone(), secret: l.secret.clone(), ends: now + BOND_SECS, master: h.id.clone(), person: h.person.clone(),
+        certificate: h.certificate.clone(), provider, wallet })
+    (id, l.key.clone(), m)
+}
+
+/// The answer to what was sent, or why there is none. Gives what to send next.
+pub fn answered_bond(sent: BondWireReq, reply: std.Result<BondWireReply, str>) -> Option<BondWireReq> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let b = bond_named(sent.bond_id)?
+    if b.shows { fail missing("bond ${sent.bond_id}") }
+    if is_final(b.stage) { return .None }
+    let next: std.Result<Option<BondWireReq>, rpcbin.Fault> = try { .Ok(taken(mut b, sent, reply, clock())?) } catch { rpcbin.Fault { status, code, text, data } => .Err(rpcbin.Fault { status, code, text, data }) }
+    Ring.put_bond(b)
+    match next { .Ok(m) => m.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn taken(mut b: Bond, sent: BondWireReq, reply: std.Result<BondWireReply, str>, now: u64) -> Option<BondWireReq> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = match reply {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            // A first word that is refused ends the bond. A question that got lost does not, and an approval is kept to be sent again.
+            if sent.op == "hello" || sent.op == "enroll" { finish(mut b, "failed", e, now) }
+            fail barred("the other device refused: $e")
+        },
+    }
+    if r.bond_id != b.id { finish(mut b, "failed", "the shower answered for another bond", now); fail barred("the shower answered for another bond") }
+    if sent.op == "hello" { return opened_by(mut b, r, now)? }
+    if b.guest { return guest_answer(mut b, sent, r, now) }
+    match sent.op {
+        "enroll" => { b.stage = "enrolled" },
+        "poll" => {
+            if r.stage == "approved" {
+                let heroes = heroes_of(r.heroes)?
+                return .Some(if joined(mut b, r.certificate, heroes, now) is .Some(why) { cancel_word(b.id, why) } else { message(b.id, "done") })
+            }
+            if is_final(r.stage) { finish(mut b, r.stage, r.reason, now) }
+        },
+        "approved" => {
+            if r.stage == "done" { b.key_ends = r.expires_at.clone() }
+            if is_final(r.stage) { finish(mut b, r.stage, r.reason, now) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// The other side let us in: it must show that it has the secret too.
+priv fn opened_by(mut b: Bond, r: BondWireReply, now: u64) -> Option<BondWireReq> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if b.secret.is_empty() { fail barred("this bond is already open") }
+    let code = code_for(b.secret, b.id, b.peer_key, b.own_key)
+    router.wipe(mut b.secret)
+    b.secret = []
+    if !same(code, std.text.trim(r.code)) { finish(mut b, "failed", "the shown device did not prove the link key", now); fail barred("the shown device did not prove the link key") }
+    let theirs = role_of(r.role)?
+    if theirs.is_empty() { fail wrong("the shown device named no role") }
+    if b.role == theirs { finish(mut b, "failed", "both devices want to be $theirs", now); fail wrong("both devices want to be $theirs") }
+    b.role = other_role(theirs)
+    b.code = code
+    b.ends = now + BOND_SECS
+    if b.role == JOINER {
+        b.person = person_in(r.person, r.certificate) catch { rpcbin.Fault { status, code, text, data } => { finish(mut b, "failed", text, now); fail rpcbin.Fault { status, code, text, data } } }
+        b.master = ""
+        b.certificate = ""
+        join(mut b, r.certificate) catch { rpcbin.Fault { text, .. } => { let why = "enrollment failed: $text"; finish(mut b, "failed", why, now); return .Some(cancel_word(b.id, why)) } }
+        b.stage = "open"
+        let m = message(b.id, "enroll")
+        m.enrollment = b.enrollment.clone()
+        m.wallet_pubkey = b.wallet.clone()
+        b.enrollment = ""
+        return .Some(m)
+    }
+    if b.master.is_empty() { let why = "this device holds no person's master, so it cannot approve"; finish(mut b, "failed", why, now); return .Some(cancel_word(b.id, why)) }
+    let why = try {
+        if r.guest {
+            // The enrollment comes later, with a question.
+            let (site, url) = site_of(r.site, r.site_url)?
+            b.guest = true
+            b.site = site
+            b.site_url = url
+            b.stage = "open"
+        } else {
+            let _ = asks_for(b.person, .Some(b.peer_key.clone()), r.enrollment)?
+            b.wallet = wallet_of(r.wallet_pubkey)?
+            b.enrollment = r.enrollment.clone()
+            b.stage = "enrolled"
+        }
+        ""
+    } catch { rpcbin.Fault { text, .. } => text }
+    if why.is_empty() { return .None }
+    finish(mut b, "failed", why, now)
+    .Some(cancel_word(b.id, why))
+}
+
+priv fn guest_answer(mut b: Bond, sent: BondWireReq, r: BondWireReply, now: u64) -> Option<BondWireReq> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if is_final(r.stage) { finish(mut b, r.stage, r.reason, now); return .None }
+    if sent.op == "approved" && r.stage == "approved" && b.stage == "approved" { b.delivered = true; b.grown = "" }
+    if sent.op == "poll" && r.stage == "enrolled" && guest_waits(b) && !r.enrollment.is_empty() {
+        let why = try { let _ = asks_for(b.person, .None, r.enrollment)?; "" } catch { rpcbin.Fault { text, .. } => text }
+        if !why.is_empty() { finish(mut b, "failed", why, now); return .Some(cancel_word(b.id, why)) }
+        b.enrollment = r.enrollment.clone()
+        b.grown = ""
+        b.key_ends = ""
+        b.delivered = false
+        b.stage = "enrolled"
+    }
+    .None
+}
+priv fn guest_waits(b: Bond) -> bool { b.stage == "open" || (b.stage == "approved" && b.delivered) }
+
+/// What this side would ask or say again now, and to whom.
+pub fn next_word(id: str) -> (str, Option<BondWireReq>) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (b, now) = (bond_named(id)?, clock())
+    let to = b.peer_key.clone()
+    if b.shows { return (to, .None) }
+    if b.guest && guest_waits(b) {
+        if now < b.asked_at + GUEST_POLL_SECS { return (to, .None) }
+        b.asked_at = now
+        Ring.put_bond(b)
+        return (to, .Some(message(b.id, "poll")))
+    }
+    let next: Option<BondWireReq> = if b.role == JOINER && b.stage == "enrolled" { .Some(message(b.id, "poll")) } else if b.role == APPROVER && b.stage == "approved" { .Some(approved_word(b)) } else { .None }
+    (to, next)
+}
+
+/// The person at the device with the master decides. Gives whom to tell, and what.
+pub fn decide_bond(by: Asker, r: BondConfirmParams) -> (str, Option<BondWireReq>) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (b, now) = (bond_named(r.bond_id)?, clock())
+    let to = b.peer_key.clone()
+    if b.role != APPROVER { fail barred("only the approving device confirms") }
+    if b.stage != "enrolled" { fail barred("nothing to confirm: the bond is ${b.stage}") }
+    if !r.approve {
+        let why = if std.text.trim(r.reason).is_empty() { "the approver refused" } else { std.text.trim(r.reason).clone() }
+        finish(mut b, "refused", why, now)
+        Ring.put_bond(b)
+        // The other side of a shown key asks by itself.
+        if b.shows { return (to, .None) }
+        let m = message(b.id, "refused")
+        m.reason = why
+        return (to, .Some(m))
+    }
+    if !r.confirm { fail wrong("approving needs confirm = true: the user confirmed the device") }
+    let secs = if b.guest { GUEST_KEY_SECS } else if r.validity_secs == 0 { MONTH } else { r.validity_secs.to_u64() }
+    let heroes = if b.guest { let none: Vec<BondHero> = []; none } else { heroes_of(r.heroes)? }
+    if secs < 3600 || secs > YEAR { fail wrong("validity_secs must be 3600..=$YEAR (0 = 30 days)") }
+    if !is_open(b.master) { fail barred("the person's master is locked; unlock it (master_unlock) and confirm again") }
+    b.key_ends = as_time(now + secs)
+    b.grown = approve_elsewhere(by, WorkingApproveRemoteParams { master: b.master.clone(), enrollment: b.enrollment.clone(), expires_at: b.key_ends.clone(), guest: b.guest })?
+    b.heroes = heroes
+    b.stage = "approved"
+    if b.guest {
+        b.delivered = false
+        if !b.approved_once { b.approved_once = true; b.ends = now + GUEST_BOND_SECS }
+    } else if b.ends < now + 120 { b.ends = now + 120 }
+    Ring.put_bond(b)
+    (to, if b.shows { .None } else { .Some(approved_word(b)) })
+}
+
+pub fn cancel_bond(id: str) -> (str, Option<BondWireReq>) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let b = bond_named(id)?
+    let to = b.peer_key.clone()
+    if is_final(b.stage) { return (to, .None) }
+    let tell = !b.shows && b.stage != "offered"
+    finish(mut b, "cancelled", "cancelled on this device", clock())
+    Ring.put_bond(b)
+    (to, if tell { .Some(cancel_word(b.id, "cancelled by ${b.device}")) } else { .None })
+}
+
+// On the road.
+
+/// Sends a word and what follows from each answer, until there is nothing more to say. Only the work here takes its turn:
+/// while the other Hero thinks, others go on.
+pub fn drive_bond(turns: std.sync.Mutex<u64>, to: str, start: BondWireReq) needs { Ring, router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let m = start.clone()
+    loop {
+        let reply: std.Result<BondWireReply, str> = try {
+            let (v, _) = router.remoting.ask_router(to, "signing", "bond_wire", "{\"req\":${std.json.encode(m)}}")?
+            .Ok(std.json.decode<BondWireReply>(v.encode())?)
+        } catch {
+            router.remoting.Asked { why, .. } => .Err(why.text()),
+            e => .Err("unreadable bond_wire reply: $e"),
+        }
+        let Some(next) = turns.with { mut n => n += 1; answered_bond(m, reply)? } else { return () }
+        m = next
+    }
+}
+
+test "a link key is read back, and one that is not whole is refused" {
+    let l = Link { key: "ab".repeat(32), secret: Vec.filled(32, 7u8), ends: 1800000000, device: "Phone of Ann" }
+    let text = l.text()
+    let back = read_link(" ${text[0..40]}\n${text[40..text.len()]} ")?
+    assert back.key == l.key && back.secret == l.secret && back.ends == l.ends && back.device == l.device
+    assert (try { let _ = read_link(text[0..text.len() - 1])?; "" } catch { rpcbin.Fault { text, .. } => text }) == "invalid input: not a hero-link v1 key: the check does not match (copied incompletely?)"
+    assert (try { let _ = read_link("hero-link:v2:x")?; "" } catch { rpcbin.Fault { text, .. } => text }) == "invalid input: not a hero-link v1 key: unsupported version"
+    // The two sides say different things about the same bond.
+    assert hello_proof(l.secret, "x", "a", "b") != hello_proof(l.secret, "x", "b", "a") && code_for(l.secret, "x", "a", "b").len() == 6
+}

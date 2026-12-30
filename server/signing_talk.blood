@@ -1,0 +1,377 @@
+/// The sealed talk of two Heroes about a key: a handshake of two messages (X25519 and ML-KEM-768 together), then messages
+/// that each work once and only for a quarter of an hour. It hides what is said and gives both people a short code to
+/// compare. A yes does not rest on it: that is signed by the master, and checked with the certificate the device knew before.
+namespace router.signing
+
+priv const TALK: str = "hero-sign-remote-v1"
+priv const TALK_MS: i64 = 900000
+priv const WORDS_MOST: u64 = 1000
+priv const CLOCKS_APART: u64 = 120
+pub const LINES_MOST: u64 = 64
+
+/// An open talk, as one side has it.
+pub struct Line { pub id: str, pub peer: str, pub code: str, priv out_key: Vec<u8>, priv in_key: Vec<u8>, priv began: bool, priv sent: u64 = 0, priv heard: u64 = 0, pub until_ms: i64 }
+/// What the one who begins keeps until the answer comes.
+pub struct Begun { pub hello: RemoteHello, priv once: Vec<u8>, priv pair: router.mlkem.Pair, priv own: str, priv peer: str }
+
+/// Everything that goes wrong here looks the same from outside.
+@derive(Copy) pub struct NoTalk {}
+
+priv fn put_part(mut out: Vec<u8>, x: str) { let b = std.bytes.of_str(x); out.append_move(router.pgp.number_of(b.len(), 4)); out.append_move(b) }
+priv fn first_mark(h: RemoteHello, begins: str, answers: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in [TALK, h.sid.clone(), h.nonce_i.clone(), h.e_i.clone(), h.ek_i.clone(), begins.lower(), answers.lower()] { put_part(mut out, x) }
+    out.append_move(router.pgp.number_of(h.ts, 8))
+    std.crypto.sha256(out)[..].to_vec()
+}
+priv fn second_mark(before: Vec<u8>, r: RemoteHelloReply) -> Vec<u8> {
+    let out = before.clone()
+    for x in [r.sid.clone(), r.nonce_r.clone(), r.e_r.clone(), r.ct_r.clone()] { put_part(mut out, x) }
+    out.append_move(router.pgp.number_of(r.ts, 8))
+    std.crypto.sha256(out)[..].to_vec()
+}
+priv fn spread(salt: Vec<u8>, from: Vec<u8>, about: str, n: u64) -> Vec<u8> fails { NoTalk } { std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(salt, from)[..], std.bytes.of_str(about), n) catch { _ => fail NoTalk {} } }
+
+/// Three keys: one for each way, and one to show that both have them.
+priv fn keys_of(a: Vec<u8>, b: Vec<u8>, mark: Vec<u8>, sid: str) -> Vec<u8> fails { NoTalk } { let both = a.clone(); both.append_copy(b); spread(mark, both, "$TALK keys $sid", 96)? }
+priv fn shown_key(key: [u8], mark: Vec<u8>) -> Vec<u8> { let x: Vec<u8> = [82]; x.append_copy(mark); std.crypto.hmac_sha256(key, x)[..].to_vec() }
+priv fn code_of_talk(mark: Vec<u8>) -> str fails { NoTalk } {
+    let b = spread([], mark, "$TALK sas", 4)?
+    let n = ((b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()) % 100000000
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n / 10000, 4, std.text.Char('0'))
+    out.push_char(std.text.Char('-'))
+    std.text.push_u64_pad_start(mut out, n % 10000, 4, std.text.Char('0'))
+    out
+}
+priv fn apart(ts: u64, now: u64) -> bool { ts > now + CLOCKS_APART || now > ts + CLOCKS_APART }
+priv fn key32(x: str) -> Vec<u8> fails { NoTalk } { let Some(k) = router.from_hex(x) else { fail NoTalk {} }; if k.len() != 32 { fail NoTalk {} }; k }
+priv fn agreed(once: Vec<u8>, theirs: Vec<u8>) -> Vec<u8> needs { router.Sealer } fails { NoTalk } { router.shared_with(once, theirs) catch { router.NotOpened {} => fail NoTalk {} } }
+priv fn point_for(once: Vec<u8>) -> str needs { router.Sealer } fails { NoTalk } { rpcbin.hex(router.agree_public(once) catch { router.NotOpened {} => fail NoTalk {} }) }
+
+pub fn begin_talk(own: str, peer: str) -> Begun needs { router.Sealer, std.sys.Clock, std.sys.Random } fails { NoTalk, rpcbin.Fault } {
+    let (once, pair) = (router.random(32)?, router.mlkem.pair_from(router.random(64)?))
+    let hello = RemoteHello { v: TALK, sid: rpcbin.hex(router.random(16)?), ts: clock(), nonce_i: rpcbin.hex(router.random(32)?), e_i: point_for(once)?, ek_i: router.base64(pair.shown) }
+    Begun { hello, once, pair, own: own.clone(), peer: peer.clone() }
+}
+
+/// Answers a first message. `peer` is the router key the network proved, never one that is said.
+pub fn answer_talk(h: RemoteHello, peer: str, own: str) -> (RemoteHelloReply, Line) needs { router.Sealer, std.sys.Clock, std.sys.Random } fails { NoTalk, rpcbin.Fault } {
+    if h.v != TALK || apart(h.ts, clock()) { fail NoTalk {} }
+    let theirs = key32(h.e_i)?
+    let Some((sealed, inner)) = router.mlkem.seal_to(router.from_base64(h.ek_i) ?? [], router.random(32)?) else { fail NoTalk {} }
+    let once = router.random(32)?
+    let r = RemoteHelloReply { sid: h.sid.clone(), ts: clock(), nonce_r: rpcbin.hex(router.random(32)?), e_r: point_for(once)?, ct_r: router.base64(sealed) }
+    let mark = second_mark(first_mark(h, peer, own), r)
+    let k = keys_of(agreed(once, theirs)?, inner, mark, h.sid)?
+    r.conf_r = rpcbin.hex(shown_key(k[64..96], mark))
+    (r, Line { id: h.sid.clone(), peer: peer.lower(), code: code_of_talk(mark)?, out_key: k[32..64].to_vec(), in_key: k[0..32].to_vec(), began: false, until_ms: clock_ms() + TALK_MS })
+}
+
+pub fn Begun.end(b: Begun, r: RemoteHelloReply) -> Line needs { router.Sealer, std.sys.Clock } fails { NoTalk } {
+    if apart(r.ts, clock()) || r.sid != b.hello.sid { fail NoTalk {} }
+    let Some(inner) = b.pair.open(router.from_base64(r.ct_r) ?? []) else { fail NoTalk {} }
+    let mark = second_mark(first_mark(b.hello, b.own, b.peer), r)
+    let k = keys_of(agreed(b.once, key32(r.e_r)?)?, inner, mark, b.hello.sid)?
+    if !std.crypto.ct_eq(shown_key(k[64..96], mark), router.from_hex(r.conf_r) ?? []) { fail NoTalk {} }
+    Line { id: b.hello.sid.clone(), peer: b.peer.lower(), code: code_of_talk(mark)?, out_key: k[0..32].to_vec(), in_key: k[32..64].to_vec(), began: true, until_ms: clock_ms() + TALK_MS }
+}
+
+priv fn about(l: Line, first: bool, n: u64) -> Vec<u8> { std.bytes.of_str("$TALK call ${l.id} ${if first { "i2r" } else { "r2i" }} $n") }
+
+pub fn Line.close(mut l: Line, text: str) -> RemoteCallMsg needs { router.Sealer, std.sys.Clock, std.sys.Random } fails { NoTalk, rpcbin.Fault } {
+    if clock_ms() >= l.until_ms || l.sent >= WORDS_MOST { fail NoTalk {} }
+    let nonce = router.random(24)?
+    let sealed = router.seal_long(l.out_key, nonce, about(l, l.began, l.sent + 1), std.bytes.of_str(text)) catch { router.NotOpened {} => fail NoTalk {} }
+    l.sent += 1
+    RemoteCallMsg { sid: l.id.clone(), seq: l.sent, nonce: rpcbin.hex(nonce), ct: router.base64(sealed) }
+}
+/// Each message has a higher number than the last one, so none is taken twice.
+pub fn Line.open(mut l: Line, m: RemoteCallMsg) -> str needs { router.Sealer, std.sys.Clock } fails { NoTalk } {
+    if clock_ms() >= l.until_ms || m.sid != l.id || m.seq <= l.heard || m.seq > WORDS_MOST { fail NoTalk {} }
+    let nonce = router.from_hex(m.nonce) ?? []
+    if nonce.len() != 24 { fail NoTalk {} }
+    let text = router.unseal_long(l.in_key, nonce, about(l, !l.began, m.seq), router.from_base64(m.ct) ?? []) catch { router.NotOpened {} => fail NoTalk {} }
+    l.heard = m.seq
+    std.text.from_utf8(text) catch { _ => fail NoTalk {} }
+}
+
+// Asking for a key of a master elsewhere, and deciding on one.
+
+/// A request of a device, on the Hero with the master.
+@derive(std.Json) pub struct IncomingRow {
+    pub id: str = "", pub peer: str = "", pub enrollment_id: str = "", pub master_fingerprint: str = "", pub working_public_key: str = "", pub scheme: str = "", pub purpose: str = "", pub provider: str = "", pub label: str = "",
+    pub tags: Vec<str> = [], pub validity_secs: u32 = 0, pub sas: str = "", pub created_at: str = "", pub status: str = "", pub decided_at: str = "", pub reason: str = "", pub statement: str = "", pub signature_hex: str = "",
+}
+/// What a device noted about its request.
+@derive(std.Json) pub struct OutgoingRow { pub working_id: str = "", pub master_fingerprint: str = "", pub enrollment_id: str = "", pub sas: str = "", pub sent_at: str = "", pub last_error: str = "" }
+@derive(std.Json) pub struct AskedKey {
+    pub enrollment_id: str = "", pub master_fingerprint: str = "", pub working_public_key: str = "", pub scheme: str = "", pub purpose: str = "", pub provider: str = "", pub proof_of_possession: str = "", pub enrollment_nonce: str = "",
+    pub label: str = "", pub tags: Vec<str> = [], pub validity_secs: u64 = 0,
+}
+
+priv fn far_folder(kind: str) -> str needs { router.Box } { "${root()}/remote/$kind" }
+priv fn incoming_id(peer: str, enrollment: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str("${peer.lower()}\n$enrollment"))[..])[0..32].clone() }
+priv fn incoming_of(id: str) -> Option<IncomingRow> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if !is_plain(id) { return .None }
+    let Some(t) = text_at("${far_folder("incoming")}/$id.json") else { return .None }
+    .Some(std.json.decode<IncomingRow>(t) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } })
+}
+priv fn keep_incoming(r: IncomingRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { make_folder(far_folder("incoming"))?; keep_text("${far_folder("incoming")}/${r.id}.json", on_lines(std.json.encode(r)))? }
+pub fn incoming() -> Vec<IncomingRow> needs { router.Box, std.sys.Fs } {
+    let out = rows<IncomingRow>(["${far_folder("incoming")}/$n" for n in names_in(far_folder("incoming")) if n.ends_with(".json")])
+    out.sort_by() { a, b => std.text.cmp(b.created_at, a.created_at) }
+    out
+}
+
+/// Puts a request in the row. Asking twice gives the same one. Nothing is decided here.
+priv fn take_request(peer: str, code: str, q: AskedKey) -> IncomingRow needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    if q.enrollment_id.is_empty() || q.enrollment_id.len() > 128 || has_control(q.enrollment_id) { fail wrong("enrollment_id is required") }
+    let id = incoming_id(peer, q.enrollment_id)
+    if incoming_of(id)? is .Some(r) { return r.clone() }
+    let waiting: u64 = 0
+    for r in incoming() { if r.peer == peer.lower() && r.status == "pending" { waiting += 1 } }
+    if waiting >= 20 { fail barred("too many pending requests from this peer") }
+    let Some(m) = master_with(q.master_fingerprint) else { fail missing("master") }
+    if !is_active(m) { fail barred("master is not active") }
+    if q.purpose != "sign" { fail wrong("only signing keys can be enrolled remotely") }
+    if word(choice<KeyProvider>(q.provider, .SoftwareTestOnly)) != q.provider { fail wrong("unknown provider") }
+    if Ring.rules().production && q.provider == "software_test_only" { fail barred("test-only keys are not accepted under production") }
+    let point = point_of(q.working_public_key)?
+    if q.scheme != scheme_of(point) { fail wrong("scheme does not match the key") }
+    let nonce = router.from_hex(q.enrollment_nonce) ?? []
+    if nonce.len() != 32 { fail wrong("nonce must be 32 bytes of hex") }
+    // The key says itself that it is for this master, on the Hero that asks: a request cannot be lifted and sent from another.
+    raw_holds(point, enroll_text("remote:${m.public_fingerprint}", point, "sign", nonce, peer.lower()), q.proof_of_possession, q.scheme) catch { rpcbin.Fault { .. } => fail unproved("proof of possession does not verify") }
+    let r = IncomingRow { id, peer: peer.lower(), enrollment_id: q.enrollment_id.clone(), master_fingerprint: m.public_fingerprint.clone(), working_public_key: q.working_public_key.clone(), scheme: q.scheme.clone(), purpose: "sign", provider: q.provider.clone(),
+        label: first(q.label, 128), tags: [t.clone() for t in q.tags[0..std.num.min(q.tags.len(), 16)]], validity_secs: if q.validity_secs > 0xffffffff { 0 } else { q.validity_secs.to_u32() }, sas: code.clone(), created_at: as_time(clock()), status: "pending" }
+    keep_incoming(r)?
+    r
+}
+priv fn master_with(person: str) -> Option<MasterRow> needs { router.Box, std.sys.Fs } { for m in masters() { if m.public_fingerprint.lower() == person.lower() { return .Some(m.clone()) } }; .None }
+
+/// The person with the master decides, and the master signs it.
+pub fn decide_incoming(by: Asker, d: RemoteDecideParams) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if !d.confirm { fail barred("a decision requires explicit confirmation") }
+    let Some(r) = incoming_of(d.id)? else { fail missing("request") }
+    if r.status != "pending" { fail wrong("this request was already decided") }
+    let Some(m) = master_with(r.master_fingerprint) else { fail missing("master") }
+    if !is_active(m) { fail barred("master is not active") }
+    if !is_open(m.id) { fail barred("master is locked; unlock it first") }
+    let now = as_time(clock())
+    let ends = if d.approve && r.validity_secs > 0 { as_time(clock() + r.validity_secs.to_u64()) } else { "" }
+    let text = "$APPROVAL\ndecision: ${if d.approve { "approved" } else { "refused" }}\nmaster_fingerprint: ${r.master_fingerprint}\nnode_router_pubkey: ${r.peer}\nenrollment_id: ${r.enrollment_id}\nworking_public_key: ${r.working_public_key}\npurpose: ${r.purpose}\nprovider: ${r.provider}\nvalid_from: $now\nexpires_at: $ends\ntags: ${one_row(std.text.join(r.tags, ","))}\nreason: ${one_row(d.reason)}\nissued_at: $now\n"
+    let master = opened(m.id)?
+    let sig = router.sign_with(master.seed, std.bytes.of_str(text)) catch { router.NotOpened {} => fail broke("crypto", "the master did not sign") }
+    r.status = if d.approve { "approved" } else { "refused" }
+    r.decided_at = now
+    r.reason = d.reason.clone()
+    r.statement = text
+    r.signature_hex = rpcbin.hex(sig)
+    keep_incoming(r)?
+    say(by, m.id, "", "remote_incoming_decide", "", if d.approve { "allow" } else { "deny" }, "peer=${r.peer} provider=${r.provider}")?
+}
+priv const APPROVAL: str = "hero-sign-approval-v1"
+/// A line end in a word of somebody else would add a line to what the master signs.
+priv fn one_row(x: str) -> str { x.replace("\r", " ").replace("\n", " ") }
+
+/// Answers one question that came through a sealed talk.
+pub fn hear_question(peer: str, code: str, asked_text: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock } {
+    let .Ok(q) = (try std.json.Value.parse(asked_text)) else { return "{\"ok\":false,\"error\":\"malformed request\"}" }
+    let ts = if q.get_view("ts") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+    if ts < 0 || apart(ts.to_u64(), clock()) { return "{\"ok\":false,\"error\":\"stale or missing timestamp\"}" }
+    let body = router.sub(q, "body")
+    try {
+        match router.raw_text(q, "op") {
+            "enroll_request" => {
+                let asked = std.json.decode<AskedKey>(body.encode()) catch { e => fail wrong("unreadable request: $e") }
+                "{\"ok\":true,\"body\":{\"status\":${std.json.encode(take_request(peer, code, asked)?.status)}}}"
+            },
+            "enroll_status" => {
+                if incoming_of(incoming_id(peer, router.raw_text(body, "enrollment_id")))? is .Some(r) {
+                    if r.status == "pending" { "{\"ok\":true,\"body\":{\"status\":\"pending\"}}" }
+                    else { "{\"ok\":true,\"body\":{\"status\":${std.json.encode(r.status)},\"statement\":${std.json.encode(r.statement)},\"signature_hex\":\"${r.signature_hex}\"}}" }
+                } else { "{\"ok\":true,\"body\":{\"status\":\"unknown\"}}" }
+            },
+            _ => "{\"ok\":false,\"error\":\"unknown operation\"}",
+        }
+    } catch { rpcbin.Fault { text, .. } => "{\"ok\":false,\"error\":${std.json.encode(text)}}" }
+}
+
+// The side of the device.
+
+pub fn create_far(by: Asker, r: RemoteDeviceCreateParams, own: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if word(choice<KeyProvider>(r.provider, .SoftwareTestOnly)) != r.provider { fail store.refused("unknown provider") }
+    let name = free_name(r.label, "sign")?
+    let m = pinned_with(r.master_fingerprint)?
+    if m.router_pubkey.is_empty() { fail wrong("this remote master has no router pubkey; add it first") }
+    if !may_be(r.provider) { fail barred("provider ${r.provider} is not permitted under production") }
+    let k = make_key("remote:${m.fingerprint}", "sign", r.provider, name, r.tags, r.validity_secs.to_u64(), own.lower())?
+    say(by, k.row.master_id, k.row.subkey_fingerprint, "working_create_remote", "", "pending", if r.provider == "software_vault" { "enrollment_created provider=software_vault assurance=software" } else { "enrollment_created" })?
+    k.row.id.clone()
+}
+priv fn pinned_with(print: str) -> PinnedRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { for p in pinned()? { if p.fingerprint.lower() == print.lower() { return p.clone() } }; fail missing("remote master") }
+
+/// A key that waits for a master elsewhere: the key, its request, and that master.
+pub struct Waits { pub key: WorkingRow, pub asked: EnrollRow, pub master: PinnedRow }
+pub fn waits_for(id: str) -> Waits needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let key = working_of(id)?
+    if !key.master_id.starts_with("remote:") { fail wrong("this key does not belong to a remote master") }
+    let master = pinned_with(key.master_id[7..key.master_id.len()])?
+    for e in enrollments() { if e.master_id == key.master_id && e.requested_working_key == key.public_key { return Waits { key, asked: e.clone(), master } } }
+    fail missing("enrollment for this key")
+}
+priv fn Waits.question(w: Waits) -> str fails { rpcbin.Fault } {
+    if w.key.status != "pending_approval" { fail wrong("this key is not waiting for approval") }
+    std.json.encode(AskedKey { enrollment_id: w.asked.id.clone(), master_fingerprint: w.master.fingerprint.clone(), working_public_key: w.key.public_key.clone(), scheme: w.key.scheme.clone(), purpose: w.key.purpose.clone(), provider: w.key.provider.clone(),
+        proof_of_possession: w.asked.proof_of_possession.clone(), enrollment_nonce: w.asked.enrollment_nonce.clone(), label: w.key.label.clone(), tags: w.key.tags.clone(), validity_secs: w.asked.requested_validity_secs })
+}
+priv fn note_sent(w: Waits, code: str, why: str) needs { router.Box, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let path = "${far_folder("outgoing")}/${w.key.id}.json"
+    let r = if text_at(path) is .Some(t) { std.json.decode<OutgoingRow>(t) ?? OutgoingRow {} } else { OutgoingRow {} }
+    r.working_id = w.key.id.clone()
+    r.master_fingerprint = w.master.fingerprint.clone()
+    r.enrollment_id = w.asked.id.clone()
+    if !code.is_empty() { r.sas = code.clone(); r.sent_at = as_time(clock()) }
+    r.last_error = why.clone()
+    make_folder(far_folder("outgoing"))?
+    keep_text(path, on_lines(std.json.encode(r)))?
+}
+
+/// One question through a sealed talk with another Hero: the short code, and the answer. Or why there is none.
+pub fn ask_sealed(own: str, to: str, op: str, body: str) -> std.Result<(str, std.json.Value), str> needs { router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        let b = begin_talk(own, to)?
+        let (first_answer, _) = router.remoting.ask_router(to, "signing", "remote_hello", "{\"req\":${std.json.encode(b.hello)}}")?
+        let line = b.end(std.json.decode<RemoteHelloReply>(first_answer.encode())?)?
+        let m = line.close("{\"op\":${std.json.encode(op)},\"ts\":${clock()},\"body\":$body}")?
+        let (sealed, _) = router.remoting.ask_router(to, "signing", "remote_call", "{\"req\":${std.json.encode(m)}}")?
+        let v = std.json.Value.parse(line.open(std.json.decode<RemoteCallMsg>(sealed.encode())?)?) ?? std.json.Value.Null
+        if !router.is_yes(v, "ok") { let why = router.raw_text(v, "error"); return .Err(if why.is_empty() { "remote error" } else { why }) }
+        .Ok((line.code.clone(), router.sub(v, "body")))
+    } catch {
+        router.remoting.Asked { why, .. } => .Err(why.text()),
+        NoTalk {} => .Err("handshake failed"),
+        rpcbin.Fault { text, .. } => .Err(text),
+        e => .Err("unreadable reply: $e"),
+    }
+}
+
+priv fn as_status(id: str, status: str, code: str, text: str) -> RemoteDeviceStatus { RemoteDeviceStatus { working_id: id.clone(), status: status.clone(), sas: code.clone(), message: text.clone() } }
+
+/// Sends the request of a key to the Hero with the master.
+pub fn send_far(turns: std.sync.Mutex<u64>, id: str, own: str) -> RemoteDeviceStatus needs { Ring, router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let w = waits_for(id)?
+    let question = w.question()?
+    let (code, why) = match ask_sealed(own, w.master.router_pubkey, "enroll_request", question) { .Ok((code, _)) => (code.clone(), ""), .Err(why) => ("", why.clone()) }
+    turns.with { mut n => n += 1; note_sent(w, code, why)? }
+    as_status(id, "pending_approval", code, if why.is_empty() { "request sent — compare the code with the master administrator" } else { why })
+}
+
+/// Asks what the master said, and does it.
+pub fn sync_far(turns: std.sync.Mutex<u64>, by: Asker, id: str, own: str) -> RemoteDeviceStatus needs { Ring, router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let w = waits_for(id)?
+    let _ = w.question()?
+    let (code, body) = match ask_sealed(own, w.master.router_pubkey, "enroll_status", "{\"enrollment_id\":${std.json.encode(w.asked.id)}}") { .Ok((code, body)) => (code.clone(), body.clone()), .Err(why) => fail rpcbin.Fault { status: 1, code: -32603, text: why.clone() } }
+    let status = router.raw_text(body, "status")
+    if status.is_empty() || status == "pending" || status == "unknown" { return as_status(id, "pending_approval", code, "the master has not decided yet") }
+    let done: std.Result<(), str> = turns.with { mut n =>
+        n += 1
+        try { apply_word(by, id, router.raw_text(body, "statement"), router.raw_text(body, "signature_hex"), own)?; .Ok(()) } catch { rpcbin.Fault { text, .. } => .Err(text) }
+    }
+    match done { .Ok(_) => as_status(id, "active", code, "approved by the master — key is active"), .Err(why) => as_status(id, "revoked", code, why) }
+}
+
+/// The word of the master counts only when it is signed by the certificate this device knew before, and says exactly what was asked.
+priv fn apply_word(by: Asker, id: str, text: str, sig: str, own: str) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let w = waits_for(id)?
+    let said: Map<str, str> = Map.new()
+    for line in text.lines() { let at = line.find(": ") ?? 0; if at > 0 { let _ = said.insert(line[0..at].clone(), line[at + 2..line.len()].clone()) } }
+    let Some(bytes) = router.from_hex(sig) else { fail wrong("bad signature hex") }
+    let why = if !router.signed_by(read_cert(w.master.certificate)?.key.point, std.bytes.of_str(text), bytes) { "signature does not verify against the pinned master" }
+        else if !text.starts_with("$APPROVAL\n") { "not an approval statement" }
+        else {
+            let asked = [("master_fingerprint", w.master.fingerprint.clone()), ("node_router_pubkey", own.clone()), ("enrollment_id", w.asked.id.clone()), ("working_public_key", w.key.public_key.clone()), ("purpose", w.key.purpose.clone()), ("provider", w.key.provider.clone())]
+            for (k, v) in asked { if (said.get(k) ?? "").lower() != v.lower() { break "$k does not match this request" } } else { "" }
+        }
+    let decision = said.get("decision") ?? ""
+    let bad = if why.is_empty() && decision != "approved" && decision != "refused" { "no decision in statement" } else { why }
+    if !bad.is_empty() { say(by, w.key.master_id, w.key.subkey_fingerprint, "remote_enroll_apply", "", "deny", bad)?; fail barred("approval rejected: $bad") }
+    let k = w.key.clone()
+    let now = as_time(clock())
+    if decision == "refused" {
+        let reason = said.get("reason") ?? ""
+        k.status = "revoked"
+        k.revoked_at = now
+        k.revocation_reason = "policy_violation"
+        keep_working(k)?
+        say(by, k.master_id, k.subkey_fingerprint, "remote_enroll_apply", "", "deny", "refused: $reason")?
+        fail barred("the master refused this key: $reason")
+    }
+    k.status = "active"
+    k.approved_at = now.clone()
+    k.valid_from = said.get("valid_from") ?? ""
+    k.expires_at = said.get("expires_at") ?? ""
+    k.is_default = !has_default(k)
+    keep_working(k)?
+    let e = w.asked.clone()
+    e.approved = true
+    e.approved_at = now
+    keep_enrollment(e)?
+    say(by, k.master_id, k.subkey_fingerprint, "remote_enroll_apply", "", "allow", "approved_by_remote_master")?
+}
+
+// The policy, to other Heroes.
+
+pub fn spread_policy(turns: std.sync.Mutex<u64>, by: Asker, profile: str, own: str) -> Vec<DistributeResult> needs { Ring, router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let p = own_policy(profile)? ?? no_policy()
+    if p.signature.is_empty() || p.signed_by.is_empty() { fail barred("local policy is unsigned; run policy_sign first") }
+    let to = targets()?
+    if to.is_empty() { fail wrong("no distribution targets; set them with policy_targets_set") }
+    // The text as it is stored: what a signature covers is never written anew.
+    let Some(text) = text_at(near_policy(profile)) else { fail broke("io", "${near_policy(profile)} cannot be read") }
+    let out: Vec<DistributeResult> = []
+    for t in to {
+        let error = if t.destination == own { "target is this node itself; the router would dispatch a self-destination locally" } else {
+            try { let _ = router.remoting.ask_router(t.destination, "signing", "policy_push", "{\"req\":{\"policy_json\":${std.json.encode(text)}}}")?; "" } catch { router.remoting.Asked { why, .. } => why.text() }
+        }
+        out.push(DistributeResult { destination: t.destination.clone(), ok: error.is_empty(), error })
+    }
+    turns.with { mut n =>
+        n += 1
+        let came: u64 = 0
+        for r in out {
+            if r.ok { came += 1 }
+            say(by, "", "", "policy_distribute", "", if r.ok { "allow" } else { "deny" }, "profile=$profile version=${p.version} target=${r.destination} ${if r.ok { "delivered" } else { "failed: ${r.error}" }}")?
+        }
+        say(by, "", "", "policy_distribute", "", "allow", "profile=$profile version=${p.version} targets=${out.len()} delivered=$came")?
+    }
+    out
+}
+
+priv fn heard_as(mut l: Line, m: RemoteCallMsg) -> str needs { router.Sealer, std.sys.Clock } { l.open(m) catch { NoTalk {} => "nothing" } }
+
+test "a talk with the library of hero_router: its keys, its code and its messages" {
+    // Made by `remote_session.rs` of hero_router, with the secrets of the one who begins.
+    provide { router.Sealer, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1800000000000000000 - std.sys.Clock.wall().ns })
+        let hello = std.json.decode<RemoteHello>("{\"e_i\": \"00f0c705100f9c3a51e950284a41e710b1e75d51ca5e0ed6b31c2d17d26b285e\", \"ek_i\": \"WyQq+rstlzJHo1A1TtyL+0XDouiCbibGZgE1U/hoDVtWcSN9I3Y44rw4KQidOFzA21irKbYQb8alkOte9KFAsesSyLeeZDez9/B0OxTM50tjGnwTDmpqC4q+DpxxfsIHzgdm3knC7uOHXPu73QWnwCsvmVcgBCSlGgupTwdt2pUz0xVH6dNIt+lhBRZ65vl8saN1JGZzMpU4VVchulyNgSBGj0OSc2bI+XlygeKlxwKh3HEUPhsSGRFwm5pFbNa7eQWGIHSt0cwPq9Qo82sHYKFw/UQcuXNYR3ohbkSUvMOAbuswVXOidtJdcwXA8/ktyUxn9EMgspyMUsMEtuVRQiZpWaVoInk5ubUTKNd48tdmOsV5sqiOopRrzbeM/WnHa4DGVLmd16UByoMorIYToMEGHEZHImiuKce7t4CXjHVPNTwxarCb0ZhvhMOo9Pp9xou7VVl95VgpY/du6fZCMGYjYSOngdobLqVbistIteJOWGOeCuyc/YKkgFWRLGi3jhWEICc62DXIOSipOBch0mAQi2wc4VZlliGaeSJBD1JptfYFElc8k3DGpPsDxPtV+fLBUYvBHKs3IowFt5hCCKsjN2xMNBIR4PDHffK3ZXcMafJeeNnLvlDHOxEYnWCDv5osI1qpo/OkzaYL/2EU8uiqjcKMcjRS2NxSD7KWUeLIxqZQipi8dFZ0ssVLqNi9HzhEf4JGtJku6BS4aEuNv2u9y/Gi32wl2Ncb5SBgTyaj5HN0IcyHoICltwAk4QuOkBqKewBksREVJulXoeidZvteWFFohGmxvaqz1riazFGW85kefTyAypY6hsuQw1NeGxGtO1Wh50aZlzJoDglLRcfHl+gcIbc5HuWQneAoyEaXL2mKT6onS7p3tfUsvlAc2jCqWLaoHGEN2zo7hQsV1hhBHMyt84evjPh3NUmHnpIaFraF5qxQYMsnzktZ97FW45qYz4CEkAJmtzWrLuUXFKYBnVw/IOtqu1CmH1QNigwyb3QwpXpoXNIwGRJZyHLGQChirYSDmoC+jLEFtLLDAMFyJBOsQPtxQykEOOwZo2iRL0dtwiubnFljLWcWT5KJV1trkYI3mMIICCREQbAYk2mtiiuOS5IL8WZF6FQmzeK5VLa1s8clu2h8+5s9uDtvmFU3gLF7oTSGCbTI2FkEspki3jQVYZmRCBeQyfSpx9GUnpIKL+tIHAmW6CywlxdhdskWhzicpbkiQehziva1BsYyptOZkPOwAggbZbxZ7HJ05ritLOy6hhWK1aOri2QiGCeFEFOO+zG+mJNYQ4w0c7lw4GaN/CjBkAKP3gR6XyWJ4tJlp5hR+4FKRrah98MCScEaDQtpOdfE5OpoDCUyXcOlb0kiprzEDzCvLDQ5ZlSZ8QpyvDJXDJim3vxqQPPP6hkwWuEW17VPIvR71+Cc4Veyg8lcgELHtYVRorwktnerLCVvATI5VdRYqxMCrpIJzijNF9pmC8PH+eCMHXZMY5u3SFKRGJOR8KuOy0YUlvmQqQzMFcpeJ0SXy9tQoFVT1/nDEBFvaLozf8Ui+W5hogCrB2ytbZHzw5qnhJmHJK4=\", \"nonce_i\": \"c3ed4ebf80cf5e20bf7343a16739255b3c2c019169e46320aec0cba62e41b541\", \"sid\": \"4ae4b1e5a06d9f53592fbb2537cb5ef7\", \"ts\": 1800000000, \"v\": \"hero-sign-remote-v1\"}")?
+        let reply = std.json.decode<RemoteHelloReply>("{\"conf_r\": \"b63c8e176a22d55a4f0273085537423fb92db00fa996a1a4ebd071547d30a103\", \"ct_r\": \"Zee6xP4RYeVXLjdScxtqcdwbCwnTq1wgIbl5JwB+w6olBAqsb4RMv4c+poTKmWfyU1TkkO3JtbiZ+3R8cUGYd7RusUNAb/BYMTqcaOsPEzmK4tEoJ1GjZVTSsln93K3ehnfR/mu98OmnBxsBvN+kgpbCAO+NnymevfNfcUtnlkTmVbxdr3JTzytbxAeO7u2l5QBT7kt/mUa8xIeoUgXBz9yF5LXnyLydg0+EHUeSA6GsD3Mfqk1cHWDmFjC0HuJrCKB5Yb7AmTEhHUyyvGcAEyxWDN+VfXvZhEOKjBB9aWwyLzzpn5+Zty+CyK69+2r1YmjhS91IjpZXUiYcpGxz+D7W6xOnYxiYvnKfQ8OsXfWRL2RbiQcbk+hDlbEr0xFVkU88l9N/w2t+d4ggvaNvOCzWKQOd9g4n7mE1e7O3kmJfgxBE3AyqGJU6H+tgEBKkfg6hjABHJsnLG2HULoTSe9YdogIPqab9UV0gwyiBj9RV4aKmtzKhZmsIdfRtWhAqYJP3A/BMXQ5ePotiJ5mHvyGipmEqRjBwKPYLfXM2Ybo7f7kIGXnKXXamLeKsB7X5eikD8ToX6rcdvdxc76mZB4LkHfNwjvy5qY+ZBQCgKzYAWs+Wz7IKtGOO797HaPVZ4LGWmzboCefBRx+xb8Y2MqXFZkJGlSp+pU7RmNPRnVh7MFS88NsTfv0gCFu4w9LShDQSgMNzxe3tpv5cirRiYm7Rj13pLF0EZUIwCO1bjN1nVySc1FpP1Mi91HTHyNHnWwneMgDoquyqSSq8FPHTJm7F23e7giU7gsw6HfdYrC2iLAudb/OyDbb4i3UhcaWgfU4L346/XIvLfqkhCXZfJ7xc1E90CDC2MLRqkF3NfR2ZNaLiktbae19+uTaUigsShMSh7tUkfeF0Cdakkpexl1xhsf2MgjVXcFc595b5gJLQwGYSJBSaaCaR92iGBfWD8A60EErxh5NVa8snxvd16FZlOQ8wETrXfkAi06sz/Wj+kuc4BGwB7tznCX6/1u/S5AA9dp8JCRamE8pmvPkK7W6wCrkez170KcI17ZmbcSJuzV5zL81Ur/bYcC8yTJl9TT5WMdwvsAuMg8Ekyh6IziJpYEUD+XvAMMfgL0plXdwILKePqhNJpU40L/9HJ9LTVS5RXdprEMhYQlDbw1c4imOo1s5T0GUHEtGrnzttyltMx8R7WcaDNIgQYvbq+k4VwCkUAzaFlkShRCF8NCTg7UtjCGDJE4u4kv67cdHUdi5s7H2SEMqxYLON8LNDsUMcxKwcSEan/a36cKwooHPqtG7hhodrFwSShwme5gzd6WGkRRbIxEDPEIrVcQGwsLwD/FbUzPXUVSRkpKZHcNo2C+HpStQgBrEOCXFfXEt80B/fCCebZ4Rw/UfU1gY2dE07Wm0GoEn///FDHrjkELdrkob6porCF9zPpCPnvFlVk78=\", \"e_r\": \"9ecdc83c1cd329f1a627677ff2967bde989772ec039850cf97e1ac2f9b21c016\", \"nonce_r\": \"800280910301ea3976184d82e4547fe83e0c695171c8cb29d3aaec3da9a3bbff\", \"sid\": \"4ae4b1e5a06d9f53592fbb2537cb5ef7\", \"ts\": 1800000000}")?
+        let pair = router.mlkem.pair_from(router.from_hex("3c6703333bac7cd4cf220e6a7eb1d3847a1f8ab715eaf77b85f13c5c4ddb1ddef78f3a27fc37f4c1a937797a988c0fefd98b1ede74ddb28c326147e8b296ae41") ?? [])
+        assert router.base64(pair.shown) == hello.ek_i
+        let b = Begun { hello, once: router.from_hex("4dba0db3ced1202d4f45a2fb369e7c663d46e889d315331ddc025a498cbb2324") ?? [], pair, own: "aa".repeat(32), peer: "bb".repeat(32) }
+        let line = b.end(reply) catch { NoTalk {} => { assert false; return () } }
+        assert line.code == "3488-7992"
+        let back = std.json.decode<RemoteCallMsg>("{\"ct\": \"C8yk6fLsmeF2pQ6Ijff8ql0f2I+NJPJBSE0OUQ==\", \"nonce\": \"649b293b6c6d2fe22316065830792352b1156440d4964b1d\", \"seq\": 1, \"sid\": \"4ae4b1e5a06d9f53592fbb2537cb5ef7\"}")?
+        assert heard_as(mut line, back) == "hello device"
+        // Not twice.
+        assert heard_as(mut line, back) == "nothing"
+        // The other side of the same talk opens what it was sent.
+        let other = Line { id: line.id.clone(), peer: "aa".repeat(32), code: "", out_key: line.in_key.clone(), in_key: line.out_key.clone(), began: false, until_ms: line.until_ms }
+        let to = std.json.decode<RemoteCallMsg>("{\"ct\": \"wCtmXMHt8IOiYFnKr93/FCEQDdMR4Y9YO3R1bQ==\", \"nonce\": \"0c05608c44185d92596e825587142c9a5209e122a99fdfeb\", \"seq\": 1, \"sid\": \"4ae4b1e5a06d9f53592fbb2537cb5ef7\"}")?
+        assert heard_as(mut other, to) == "hello master"
+        // Another router than the one that was meant.
+        let c = Begun { hello: b.hello.clone(), once: b.once.clone(), pair: router.mlkem.pair_from(router.from_hex("3c6703333bac7cd4cf220e6a7eb1d3847a1f8ab715eaf77b85f13c5c4ddb1ddef78f3a27fc37f4c1a937797a988c0fefd98b1ede74ddb28c326147e8b296ae41") ?? []), own: "aa".repeat(32), peer: "cc".repeat(32) }
+        assert (try { let _ = c.end(reply)?; false } catch { NoTalk {} => true })
+    }
+}

@@ -212,6 +212,7 @@ pub fn finish(from: str, r: PairingFinishReq) -> Finished needs { router.Node, r
 /// A call to `remoting` of another router did not bring a result.
 pub enum No { TooOld, Refused(str), Away(str) }
 pub struct Asked { pub why: No, pub ms: u64 = 0 }
+pub fn No.text(n: No) -> str { match n { .TooOld => "the other router does not know this method", .Refused(why) => why.clone(), .Away(why) => why.clone() } }
 
 /// Asks a domain of the router of another Hero: the result, and how long it took.
 pub fn ask_router(key: str, domain: str, method: str, params: str) -> (std.json.Value, u64) needs { router.Node, router.usage.Tally, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Asked } {

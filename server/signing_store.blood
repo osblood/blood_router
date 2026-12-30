@@ -108,7 +108,7 @@ priv fn row<T: std.Json>(path: str, what: str) -> T needs { std.sys.Fs } fails {
     let Some(text) = text_at(path) else { fail missing(what) }
     std.json.decode<T>(text) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $path is not readable" } }
 }
-priv fn rows<T: std.Json>(paths: Vec<str>) -> Vec<T> needs { std.sys.Fs } {
+pub fn rows<T: std.Json>(paths: Vec<str>) -> Vec<T> needs { std.sys.Fs } {
     let out: Vec<T> = []
     for p in paths { if text_at(p) is .Some(text) { let x: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }; if x is .Some(r) { out.push(r) } } }
     out

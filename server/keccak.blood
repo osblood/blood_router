@@ -1,0 +1,90 @@
+/// Keccak (FIPS 202): the hash and the endless streams that ML-KEM is made of. The library of Blood has none.
+namespace router.keccak
+
+/// A stream one writes into, and then reads from as long as one wants.
+pub struct Sponge { priv state: Vec<u64>, priv rate: u64, priv end: u8, priv at: u64 = 0, priv reads: bool = false }
+
+priv fn round_word(i: u64) -> u64 {
+    match i {
+        0 => 0x0000000000000001, 1 => 0x0000000000008082, 2 => 0x800000000000808a, 3 => 0x8000000080008000, 4 => 0x000000000000808b, 5 => 0x0000000080000001,
+        6 => 0x8000000080008081, 7 => 0x8000000000008009, 8 => 0x000000000000008a, 9 => 0x0000000000000088, 10 => 0x0000000080008009, 11 => 0x000000008000000a,
+        12 => 0x000000008000808b, 13 => 0x800000000000008b, 14 => 0x8000000000008089, 15 => 0x8000000000008003, 16 => 0x8000000000008002, 17 => 0x8000000000000080,
+        18 => 0x000000000000800a, 19 => 0x800000008000000a, 20 => 0x8000000080008081, 21 => 0x8000000000008080, 22 => 0x0000000080000001, _ => 0x8000000080008008,
+    }
+}
+
+priv fn mix(mut a: Vec<u64>) {
+    let c: Vec<u64> = Vec.filled(5, 0u64)
+    for r in 0u64..24 {
+        for x in 0u64..5 { c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] }
+        for x in 0u64..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1)
+            for y in 0u64..5 { a[x + 5 * y] ^= d }
+        }
+        // One lane goes to the place of the next, turned further each time.
+        let (x, y, held) = (1u64, 0u64, a[1])
+        for t in 0u64..24 {
+            let (nx, ny) = (y, (2 * x + 3 * y) % 5)
+            let was = a[nx + 5 * ny]
+            a[nx + 5 * ny] = held.rotate_left(((t + 1) * (t + 2) / 2) % 64)
+            held = was
+            x = nx
+            y = ny
+        }
+        for row in 0u64..5 {
+            for i in 0u64..5 { c[i] = a[i + 5 * row] }
+            for i in 0u64..5 { a[i + 5 * row] = c[i] ^ (~c[(i + 1) % 5] & c[(i + 2) % 5]) }
+        }
+        a[0] ^= round_word(r)
+    }
+}
+
+priv fn sponge(rate: u64, end: u8) -> Sponge { Sponge { state: Vec.filled(25, 0u64), rate, end } }
+pub fn shake128() -> Sponge { sponge(168, 0x1f) }
+pub fn shake256() -> Sponge { sponge(136, 0x1f) }
+
+priv fn Sponge.flip(mut s: Sponge, at: u64, b: u8) { s.state[at / 8] ^= b.to_u64() << (8 * (at % 8)) }
+
+pub fn Sponge.write(mut s: Sponge, bytes: [u8]) {
+    for b in bytes {
+        s.flip(s.at, b)
+        s.at += 1
+        if s.at == s.rate { mix(mut s.state); s.at = 0 }
+    }
+}
+
+pub fn Sponge.read(mut s: Sponge, count: u64) -> Vec<u8> {
+    if !s.reads {
+        s.flip(s.at, s.end)
+        s.flip(s.rate - 1, 0x80)
+        mix(mut s.state)
+        s.at = 0
+        s.reads = true
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if s.at == s.rate { mix(mut s.state); s.at = 0 }
+        out.push(((s.state[s.at / 8] >> (8 * (s.at % 8))) & 255).to_u8())
+        s.at += 1
+    }
+    out
+}
+
+pub fn sha3_256(bytes: [u8]) -> Vec<u8> { let s = sponge(136, 0x06); s.write(bytes); s.read(32) }
+pub fn sha3_512(bytes: [u8]) -> Vec<u8> { let s = sponge(72, 0x06); s.write(bytes); s.read(64) }
+
+test "keccak gives what python's hashlib gives" {
+    let long: Vec<u8> = [(i % 251).to_u8() for i in 0u64..300]
+    assert rpcbin.hex(sha3_256([])) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    assert rpcbin.hex(sha3_256(long)) == "4be64d77dff18f218eeb40368f86ed78e6d4f2381c71675ab5ada46aa4fee621"
+    assert rpcbin.hex(sha3_512(long)) == "f41046d91092e2fc5dc1d9cc47a02d71f2809a4fa5a4bbacf35e10459ac853cc366c6579ca3705a59ac76ccbf0d835f2e56518c441c9d677c6801e19527b3327"
+    let s = shake128()
+    s.write(long[0..100])
+    s.write(long[100..300])
+    let first = s.read(100)
+    first.append_move(s.read(100))
+    assert rpcbin.hex(first[170..200]) == "fddc22909cebc8b21e85aed510db3d578c7ffd1f6450374e7b78db82a831"
+    let t = shake256()
+    t.write(long[0..136])
+    assert rpcbin.hex(t.read(32)) == "b7ff4073b3f5a8eabd6e17705ca7f6761a31058f9df781a6a47e3a3063b9d67a"
+}
