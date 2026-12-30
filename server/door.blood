@@ -171,10 +171,16 @@ priv fn header_lines(req: http.Request) -> str {
     std.text.from_utf8(req.rx.view_of()[at.off..at.off + at.len].to_vec()) ?? "x-hero-person:"
 }
 
-pub layer Door: http.WorkerHandler needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door: http.WorkerHandler needs { router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let name = req.param(1) ?? ""
         let domain = req.param(2) ?? ""
+        let counted = meta.route_id == RPC && (req.param(0) ?? "") == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
+        defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
+        if counted && router.lazy.manages() && router.lazy.Bedroom.rest(name).phase != .Awake {
+            let problem: str = try { let _ = router.lazy.wake(name, .Request)?; "" } catch { rpcbin.Fault { text, .. } => text, std.tasks.Cancelled { .. } => "the router stops" }
+            if !problem.is_empty() { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) }
+        }
         let path = target(Box.sockets(), req.param(0) ?? "", name) catch { NoWay { http, text } => return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text })) }
         if meta.route_id == DEFINITIONS {
             return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }

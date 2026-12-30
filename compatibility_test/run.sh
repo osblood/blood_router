@@ -70,5 +70,9 @@ for q in [{'query': ' '}, {'query': 'x', 'scope': 'y'}, {'query': 'x', 'module':
 both('no such caller', 'usage', 'caller_get', {'id': 'x'}); both('no calls', 'usage', 'usage_detail', {'q': {'pubkey': 'ab', 'direction': 'in'}})
 both('echo', 'mycelium', 'echo', {'payload': 'a'})
 for ip in ['10.0.0.1', '2001:db8::1', 'x', '']: both(f'address {ip}', 'mycelium', 'address_resolve', {'ip': ip})
+# When a service was last used is of each router itself.
+def beds(x): return x if isinstance(x, str) else (x['never_sleep'], [{k: v for k, v in s.items() if k not in ('last_request', 'in_flight', 'sleeps_in_secs')} for s in x['services']])
+both('who may sleep', 'lazy', 'lazy_list', None, beds)
+for s in ['hero_planner', 'hero_db', 'hero_code', 'hero_browser', 'hero_agent_coder', 'nope']: both(f'wake plan of {s}', 'lazy', 'wake_plan', {'service': s})
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

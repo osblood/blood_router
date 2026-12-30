@@ -1,0 +1,203 @@
+/// Which services may sleep, and what has to start when one wakes: all of it from the manifests.
+namespace router.lazy
+
+/// These stay awake, whatever their manifests say: what the router and a wake stand on.
+pub const NEVER: [str; 7] = ["hero_proc", "hero_router", "mycelium", "hero_db", "hero_indexer", "hero_reflex", "hero_proxy"]
+
+/// `idle`: seconds, for a service that sleeps.
+pub struct Rule { pub policy: SleepPolicy, pub idle: u64 = 0, pub reason: str = "" }
+
+/// A name in the sockets, with the services of the manifests that listen there. They sleep and wake together.
+pub struct Routed { pub name: str, pub members: Vec<str>, pub rule: Rule }
+
+pub struct Member { pub name: str, pub needs_first: Vec<str>, pub sockets: Vec<str>, pub routed: str, pub binaries: Vec<str> }
+
+pub struct Table { pub routed: Vec<Routed> = [], pub members: Vec<Member> = [], priv declared: Vec<router.ManifestService> = [] }
+
+/// `90s`, `10m`, `1h30m` as seconds, or why it is none.
+pub fn seconds_of(text: str) -> Result<u64, str> {
+    let quoted = std.json.encode(text)
+    let total: u64 = 0
+    let n: u64 = 0
+    let digits = false
+    for c in std.bytes.of_str(text) {
+        if c >= 48 && c <= 57 { if n > 99999999999 { return .Err("$quoted is too long") }; n = n * 10 + (c - 48).to_u64(); digits = true; continue }
+        let unit: u64 = match c { 115 => 1, 109 => 60, 104 => 3600, 100 => 86400, _ => return .Err("$quoted is not a duration (use e.g. 90s, 10m, 1h30m)") }
+        if !digits { return .Err("$quoted is not a duration (a unit without a number)") }
+        total += n * unit
+        n = 0
+        digits = false
+    }
+    if digits { return .Err("$quoted is not a duration (a number without a unit: s, m, h or d)") }
+    if total == 0 { return .Err("$quoted is not a duration longer than zero") }
+    .Ok(total)
+}
+
+/// `5400` is `1h30m`.
+pub fn human(secs: u64) -> str {
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60)
+    "${if h > 0 { "${h}h" } else { "" }}${if m > 0 { "${m}m" } else { "" }}${if s > 0 || secs == 0 { "${s}s" } else { "" }}"
+}
+
+priv fn routed_of(s: router.ManifestService, repo: str) -> str {
+    for x in s.sockets {
+        let path = router.socket_path(x, repo)
+        if path.is_empty() { continue }
+        let parts = path.split("/")
+        return if parts.len() >= 3 { parts[1].clone() } else { "" }
+    }
+    ""
+}
+
+/// One that never sleeps decides, else the longest time. All of them must ask for it.
+priv fn declared_rule(all: Vec<router.ManifestService>) -> Rule {
+    for s in all { if s.never_sleep { return Rule { policy: .Never, reason: "never_sleep = true" } } }
+    let longest: u64 = 0
+    for s in all {
+        let text = std.text.trim(s.idle_sleep)
+        if text.is_empty() { return Rule { policy: .Awake, reason: "nothing declared — stays awake" } }
+        match seconds_of(text) { .Ok(n) => { longest = std.num.max(longest, n) }, .Err(why) => return Rule { policy: .Awake, reason: "service `${s.name}` idle_sleep: $why — stays awake" } }
+    }
+    if longest == 0 { Rule { policy: .Awake, reason: "nothing declared — stays awake" } } else { Rule { policy: .Idle, idle: longest, reason: "idle_sleep = ${human(longest)}" } }
+}
+
+/// What is installed comes from the registry, so its word goes before that of a checkout, which may be half changed.
+priv fn rule_of(name: str, all: Vec<router.ManifestService>, registry: Vec<router.ManifestService>) -> Rule {
+    for n in NEVER { if n == name { return Rule { policy: .Never, reason: "core service — kept awake by the router" } } }
+    for s in all { if !s.tcp.is_empty() { return Rule { policy: .Never, reason: "listens on its own (tcp ${std.text.join(["${t.port}" for t in s.tcp], ", ")})" } } }
+    let installed = declared_rule(registry)
+    if installed.policy != .Awake { return Rule { reason: "${installed.reason} (registry)", ..installed } }
+    let here = declared_rule(all)
+    Rule { reason: "${here.reason} (checkout)", ..here }
+}
+
+pub fn Table.member(t: Table, name: str) -> Option<Member> { for m in t.members { if m.name == name { return .Some(m.clone()) } }; .None }
+pub fn Table.at(t: Table, name: str) -> Option<Routed> { for r in t.routed { if r.name == name { return .Some(r.clone()) } }; .None }
+
+/// A manifest may name a service, only its repository, or the start of a name.
+priv fn meant(t: Table, name: str) -> str {
+    if t.member(name) is .Some(_) { return name.clone() }
+    if t.at(name) is .Some(r) { return r.members[0].clone() }
+    let best = ""
+    for m in t.members { if m.name.starts_with("${name}_") && (best.is_empty() || std.text.cmp(m.name, best) == .Less) { best = m.name.clone() } }
+    if best.is_empty() { name.clone() } else { best }
+}
+
+pub fn table_of(from: router.Manifests, sockets: str) -> Table {
+    let t = Table {}
+    for repo in from.all {
+        for s in repo.services {
+            // Of two with the same name the first counts.
+            if s.dormant() || t.member(s.name) is .Some(_) { continue }
+            let routed = routed_of(s, repo.name)
+            let paths: Vec<str> = []
+            for x in s.sockets { let p = router.socket_path(x, repo.name); if !p.is_empty() { paths.push("$sockets/$p") } }
+            let first: Vec<str> = []
+            for d in s.dependencies { let parts = d.repo.split("/"); let n = if d.r#service.is_empty() { parts[parts.len() - 1].clone() } else { d.r#service.clone() }; if !n.is_empty() && n != s.name { first.push(n) } }
+            t.members.push(Member { name: s.name.clone(), needs_first: first, sockets: paths, routed: routed.clone(), binaries: [b.name.clone() for b in s.binaries] })
+            t.declared.push(s.clone())
+            if routed.is_empty() { continue }
+            let known = false
+            for i in 0..t.routed.len() { if t.routed[i].name == routed { t.routed[i].members.push(s.name.clone()); known = true } }
+            if !known { t.routed.push(Routed { name: routed, members: [s.name.clone()], rule: Rule { policy: .Awake } }) }
+        }
+    }
+    let resolved = [[meant(t, d) for d in m.needs_first] for m in t.members]
+    for i in 0..t.members.len() { let own = t.members[i].name.clone(); t.members[i].needs_first = [d.clone() for d in resolved[i] if d != own] }
+    let installed: Map<str, Vec<router.ManifestService>> = Map.new()
+    for repo in from.registry {
+        for s in repo.services {
+            if s.dormant() { continue }
+            let routed = routed_of(s, repo.name)
+            if routed.is_empty() { continue }
+            let so_far = installed.remove(routed) ?? []
+            so_far.push(s.clone())
+            let _ = installed.insert(routed, so_far)
+        }
+    }
+    let rules: Vec<Rule> = []
+    for r in t.routed {
+        let own: Vec<router.ManifestService> = []
+        for i in 0..t.declared.len() { if r.members.contains(t.members[i].name) { own.push(t.declared[i].clone()) } }
+        let there: Vec<router.ManifestService> = installed.remove(r.name) ?? []
+        rules.push(rule_of(r.name, own, there))
+    }
+    for i in 0..t.routed.len() { t.routed[i].rule = rules[i].clone() }
+    t.routed.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    t
+}
+
+/// The name hero_proc has for a member: one of its programs, its own name, or that with `_server`.
+pub fn Table.known_as(t: Table, running: Map<str, bool>, name: str) -> Option<str> {
+    let binaries: Vec<str> = if t.member(name) is .Some(m) { m.binaries } else { [] }
+    for b in binaries { if running.contains(b) { return .Some(b.clone()) } }
+    if running.contains(name) { return .Some(name.clone()) }
+    let server = "${name}_server"
+    let others = false
+    if !binaries.is_empty() && !binaries.contains(server) { for m in t.members { if m.binaries.contains(server) { others = true } } }
+    if !others && running.contains(server) { .Some(server) } else { .None }
+}
+
+/// Whether hero_proc runs any part of it.
+pub fn Table.runs(t: Table, running: Map<str, bool>, name: str) -> bool {
+    let .Some(r) = t.at(name) else { return false }
+    for m in r.members { if t.known_as(running, m) is .Some(p) && (running.get(p) ?? false) { return true } }
+    false
+}
+
+/// Who needs a part of it. While one of those runs, it stays awake.
+pub fn Table.dependents(t: Table, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = t.at(name) else { return out }
+    for m in t.members {
+        if m.routed.is_empty() || m.routed == name || out.contains(m.routed) { continue }
+        for d in m.needs_first { if r.members.contains(d) { out.push(m.routed.clone()); break } }
+    }
+    out.sort()
+    out
+}
+
+priv fn visit(t: Table, name: str, mut seen: Vec<str>, mut out: Vec<Member>) {
+    if seen.contains(name) { return () }
+    seen.push(name.clone())
+    let .Some(m) = t.member(name) else { return () }
+    for d in m.needs_first { visit(t, d, mut seen, mut out) }
+    out.push(m)
+}
+
+/// What a wake starts, in this order. What hero_proc does not know is left out, unless it is asked for itself.
+pub fn Table.plan(t: Table, running: Map<str, bool>, name: str) -> Option<Vec<WakeMember>> {
+    let .Some(r) = t.at(name) else { return .None }
+    let seen: Vec<str> = []
+    let all: Vec<Member> = []
+    for m in r.members { visit(t, m, mut seen, mut all) }
+    let out: Vec<WakeMember> = []
+    for m in all {
+        let target = r.members.contains(m.name)
+        let known = t.known_as(running, m.name)
+        if known is .None && !target { continue }
+        out.push(WakeMember { r#service: known ?? m.name.clone(), routed: if m.routed.is_empty() { .None } else { .Some(m.routed.clone()) }, sockets: m.sockets.clone(), role: if target { .Target } else { .Dependency } })
+    }
+    .Some(out)
+}
+
+test "times" {
+    assert seconds_of("1h30m") == Result.Ok(5400) && human(5400) == "1h30m" && human(0) == "0s"
+    for x in ["10", "m", "0s", "1x", ""] { assert seconds_of(x) is .Err(_) }
+}
+
+test "what sleeps, and what wakes first" {
+    let sock: Vec<router.ManifestSocket> = [router.ManifestSocket { name: "rpc" }]
+    let a = router.Manifest { name: "a", services: [router.ManifestService { name: "a", sockets: sock.clone(), idle_sleep: "10m", dependencies: [router.ManifestNeed { repo: "org/b" }], binaries: [router.ManifestBinary { name: "abin" }] }] }
+    let b = router.Manifest { name: "b", services: [router.ManifestService { name: "b", sockets: sock.clone(), dependencies: [router.ManifestNeed { r#service: "a" }] }] }
+    let c = router.Manifest { name: "hero_db", services: [router.ManifestService { name: "hero_db", sockets: sock, idle_sleep: "1m" }] }
+    let t = table_of(router.Manifests { all: [a, b.clone(), c], registry: [router.Manifest { services: [router.ManifestService { never_sleep: true, ..b.services[0].clone() }], ..b }] }, "/s")
+    assert t.at("a").get()?.rule.idle == 600 && t.at("b").get()?.rule.reason == "never_sleep = true (registry)" && t.at("hero_db").get()?.rule.policy == .Never
+    let running: Map<str, bool> = Map.new()
+    let _ = running.insert("abin", true)
+    let _ = running.insert("b", false)
+    assert t.runs(running, "a") && !t.runs(running, "b") && t.dependents("b") == ["a"]
+    let plan = t.plan(running, "a").get()?
+    assert plan.len() == 2 && plan[0].r#service == "b" && plan[1].r#service == "abin" && plan[1].role == .Target && plan[0].sockets == ["/s/local/b/rpc.sock"]
+    assert t.plan(running, "x") is .None
+}

@@ -115,6 +115,12 @@ is "all is read again" "$(call intent intent_reindex)" "a > 1000"
 is "the network is off, and says so" "$(call mycelium node_status)$(call messages topic_list)" "'\"enabled\":false' in a and a.endswith('error -32000: mycelium transport is disabled')"
 is "nobody called from elsewhere" "$(call usage caller_list)$(call uicache ui_cache_list)" "a == '[][]'"
 is "the login keys belong to the router with the real name" "$(call sshkeys sshkey_list)" "a.startswith('error -32001')"
+# Who may sleep, from the manifests. This router has another name than hero_router, so it stops and starts nothing.
+is "who sleeps and who does not" "$(call lazy lazy_list)" "[(s['policy'], s['state']) for s in a['services'] if s['service'] == 'hero_db'] == [('never', 'running')] and len(a['never_sleep']) == 7"
+is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_planner"}')" "[m['role'] for m in a['members']][-1] == 'target' and a['members'][0]['service'] == 'hero_foundry'"
+is "no manifest, no plan" "$(call lazy wake_plan '{"service":"test_nope"}')" "a == \"error -32602: no manifest routes a service named 'test_nope'\""
+is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"test_nope"}')$(call lazy lazy_wake '{"service":"test_nope"}')" "a.count('error -32001') == 2"
+is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock

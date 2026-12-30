@@ -1,11 +1,219 @@
-/// What the domain `lazy` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `lazy` does: a service that nobody uses is stopped, and the next request for it starts it again.
 namespace router.lazy
 
-pub layer LazyApi.Live: LazyApi {
-    fn lazy_list() -> LazyOverview fails { rpcbin.Fault } { rpcbin.not_made("lazy_list")? }
-    fn lazy_events(args: LazyEventsArgs) -> std.Vec<LazyEvent> fails { rpcbin.Fault } { rpcbin.not_made("lazy_events")? }
-    fn lazy_events_clear(r#service: str) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("lazy_events_clear")? }
-    fn lazy_wake(r#service: str) -> LazyEvent fails { rpcbin.Fault } { rpcbin.not_made("lazy_wake")? }
-    fn lazy_sleep(r#service: str) -> LazyEvent fails { rpcbin.Fault } { rpcbin.not_made("lazy_sleep")? }
-    fn wake_plan(r#service: str) -> WakePlan fails { rpcbin.Fault } { rpcbin.not_made("wake_plan")? }
+/// Seconds: a request waits no longer than this for a wake.
+priv const BUDGET: u64 = 30
+/// Seconds between two looks at who is idle, and between two reads of the manifests.
+priv const TICK: u64 = 10
+priv const TABLE_SECS: u64 = 60
+priv const STATE: str = "lazy.state"
+priv const HISTORY: str = "lazy.event"
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
+
+@derive(std.Json) priv struct ProcRow { priv name: str = "", priv state: str = "" }
+
+/// Every service hero_proc knows, and whether it runs. Empty when hero_proc does not answer: then nothing is done.
+priv fn supervised() -> Map<str, bool> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out: Map<str, bool> = Map.new()
+    let said = router.ask_here("hero_proc", "jobs", "services_status_all", "{}") catch { rpcbin.Fault { .. } => "[]" }
+    for r in std.json.decode<Vec<ProcRow>>(said) ?? [] { let _ = out.insert(r.name.clone(), r.state == "running" || r.state == "starting" || r.state == "retrying" || r.state == "unsupervised") }
+    out
+}
+
+priv fn fresh_table() -> Table needs { Bedroom, router.Box, std.sys.Fs, std.sys.Clock } {
+    let old = match Bedroom.table_age(clock()) { .Some(n) => n >= TABLE_SECS, .None => true }
+    if old { Bedroom.keep_table(table_of(router.read_manifests(router.Box.facts().home, "development"), router.Box.sockets()), clock()) }
+    Bedroom.table()
+}
+
+/// Two routers that stop and start the same services would work against each other.
+pub fn manages() -> bool needs { router.Box } { router.Box.facts().name == router.CONTRACT }
+
+priv fn need_manager() needs { router.Box, rpcbin.Caller } fails { rpcbin.Fault } {
+    rpcbin.Caller.who().require_admin()?
+    if !manages() { fail rpcbin.Fault { status: 1, code: -32001, text: "services are not put to sleep here: only the router with the name ${router.CONTRACT} does that" } }
+}
+
+priv fn event(name: str, kind: LazyEventKind, by: LazyTrigger, ms: u64, detail: str) -> LazyEvent needs { std.sys.Clock } {
+    LazyEvent { at: rpcbin.Time { secs: router.now() }, r#service: name.clone(), kind, trigger: by, latency_ms: ms, detail: detail.clone() }
+}
+
+priv fn answers(path: str) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }); true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn told(method: str, name: str) -> bool needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    router.ask_here("hero_proc", "jobs", method, "{\"sid\":${std.json.encode(name)}}")? == "true"
+}
+
+/// Starts what is not up yet, one after another. Gives what it started, or fails with why it could not.
+priv struct NotUp { priv why: str }
+priv fn start_all(plan: Vec<WakeMember>, until: u64) -> Vec<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { NotUp, std.tasks.Cancelled } {
+    let out: Vec<str> = []
+    for m in plan {
+        let runs = told("service_is_running", m.r#service) catch { rpcbin.Fault { text, .. } => fail NotUp { why: "cannot ask hero_proc whether ${m.r#service} runs: $text" } }
+        if !runs {
+            let ok = told("service_start", m.r#service) catch { rpcbin.Fault { text, .. } => fail NotUp { why: "hero_proc could not start ${m.r#service}: $text" } }
+            if !ok { fail NotUp { why: "hero_proc refused to start ${m.r#service}" } }
+            out.push(m.r#service.clone())
+        }
+        loop {
+            let silent = [p.clone() for p in m.sockets if !answers(p)]
+            if silent.is_empty() { break }
+            if clock() >= until { fail NotUp { why: "${m.r#service} runs but ${std.text.join(silent, ", ")} does not answer" } }
+            std.tasks.sleep(std.time.millis(50))?
+        }
+    }
+    out
+}
+
+priv fn all_up(t: Table, name: str) -> bool needs { std.sys.Net } {
+    let some = false
+    for m in t.members { if m.routed == name { for p in m.sockets { some = true; if !answers(p) { return false } } } }
+    some
+}
+
+/// Starts a service that sleeps, and waits until it answers. Who comes while that happens waits for the same start.
+pub fn wake(name: str, by: LazyTrigger) -> LazyEvent
+    needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault, std.tasks.Cancelled }
+{
+    let from = std.sys.Clock.now()
+    let r = Bedroom.rest(name)
+    // A pause after a wake that failed: the answer comes at once. An admin gets a real try.
+    if r.phase == .Asleep && clock() < r.until && by != .Admin {
+        if !all_up(Bedroom.table(), name) { fail asleep(name, "waking is paused for ${r.pause}s after a failed wake, next try in ${std.num.max(r.until - clock(), 1)}s; it failed with: ${r.why}") }
+        Bedroom.woke(name, clock())
+        return event(name, .Wake, by, 0, "started outside the router during the pause")
+    }
+    if !Bedroom.begin_wake(name) {
+        let until = clock() + BUDGET + 1
+        while Bedroom.rest(name).phase == .Waking && clock() < until { std.tasks.sleep(std.time.millis(20))? }
+        let after = Bedroom.rest(name)
+        if after.phase != .Awake { fail asleep(name, if after.why.is_empty() { "the wake ended without a result" } else { after.why }) }
+        return event(name, .Wake, by, 0, "already awake")
+    }
+    let went: Result<str, str> = try {
+        let plan = Bedroom.table().plan(supervised(), name) ?? []
+        let done = with_timeout(std.time.millis((BUDGET.to_i64() + 1) * 1000)) { start_all(plan, clock() + BUDGET)? }
+        .Ok(if done.is_empty() { "nothing needed starting; its sockets answer" } else { "started ${std.text.join(done, ", ")}" })
+    } catch {
+        NotUp { why } => .Err(why),
+        std.tasks.Timeout { .. } => .Err("not up within the ${BUDGET * 1000} ms wake budget"),
+        std.tasks.Cancelled { .. } => .Err("the router stops"),
+    }
+    let ms = (std.sys.Clock.now() - from) / 1000000
+    match went {
+        .Ok(detail) => { Bedroom.woke(name, clock()); let e = event(name, .Wake, by, ms, detail); Bedroom.note(e); e },
+        .Err(why) => { Bedroom.failed(name, clock(), why); Bedroom.note(event(name, .WakeFailed, by, ms, why)); fail asleep(name, why) },
+    }
+}
+
+priv fn asleep(name: str, why: str) -> rpcbin.Fault { rpcbin.Fault { status: 8, code: -32603, text: why.clone() } }
+
+/// Stops a service, unless something needs it. Gives why not.
+priv fn put_to_sleep(t: Table, name: str, by: LazyTrigger) -> LazyEvent
+    needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let .Some(r) = t.at(name) else { fail store.refused("no manifest routes a service named '$name'") }
+    if r.rule.policy == .Never { fail store.refused("'$name' never sleeps: ${r.rule.reason}") }
+    if r.rule.policy == .Awake { fail store.refused("'$name' does not sleep: ${r.rule.reason} (declare idle_sleep in its manifest)") }
+    let running = supervised()
+    let held = [d.clone() for d in t.dependents(name) if t.runs(running, d)]
+    let procs: Vec<str> = []
+    for m in r.members { if t.known_as(running, m) is .Some(p) { procs.push(p) } }
+    if held.is_empty() && procs.is_empty() { fail store.refused("hero_proc runs nothing for '$name'") }
+    if held.is_empty() {
+        // What was started by hand may need it too, and no manifest says so.
+        for p in procs {
+            let said = router.ask_here("hero_proc", "jobs", "service_running_dependents", "{\"sid\":${std.json.encode(p)}}") catch { rpcbin.Fault { text, .. } => fail store.refused("cannot check dependents of '$p', '$name' stays awake: $text") }
+            let more = std.json.decode<Vec<str>>(said) catch { _ => fail store.refused("cannot check dependents of '$p', '$name' stays awake: an answer that cannot be read") }
+            for d in more { if !procs.contains(d) && !held.contains(d) { held.push(d.clone()) } }
+        }
+    }
+    if !held.is_empty() { fail store.refused("'$name' is held awake by ${std.text.join(held, ", ")}") }
+    let from = std.sys.Clock.now()
+    if Bedroom.begin_sleep(name, clock(), if by == .Idle { .Some(r.rule.idle) } else { .None }) is .Some(why) { fail store.refused(why) }
+    for i in 0..procs.len() {
+        let p = procs[procs.len() - 1 - i].clone()
+        let problem: str = try { if told("service_stop_one", p)? { "" } else { "hero_proc refused to stop $p" } } catch { rpcbin.Fault { text, .. } => text }
+        if !problem.is_empty() { Bedroom.slept(name, false); fail store.refused("stopping '$name' failed: $problem") }
+    }
+    Bedroom.slept(name, true)
+    let e = event(name, .Sleep, by, (std.sys.Clock.now() - from) / 1000000, "stopped ${std.text.join(procs, ", ")}")
+    Bedroom.note(e)
+    e
+}
+
+/// One look: who runs, who was started by hand, and who may sleep now.
+priv fn sweep() needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t = fresh_table()
+    let running = supervised()
+    if running.is_empty() { return () }
+    for r in t.routed {
+        let up = t.runs(running, r.name)
+        let _ = Bedroom.noticed(r.name, up, clock())
+        let now = Bedroom.rest(r.name)
+        // Why one stays awake is no news: it is looked at again.
+        if up && r.rule.policy == .Idle && now.phase == .Awake && now.open == 0 && clock() - now.quiet_since >= r.rule.idle { let _ = put_to_sleep(t, r.name, .Idle) catch { rpcbin.Fault { .. } => continue } }
+    }
+}
+
+/// Brings what changed to the database.
+pub fn keep() needs { Bedroom, sql.Db } fails { rpcbin.Fault } {
+    if Bedroom.to_keep() is .Some(s) {
+        router.keep_as(STATE, "sleeping", std.json.encode(s))?
+        router.keep_as(HISTORY, "all", std.json.encode(Bedroom.events(EVENTS, "")))?
+    }
+}
+
+pub fn restore() needs { Bedroom, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let events: Vec<LazyEvent> = std.json.decode<Vec<LazyEvent>>(router.kept(HISTORY, "all")? ?? "[]") ?? []
+    events.reverse()
+    Bedroom.restore(std.json.decode<LazyState>(router.kept(STATE, "sleeping")? ?? "{}") ?? LazyState {}, events, clock())
+}
+
+/// Until the router stops.
+pub fn watch() needs { Bedroom, sql.Db, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !manages() { return () }
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(TICK * 1000000000) { sweep(); keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("lazy: $text") } }
+    }
+}
+
+priv fn row(t: Table, running: Map<str, bool>, r: Routed) -> LazyService needs { Bedroom, std.sys.Clock } {
+    let now = Bedroom.rest(r.name)
+    let known = false
+    let names: Vec<str> = []
+    for m in r.members { let p = t.known_as(running, m); if p is .Some(_) { known = true }; names.push(p ?? m.clone()) }
+    let state: SleepState = if now.phase == .Waking { .Waking } else if now.phase == .Asleep { .Sleeping } else if t.runs(running, r.name) { .Running } else if known { .Stopped } else { .Unknown }
+    let held = [d.clone() for d in t.dependents(r.name) if t.runs(running, d)]
+    let idle = r.rule.policy == .Idle
+    let quiet = clock() - now.quiet_since
+    LazyService {
+        r#service: r.name.clone(), supervised_as: names, state, policy: r.rule.policy, idle_secs: if idle { .Some(r.rule.idle) } else { .None }, reason: r.rule.reason.clone(),
+        last_request: if now.last_request > 0 { .Some(rpcbin.Time { secs: now.last_request }) } else { .None }, in_flight: now.open,
+        sleeps_in_secs: if idle && state == .Running && now.open == 0 && held.is_empty() && now.quiet_since > 0 { .Some(if quiet >= r.rule.idle { 0 } else { r.rule.idle - quiet }) } else { .None }, held_awake_by: held,
+    }
+}
+
+pub layer LazyApi.Live: LazyApi needs { Bedroom, rpcbin.Caller, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn lazy_list() -> LazyOverview fails { rpcbin.Fault } {
+        let t = fresh_table()
+        let running = supervised()
+        LazyOverview { never_sleep: [n.clone() for n in NEVER], services: [row(t, running, r) for r in t.routed] }
+    }
+    fn lazy_events(args: LazyEventsArgs) -> std.Vec<LazyEvent> fails { rpcbin.Fault } { let n = args.limit ?? 0; Bedroom.events(if n == 0 { 100 } else { n.to_u64() }, args.r#service ?? "") }
+    fn lazy_events_clear(r#service: str) -> u32 fails { rpcbin.Fault } { rpcbin.Caller.who().require_admin()?; Bedroom.forget(std.text.trim(r#service)).to_u32() }
+    fn lazy_wake(r#service: str) -> LazyEvent fails { rpcbin.Fault } {
+        need_manager()?
+        if Bedroom.rest(r#service).phase == .Awake { fail store.refused("'${r#service}' is not asleep — only a service the router put to sleep is woken") }
+        wake(r#service, .Admin) catch { rpcbin.Fault { text, .. } => fail rpcbin.Fault { status: 1, code: -32603, text }, std.tasks.Cancelled { .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "the router stops" } }
+    }
+    fn lazy_sleep(r#service: str) -> LazyEvent fails { rpcbin.Fault } { need_manager()?; put_to_sleep(fresh_table(), r#service, .Admin)? }
+    fn wake_plan(r#service: str) -> WakePlan fails { rpcbin.Fault } {
+        let .Some(members) = fresh_table().plan(supervised(), r#service) else { fail store.refused("no manifest routes a service named '${r#service}'") }
+        WakePlan { r#service: r#service.clone(), members }
+    }
 }

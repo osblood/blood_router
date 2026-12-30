@@ -1,0 +1,86 @@
+/// The manifests (`hero_repo.toml`) of all repositories this Hero knows: those of its checkouts in `~/hero/code`, and those
+/// of the registry, which the build farm makes and `lab` keeps in a file. A checkout goes before the registry.
+namespace router
+
+@derive(std.Json) pub struct ManifestSocket { pub name: str = "", pub path: str = "" }
+@derive(std.Json, Copy) pub struct ManifestPort { pub port: u32 = 0 }
+@derive(std.Json) pub struct ManifestBinary { pub name: str = "" }
+@derive(std.Json) pub struct ManifestNeed { pub repo: str = "", pub r#service: str = "" }
+
+@derive(std.Json) pub struct ManifestService {
+    pub name: str = "",
+    pub status: str = "ok",
+    pub sockets: Vec<ManifestSocket> = [],
+    pub tcp: Vec<ManifestPort> = [],
+    pub binaries: Vec<ManifestBinary> = [],
+    pub dependencies: Vec<ManifestNeed> = [],
+    pub idle_sleep: str = "",
+    pub never_sleep: bool = false,
+}
+
+@derive(std.Json) pub struct Manifest { pub name: str = "", pub forge_org: str = "", pub forge_repo: str = "", pub services: Vec<ManifestService> = [] }
+
+@derive(std.Json) priv struct RegistryRow { priv repo: str = "", priv manifest: Option<Manifest> = .None }
+@derive(std.Json) priv struct RegistryFile { priv repos: Vec<RegistryRow> = [] }
+
+pub struct Manifests { pub all: Vec<Manifest> = [], pub registry: Vec<Manifest> = [] }
+
+pub fn ManifestService.dormant(s: ManifestService) -> bool { s.status == "suspended" || s.status == "archived" }
+
+/// `local/<folder>/<role>.sock`, or nothing when it names no socket.
+pub fn socket_path(s: ManifestSocket, repo: str) -> str {
+    let path = std.text.trim(s.path)
+    if !path.is_empty() { return if path.starts_with("local/") { path.clone() } else { "local/$path" } }
+    let name = std.text.trim(s.name).clone()
+    while name.starts_with("/") { name = name[1..name.len()].clone() }
+    while name.ends_with("/") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() { return "" }
+    if !name.ends_with(".sock") { name = "$name.sock" }
+    if name.contains("/") { return if name.starts_with("local/") { name } else { "local/$name" } }
+    if repo.is_empty() { "local/$name" } else { "local/$repo/$name" }
+}
+
+priv fn key_of(m: Manifest) -> str { "${m.forge_org.lower()}/${m.forge_repo.lower()}" }
+
+priv fn checkouts(code: str) -> Vec<Manifest> needs { std.sys.Fs } {
+    let out: Vec<Manifest> = []
+    for e in std.sys.Fs.list(code) ?? [] {
+        let text = std.sys.Fs.read_text("$code/${e.name}/hero_repo.toml") ?? ""
+        if text.is_empty() { continue }
+        // A manifest that cannot be read is as one that is not there.
+        let m = std.json.decode<Manifest>(toml_as_json(text) ?? "{}") ?? Manifest {}
+        if !m.name.is_empty() { out.push(m) }
+    }
+    out
+}
+
+priv fn by_name(mut all: Vec<Manifest>) { all.sort_by() { a, b => std.text.cmp(a.name, b.name) } }
+
+/// Everything, read from the disk now. `branch` is that of the registry.
+pub fn read_manifests(home: str, branch: str) -> Manifests needs { std.sys.Fs } {
+    let here = checkouts("$home/hero/code")
+    let file = std.json.decode<RegistryFile>(std.sys.Fs.read_text("$home/hero/var/registry/$branch.json") ?? "{}") ?? RegistryFile {}
+    let rows: Vec<str> = [r.repo.lower() for r in file.repos if r.manifest is .Some(_)]
+    let registry: Vec<Manifest> = []
+    for r in file.repos {
+        let .Some(m) = r.manifest else { continue }
+        let one = m.clone()
+        // A repository that was renamed still has its old name in its manifest: then the registry is right.
+        let at = r.repo.find("/") ?? 0
+        if at > 0 && !rows.contains(key_of(one)) { one.forge_org = r.repo[0..at].clone(); one.forge_repo = r.repo[at + 1..r.repo.len()].clone() }
+        registry.push(one)
+    }
+    let seen: Vec<str> = [key_of(m) for m in here]
+    by_name(mut here)
+    let rest = [m.clone() for m in registry if !seen.contains(key_of(m))]
+    by_name(mut rest)
+    here.append_move(move rest)
+    Manifests { all: here, registry }
+}
+
+test "where a socket of a manifest is" {
+    assert socket_path(ManifestSocket { name: "rpc" }, "hero_db") == "local/hero_db/rpc.sock"
+    assert socket_path(ManifestSocket { name: "x/rpc.sock" }, "hero_db") == "local/x/rpc.sock"
+    assert socket_path(ManifestSocket { path: "y/rpc.sock" }, "hero_db") == "local/y/rpc.sock"
+    assert socket_path(ManifestSocket {}, "hero_db") == ""
+}

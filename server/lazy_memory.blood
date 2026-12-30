@@ -1,0 +1,158 @@
+/// Which services sleep, and which are in use right now. It is in memory, because every request changes it; the sweep brings
+/// it to the database.
+namespace router.lazy
+
+@derive(Copy, std.Eq) pub enum Phase { Awake, Asleep, Waking }
+
+/// What is known of one service. Times without `at` are of the clock that never goes back, in seconds.
+pub struct Rest {
+    pub phase: Phase = .Awake,
+    pub open: u32 = 0,
+    /// Seconds since 1970; 0 for no request yet.
+    pub last_request: i64 = 0,
+    pub quiet_since: u64 = 0,
+    pub running: Option<bool> = .None,
+    /// After a wake that failed: how many in a row, how long the pause is, when it ends, and why it failed.
+    pub failures: u64 = 0,
+    pub pause: u64 = 0,
+    pub until: u64 = 0,
+    pub why: str = "",
+}
+
+pub struct Beds { pub table: Table = Table {}, pub read_at: u64 = 0, pub rests: Map<str, Rest> = Map.new(), pub events: Vec<LazyEvent> = [], pub changed: bool = false }
+
+/// So many events are kept.
+pub const EVENTS: u64 = 500
+/// Seconds a next wake waits after one, two, and more that failed.
+priv const PAUSES: [u64; 3] = [5, 30, 120]
+
+pub shareable service Bedroom {
+    /// A request comes in. Nothing: no manifest has this service.
+    fn enter(name: str, clock: u64, at: i64) -> Option<Phase>
+    fn leave(name: str, clock: u64)
+    fn rest(name: str) -> Rest
+    /// Takes the wake of a sleeping service. Only one gets it: the others see that it is `Waking`.
+    fn begin_wake(name: str) -> bool
+    fn woke(name: str, clock: u64)
+    fn failed(name: str, clock: u64, why: str)
+    /// Marks it as asleep, when nothing is open and it did not change. Gives why not.
+    fn begin_sleep(name: str, clock: u64, idle: Option<u64>) -> Option<str>
+    fn slept(name: str, well: bool)
+    /// What hero_proc says of it. True: it slept, and somebody else started it.
+    fn noticed(name: str, running: bool, clock: u64) -> bool
+    fn note(e: LazyEvent)
+    fn events(most: u64, name: str) -> Vec<LazyEvent>
+    fn forget(name: str) -> u64
+    fn table() -> Table
+    fn table_age(clock: u64) -> Option<u64>
+    fn keep_table(t: Table, clock: u64)
+    /// What to write in the database, when it changed.
+    fn to_keep() -> Option<LazyState>
+    fn restore(s: LazyState, events: Vec<LazyEvent>, clock: u64)
+}
+
+priv fn change<R>(mut b: Beds, name: str, f: |mut Rest| -> R) -> R {
+    let r = b.rests.remove(name) ?? Rest {}
+    let out = f(mut r)
+    let _ = b.rests.insert(name.clone(), r)
+    out
+}
+
+pub layer Bedroom.Kept(all: std.sync.Mutex<Beds>): Bedroom {
+    fn enter(name: str, clock: u64, at: i64) -> Option<Phase> {
+        all.with { mut b =>
+            if b.table.at(name) is .None { return .None }
+            b.changed = true
+            .Some(change(mut b, name) { mut r => r.open += 1; r.last_request = at; r.quiet_since = clock; r.phase })
+        }
+    }
+    fn leave(name: str, clock: u64) { all.with { mut b => change(mut b, name) { mut r => if r.open > 0 { r.open -= 1 }; r.quiet_since = clock } } }
+    fn rest(name: str) -> Rest { all.with { mut b => b.rests.get(name) ?? Rest {} } }
+    fn begin_wake(name: str) -> bool { all.with { mut b => change(mut b, name) { mut r => let mine = r.phase == .Asleep; if mine { r.phase = .Waking }; mine } } }
+    fn woke(name: str, clock: u64) {
+        all.with { mut b => b.changed = true; change(mut b, name) { mut r => r.phase = .Awake; r.running = .Some(true); r.quiet_since = clock; r.failures = 0; r.until = 0; r.why = "" } }
+    }
+    fn failed(name: str, clock: u64, why: str) {
+        all.with { mut b => change(mut b, name) { mut r => r.phase = .Asleep; r.pause = PAUSES[std.num.min(r.failures, 2)]; r.failures += 1; r.until = clock + r.pause; r.why = why.clone() } }
+    }
+    fn begin_sleep(name: str, clock: u64, idle: Option<u64>) -> Option<str> {
+        all.with { mut b => change(mut b, name) { mut r =>
+            if r.open > 0 { return .Some("'$name' has ${r.open} open request(s)") }
+            if r.phase != .Awake { return .Some("'$name' is already asleep") }
+            if idle is .Some(n) && clock - r.quiet_since < n { return .Some("'$name' was used again") }
+            r.phase = .Asleep
+            .None
+        } }
+    }
+    fn slept(name: str, well: bool) { all.with { mut b => b.changed = true; change(mut b, name) { mut r => if well { r.running = .Some(false) } else { r.phase = .Awake } } } }
+    fn noticed(name: str, running: bool, clock: u64) -> bool {
+        all.with { mut b => 
+            let by_hand = change(mut b, name) { mut r =>
+                if running && r.running != Option.Some(true) { r.quiet_since = clock }
+                r.running = .Some(running)
+                let by_hand = running && r.phase == .Asleep
+                if by_hand { r.phase = .Awake; r.failures = 0; r.until = 0 }
+                by_hand
+            }
+            if by_hand { b.changed = true }
+            by_hand
+        }
+    }
+    fn note(e: LazyEvent) { all.with { mut b => b.events.push(e.clone()); if b.events.len() > EVENTS { b.events = b.events[1..b.events.len()].to_vec() }; b.changed = true } }
+    fn events(most: u64, name: str) -> Vec<LazyEvent> {
+        all.with { mut b =>
+            let out: Vec<LazyEvent> = []
+            for i in 0..b.events.len() { let e: view LazyEvent = b.events[b.events.len() - 1 - i]; if out.len() < most && (name.is_empty() || e.r#service == name) { out.push(e.to_owned()) } }
+            out
+        }
+    }
+    fn forget(name: str) -> u64 { all.with { mut b => let before = b.events.len(); b.events.retain() { e => !name.is_empty() && e.r#service != name }; b.changed = true; before - b.events.len() } }
+    fn table() -> Table { all.with { mut b => b.table.clone() } }
+    fn table_age(clock: u64) -> Option<u64> { all.with { mut b => if b.read_at == 0 { .None } else { .Some(clock - b.read_at) } } }
+    fn keep_table(t: Table, clock: u64) { all.with { mut b => b.table = t.clone(); b.read_at = std.num.max(clock, 1) } }
+    fn to_keep() -> Option<LazyState> {
+        all.with { mut b =>
+            if !b.changed { return .None }
+            b.changed = false
+            let out = LazyState {}
+            for (name, r) in b.rests.entries() { if r.phase != .Awake { out.sleeping.push(name.clone()) }; if r.last_request > 0 { let _ = out.last_request.insert(name.clone(), r.last_request) } }
+            out.sleeping.sort()
+            .Some(out)
+        }
+    }
+    fn restore(s: LazyState, events: Vec<LazyEvent>, clock: u64) {
+        all.with { mut b =>
+            // The time of silence starts again with the router, so nothing falls asleep the moment it comes up.
+            for (name, at) in s.last_request.entries() { let _ = b.rests.insert(name.clone(), Rest { last_request: at, quiet_since: clock }) }
+            for name in s.sleeping { change(mut b, name) { mut r => r.phase = .Asleep; r.running = .Some(false) } }
+            b.events = events.clone()
+        }
+    }
+}
+
+priv fn try_out(all: std.sync.Mutex<Beds>) fails { std.NotFound } {
+    provide { Bedroom.Kept(all) } {
+        assert Bedroom.enter("a", 1, 1) is .None
+        Bedroom.keep_table(Table { routed: [Routed { name: "a", members: ["a"], rule: Rule { policy: .Idle, idle: 60 } }] }, 1)
+        assert Bedroom.enter("a", 10, 1000) == Option.Some(Phase.Awake)
+        assert Bedroom.begin_sleep("a", 100, .Some(60)) == Option.Some("'a' has 1 open request(s)")
+        Bedroom.leave("a", 50)
+        assert Bedroom.begin_sleep("a", 100, .Some(60)) == Option.Some("'a' was used again")
+        assert Bedroom.begin_sleep("a", 110, .Some(60)) is .None
+        Bedroom.slept("a", true)
+        assert Bedroom.enter("a", 120, 1001) == Option.Some(Phase.Asleep) && Bedroom.begin_wake("a") && !Bedroom.begin_wake("a")
+        Bedroom.failed("a", 121, "no")
+        assert Bedroom.rest("a").until == 126 && Bedroom.begin_wake("a")
+        Bedroom.failed("a", 130, "no")
+        assert Bedroom.rest("a").until == 160
+        assert Bedroom.to_keep().get()?.sleeping == ["a"] && Bedroom.to_keep() is .None
+        assert Bedroom.noticed("a", true, 140) && Bedroom.rest("a").phase == .Awake && Bedroom.rest("a").quiet_since == 140
+    }
+}
+
+test "a service in use does not sleep, and one that sleeps has one wake" {
+    let all: std.sync.Mutex<Beds> = std.sync.Mutex.new(Beds {})
+    let all_there = try { try_out(all)?; true } catch { std.NotFound { .. } => false }
+    let _ = std.sync.Mutex.into_inner(move all)
+    assert all_there
+}

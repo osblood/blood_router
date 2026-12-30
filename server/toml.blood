@@ -1,0 +1,233 @@
+/// TOML as JSON, so that a manifest reads the same from a checkout and from the registry. Dates stay text.
+namespace router
+
+pub struct BadToml { pub line: u64, pub what: str }
+
+/// A value: a text that is JSON already, or a table or list with its members.
+priv struct TomlNode { priv key: str = "", priv json: str = "", priv is_list: bool = false, priv kids: Vec<u64> = [], priv closed: bool = false }
+
+priv struct TomlReader { priv b: Vec<u8>, priv at: u64 = 0, priv line: u64 = 1, priv all: Vec<TomlNode> = [] }
+
+priv fn bad(r: TomlReader, what: str) -> BadToml { BadToml { line: r.line, what: what.clone() } }
+
+priv fn peek(r: TomlReader) -> u8 { if r.at < r.b.len() { r.b[r.at] } else { 0 } }
+priv fn peek_at(r: TomlReader, n: u64) -> u8 { if r.at + n < r.b.len() { r.b[r.at + n] } else { 0 } }
+
+priv fn blanks(mut r: TomlReader) { while peek(r) == 32 || peek(r) == 9 { r.at += 1 } }
+
+/// Blanks, ends of lines and remarks.
+priv fn gap(mut r: TomlReader) {
+    loop {
+        blanks(mut r)
+        let c = peek(r)
+        if c == 35 { while r.at < r.b.len() && r.b[r.at] != 10 { r.at += 1 } } else if c == 13 { r.at += 1 } else if c == 10 { r.at += 1; r.line += 1 } else { break }
+    }
+}
+
+/// Nothing but a remark may follow on the line.
+priv fn end_of_line(mut r: TomlReader) fails { BadToml } {
+    blanks(mut r)
+    let c = peek(r)
+    if r.at < r.b.len() && c != 35 && c != 13 && c != 10 { fail bad(r, "more on the line than one value") }
+    gap(mut r)
+}
+
+priv fn put_char(mut out: Vec<u8>, code: u32) -> bool {
+    if code > 1114111 || (code >= 55296 && code < 57344) { return false }
+    let n = code.to_u64()
+    if n < 128 { out.push(n.to_u8()) }
+    else if n < 2048 { out.push((192 | (n >> 6)).to_u8()); out.push((128 | (n & 63)).to_u8()) }
+    else if n < 65536 { out.push((224 | (n >> 12)).to_u8()); out.push((128 | ((n >> 6) & 63)).to_u8()); out.push((128 | (n & 63)).to_u8()) }
+    else { out.push((240 | (n >> 18)).to_u8()); out.push((128 | ((n >> 12) & 63)).to_u8()); out.push((128 | ((n >> 6) & 63)).to_u8()); out.push((128 | (n & 63)).to_u8()) }
+    true
+}
+
+/// A text in quotes, one line or many.
+priv fn quoted(mut r: TomlReader) -> str fails { BadToml } {
+    let q = peek(r)
+    let many = peek_at(r, 1) == q && peek_at(r, 2) == q
+    r.at += if many { 3 } else { 1 }
+    if many { if peek(r) == 13 { r.at += 1 }; if peek(r) == 10 { r.at += 1; r.line += 1 } }
+    let out: Vec<u8> = []
+    loop {
+        if r.at >= r.b.len() { fail bad(r, "a text without an end") }
+        let c = peek(r)
+        if c == q && !many { r.at += 1; break }
+        if c == q && peek_at(r, 1) == q && peek_at(r, 2) == q {
+            // Up to two quotes may stand before the three that end it.
+            while peek_at(r, 3) == q { out.push(q); r.at += 1 }
+            r.at += 3
+            break
+        }
+        if c == 10 { if !many { fail bad(r, "a text without an end") }; r.line += 1 }
+        if c != 92 || q == 39 { out.push(c); r.at += 1; continue }
+        let e = peek_at(r, 1)
+        r.at += 2
+        match e {
+            98 => out.push(8), 116 => out.push(9), 110 => out.push(10), 102 => out.push(12), 114 => out.push(13), 101 => out.push(27), 34 => out.push(34), 92 => out.push(92),
+            117 | 85 => {
+                let code: u32 = 0
+                let digits: u64 = if e == 117 { 4 } else { 8 }
+                for _ in 0..digits {
+                    let .Some(d) = hex_digit(peek(r)) else { fail bad(r, "a wrong escape") }
+                    code = code * 16 + d.to_u32()
+                    r.at += 1
+                }
+                if !put_char(mut out, code) { fail bad(r, "a wrong escape") }
+            },
+            // The end of the line and what is blank after it do not count.
+            10 | 13 | 32 | 9 if many => { r.at -= 1; while peek(r) == 32 || peek(r) == 9 || peek(r) == 13 || peek(r) == 10 { if peek(r) == 10 { r.line += 1 }; r.at += 1 } },
+            _ => fail bad(r, "a wrong escape"),
+        }
+    }
+    std.text.from_utf8(out) catch { _ => fail bad(r, "a text that is not UTF-8") }
+}
+
+priv fn is_bare(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 }
+
+/// `a.b."c d"`
+priv fn key_path(mut r: TomlReader) -> Vec<str> fails { BadToml } {
+    let out: Vec<str> = []
+    loop {
+        blanks(mut r)
+        if peek(r) == 34 || peek(r) == 39 { out.push(quoted(mut r)?) } else {
+            let from = r.at
+            while is_bare(peek(r)) { r.at += 1 }
+            if r.at == from { fail bad(r, "a key is missing") }
+            out.push(std.text.from_utf8(r.b[from..r.at].to_vec()) ?? "")
+        }
+        blanks(mut r)
+        if peek(r) != 46 { return out }
+        r.at += 1
+    }
+}
+
+priv fn add(mut r: TomlReader, under: u64, node: TomlNode) -> u64 { let n = r.all.len(); r.all.push(node.clone()); r.all[under].kids.push(n); n }
+
+priv fn child(r: TomlReader, of: u64, key: str) -> Option<u64> { for k in r.all[of].kids { if r.all[k].key == key { return .Some(k) } }; .None }
+
+/// The table at a key, made when it is not there. Of a list of tables, the last one.
+priv fn step(mut r: TomlReader, of: u64, key: str) -> u64 fails { BadToml } {
+    let .Some(k) = child(r, of, key) else { return add(mut r, of, TomlNode { key: key.clone() }) }
+    if !r.all[k].json.is_empty() || r.all[k].closed { fail bad(r, "`$key` is there already") }
+    if r.all[k].is_list { r.all[k].kids[r.all[k].kids.len() - 1] } else { k }
+}
+
+/// `key = value` in a table.
+priv fn pair(mut r: TomlReader, table: u64) fails { BadToml } {
+    let path = key_path(mut r)?
+    let into = table
+    for i in 0..path.len() - 1 { into = step(mut r, into, path[i])? }
+    let last = path[path.len() - 1]
+    if child(r, into, last) is .Some(_) { fail bad(r, "`$last` is there twice") }
+    if peek(r) != 61 { fail bad(r, "`=` is missing") }
+    r.at += 1
+    value(mut r, into, last)?
+}
+
+/// A number or a date, as JSON.
+priv fn plain(word: str) -> Option<str> {
+    if word == "true" || word == "false" { return .Some(word.clone()) }
+    let x = word.replace("_", "")
+    if x.starts_with("+") { x = x[1..x.len()].clone() }
+    if x.starts_with("0x") || x.starts_with("0o") || x.starts_with("0b") {
+        let base: u64 = if x.starts_with("0x") { 16 } else if x.starts_with("0o") { 8 } else { 2 }
+        let n: u64 = 0
+        for c in std.bytes.of_str(x)[2..x.len()] { let d = (hex_digit(c) ?? 99).to_u64(); if d >= base || n >> 59 != 0 { return .None }; n = n * base + d }
+        return .Some("$n")
+    }
+    if (try { std.json.Doc.parse(x)?.root().is_number() } catch { std.json.Bad { .. } => false }) { return .Some(x) }
+    if x == "inf" || x == "-inf" || x == "nan" || x == "-nan" { return .Some("null") }
+    let digits = std.bytes.of_str(word)
+    if digits.len() >= 8 && digits[0] >= 48 && digits[0] <= 57 && (digits[4] == 45 || digits[2] == 58) { .Some(std.json.encode(word)) } else { .None }
+}
+
+priv fn value(mut r: TomlReader, under: u64, key: str) fails { BadToml } {
+    blanks(mut r)
+    let c = peek(r)
+    if c == 34 || c == 39 { let text = quoted(mut r)?; let _ = add(mut r, under, TomlNode { key: key.clone(), json: std.json.encode(text) }) }
+    else if c == 91 {
+        r.at += 1
+        let list = add(mut r, under, TomlNode { key: key.clone(), is_list: true, closed: true })
+        loop {
+            gap(mut r)
+            if peek(r) == 93 { r.at += 1; break }
+            value(mut r, list, "")?
+            gap(mut r)
+            if peek(r) == 44 { r.at += 1 } else if peek(r) != 93 { fail bad(r, "a list without an end") }
+        }
+    } else if c == 123 {
+        r.at += 1
+        let table = add(mut r, under, TomlNode { key: key.clone() })
+        loop {
+            gap(mut r)
+            if peek(r) == 125 { r.at += 1; break }
+            pair(mut r, table)?
+            gap(mut r)
+            if peek(r) == 44 { r.at += 1 } else if peek(r) != 125 { fail bad(r, "a table without an end") }
+        }
+        r.all[table].closed = true
+    } else {
+        let from = r.at
+        while is_bare(peek(r)) || peek(r) == 43 || peek(r) == 46 || peek(r) == 58 { r.at += 1 }
+        // Between a date and its time may be a blank.
+        if r.at - from == 10 && peek(r) == 32 && peek_at(r, 3) == 58 { r.at += 1; while is_bare(peek(r)) || peek(r) == 43 || peek(r) == 46 || peek(r) == 58 { r.at += 1 } }
+        let word = std.text.from_utf8(r.b[from..r.at].to_vec()) ?? ""
+        let .Some(json) = plain(word) else { fail bad(r, "`$word` is no value") }
+        let _ = add(mut r, under, TomlNode { key: key.clone(), json })
+    }
+}
+
+priv fn write_node(r: TomlReader, n: u64, mut out: std.bytes.Bytes) {
+    if !r.all[n].json.is_empty() { out.push_str(r.all[n].json); return () }
+    let list = r.all[n].is_list
+    out.push_str(if list { "[" } else { "{" })
+    let first = true
+    for k in r.all[n].kids {
+        if !first { out.push_str(",") }
+        first = false
+        if !list { out.push_str(std.json.encode(r.all[k].key)); out.push_str(":") }
+        write_node(r, k, mut out)
+    }
+    out.push_str(if list { "]" } else { "}" })
+}
+
+/// The JSON of a TOML text.
+pub fn toml_as_json(text: str) -> str fails { BadToml } {
+    let r = TomlReader { b: std.bytes.of_str(text) }
+    r.all.push(TomlNode {})
+    let now: u64 = 0
+    gap(mut r)
+    while r.at < r.b.len() {
+        if peek(r) != 91 { pair(mut r, now)?; end_of_line(mut r)?; continue }
+        let many = peek_at(r, 1) == 91
+        r.at += if many { 2 } else { 1 }
+        let path = key_path(mut r)?
+        now = 0
+        for i in 0..path.len() - 1 { now = step(mut r, now, path[i])? }
+        let last = path[path.len() - 1]
+        if many {
+            let list = match child(r, now, last) { .Some(k) => k, .None => add(mut r, now, TomlNode { key: last.clone(), is_list: true }) }
+            if !r.all[list].is_list || r.all[list].closed { fail bad(r, "`$last` is there already") }
+            now = add(mut r, list, TomlNode {})
+            if peek_at(r, 1) != 93 { fail bad(r, "`]]` is missing") }
+            r.at += 1
+        } else { now = step(mut r, now, last)? }
+        if peek(r) != 93 { fail bad(r, "`]` is missing") }
+        r.at += 1
+        end_of_line(mut r)?
+    }
+    let out = std.bytes.Bytes.new()
+    write_node(r, 0, mut out)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { _ => fail bad(r, "a text that is not UTF-8") }
+}
+
+test "a manifest as JSON" {
+    let text = "name = \"a\" # x\n\n[[services]]\nname='b'\ntags = [ \"x\", # one\n  \"y\", ]\nroot = false\n[[services.sockets]]\nname = \"rpc\"\n[[services]]\nname = \"c\"\nn = 1_000\n[services.env]\n\"k.1\" = { v = 1.5, w = \"\"\"\nq\"\"\" }\na.b = 0x1F\n"
+    assert toml_as_json(text)? == "{\"name\":\"a\",\"services\":[{\"name\":\"b\",\"tags\":[\"x\",\"y\"],\"root\":false,\"sockets\":[{\"name\":\"rpc\"}]},{\"name\":\"c\",\"n\":1000,\"env\":{\"k.1\":{\"v\":1.5,\"w\":\"q\"},\"a\":{\"b\":31}}}]}"
+    assert toml_as_json("a = \"\\u00e9\\n\"\nd = 2026-12-30T10:00:00Z")? == "{\"a\":\"é\\n\",\"d\":\"2026-12-30T10:00:00Z\"}"
+}
+
+test "what is no TOML is refused" {
+    for text in ["a", "a =", "a = \"x", "a = 1\na = 2", "[a", "a = 1 b = 2", "a = [1", "a = zz", "[[a]\nb=1"] { assert (try { let _ = toml_as_json(text)?; false } catch { BadToml { .. } => true }) }
+}
