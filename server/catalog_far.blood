@@ -64,6 +64,7 @@ pub fn read_far(name: str)
     let all = list_within(name, LIST_MS)?
     let source = mark_of_list(all)
     let bad: Vec<str> = []
+    let lost = false
     let hero = provide { OnShelf } { hero_id(name) catch { e => fail store.broken(e) } }
     for s in all {
         let h = Head { name: s.r#service.clone(), title: s.title.clone(), version: s.version.clone(), commit: s.commit.clone(), note: s.line.clone() }
@@ -74,6 +75,8 @@ pub fn read_far(name: str)
         let api = router.frames.carried_there(row.pubkey, s.r#service, rpcbin.META_API) catch { rpcbin.Fault { text, .. } => {
             // What we have of it stays: it may only have been away for a moment.
             bad.push("${s.r#service}: $text")
+            // A no is an answer, and stays one until that Hero runs something else. Silence is none.
+            if !router.frames.Lines.is_awake(row.pubkey) { lost = true }
             continue
         } }
         provide { OnShelf } { try { if api.is_empty() { drop_run(hero, s.r#service)? } else { write_service(hero, h, true, "", api)? } } catch { e => fail store.broken(e) } }
@@ -84,8 +87,8 @@ pub fn read_far(name: str)
         drop_unused()?
         let hash = location_hash([(r.r#service.clone(), r.spec_hash.clone()) for r in sql"SELECT service, spec_hash, commit_sha FROM run WHERE hero = $hero".query_as<Marked>()?])
         let skipped = "[${std.text.join([router.json_text(w) for w in bad], ",")}]"
-        // When something could not be read, the next round reads again: this is the mark of no list.
-        if !bad.is_empty() { source = "" }
+        // When an answer was lost, the next round reads again: this is the mark of no list.
+        if lost { source = "" }
         let (ms, at_, secs) = ((std.sys.Clock.now() / 1000000 - from).to_i64(), rfc_now(), router.now())
         let _ = sql"UPDATE hero SET generation = generation + 1, scanned_at = $at_, heard_at = $secs, scan_ms = $ms, hash = $hash, source_hash = $source, skipped = $skipped WHERE id = $hero".exec()?
         say("away $name", "")?
