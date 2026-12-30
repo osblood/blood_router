@@ -42,7 +42,7 @@ SELF=$(call remoting remote_router_set "{\"data\":{\"pubkey\":\"$FAR\",\"name\":
 R=/test-rust-$MARK
 is "is it there" "$(call vault vault_router_check "{\"key\":\"$THEM\"}")" "a['reachable'] and not a['own'] and a['rtt_ms'] >= 1 and a['name'] == 'test-rust-$MARK'"
 is "one that nobody has is not" "$(call vault vault_router_check "{\"key\":\"$(printf '7e%.0s' $(seq 32))\"}")" "not a['reachable'] and a['error']"
-is "its repositories are its own" "$(call vault vault_foundry_remote "{\"key\":\"$THEM\"}")" "'does not let this Hero list' in a"
+is "its repositories are asked in Foundry" "$(call vault vault_foundry_remote "{\"key\":\"$THEM\"}")" "'ask Foundry itself' in a"
 O=/test-far-$MARK
 sleep 3.2
 is "the other router says what we may not" "$(rpc $R/hero_router/api/router/rpc "$(q router_info)")" "a['status'] == 403 and 'has no access to hero_router/router/router_info' in a['error']"
