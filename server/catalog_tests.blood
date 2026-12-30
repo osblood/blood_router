@@ -17,7 +17,7 @@ test "a kind is what a caller has to give" {
 }
 
 test "a service goes in, is found and given back whole, and leaves nothing behind" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         assert is_ours()? && is_ours()?
         let id = hero_id(LOCAL)?
         let doc = std.json.Value.parse(DOC)?

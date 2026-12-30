@@ -78,7 +78,7 @@ priv fn padded(n: u64) -> str { let x = "$n"; "${"0".repeat(20 - x.len())}$x" }
 pub struct Kept { pub sync: PoolSync, pub said: Vec<Said>, pub drops: Map<str, PoolDrop> }
 
 /// All of a pool that is kept in memory: how far it is, the changes about its members, and where its drops are.
-pub fn read_pool(path: str, pool: str) -> Option<Kept> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn read_pool(path: str, pool: str) -> Option<Kept> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     if !is_there(path) { return .None }
     try { provide { sql.sqlite.Open(path, readers: 1) } { store.make_tables()?; read_here(pool)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
 }
@@ -97,7 +97,7 @@ priv fn read_here(pool: str) -> Option<Kept> needs { sql.Db } fails { rpcbin.Fau
 pub struct Change { pub sync: PoolSync, pub origin: str = "", pub ops: Vec<Op> = [], pub drops: Vec<(str, Option<PoolDrop>)> = [] }
 
 /// Writes it, all or nothing.
-pub fn write_pool(path: str, c: Change) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn write_pool(path: str, c: Change) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     try { provide { sql.sqlite.Open(path, readers: 1) } { store.make_tables()?; sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { write_here(c)? } }? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
 }
 priv fn write_here(c: Change) needs { sql.Db } fails { rpcbin.Fault } {
@@ -127,7 +127,7 @@ priv fn write_here(c: Change) needs { sql.Db } fails { rpcbin.Fault } {
 }
 
 /// The changes of one log from `first` on, until about `most` bytes or `count` of them; and whether there are more.
-pub fn read_log(path: str, origin: str, first: u64, most: u64, count: u64) -> (Vec<Op>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn read_log(path: str, origin: str, first: u64, most: u64, count: u64) -> (Vec<Op>, bool) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     if !is_there(path) { return ([], false) }
     try { provide { sql.sqlite.Open(path, readers: 1) } { log_here(origin, first, most, count)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
 }

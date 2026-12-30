@@ -148,7 +148,7 @@ pub fn forget_far(known: Vec<str>) needs { Shelf, std.sys.Clock } fails { rpcbin
 }
 
 test "a service that somebody runs already is not fetched for another Hero" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         assert is_ours()?
         let doc = std.bytes.of_str("{\"jobs\":{\"openrpc\":\"1.3.2\",\"info\":{\"title\":\"jobs\",\"version\":\"1\"},\"methods\":[{\"name\":\"ping\",\"params\":[]}]}}")
         let (us, far) = (hero_id(LOCAL)?, hero_id("far")?)

@@ -39,7 +39,7 @@ priv fn status(pool: str) -> PoolSync needs { Depot } fails { rpcbin.Fault } {
 
 priv fn hold(h: Hold) needs { Depot } { held() { mut s => s.holds.push(h.clone()) } }
 
-pub layer DroppoolApi.Live: DroppoolApi needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub layer DroppoolApi.Live: DroppoolApi needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn pool_create(req: PoolCreate) -> Pool fails { rpcbin.Fault } {
         check_pool(req.name)?
         ready()?

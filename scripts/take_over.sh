@@ -3,6 +3,9 @@
 # already, a new version of it. What was there is kept, and comes back by itself when something is not right.
 # take_over.sh           scripts/give_back.sh goes back later.
 set -euo pipefail
+# In a job of hero_proc each command carries the flow of that job, and hero_proc takes such a one only while a router can say
+# whose it is. Here it must also listen while there is none.
+unset HERO_FLOW
 HERE=$(cd "$(dirname "$0")/.." && pwd) NEW=${BIN:-$HERE/target/hrouter}
 V=$HOME/hero/var/blood_router KEPT=$HOME/hero/var/hero_router_rust LIVE=$HOME/hero/bin/hero_router STORE=$V/hero_router.sqlite
 SOCK=$HOME/hero/var/sockets/local/hero_router/rpc.sock N=$(date +%Y%m%d_%H%M%S)
@@ -22,23 +25,26 @@ RAN=$(running)
 cp -p "$LIVE" "$V/before_$N"          # the program that runs now, whichever it is
 FIRST=no; is_blood "$LIVE" || FIRST=yes
 if [ $FIRST = yes ]; then
-  # A dry run beforehand, so that nothing is found out while the router is away.
-  "$HERE/scripts/snapshot.py" "$HOME/hero/var/osis/hero_router.sqlite" "$V/$N.dry_from.sqlite"
-  "$NEW" take_over "$V/$N.dry_from.sqlite" "$V/$N.dry.sqlite" > /dev/null
+  # Beforehand, so that nothing is found out while the router is away: it starts and answers with a copy of all there is now.
+  # What is not the same there is of the test name (rehearse.sh); that it does not answer ends this.
+  BIN=$NEW "$HERE/scripts/rehearse.sh"
   cp -p "$LIVE" "$KEPT/hero_router"
 fi
 KEYS=$(keys)
 [ ! -e "$HOME/.ssh/authorized_keys" ] || cp -p "$HOME/.ssh/authorized_keys" "$V/$N.authorized_keys"
 T0=$(date +%s%N)
 back() {
-  trap - ERR INT TERM
+  trap - ERR INT TERM; set +e
   echo "NOT RIGHT: what was there comes back"
   hero_proc -q service logs hero_router -n 15 || true
   hero_proc -q service stop hero_router || true; gone || true
   put "$V/before_$N"
   [ $FIRST = yes ] && [ -e "$STORE" ] && for e in "" .key -wal -shm; do [ -e "$STORE$e" ] && mv "$STORE$e" "$V/$N.failed.sqlite$e"; done
   [ "$(keys)" = "$KEYS" ] || { cp -p "$V/$N.authorized_keys" "$HOME/.ssh/authorized_keys.new"; mv -f "$HOME/.ssh/authorized_keys.new" "$HOME/.ssh/authorized_keys"; echo "authorized_keys is as it was"; }
-  hero_proc -q service start hero_router; well && echo "it is back"
+  hero_proc -q service start hero_router
+  # Better one that nobody watches than none.
+  well || { echo "hero_proc does not start it: started without it, put it back with hero_proc service restart hero_router"; setsid nohup "$LIVE" --server > "$V/$N.back.log" 2>&1 < /dev/null & well; }
+  well && echo "it is back" || echo "IT IS NOT BACK: start $LIVE --server"
   [ $FIRST = no ] || lab service lhumina_code/hero_router autoupdate on || true
   exit 1
 }
@@ -52,6 +58,7 @@ fi
 put "$NEW"
 "$LIVE" --start
 well
+running | grep -qx hero_router || { echo "it runs, but hero_proc does not keep it"; false; }
 echo "away for $((($(date +%s%N) - T0) / 1000000)) ms"
 for i in 1 2 3 4 5; do "$HERE/scripts/answers.py" "$NEW" compare "$V/$N.answers" && break; [ $i -lt 5 ]; sleep 2; done
 [ "$(keys)" = "$KEYS" ] || { echo "authorized_keys has other lines than before"; false; }

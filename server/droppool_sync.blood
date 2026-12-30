@@ -53,7 +53,7 @@ priv fn State.again(mut s: State, mut p: PoolNode) -> Effects {
 }
 
 /// Writes one change of our own in the log of a pool, and lets the others know soon.
-pub fn State.append(mut s: State, pool: str, op: Op) -> Effects needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn State.append(mut s: State, pool: str, op: Op) -> Effects needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     let path = s.pool_path(pool)
     let .Some(p) = s.pools.remove(pool) else { fail wrong(NOT_POOL_NODE, "not a pool node of `$pool`") }
     let o = op.clone()
@@ -86,7 +86,7 @@ pub fn State.append(mut s: State, pool: str, op: Op) -> Effects needs { std.sys.
 }
 
 /// Takes in changes of other nodes. One that comes before those it follows waits.
-pub fn State.receive(mut s: State, pool: str, segments: Vec<OpSegment>) -> Effects needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn State.receive(mut s: State, pool: str, segments: Vec<OpSegment>) -> Effects needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     let path = s.pool_path(pool)
     let p = s.pools.remove(pool) ?? new_node(pool)
     let fx = Effects {}
@@ -134,7 +134,7 @@ pub fn State.receive(mut s: State, pool: str, segments: Vec<OpSegment>) -> Effec
 }
 
 /// The index of one log is made again from all of it: it was not the same as that of another node.
-pub fn State.rebuild(mut s: State, pool: str, origin: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn State.rebuild(mut s: State, pool: str, origin: str) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     let path = s.pool_path(pool)
     let (ops, _) = read_log(path, origin, 1, 18446744073709551615, 18446744073709551615)?
     let .Some(p) = s.pools.remove(pool) else { return () }
@@ -244,7 +244,7 @@ pub fn State.note_pull(mut s: State, pool: str, peer: str, bad: Option<str>, now
     s.peers.insert(mark, r)
 }
 /// Writes them down with the pools, so they are known after a new start.
-pub fn State.save_peers(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn State.save_peers(mut s: State) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     for pool in s.pools.keys() {
         let rows = s.peer_rows(pool)
         let path = s.pool_path(pool)

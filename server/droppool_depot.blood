@@ -281,7 +281,7 @@ pub fn usage_of(drops: Map<str, PoolDrop>) -> Map<str, u64> {
 pub fn mark_of_peer(pool: str, peer: str) -> str { "$pool/$peer" }
 
 /// Reads what is stored. Once, at the start.
-pub fn open_depot() needs { Depot, router.Box, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn open_depot() needs { std.sys.Random, Depot, router.Box, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     let facts = router.Box.facts()
     let sockets = router.Box.sockets()
     let path_var = sockets.strip_suffix("/sockets") ?? sockets

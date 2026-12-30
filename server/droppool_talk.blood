@@ -16,7 +16,7 @@ pub fn State.add_job(mut s: State, j: Job) {
 pub fn add_job(j: Job) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { held() { mut s => s.add_job(j) }; Depot.ring() }
 
 /// A question to a node, and its answer. One to this Hero itself does not leave it.
-pub fn request(to: str, topic: str, frame: Vec<u8>, secs: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn request(to: str, topic: str, frame: Vec<u8>, secs: u64) -> Vec<u8> needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let me = my_key()
     if me.is_empty() { fail wrong(UNREACHABLE, "the mycelium transport is off") }
     if to == me {
@@ -31,7 +31,7 @@ pub fn request(to: str, topic: str, frame: Vec<u8>, secs: u64) -> Vec<u8> needs 
 }
 
 /// Something that has no answer.
-pub fn notice(to: str, frame: Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn notice(to: str, frame: Vec<u8>) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let me = my_key()
     if me.is_empty() { return () }
     if to == me { let _ = answer(me, frame, .None); return () }
@@ -47,7 +47,7 @@ priv fn not_node(pool: str) -> Vec<u8> needs { Depot, router.Node, router.Box, s
 priv fn waits_for_start(kind: u8) -> bool { kind == WRITE || kind == FETCH || kind == ADMIN || kind == DELETE || kind == INVITE_REPLY }
 
 /// A letter of another Hero. What takes long is for the job hands.
-pub fn take_letter(from: str, body: Vec<u8>, back: Back) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn take_letter(from: str, body: Vec<u8>, back: Back) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some((kind, inner)) = cut_frame(body) else { return () }
     let slow = kind == ADMIN && (if read_frame<AdminFrame>(inner) is .Some(a) { a.kind == "pool_destroy" } else { false })
     let j = Job.Letter { from_: from.clone(), body: body.clone(), back: Back { ..back.clone() } }
@@ -57,7 +57,7 @@ pub fn take_letter(from: str, body: Vec<u8>, back: Back) needs { Depot, router.N
     if later { Depot.ring(); return () }
     give_answer(from, body, back)
 }
-pub fn give_answer(from: str, body: Vec<u8>, back: Back) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn give_answer(from: str, body: Vec<u8>, back: Back) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if answer(from, body, .Some(back.clone())) is .Some(out) { send_back(back, out) }
 }
 pub fn send_back(back: Back, out: Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { router.answer_letter(back.id, back.ip, out) catch { router.Lost { text, .. } => note("an answer did not leave: $text") } }
@@ -76,7 +76,7 @@ priv fn heard(from: str, kind: u8, now: u64) needs { Depot, router.Node, router.
 }
 
 /// What this Hero answers, if anything.
-pub fn answer(from: str, frame: Vec<u8>, back: Option<Back>) -> Option<Vec<u8>> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn answer(from: str, frame: Vec<u8>, back: Option<Back>) -> Option<Vec<u8>> needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some((kind, body)) = cut_frame(frame) else { return .None }
     let now = clock()
     if from != my_key() { heard(from, kind, now) }
@@ -101,7 +101,7 @@ pub fn answer(from: str, frame: Vec<u8>, back: Option<Back>) -> Option<Vec<u8>> 
     }
 }
 
-priv fn on_push(from: str, p: PushFrame, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn on_push(from: str, p: PushFrame, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if !is_pool_name(p.pool) { return () }
     // `.None`: we have nothing of this pool. Maybe we lost it.
     let known = held() { mut s =>
@@ -123,7 +123,7 @@ priv fn on_push(from: str, p: PushFrame, now: u64) needs { Depot, router.Node, r
 priv fn seq_in(v: Vec<VersionEntry>, origin: str) -> u64 { for x in v { if x.origin == origin { return x.seq } }; 0 }
 priv fn digest_in(v: Vec<DigestEntry>, origin: str) -> (u64, str) { for x in v { if x.origin == origin { return (x.count, if x.count == 0 { "" } else { x.xor.clone() }) } }; (0, "") }
 
-priv fn on_pull(from: str, p: PullFrame, now: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn on_pull(from: str, p: PullFrame, now: u64) -> Vec<u8> needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let state = held() { mut s =>
         let .Some(t) = s.ours(p.pool) else { return Option<(bool, Vec<VersionEntry>, Vec<DigestEntry>, str)>.None }
         let vector = if s.pools.get_view(p.pool) is .Some(n) { n.sync.vector.clone() } else { [] }
@@ -182,7 +182,7 @@ priv fn on_where(kind: u8, r: HashRefFrame, now: u64) -> Vec<u8> needs { Depot, 
 
 /// A new drop for a pool: chooses who stores it and tells them. Gives the answer, and the number of the work when the one who
 /// asked wants to wait until it is done.
-pub fn take_write(from: str, w: WriteFrame, back: Option<Back>) -> (Vec<u8>, u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn take_write(from: str, w: WriteFrame, back: Option<Back>) -> (Vec<u8>, u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
     let .Some(t) = (held() { mut s => s.ours(w.pool) }) else { return (not_node(w.pool), 0) }
     if !t.writer(from) { return (refusal(w.pool, NOT_MEMBER, "only a writer or an admin writes drops"), 0) }
@@ -261,7 +261,7 @@ pub fn State.order(mut s: State, d: PoolDrop, node: str, sources: Vec<str>, now:
     put_frame(FETCH, FetchFrame { pool: d.pool.clone(), hash: d.hash.clone(), size: d.size, copies: d.copies, sources: sources.clone() })
 }
 
-priv fn on_result(from: str, r: FetchResultFrame, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn on_result(from: str, r: FetchResultFrame, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let sends = held() { mut s =>
         let _ = s.orders.remove(order_mark(r.pool, r.hash, from))
         let out: Vec<(str, Vec<u8>)> = []
@@ -298,19 +298,19 @@ priv fn on_members(from: str, pool: str, now: u64) -> Vec<u8> needs { Depot, rou
 }
 
 /// Writes one change of our own, and does what follows from it.
-pub fn write_down(pool: str, op: Op) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn write_down(pool: str, op: Op) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let fx = (held() { mut s => try s.append(pool, op) })?
     after(pool, fx)
 }
 
-priv fn on_declined(from: str, r: InviteReplyFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn on_declined(from: str, r: InviteReplyFrame) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     // Who accepts writes that in its own log.
     if r.accept { return () }
     let asked = held() { mut s => if s.ours(r.pool) is .Some(t) { if t.members.get_view(from) is .Some(m) { m.is_invited() } else { false } } else { false } }
     if asked { write_down(r.pool, Op { kind: .NodeDeclined, key: .Some(from.clone()) }) catch { rpcbin.Fault { text, .. } => note("`${r.pool}`: $text") } }
 }
 
-priv fn on_delete(from: str, r: HashRefFrame) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn on_delete(from: str, r: HashRefFrame) -> Vec<u8> needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(t) = (held() { mut s => s.ours(r.pool) }) else { return not_node(r.pool) }
     if !t.writer(from) { return refusal(r.pool, NOT_MEMBER, "only a writer or an admin deletes drops") }
     if !is_hash(r.hash) { return refusal(r.pool, -32602, "bad hash") }
@@ -331,7 +331,7 @@ priv fn on_destroy(from: str, d: DestroyFrame) -> Vec<u8> needs { Depot, router.
 }
 
 /// A change by an admin, written in our own log.
-pub fn record_admin(by: str, a: AdminFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn record_admin(by: str, a: AdminFrame) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(t) = (held() { mut s => s.ours(a.pool) }) else { fail wrong(NOT_POOL_NODE, "not a pool node of `${a.pool}`") }
     if !t.admin(by) { fail wrong(NOT_MEMBER, "not an admin of `${a.pool}`") }
     if a.kind == "pool_destroy" { destroy_everywhere(a.pool, by, t); return () }
@@ -361,7 +361,7 @@ pub fn record_admin(by: str, a: AdminFrame) needs { Depot, router.Node, router.B
 
 // What follows from a change.
 
-pub fn after(pool: str, fx: Effects) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn after(pool: str, fx: Effects) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if fx.left { leave(pool); return () }
     if fx.replayed { try { (held() { mut s => try s.mirror(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: its rows were not written: $text") } }
     for (key, by) in fx.invited {
@@ -375,7 +375,7 @@ pub fn after(pool: str, fx: Effects) needs { Depot, router.Node, router.Box, sql
     }
 }
 
-pub fn send_invite(pool: str, key: str, by: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn send_invite(pool: str, key: str, by: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
     let f = held() { mut s =>
         let .Some(t) = s.table_of(pool) else { return Option<Vec<u8>>.None }
@@ -433,7 +433,7 @@ pub fn remove_destroyed(pool: str, founder: str, by: str) needs { Depot, router.
 }
 
 /// Tells all members that the pool ends, then ends it here. Who does not hear it learns it when it asks us something.
-priv fn destroy_everywhere(pool: str, by: str, t: Table) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn destroy_everywhere(pool: str, by: str, t: Table) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
     let (near, far) = held() { mut s => ([k.clone() for k in t.keys() if k != s.me && s.seen_within(k, SEEN_MS, now)], [k.clone() for k in t.keys() if k != s.me && !s.seen_within(k, SEEN_MS, now)]) }
     let f = put_frame(DESTROY, DestroyFrame { pool: pool.clone(), founder: t.pool.founder.clone(), by: by.clone() })
@@ -479,7 +479,7 @@ pub fn wire_name(pool: str) -> str needs { Depot, router.Node, router.Box, sql.D
 }
 
 /// Asks one node of a pool after the other, until one answers.
-pub fn ask(pool: str, frame: Vec<u8>, secs: u64) -> (u8, Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn ask(pool: str, frame: Vec<u8>, secs: u64) -> (u8, Vec<u8>) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let last = wrong(UNREACHABLE, "no pool node of `$pool` answered")
     for c in contacts(pool)? {
         let reply = request(c, POOL_TOPIC, frame, secs) catch { rpcbin.Fault { .. } => continue }
@@ -495,7 +495,7 @@ pub fn ask(pool: str, frame: Vec<u8>, secs: u64) -> (u8, Vec<u8>) needs { Depot,
 
 pub fn bad_reply() -> rpcbin.Fault { wrong(UNREACHABLE, "the pool node sent an unreadable reply") }
 
-pub fn ask_info(pool: str) -> InfoReplyFrame needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn ask_info(pool: str) -> InfoReplyFrame needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (kind, body) = ask(pool, put_frame(INFO, PoolNameFrame { pool: wire_name(pool)? }), REQUEST_SECS)?
     if kind != INFO_REPLY { fail bad_reply() }
     let .Some(i) = read_frame<InfoReplyFrame>(body) else { fail bad_reply() }
@@ -507,14 +507,14 @@ pub fn ask_info(pool: str) -> InfoReplyFrame needs { Depot, router.Node, router.
     i
 }
 
-pub fn locate(pool: str, hash: str) -> PoolDrop needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn locate(pool: str, hash: str) -> PoolDrop needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (kind, body) = ask(pool, put_frame(LOCATE, HashRefFrame { pool: wire_name(pool)?, hash: hash.clone() }), REQUEST_SECS)?
     if kind != LOCATE_REPLY { fail bad_reply() }
     let .Some(d) = read_frame<PoolDrop>(body) else { fail bad_reply() }
     d
 }
 
-pub fn ask_admin(a: AdminFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn ask_admin(a: AdminFrame) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let f = AdminFrame { pool: wire_name(a.pool)?, ..a.clone() }
     let (kind, _) = ask(a.pool, put_frame(ADMIN, f), if a.kind == "pool_destroy" { DESTROY_SECS } else { REQUEST_SECS })?
     if kind != ADMIN_ACK { fail bad_reply() }
@@ -523,7 +523,7 @@ pub fn ask_admin(a: AdminFrame) needs { Depot, router.Node, router.Box, sql.Db, 
 // Becoming the same as another node.
 
 /// Asks a node for all that we do not have, and gives it what it does not have.
-pub fn pull_from(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn pull_from(pool: str, peer: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     if peer == my_key() { return () }
     let theirs: Vec<VersionEntry> = []
     for _ in 0..10000u64 {
@@ -552,7 +552,7 @@ pub fn pull_from(pool: str, peer: str) needs { Depot, router.Node, router.Box, s
 }
 
 /// The same, for what happens by itself.
-pub fn pull_quietly(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn pull_quietly(pool: str, peer: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     pull_from(pool, peer) catch { rpcbin.Fault { code, text, .. } => {
         if code == POOL_DESTROYED { ended_by_peer(pool, peer); return () }
         // It does not let us pull: maybe we were removed while we were away.
@@ -567,7 +567,7 @@ pub fn ended_by_peer(pool: str, peer: str) needs { Depot, router.Node, router.Bo
     if !founder.is_empty() { remove_destroyed(pool, founder, peer) }
 }
 
-priv fn check_removed(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn check_removed(pool: str, peer: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let reply = request(peer, POOL_TOPIC, put_frame(INFO, PoolNameFrame { pool: pool.clone() }), REQUEST_SECS) catch { rpcbin.Fault { .. } => return () }
     let .Some((INFO_REPLY, body)) = cut_frame(reply) else { return () }
     let .Some(r) = read_frame<InfoReplyFrame>(body) else { return () }

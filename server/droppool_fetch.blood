@@ -57,7 +57,7 @@ priv fn State.count_out(mut s: State, hash: str, to: str, size: u64, n: u64, now
 /// What came of a piece: its bytes, or what is wrong.
 priv struct Got { priv at: u64, priv bytes: Vec<u8> = [], priv bad: str = "", priv gone: bool = false }
 
-priv fn fetch_piece(from: str, hash: str, at: u64, len: u64) -> Got needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn fetch_piece(from: str, hash: str, at: u64, len: u64) -> Got needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let busy: u64 = 0
     let tries: u64 = 0
     while tries < 2 {
@@ -75,7 +75,7 @@ priv fn fetch_piece(from: str, hash: str, at: u64, len: u64) -> Got needs { Depo
     Got { at, bad: "bad piece" }
 }
 
-priv fn piece_hand(from: str, hash: str, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn piece_hand(from: str, hash: str, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
@@ -89,14 +89,14 @@ priv fn piece_hand(from: str, hash: str, asks: std.sync.Channel<(u64, u64)>, got
 
 
 /// Pulls a drop from one Hero into its partial file. What is there of it is kept.
-priv fn pull_pieces(p: Pull, from: str, path: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Mismatch, rpcbin.Fault } {
+priv fn pull_pieces(p: Pull, from: str, path: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Mismatch, rpcbin.Fault } {
     let f = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
     let r = try pull_into(p, from, f)
     std.sys.Fs.close_quiet(move f)
     if r? != p.hash { fail Mismatch {} }
 }
 
-priv fn pull_into(p: Pull, from: str, f: std.os.Fd) -> str needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn pull_into(p: Pull, from: str, f: std.os.Fd) -> str needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let d = Digest {}
     let have: u64 = 0
     try {
@@ -123,7 +123,7 @@ priv fn pull_into(p: Pull, from: str, f: std.os.Fd) -> str needs { Depot, router
     d.name()
 }
 
-priv fn pull_with(p: Pull, from: str, f: std.os.Fd, mut d: Digest, have: u64, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn pull_with(p: Pull, from: str, f: std.os.Fd, mut d: Digest, have: u64, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     scope {
         let hands = [fork { piece_hand(from, p.hash, asks, gots) } for _ in 0..IN_FLIGHT]
         let r = try gather(p, from, f, mut d, have, asks, gots)
@@ -171,7 +171,7 @@ priv fn gather(p: Pull, from: str, f: std.os.Fd, mut d: Digest, have_: u64, asks
 priv fn put_at(f: std.os.Fd, at: u64, b: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { let n: u64 = 0; while n < b.len() { n += std.sys.Fs.write_at(f, at + n, b[n..b.len()])? } }
 
 /// Gets a drop, from the first of its sources that gives it whole.
-priv fn fetch_now(p: Pull) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn fetch_now(p: Pull) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     if (held() { mut s => s.complete(p.hash) is .Some(_) }) { return () }
     if p.kind == .Cache { (held() { mut s => try s.make_room(p.size) })? }
     let (me, path) = held() { mut s => (s.me.clone(), s.partial(p.kind, p.hash)) }
@@ -197,7 +197,7 @@ priv fn fetch_now(p: Pull) needs { Depot, router.Node, router.Box, sql.Db, store
 }
 
 /// A drop came for a pool: it is held for it, and the others are told where it is.
-priv fn store_for_pool(f: FetchFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn store_for_pool(f: FetchFrame) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let new = (held() { mut s => try {
         let .Some(t) = s.ours(f.pool) else { fail wrong(NOT_POOL_NODE, "not a pool node") }
         let _ = s.pin(f.hash, node_pin(f.pool))?
@@ -227,7 +227,7 @@ pub fn State.pick(mut s: State) -> Option<Pull> {
 pub fn result_frame(f: FetchFrame, bad: Option<str>) -> Vec<u8> { put_frame(FETCH_RESULT, FetchResultFrame { pool: f.pool.clone(), hash: f.hash.clone(), ok: bad is .None, error: bad.clone() }) }
 
 /// Pulls one drop after the other, until its task is cancelled.
-pub fn puller() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn puller() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
@@ -246,7 +246,7 @@ pub fn puller() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std
 }
 
 /// Gets a drop of a pool into the cache. What is not done in time goes on.
-pub fn get_drop(pool: str, hash: str, secs: u64) -> LocalState needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn get_drop(pool: str, hash: str, secs: u64) -> LocalState needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let at = router.now()
     if (held() { mut s => let here = s.complete(hash) is .Some(_); if here { s.touch(hash, at) }; here }) { return .Complete }
     let d = locate(pool, hash)?
@@ -285,7 +285,7 @@ pub fn State.progress(s: State, hash: str, now: u64) -> (str, Option<(u64, u64)>
 
 // What happens by itself.
 
-priv fn letters_on(topic: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn letters_on(topic: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
@@ -299,7 +299,7 @@ priv fn letters_on(topic: str) needs { Depot, router.Node, router.Box, sql.Db, s
 }
 
 /// The start: first learn what was missed, then answer those that want us to write something down.
-priv fn begin() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn begin() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
     for pool in (held() { mut s => s.pools.keys() }) {
         try { (held() { mut s => try s.place(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
@@ -320,7 +320,7 @@ priv fn begin() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std
 }
 
 /// Says of each drop that should be here and is not, that it is not.
-priv fn check_files(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn check_files(pool: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let r = held() { mut s => try {
         let mine: Vec<str> = if s.pools.get_view(pool) is .Some(p) { [d.hash.clone() for d in p.drops.values() if (for h in d.holders { if h.node == s.me { break true } } else { false })] } else { [] }
         for h in mine { if s.complete(h) is .None { let _ = s.append(pool, Op { kind: .Unlocated, hash: .Some(h.clone()) })? } }
@@ -329,7 +329,7 @@ priv fn check_files(pool: str) needs { Depot, router.Node, router.Box, sql.Db, s
 }
 
 /// A node that lost its data gets it back from another one that wrote to it.
-priv fn recover(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn recover(pool: str, peer: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let good = try { pull_from(pool, peer)?; held() { mut s => s.ours(pool) is .Some(_) } } catch { rpcbin.Fault { .. } => false }
     if good {
         note("`$pool`: this Hero is a node of it and had lost it: it is back")
@@ -340,7 +340,7 @@ priv fn recover(pool: str, peer: str) needs { Depot, router.Node, router.Box, sq
 }
 
 /// Orders the copies that are missing. Only one node does it: the first by key of those that are there.
-priv fn repair(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn repair(pool: str) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
     let (open, sends) = held() { mut s =>
         let open: Vec<(str, str)> = []
@@ -365,7 +365,7 @@ priv fn repair(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.
 }
 
 /// Removes our copies of what was deleted some time ago.
-priv fn State.delete_old(mut s: State, pool: str, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn State.delete_old(mut s: State, pool: str, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(t) = s.ours(pool) else { return () }
     for (hash, at) in t.deleted.entries() {
         if at + s.timers.delete_delay_secs * 1000 > now { continue }
@@ -378,7 +378,7 @@ priv fn State.delete_old(mut s: State, pool: str, now: u64) needs { Depot, route
 }
 
 /// Whether the pool has the drop that this Hero wrote to it, so that it need not be kept here any more.
-priv fn look_after(h: Hold) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn look_after(h: Hold) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let there = try { let d = locate(h.pool, h.hash)?; d.holders.len() >= std.num.max(d.copies.to_u64(), 1) } catch { rpcbin.Fault { .. } => false }
     let now = clock()
     let r = held() { mut s => try {
@@ -402,7 +402,7 @@ priv fn State.hearers(s: State, pool: str, ops: Vec<Op>) -> Vec<str> {
     to
 }
 
-priv fn do_job(j: Job) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn do_job(j: Job) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     match j {
         .Begin => begin(),
         .Pull { pool, peer } => pull_quietly(pool, peer),
@@ -424,7 +424,7 @@ priv fn do_job(j: Job) needs { Depot, router.Node, router.Box, sql.Db, store.Pla
     }
 }
 
-priv fn work() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn work() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
@@ -444,7 +444,7 @@ priv fn State.due(mut s: State, what: str, secs: u64, now: u64) -> bool {
 priv struct Turn { priv sends: Vec<(str, Vec<u8>)> = [], priv replies: Vec<(Back, Vec<u8>)> = [], priv work: bool = false }
 
 /// What is to be done now. Called a few times each second.
-priv fn State.turn(mut s: State, now: u64) -> Turn needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn State.turn(mut s: State, now: u64) -> Turn needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let out = Turn {}
     let before = s.jobs.len()
     // Orders that waited too long for their turn: another node may have time.
@@ -482,7 +482,7 @@ priv fn State.turn(mut s: State, now: u64) -> Turn needs { Depot, router.Node, r
     out
 }
 
-priv fn tend() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn tend() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         let tries: u64 = 0
@@ -501,7 +501,7 @@ priv fn tend() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.
 
 /// The tasks of the pools, until this one is cancelled.
 pub const TASKS: u64 = 1 + PULLERS + JOB_HANDS + 2 * READERS
-pub fn run_task(n: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { if n == 0 { tend() } else if n <= PULLERS { puller() } else if n <= PULLERS + JOB_HANDS { work() } else { letters_on(if n <= PULLERS + JOB_HANDS + READERS { POOL_TOPIC } else { DROP_TOPIC }) } }
+pub fn run_task(n: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { if n == 0 { tend() } else if n <= PULLERS { puller() } else if n <= PULLERS + JOB_HANDS { work() } else { letters_on(if n <= PULLERS + JOB_HANDS + READERS { POOL_TOPIC } else { DROP_TOPIC }) } }
 
 test "pulls take turns, and one is left for this Hero itself" {
     let s = State { pools: Map.new() }

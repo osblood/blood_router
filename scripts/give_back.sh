@@ -2,6 +2,8 @@
 # The hero_router in Rust comes back on this account, with its store as it was when it was taken over: what changed since
 # stays in the store of this router. give_back.sh
 set -euo pipefail
+# See take_over.sh.
+unset HERO_FLOW
 KEPT=$HOME/hero/var/hero_router_rust LIVE=$HOME/hero/bin/hero_router
 export PATH=$HOME/hero/bin:$HOME/.local/bin:$PATH
 [ -x "$KEPT/hero_router" ] || { echo "no $KEPT/hero_router: nothing was taken over here"; exit 1; }

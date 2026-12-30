@@ -554,7 +554,7 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
 
 /// The file of the catalog, beside that of the router: `x.sqlite` has `x_catalog.sqlite`. One of another layout, or that
 /// cannot be read, is made anew: what is in it is read again from the services.
-priv fn catalog_file(file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn catalog_file(file: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let path = if file.ends_with(".sqlite") { "${file[0..file.len() - 7]}_catalog.sqlite" } else { "${file}_catalog" }
     let good = try { provide { sql.sqlite.Open(path, readers: 1) } { router.catalog.is_ours()? } } catch { e => { std.sys.Stdio.eprintln("$path: $e"); false } }
     if !good {
