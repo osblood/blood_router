@@ -32,8 +32,8 @@ done
 [ -n "$WAY" ] || { echo "no direct link"; "$BIN" call $S mycelium peer_list; exit 1; }
 echo "linked directly after $(( ($(date +%s%N) - T) / 1000000 )) ms: $WAY"
 "$BIN" call $S mycelium peer_list | val '"\n".join(f"  {p[\"peer_type\"]:10} {p[\"state\"]:10} {p[\"endpoint\"]}" for p in d)' 2>/dev/null || "$BIN" call $S mycelium peer_list
-as root "$BIN" call $S remoting access_grant_set "{\"data\":{\"subject\":\"$ME\",\"access\":[{\"service\":\"hero_proc\",\"domain\":\"system\",\"method\":\"ping\"}]}}" > /dev/null
-"$BIN" call $S remoting remote_router_set "{\"data\":{\"pubkey\":\"$ROOT\",\"name\":\"test-pair-root\",\"ui_source_local\":false}}" > /dev/null
+as root "$BIN" call $S remoting access_grant_set "{\"data\":{\"subject\":\"$ME\",\"access\":[{\"service\":\"hero_proc\",\"domain\":\"system\",\"method\":\"ping\"}]}}" > /dev/null 2>&1 || true # it may have it from the last time
+"$BIN" call $S remoting remote_router_set "{\"data\":{\"pubkey\":\"$ROOT\",\"name\":\"test-pair-root\",\"ui_source_local\":false}}" > /dev/null 2>&1 || true
 echo "one message at a time, there and back:"
 for n in 64 65536 1000000; do
   for _ in $(seq 15); do "$BIN" call $S mycelium net_test "{\"req\":{\"destination\":\"$ROOT\",\"payload_bytes\":$n}}"; done | python3 -c "

@@ -370,6 +370,8 @@ pub fn post(mut a: Air, who: Address, topic: str, payload: Vec<u8>, t: Terms, wa
     if Wires.random(mut raw) != 0 { return .None }
     let id = std.bytes.load_u64_be(raw, 0)
     let k = LetterKey { id, who }
+    // Its answer may come when nobody waits for it any more, or before anybody asked for such ones.
+    if t.track { let _ = a.c.topics.insert("", now) }
     let bell: u64 = 0
     if t.wait > 0 {
         if t.socket {
