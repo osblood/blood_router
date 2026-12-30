@@ -387,7 +387,10 @@ priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, wate
             // On a new Hero the folder is not there yet, and the server of the packed calls starts at the same time as this.
             std.sys.Fs.make_dir_all(path[0..path.len() - "/rpc.sock".len()])?
             if std.sys.Fs.exists(path)? {
-                try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
+                let taken = try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }); true } catch { std.sys.IoError { .. } => false }
+                // The door of another program that lives: it is not ours to open, and at the end not ours to take away.
+                if taken { std.sys.Stdio.eprintln("the door $name: another program answers there"); return }
+                std.sys.Fs.remove(path)?
             }
         }
         let workers = if way is .Port { new: true, .. } { FEW_WORKERS } else { DOOR_WORKERS }
@@ -597,16 +600,30 @@ priv fn catalog_file(file: str) -> str needs { std.sys.Random, std.sys.Fs, std.s
     path
 }
 
+/// `~/hero/var`. As in Rust `HOME` alone says where that is: with one of its own a router must never open the store of another.
+priv fn var_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) { "$home/hero/var" } else { std.sys.Env.var("PATH_VAR") ?? "/hero/var" }
+}
+
+/// Does a router with this name serve already? Then there must not be a second one: not in its store, and not at its doors.
+priv fn is_served(name: str) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let path = rpcbin.socket_of(name)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let on = try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }); true } catch { std.sys.IoError { .. } => false }
+    if on { std.sys.Stdio.eprintln("$name runs already, at $path: this one does not start") }
+    on
+}
+
 /// The usual database. Its folder is made when it is not there.
 priv fn usual_file(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let folder = "${std.sys.Env.var("PATH_VAR") ?? "${std.sys.Env.var("HOME") ?? ""}/hero/var"}/$NAME"
+    let folder = "${var_folder()}/$NAME"
     std.sys.Fs.make_dir_all(folder) ?? ()
     "$folder/$name.sqlite"
 }
 
 /// Where hero_router in Rust has its store. In its place, we begin with what is in there, and never with nothing.
 priv fn not_taken_over(name: str, file: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let old = "${std.sys.Env.var("PATH_VAR") ?? "${std.sys.Env.var("HOME") ?? ""}/hero/var"}/osis/$CONTRACT.sqlite"
+    let old = "${var_folder()}/osis/$CONTRACT.sqlite"
     if name != CONTRACT || (std.sys.Fs.exists(file) ?? false) || !(std.sys.Fs.exists(old) ?? false) { return .None }
     .Some("$file is not there, and $old is not taken over yet: see make take-over in the repository of this program")
 }
@@ -632,8 +649,10 @@ pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator
     keep_little()
     if args.len() == 3 && port_asked(args) is .None {
         if !is_name(args[1]) || args[1].starts_with("-") { std.sys.Stdio.eprintln("--server takes nothing, --bind with an address of this machine such as 127.0.0.1:9988, or NAME FILE for one beside the router of this Hero"); return 2 }
+        if is_served(args[1]) { return 1 }
         serve_as(args[1], args[2], about)
     } else {
+        if is_served(own_name()) { return 1 }
         let (name, file) = (own_name(), usual_file(own_name()))
         if not_taken_over(name, file) is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
         serve_as(name, file, about)

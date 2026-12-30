@@ -439,4 +439,12 @@ call users user_delete "{\"sid\":\"$DRV\"}" >/dev/null
 is "the farm does not build this router" "$(call router router_upgrade '{"req":{}}')$(call router router_upgrade '{"req":{"services":["hero_db","hero_router"]}}')" "a.count('written in Blood') == 2"
 is "a builder has a name" "$(call router router_upgrade '{"req":{"services":["hero_db"],"builder_node":"a b"}}')" "'is not the name of a Hero' in a"
 
+# A second one with the same name must do nothing: not open a store, and not take the doors of the first away.
+TWICE=$HOME/hero/var/$SERVICE/test_twice.sqlite
+is "a second router with the same name does not start" "$("$BIN" --server "$SERVICE" "$TWICE" 2>&1 | grep -c 'runs already')" "a == 1"
+is "and leaves no file and both doors" "$([ ! -e "$TWICE" ] && [ -S "$DOOR" ] && [ -S "${DOOR%rpc.sock}rpc_bin.sock" ] && echo 1)" "a == 1"
+is "nor does another program get the door" "$(door /health)" "a['status'] == 'ok'"
+is "a HOME of its own has nothing of ours" "$(HOME=/nonexistent "$BIN" services 2>/dev/null | grep -c hero_ || true)" "a == 0"
+is "and an unknown option makes nothing" "$("$BIN" --server --public 127.0.0.1:1 >/dev/null 2>&1; echo $?)" "a == 2"
+
 echo "$good steps are good"
