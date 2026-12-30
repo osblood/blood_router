@@ -110,7 +110,7 @@ pub fn follow(topic: str) -> rpcbin.Follow needs { Post, router.Node, router.Box
     rpcbin.Follow { topic: channel_of(topic) }
 }
 
-priv fn status_of(id: str, f: router.mesh.Fate) -> MessageStatus {
+priv fn status_of(id: str, f: mycelium_node.Fate) -> MessageStatus {
     let state: MessageDeliveryState = match f.stage { .Received => .Received, .Read => .Read, .Aborted => .Aborted, .Pending => .Pending, .Sending => .Sending }
     MessageStatus { message_id: id.clone(), state, bytes_total: f.size, bytes_acked: f.acked, created: rpcbin.Time { secs: f.made }, deadline: rpcbin.Time { secs: f.until_wall } }
 }

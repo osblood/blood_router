@@ -1,5 +1,5 @@
-/// What the domain `mycelium` does: the node of this Hero in the network between Heroes, which is in this program: see
-/// mesh_live.blood.
+/// What the domain `mycelium` does: the node of this Hero in the network between Heroes, which is in this program:
+/// the library `mycelium_node`.
 namespace router.mycelium
 
 priv const OFF: str = "mycelium transport is disabled -- call mycelium.node_enable first"
@@ -57,10 +57,10 @@ priv fn keep_seed(seed: Vec<u8>) needs { sql.Db, router.Sealer, router.Box, std.
 }
 priv fn kept_port() -> u16 needs { sql.Db } fails { rpcbin.Fault } { if router.kept(TABLE, "node")? is .Some(t) { (std.json.decode<KeptNode>(t) ?? KeptNode {}).port } else { 0 } }
 
-priv fn settings(c: KeptConfig) -> router.mesh.Settings needs { sql.Db } fails { rpcbin.Fault } {
-    let peers = if c.peers.is_empty() { [p.clone() for p in router.mesh.FIRST_PEERS] } else { c.peers.clone() }
+priv fn settings(c: KeptConfig) -> mycelium_node.Settings needs { sql.Db } fails { rpcbin.Fault } {
+    let peers = if c.peers.is_empty() { [p.clone() for p in mycelium_node.FIRST_PEERS] } else { c.peers.clone() }
     for p in c.extra_peers { if !peers.contains(p) { peers.push(p.clone()) } }
-    router.mesh.Settings { port: if c.tcp_port != 0 { c.tcp_port.to_u16() } else { kept_port()? }, fixed: c.tcp_port != 0, peers, discovery: c.discovery }
+    mycelium_node.Settings { port: if c.tcp_port != 0 { c.tcp_port.to_u16() } else { kept_port()? }, fixed: c.tcp_port != 0, peers, discovery: c.discovery }
 }
 
 /// Brings the node to what is kept: on with these settings, or off.
@@ -87,26 +87,17 @@ priv fn note_port() needs { sql.Db, router.Node } fails { rpcbin.Fault } {
 /// At the start of the router. The links go up at once; what comes is read when `router.run_links` runs.
 pub fn begin(name: str) needs { sql.Db, router.Node, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { rpcbin.Fault } {
     let seed = node_seed()?
-    let public = router.agree_public(seed) catch { _ => fail broken("its key gives no public key") }
-    // A new number for each start: what was said of the one before does not hold this one back.
-    let run = router.random(8)?
-    let sip: [u8; 16] = [0u8; 16]
-    let r = router.random(16)?
-    for i in 0u64..16 { sip[i] = r[i] }
-    router.Node.become(seed, public, run, std.crypto.SipKey.from_bytes(sip))
+    if !router.Node.become(seed) { fail broken("its key gives no public key") }
     let trouble = apply(name)?
     if !trouble.is_empty() { std.sys.Stdio.eprintln("the mycelium node: $trouble") }
 }
 
 /// Looks up the names of nodes that are to be dialled, and keeps the port, until its task is cancelled.
-pub fn keep_node() needs { router.Node, sql.Db, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+pub fn keep_node() needs { mycelium_node.Node, router.Node, sql.Db, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.wait_timeout(1000000000) {
-            for host in router.Node.names() {
-                let all = (try std.sys.Dns.resolve(host)).ok() ?? []
-                router.Node.named(host, if all.is_empty() { .None } else { router.mesh.address_in(all[0]) })
-            }
+            mycelium_node.look_up_names()
             note_port() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln(text) }
         }
     }
@@ -119,84 +110,51 @@ priv fn need_overlay(raw: str) fails { rpcbin.Fault } {
     if hi >> 57 != 2 { fail store.refused("$ip is not a mycelium overlay address (400::/7)") }
 }
 
-priv fn secs(us: i64) -> u64 { if us > 0 { (us / router.mesh.SEC).to_u64() } else { 0 } }
-
 // What the node says of itself, for the calls.
 
-pub fn peers_of(a: router.mesh.Air, now: i64) -> Vec<MyceliumPeer> {
-    if !a.on { return [] }
-    let out: Vec<MyceliumPeer> = []
-    a.targets.for_each() { _, t =>
-        let link = a.m.links.get_view(t.peer)
-        let (tx, rx): (u64, u64) = if link is .Some(l) { (l.sent, l.got) } else { (0, 0) }
-        out.push(MyceliumPeer {
-            endpoint: "Tcp ${if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }}:${t.port}", peer_type: if t.kind == .Discovered { .Discovered } else { .Static },
-            state: if t.up { .Alive } else if t.peer != 0 { .Connecting } else { .Dead }, tx_bytes: t.tx + tx, rx_bytes: t.rx + rx,
-            discovered_secs: secs(now - t.found), connected_secs: if t.up { .Some(secs(now - t.since)) } else { .None },
-        })
+priv fn peer_row(p: mycelium_node.Peer) -> MyceliumPeer {
+    MyceliumPeer {
+        endpoint: if p.kind == .Inbound { "Tcp ${p.name}" } else { "Tcp ${if p.host.contains(":") { "[${p.host}]" } else { p.host.clone() }}:${p.port}" },
+        peer_type: match p.kind { .Discovered => .Discovered, .Static => .Static, .Inbound => .Inbound }, state: match p.health { .Up => .Alive, .Trying => .Connecting, .Down => .Dead },
+        tx_bytes: p.sent, rx_bytes: p.got, discovered_secs: p.known_secs, connected_secs: p.up_secs,
     }
-    a.m.links.for_each() { _, l => if l.kind == .Inbound { out.push(MyceliumPeer { endpoint: "Tcp ${l.name}", peer_type: .Inbound, state: .Alive, tx_bytes: l.sent, rx_bytes: l.got, discovered_secs: secs(now - l.since), connected_secs: .Some(secs(now - l.since)) }) } }
-    out
 }
 
-priv fn hop(a: router.mesh.Air, peer: u64) -> (str, u16) { if a.m.links.get_view(peer) is .Some(l) { (l.name.clone(), l.cost()) } else { ("", router.mesh.FAR) } }
-
-pub fn ways_of(a: router.mesh.Air, now: i64) -> MyceliumRouteTable {
-    if !a.on { return MyceliumRouteTable {} }
-    let out = MyceliumRouteTable {}
-    a.m.table.for_each() { subnet, d =>
-        if d.ways.is_empty() && d.asked > now { out.queried.push(subnet.text()) }
-        for w in d.ways {
-            let (next_hop, cost) = hop(a, w.peer)
-            let best = a.m.sources.get_view(router.mesh.Source { subnet, id: w.id })
-            let (known, far, no): (bool, u16, u16) = if best is .Some(r) { (true, r.metric, r.seqno) } else { (false, router.mesh.FAR, 0) }
-            out.routes.push(MyceliumRoute {
-                subnet: subnet.text(), pubkey: w.id.key().text(), router_id: w.id.text(), next_hop, metric: w.metric.to_u32(), link_cost: cost.to_u32(), seqno: w.seqno.to_u32(), selected: w.chosen,
-                feasible: !known || router.mesh.is_newer(w.seqno, no) || w.seqno == no && w.metric <= far, fd_seqno: no.to_u32(), fd_metric: far.to_u32(), fd_known: known, expires_secs: secs(w.until - now), age_secs: secs(now - w.seen),
-            })
-        }
+priv fn way_row(w: mycelium_node.WayTo) -> MyceliumRoute {
+    let (far, no) = w.best ?? (mycelium_node.FAR, 0u16)
+    MyceliumRoute {
+        subnet: w.subnet.text(), pubkey: w.id.key().text(), router_id: w.id.text(), next_hop: w.over.clone(), metric: w.metric.to_u32(), link_cost: w.link.to_u32(), seqno: w.seqno.to_u32(), selected: w.chosen,
+        feasible: w.good, fd_seqno: no.to_u32(), fd_metric: far.to_u32(), fd_known: w.best is .Some(_), expires_secs: w.ends_secs, age_secs: w.age_secs,
     }
-    a.m.renewals.for_each() { k, r =>
-        out.seqno_requests.push(MyceliumSeqnoRequest {
-            subnet: k.subnet.text(), pubkey: k.id.key().text(), seqno: k.seqno.to_u32(), local: r.sources.is_empty(), sources: r.sources.len().to_u32(), targets: r.targets.len().to_u32(),
-            age_secs: secs(now - r.first), last_sent_secs: secs(now - r.last), resends_left: r.left.to_u32(), given_up: r.given_up != 0, given_up_secs: if r.given_up != 0 { secs(now - r.given_up) } else { 0 },
-        })
-    }
-    out.queried.sort()
-    out.routes.sort_by() { a, b => if a.subnet != b.subnet { std.text.cmp(a.subnet, b.subnet) } else if a.selected == b.selected { .Equal } else if a.selected { .Less } else { .Greater } }
-    out
 }
 
-priv fn mean(us: u64, n: u64) -> u64 { if n == 0 { 0 } else { us / n } }
+priv fn ways_table(w: mycelium_node.Ways) -> MyceliumRouteTable {
+    MyceliumRouteTable {
+        routes: [way_row(x) for x in w.all], queried: [s.text() for s in w.asked],
+        seqno_requests: [MyceliumSeqnoRequest {
+            subnet: r.subnet.text(), pubkey: r.key.text(), seqno: r.seqno.to_u32(), local: r.by_us, sources: r.sources.to_u32(), targets: r.targets.to_u32(), age_secs: r.age_secs, last_sent_secs: r.last_secs,
+            resends_left: r.left.to_u32(), given_up: r.given_up_secs is .Some(_), given_up_secs: r.given_up_secs ?? 0,
+        } for r in w.requests],
+    }
+}
 
-pub fn traffic_of(a: router.mesh.Air) -> MyceliumTraffic {
-    let c = a.c.count
-    let dropped: u64 = 0
-    a.m.links.for_each() { _, l => dropped += l.dropped }
-    let out = MyceliumTraffic {
-        since: rpcbin.Time { secs: c.since }, sent: c.all.sent, answers: c.all.answers, unanswered: c.all.lost, received: c.all.received, answered: c.all.answered, tx_bytes: c.all.bytes_out, rx_bytes: c.all.bytes_in,
-        answer_p50_us: c.within(500) ?? 0, answer_p90_us: c.within(900) ?? 0, answer_p99_us: c.within(990) ?? 0,
-        waiting: a.asked.len().to_u32(), sending: a.c.going.len().to_u32(), queued: a.c.ready.len().to_u32(),
-        packets_again: c.again, packets_forwarded: c.passed, packets_unread: c.unread, packets_dropped: dropped, messages_dropped: c.lost, messages_refused: c.refused,
-        minutes: [MyceliumMinute { at: rpcbin.Time { secs: m.at * 60 }, sent: m.sent, received: m.received, tx_bytes: m.bytes_out, rx_bytes: m.bytes_in, answers: m.answers, answer_us: mean(m.answer_us, m.answers), unanswered: m.lost } for m in c.minutes if m.at * 60 > c.wall - 3600],
+priv fn traffic_told(t: mycelium_node.Traffic) -> MyceliumTraffic {
+    MyceliumTraffic {
+        since: rpcbin.Time { secs: t.since }, sent: t.all.sent, answers: t.all.answers, unanswered: t.all.lost, received: t.all.received, answered: t.all.answered, tx_bytes: t.all.bytes_out, rx_bytes: t.all.bytes_in,
+        answer_p50_us: t.half_us, answer_p90_us: t.most_us, answer_p99_us: t.nearly_all_us, waiting: t.waiting.to_u32(), sending: t.sending.to_u32(), queued: t.ready.to_u32(),
+        packets_again: t.again, packets_forwarded: t.passed, packets_unread: t.unread, packets_dropped: t.dropped, messages_dropped: t.lost, messages_refused: t.refused,
+        minutes: [MyceliumMinute { at: rpcbin.Time { secs: m.at * 60 }, sent: m.sent, received: m.received, tx_bytes: m.bytes_out, rx_bytes: m.bytes_in, answers: m.answers, answer_us: mycelium_node.mean(m.answer_us, m.answers), unanswered: m.lost } for m in t.minutes],
+        peers: [MyceliumTrafficPeer {
+            pubkey: k.key.text(), sent: k.with.sent, answers: k.with.answers, unanswered: k.with.lost, received: k.with.received, answered: k.with.answered, tx_bytes: k.with.bytes_out, rx_bytes: k.with.bytes_in,
+            answer_us: mycelium_node.mean(k.with.answer_us, k.with.answers), last_seen: rpcbin.Time { secs: k.with.last }, direct: k.next, next_hop: k.over.clone(), metric: k.cost.to_u32(),
+        } for k in t.talks],
     }
-    c.heroes.for_each() { k, w =>
-        let way: Option<router.mesh.Way> = if router.mesh.match_of(a.m, router.mesh.address_of(k)) is .Some(s) { if a.m.table.get_view(s) is .Some(d) { d.chosen() } else { .None } } else { .None }
-        let (next_hop, cost): (str, u16) = if way is .Some(x) { hop(a, x.peer) } else { ("", router.mesh.FAR) }
-        let (direct, metric): (bool, u32) = if way is .Some(x) { (x.metric == 0, std.num.min(x.metric.to_u32() + cost.to_u32(), 65535)) } else { (false, 65535) }
-        out.peers.push(MyceliumTrafficPeer {
-            pubkey: k.text(), sent: w.sent, answers: w.answers, unanswered: w.lost, received: w.received, answered: w.answered, tx_bytes: w.bytes_out, rx_bytes: w.bytes_in, answer_us: mean(w.answer_us, w.answers), last_seen: rpcbin.Time { secs: w.last }, direct, next_hop, metric,
-        })
-    }
-    out.peers.sort_by() { a, b => let (x, y) = (a.sent + a.received, b.sent + b.received); if x > y { .Less } else if x < y { .Greater } else { .Equal } }
-    if out.peers.len() > 100 { out.peers.truncate(100) }
-    out
 }
 
 priv fn status() -> MyceliumStatus needs { router.Node } {
     let .Some(f) = router.node_here() else { return MyceliumStatus {} }
     let live: u32 = 0
-    for p in router.Node.peers() { if p.state == .Alive { live += 1 } }
+    for p in router.Node.peers() { if p.health == .Up { live += 1 } }
     let port = router.Node.port()
     MyceliumStatus { enabled: true, node_pubkey: .Some(f.key.clone()), node_subnet: .Some(f.subnet.clone()), node_ip: .Some(f.ip.clone()), peer_count: live, listen_port: if port == 0 { .None } else { .Some(port.to_u32()) } }
 }
@@ -208,7 +166,7 @@ priv fn check_config(c: MyceliumConfig) fails { rpcbin.Fault } {
     if c.tcp_port > 65535 { fail store.refused("tcp_port is not a port: ${c.tcp_port}") }
     for all in [c.peers.clone(), c.extra_peers.clone()] { for p in all {
         if p.starts_with("quic://") { fail store.refused("this router links to others over TCP only; use tcp:// for $p") }
-        if router.mesh.endpoint(p) is .None { fail store.refused("a peer is tcp://address:port: $p") }
+        if mycelium_node.endpoint(p) is .None { fail store.refused("a peer is tcp://address:port: $p") }
     } }
 }
 
@@ -236,7 +194,7 @@ priv fn from_here() needs { rpcbin.Caller } fails { rpcbin.Fault } {
     if rpcbin.Caller.who().router_key is .Some(_) { fail rpcbin.Fault { status: 4, code: -32001, text: "the mycelium transport and its remotes are changed locally, not over the bus" } }
 }
 
-/// Keeps the settings and brings the node to them. Its links go down and up again.
+/// Keeps the settings and brings the node to them. Links that stay are not touched, unless the port or the search changes.
 priv fn change(c: KeptConfig) -> MyceliumStatus needs { sql.Db, router.Node, router.Box } fails { rpcbin.Fault } {
     router.keep_as(TABLE, "config", std.json.encode(c))?
     let trouble = apply(router.Box.facts().name)?
@@ -274,15 +232,15 @@ pub layer MyceliumApi.Live: MyceliumApi needs { rpcbin.Caller, router.Node, rout
             reply_timeout_secs: config.reply_timeout_secs, push_timeout_secs: config.push_timeout_secs, max_body_bytes: config.max_body_bytes,
         })?
     }
-    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { router.Node.peers() }
+    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { [peer_row(p) for p in router.Node.peers()] }
     fn echo(payload: str) -> str fails { rpcbin.Fault } { payload.clone() }
     fn net_test(req: NetTestRequest) -> NetTestResult fails { rpcbin.Fault } { test_way(req.destination, req.payload_bytes) }
-    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { router.Node.ways() }
-    fn traffic_get() -> MyceliumTraffic fails { rpcbin.Fault } { router.Node.traffic() }
+    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { ways_table(router.Node.ways()) }
+    fn traffic_get() -> MyceliumTraffic fails { rpcbin.Fault } { traffic_told(router.Node.traffic()) }
     fn address_resolve(ip: str) -> str fails { rpcbin.Fault } {
         need_overlay(ip)?
         let .Some(f) = router.node_here() else { fail rpcbin.Fault { status: 1, code: -32603, text: OFF } }
-        let .Some(who) = router.mesh.address_in(std.text.trim(ip)) else { fail not_yet(ip) }
+        let .Some(who) = mycelium_node.address_in(std.text.trim(ip)) else { fail not_yet(ip) }
         if f.ip == who.text() { return f.key }
         // The network is asked, and may take a moment to answer.
         for _ in 0..50 {

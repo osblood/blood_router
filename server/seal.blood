@@ -9,10 +9,10 @@ pub shareable extern service Sealer {
     fn wipe(mut out: [u8]) = "hero_seal_wipe"
     // Keys and signatures: see keys.blood.
     priv fn ed_public(seed: [u8], mut out: [u8]) -> i32 = "hero_keys_ed_public"
-    priv fn x_public(seed: [u8], mut out: [u8]) -> i32 = "hero_keys_x_public"
+    priv fn x_public(seed: [u8], mut out: [u8]) -> i32 = "mycelium_x_public"
     priv fn ed_sign(seed: [u8], text: [u8], mut out: [u8]) -> i32 = "hero_keys_ed_sign"
     priv fn ed_check(key: [u8], text: [u8], sig: [u8]) -> i32 = "hero_keys_ed_check"
-    priv fn x_shared(seed: [u8], key: [u8], mut out: [u8]) -> i32 = "hero_keys_x_shared"
+    priv fn x_shared(seed: [u8], key: [u8], mut out: [u8]) -> i32 = "mycelium_x_shared"
     priv fn p256_check(key: [u8], digest: [u8], sig: [u8]) -> i32 = "hero_keys_p256_check"
     priv fn p256_once(key: [u8], mut mine: [u8], mut shared: [u8]) -> i32 = "hero_keys_p256_once"
     priv fn long_close(key: [u8], nonce: [u8], about: [u8], text: [u8], mut out: [u8]) -> i32 = "hero_keys_close"

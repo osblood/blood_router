@@ -4,9 +4,10 @@ Package {
     // `mallopt`: see memory.blood. `hero_carried_*`: services/hero_router in the program, from `oschema meta`.
     // `hero_seal_*`: see seal.blood; it needs the OpenSSL 3 of the system; on macOS `make openssl` puts that of Homebrew in openssl/.
     // `hero_peer_*`: see guard.blood; on macOS only this account comes in, and not root.
-    ffi: Ffi { symbols: ["hero_carried_*", "hero_seal_*", "hero_keys_*", "hero_peer_*", "hero_ports_*", "hero_mesh_*", "mallopt"], common: Link { c_sources: ["gen/carried.c", "seal.c", "keys.c", "peer.c", "ports.c", "mesh.c"], include_dirs: ["gen"], libs: ["crypto"] }, macos: Link { include_dirs: ["openssl/include"], lib_dirs: ["openssl/lib"] } }
+    ffi: Ffi { symbols: ["hero_carried_*", "hero_seal_*", "hero_keys_*", "hero_peer_*", "hero_ports_*", "mycelium_x_*", "mallopt"], common: Link { c_sources: ["gen/carried.c", "seal.c", "keys.c", "peer.c", "ports.c"], include_dirs: ["gen"], libs: ["crypto"] }, macos: Link { include_dirs: ["openssl/include"], lib_dirs: ["openssl/lib"] } }
     deps: [
         Dep { name: "rpcbin" },
+        Dep { name: "mycelium_node", source: .Path { path: "../lib/mycelium_node" }, caps: [.Net, .Clock], allow_ffi: true },
         Dep { name: "command_line" },
         Dep { name: "json_wire", source: .Path { path: "../lib/json_wire" } },
         Dep { name: "oschema" },

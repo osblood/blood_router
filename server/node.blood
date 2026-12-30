@@ -1,4 +1,4 @@
-/// The node of this Hero in the network between Heroes, Mycelium. It is in the router itself: see mesh_live.blood. This is
+/// The node of this Hero in the network between Heroes, Mycelium. The node itself is the library `mycelium_node`, of blood_mycelium. This is
 /// what the rest of the router has of it: messages that go to other Heroes, and those that come.
 namespace router
 
@@ -7,8 +7,6 @@ pub const CALLS: str = "hero.rpc"
 /// So long a caller waits for the answer of another Hero, when it does not say how long.
 pub const ANSWER_SECS: u64 = 30
 priv const MOST_SECS: u64 = 300
-/// Who waits looks so often whether it has to stop.
-priv const LOOK_NS: u64 = 200000000
 pub const NODE_OFF: str = "the mycelium transport is disabled on this router — enable it with `mycelium.node_enable` before calling a remote"
 
 pub struct NodeFacts { pub key: str = "", pub ip: str = "", pub subnet: str = "" }
@@ -38,57 +36,50 @@ pub shareable service Node {
     fn put_behind(port: u64, key: str)
     fn nobody_behind(port: u64)
     fn doors() -> Vec<(u64, str)>
-    // The node: see mesh_live.blood. Bells are what who waits for an answer or a message waits at.
-    fn become(seed: Vec<u8>, public: Vec<u8>, run: Vec<u8>, sip: std.crypto.SipKey)
+    // The node: these go on to the library.
+    /// Takes this secret key. `false`: it is no key.
+    fn become(seed: Vec<u8>) -> bool
     /// Begins with these settings, or ends. Gives what is wrong, if anything.
-    fn switch(s: Option<router.mesh.Settings>) -> str
+    fn switch(s: Option<mycelium_node.Settings>) -> str
     fn who() -> Option<NodeFacts>
     fn seed() -> Option<Vec<u8>>
     fn port() -> u16
-    fn poller() -> i32
-    fn turn(events: Vec<u64>) -> i64
-    fn post(who: router.mesh.Address, topic: str, payload: Vec<u8>, t: router.mesh.Terms) -> Option<(u64, u64)>
-    fn hang(bell: u64, ns: u64) -> bool
-    fn finish(bell: u64) -> Option<Vec<u8>>
-    fn answer(id: u64, who: router.mesh.Address, payload: Vec<u8>) -> bool
-    fn take(topic: str, sit: bool) -> router.mesh.Taken
-    fn stand(topic: str, bell: u64)
-    fn fate(id: u64, who: router.mesh.Address) -> Option<router.mesh.Fate>
     /// Whose an address is. When that is not known yet it is asked for.
-    fn owner(who: router.mesh.Address) -> Option<router.mesh.Key>
-    fn names() -> Vec<str>
-    fn named(host: str, at: Option<router.mesh.Address>)
-    fn peers() -> Vec<router.mycelium.MyceliumPeer>
-    fn ways() -> router.mycelium.MyceliumRouteTable
-    fn traffic() -> router.mycelium.MyceliumTraffic
+    fn owner(who: mycelium_node.Address) -> Option<mycelium_node.Key>
+    fn peers() -> Vec<mycelium_node.Peer>
+    fn ways() -> mycelium_node.Ways
+    fn traffic() -> mycelium_node.Traffic
+    fn ask(to: str, topic: str, payload: [u8], secs: u64) -> Vec<u8> fails { mycelium_node.Lost }
+    /// Gives a socket that can be read when the answer is there; `take_answer` takes it and closes the socket.
+    fn ask_later(to: str, topic: str, payload: [u8], secs: u64) -> i32 fails { mycelium_node.Lost }
+    fn take_answer(socket: i32) -> Option<Vec<u8>>
+    fn tell(to: str, topic: str, payload: [u8], secs: u64) -> u64 fails { mycelium_node.Lost }
+    fn send_tracked(to: str, topic: str, payload: [u8], for_secs: u64, wait_secs: u64) -> (u64, Option<Vec<u8>>) fails { mycelium_node.Lost }
+    fn fate(id: u64, who: mycelium_node.Address) -> Option<mycelium_node.Fate>
+    fn next(topic: str, wait_secs: u64) -> Option<mycelium_node.Arrived> fails { mycelium_node.Lost }
+    fn reply(id: u64, to: mycelium_node.Address, payload: [u8]) fails { mycelium_node.Lost }
 }
 
-priv fn micros() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000).to_i64() }
-priv fn ring_all(mut a: router.mesh.Air, bells: Vec<std.sync.Semaphore>) needs { router.mesh.Wires } { for b in router.mesh.rings(mut a) { if b < router.mesh.BELLS { bells[b].release(1) } else { router.mesh.Wires.ring((b - router.mesh.SOCKET_BELL).to_i32()) } } }
-
-pub layer Node.Kept(all: std.sync.Mutex<NodeMemory>, air: std.sync.Mutex<router.mesh.Air>, bells: Vec<std.sync.Semaphore>): Node needs { router.mesh.Wires, std.sys.Clock } {
+pub layer Node.Kept(all: std.sync.Mutex<NodeMemory>): Node needs { mycelium_node.Node, std.sys.Clock } {
     fn rules() -> NodeRules { all.with { mut m => m.rules } }
     fn set_rules(r: NodeRules) { all.with { mut m => m.rules = r } }
-    fn become(seed: Vec<u8>, public: Vec<u8>, run: Vec<u8>, sip: std.crypto.SipKey) { let now = micros(); air.with { mut a => a = router.mesh.new_air(seed, public, run, sip, now) } }
-    fn switch(s: Option<router.mesh.Settings>) -> str { let now = micros(); air.with { mut a => if s is .Some(x) { router.mesh.turn_on(mut a, x, now) } else { router.mesh.turn_off(mut a, now) }; ring_all(mut a, bells); a.trouble.clone() } }
-    fn who() -> Option<NodeFacts> { air.with { mut a => if a.on { Option.Some(NodeFacts { key: a.m.id.key().text(), ip: a.m.me.text(), subnet: a.m.home.text() }) } else { Option.None } } }
-    fn seed() -> Option<Vec<u8>> { air.with { mut a => if a.on { Option.Some(a.c.seed.clone()) } else { Option.None } } }
-    fn port() -> u16 { air.with { mut a => a.port } }
-    fn poller() -> i32 { air.with { mut a => a.poll } }
-    fn turn(events: Vec<u64>) -> i64 { let (now, wall) = (micros(), now()); air.with { mut a => let ms = router.mesh.turn(mut a, events, wall, now); ring_all(mut a, bells); ms } }
-    fn post(who: router.mesh.Address, topic: str, payload: Vec<u8>, t: router.mesh.Terms) -> Option<(u64, u64)> { let (now, wall) = (micros(), now()); air.with { mut a => let r = router.mesh.post(mut a, who, topic, payload, t, wall, now); ring_all(mut a, bells); r } }
-    fn hang(bell: u64, ns: u64) -> bool { bells[bell].acquire_timeout(1, std.time.nanos(ns)) }
-    fn finish(bell: u64) -> Option<Vec<u8>> { air.with { mut a => if bell < router.mesh.BELLS { while bells[bell].try_acquire_one() {} }; router.mesh.finish_bell(mut a, bell) } }
-    fn answer(id: u64, who: router.mesh.Address, payload: Vec<u8>) -> bool { let (now, wall) = (micros(), now()); air.with { mut a => let r = router.mesh.answer(mut a, id, who, payload, wall, now); ring_all(mut a, bells); r } }
-    fn take(topic: str, sit: bool) -> router.mesh.Taken { let now = micros(); air.with { mut a => router.mesh.take(mut a, topic, sit, now) } }
-    fn stand(topic: str, bell: u64) { air.with { mut a => while bells[bell].try_acquire_one() {}; router.mesh.stand(mut a, topic, bell) } }
-    fn fate(id: u64, who: router.mesh.Address) -> Option<router.mesh.Fate> { let (now, wall) = (micros(), now()); air.with { mut a => router.mesh.fate_of(a.c, router.mesh.LetterKey { id, who }, now, wall) } }
-    fn owner(who: router.mesh.Address) -> Option<router.mesh.Key> { let now = micros(); air.with { mut a => let k = router.mesh.owner_of(a.m, who); if k is .None && a.on { let _ = router.mesh.route_to(mut a.m, who, now); router.mesh.done(mut a, now) }; k } }
-    fn names() -> Vec<str> { let now = micros(); air.with { mut a => router.mesh.names_due(a, now) } }
-    fn named(host: str, at: Option<router.mesh.Address>) { let now = micros(); air.with { mut a => router.mesh.name_found(mut a, host, at, now) } }
-    fn peers() -> Vec<router.mycelium.MyceliumPeer> { let now = micros(); air.with { mut a => router.mycelium.peers_of(a, now) } }
-    fn ways() -> router.mycelium.MyceliumRouteTable { let now = micros(); air.with { mut a => router.mycelium.ways_of(a, now) } }
-    fn traffic() -> router.mycelium.MyceliumTraffic { air.with { mut a => router.mycelium.traffic_of(a) } }
+    fn become(seed: Vec<u8>) -> bool { mycelium_node.Node.become(seed) }
+    fn switch(s: Option<mycelium_node.Settings>) -> str { mycelium_node.Node.switch(s) }
+    fn who() -> Option<NodeFacts> { if mycelium_node.Node.who() is .Some(m) { .Some(NodeFacts { key: m.key.text(), ip: m.address.text(), subnet: m.home.text() }) } else { .None } }
+    fn seed() -> Option<Vec<u8>> { mycelium_node.Node.seed() }
+    fn port() -> u16 { mycelium_node.Node.port() }
+    fn owner(who: mycelium_node.Address) -> Option<mycelium_node.Key> { mycelium_node.Node.owner(who) }
+    fn peers() -> Vec<mycelium_node.Peer> { mycelium_node.Node.peers() }
+    fn ways() -> mycelium_node.Ways { mycelium_node.Node.ways() }
+    fn traffic() -> mycelium_node.Traffic { mycelium_node.Node.traffic() }
+    fn ask(to: str, topic: str, payload: [u8], secs: u64) -> Vec<u8> fails { mycelium_node.Lost } { mycelium_node.ask(to, topic, payload, secs)? }
+    fn ask_later(to: str, topic: str, payload: [u8], secs: u64) -> i32 fails { mycelium_node.Lost } { mycelium_node.ask_later(to, topic, payload, secs)? }
+    fn take_answer(socket: i32) -> Option<Vec<u8>> { mycelium_node.take_answer(socket) }
+    fn tell(to: str, topic: str, payload: [u8], secs: u64) -> u64 fails { mycelium_node.Lost } { mycelium_node.tell_far(to, topic, payload, secs)? }
+    fn send_tracked(to: str, topic: str, payload: [u8], for_secs: u64, wait_secs: u64) -> (u64, Option<Vec<u8>>) fails { mycelium_node.Lost } { mycelium_node.send_tracked(to, topic, payload, for_secs, wait_secs)? }
+    fn fate(id: u64, who: mycelium_node.Address) -> Option<mycelium_node.Fate> { mycelium_node.Node.fate(id, who) }
+    fn next(topic: str, wait_secs: u64) -> Option<mycelium_node.Arrived> fails { mycelium_node.Lost } { mycelium_node.next_letter(topic, wait_secs)? }
+    fn reply(id: u64, to: mycelium_node.Address, payload: [u8]) fails { mycelium_node.Lost } { mycelium_node.reply(id, to, payload)? }
     fn heroes(from: i64) -> Option<Vec<FarHero>> { all.with { mut m => if m.heroes_at < from { let none: Option<Vec<FarHero>> = .None; none } else { .Some(m.heroes.clone()) } } }
     fn know(heroes: Vec<FarHero>, at: i64) { all.with { mut m => m.heroes = heroes.clone(); m.heroes_at = at } }
     fn behind_port(port: u64) -> Option<str> { all.with { mut m => m.doors.lookup(port) } }
@@ -130,112 +121,67 @@ pub fn node_here() -> Option<NodeFacts> needs { Node } { Node.who() }
 /// The secret key of the node. Only pairing needs it: what goes through the network is sealed by the node itself.
 pub fn node_secret() -> Option<Vec<u8>> needs { Node } { Node.seed() }
 
-/// Where a message goes: a key, or an address of the network.
-pub fn address_to(to: str) -> router.mesh.Address fails { Lost } {
-    if to.contains(":") { if router.mesh.address_in(to) is .Some(a) { return a } } else if from_hex(to) is .Some(b) { if b.len() == 32 { return router.mesh.address_of(router.mesh.key_at(b, 0)) } }
-    fail Lost { http: 502, text: "`$to` is neither the key of a Hero nor an address of the network" }
-}
-pub fn letter_id(id: u64) -> str { std.text.fmt_hex_u64(id, 16) }
-priv fn id_in(text: str) -> u64 fails { Lost } { std.num.parse_u64_radix(text, 16) catch { _ => fail Lost { http: 502, text: "`$text` is not the number of a message" } } }
-
-priv fn hand_over(to: str, topic: str, payload: [u8], for_secs: u64, wait_secs: u64, socket: bool, track: bool) -> (u64, u64) needs { Node } fails { Lost } {
-    let who = address_to(to)?
-    if payload.len > router.mesh.LETTER_MOST { fail Lost { http: 413, text: "a message has 16 MiB at most" } }
-    let .Some(me) = Node.who() else { fail Lost { http: 503, text: NODE_OFF } }
-    if me.ip == who.text() { fail Lost { http: 502, text: "this is the address of this Hero itself" } }
-    let .Some(r) = Node.post(who, topic, payload.to_vec(), router.mesh.Terms { for_us: for_secs.to_i64() * 1000000, wait: wait_secs.to_i64() * 1000000, socket, track }) else { fail Lost { http: 503, text: "too many calls wait for other Heroes" } }
-    r
-}
-
-/// The answer that belongs to a bell, or `.None` when it did not come in time.
-priv fn wait_at(bell: u64, secs: u64) -> Option<Vec<u8>> needs { Node, std.sys.Clock } {
-    let end = std.sys.Clock.now() + secs * 1000000000
-    loop {
-        let at = std.sys.Clock.now()
-        if at >= end || Node.hang(bell, std.num.min(LOOK_NS, end - at)) || std.tasks.scope_cancelled() { break }
+/// What HTTP says of a message that did not get there.
+priv fn told_of(l: mycelium_node.Lost) -> Lost {
+    match l {
+        .Off => Lost { http: 503, text: NODE_OFF },
+        .Nobody { to } => Lost { http: 502, text: "`$to` is neither the key of a Hero nor an address of the network" },
+        .Ourselves => Lost { http: 502, text: "this is the address of this Hero itself" },
+        .TooLarge => Lost { http: 413, text: "a message has 16 MiB at most" },
+        .TooMany => Lost { http: 503, text: "too many calls wait for other Heroes" },
+        .Late => Lost { http: 504, text: "no reply received over mycelium within the reply timeout" },
     }
-    Node.finish(bell)
 }
+priv fn id_in(text: str) -> u64 fails { Lost } { mycelium_node.id_in(text) ?? fail Lost { http: 502, text: "`$text` is not the number of a message" } }
+priv fn node_at(to: str) -> mycelium_node.Address fails { Lost } { mycelium_node.address_to(to) catch { e => fail told_of(e) } }
 
 /// Sends a message on a topic and waits for its answer.
-pub fn send_far(to: str, topic: str, payload: [u8], wait_secs: u64) -> Vec<u8> needs { Node, std.sys.Clock } fails { Lost } {
-    let secs = std.num.max(wait_secs, 1)
-    let (_, bell) = hand_over(to, topic, payload, secs, secs, false, false)?
-    if wait_at(bell, secs) is .Some(bytes) { bytes } else { fail Lost { http: 504, text: "no reply received over mycelium within the reply timeout" } }
-}
+pub fn send_far(to: str, topic: str, payload: [u8], wait_secs: u64) -> Vec<u8> needs { Node } fails { Lost } { Node.ask(to, topic, payload, wait_secs) catch { e => fail told_of(e) } }
 
 /// The same without waiting: the socket it gives can be read when the answer is there, and `far_answer` takes it then.
-pub fn send_with_bell(to: str, topic: str, payload: [u8], wait_secs: u64) -> i32 needs { Node } fails { Lost } {
-    let (_, bell) = hand_over(to, topic, payload, wait_secs, wait_secs, true, false)?
-    (bell - router.mesh.SOCKET_BELL).to_i32()
-}
+pub fn send_with_bell(to: str, topic: str, payload: [u8], wait_secs: u64) -> i32 needs { Node } fails { Lost } { Node.ask_later(to, topic, payload, wait_secs) catch { e => fail told_of(e) } }
 
 /// Sends a message for which no answer is awaited. Gives its number.
-pub fn send_only(to: str, topic: str, payload: [u8]) -> str needs { Node } fails { Lost } { let (id, _) = hand_over(to, topic, payload, Node.rules().push_secs, 0, false, false)?; letter_id(id) }
+pub fn send_only(to: str, topic: str, payload: [u8]) -> str needs { Node } fails { Lost } { tell_for(to, topic, payload, Node.rules().push_secs)? }
+priv fn tell_for(to: str, topic: str, payload: [u8], secs: u64) -> str needs { Node } fails { Lost } { mycelium_node.letter_id(Node.tell(to, topic, payload, secs) catch { e => fail told_of(e) }) }
 
 /// So long another Hero may take for one step of a stream. It answers after 20 seconds when there is nothing new.
 pub const STEP_SECS: u64 = 30
 
 /// Sends a message that can be asked for later: its number, and the answer when one was awaited and came: from where, and what.
-pub fn send_letter(to: str, topic: str, payload: [u8], wait_secs: u64) -> (str, Option<(str, Vec<u8>)>) needs { Node, std.sys.Clock } fails { Lost } {
-    let (id, bell) = hand_over(to, topic, payload, std.num.max(Node.rules().push_secs, wait_secs), wait_secs, false, true)?
-    if wait_secs == 0 { return (letter_id(id), .None) }
-    let got = wait_at(bell, wait_secs)
-    (letter_id(id), if got is .Some(bytes) { Option.Some((address_to(to)?.text(), bytes.clone())) } else { Option.None })
+pub fn send_letter(to: str, topic: str, payload: [u8], wait_secs: u64) -> (str, Option<(str, Vec<u8>)>) needs { Node } fails { Lost } {
+    let from = node_at(to)?.text()
+    let (id, got) = Node.send_tracked(to, topic, payload, Node.rules().push_secs, wait_secs) catch { e => fail told_of(e) }
+    (mycelium_node.letter_id(id), if got is .Some(bytes) { Option.Some((from, bytes.clone())) } else { Option.None })
 }
 
 /// What is known of a message that was sent with `send_letter`.
-pub fn letter_info(id: str, to: str) -> Option<router.mesh.Fate> needs { Node } { try { Node.fate(id_in(id)?, address_to(to)?) } catch { Lost { .. } => .None } }
+pub fn letter_info(id: str, to: str) -> Option<mycelium_node.Fate> needs { Node } { try { Node.fate(id_in(id)?, node_at(to)?) } catch { Lost { .. } => .None } }
 
 /// Asks another Hero for a step of a stream. Gives a socket that says when the answer is there: `far_answer` takes it.
 pub fn ask_step(f: Far, op: str) -> Option<i32> needs { Node } {
-    let step = "{\"v\":1,\"kind\":\"stream\",\"op\":\"$op\",\"session\":${json_text(f.session)}}"
-    if op == "close" { let _ = hand_over(f.to, CALLS, std.bytes.of_str(step), 10, 0, false, false) catch { Lost { .. } => (0u64, 0u64) }; return .None }
-    let (_, bell) = hand_over(f.to, CALLS, std.bytes.of_str(step), STEP_SECS, STEP_SECS, true, false) catch { Lost { .. } => return .None }
-    .Some((bell - router.mesh.SOCKET_BELL).to_i32())
+    let step = std.bytes.of_str("{\"v\":1,\"kind\":\"stream\",\"op\":\"$op\",\"session\":${json_text(f.session)}}")
+    // The other one also ends a stream that nobody asks for any more.
+    if op == "close" { let _ = tell_for(f.to, CALLS, step, 10) catch { Lost { text, .. } => text }; return .None }
+    (try Node.ask_later(f.to, CALLS, step, STEP_SECS)).ok()
 }
 /// The answer, if there is one. The socket is closed.
-pub fn far_answer(raw: i32) -> Option<Vec<u8>> needs { Node } { Node.finish(router.mesh.SOCKET_BELL + raw.to_u64()) }
+pub fn far_answer(raw: i32) -> Option<Vec<u8>> needs { Node } { Node.take_answer(raw) }
 
 /// A message from another Hero.
 pub struct Letter { pub id: str, pub from: str, pub ip: str, pub topic: str, pub payload: Vec<u8> }
 
 /// The next message on a topic, or `.None` when none came in that time.
-pub fn next_letter(topic: str, wait_secs: u64) -> Option<Letter> needs { Node, std.sys.Clock } fails { Lost } {
-    let end = std.sys.Clock.now() + wait_secs * 1000000000
-    loop {
-        let at = std.sys.Clock.now()
-        match Node.take(topic, at < end) {
-            .Off => fail Lost { http: 503, text: NODE_OFF },
-            .Nothing => { if at >= end { return .None }; std.sys.Clock.sleep(std.time.millis(20)) }
-            .Got { letter } => return .Some(Letter { id: letter_id(letter.id), from: letter.from.text(), ip: letter.ip.text(), topic: letter.topic.clone(), payload: letter.payload.clone() }),
-            .Sit { bell } => {
-                let _ = Node.hang(bell, std.num.min(LOOK_NS, end - at))
-                Node.stand(topic, bell)
-                if std.tasks.scope_cancelled() { return .None }
-            }
-        }
-    }
+pub fn next_letter(topic: str, wait_secs: u64) -> Option<Letter> needs { Node } fails { Lost } {
+    let got = Node.next(topic, wait_secs) catch { e => fail told_of(e) }
+    let .Some(l) = got else { return .None }
+    .Some(Letter { id: mycelium_node.letter_id(l.id), from: l.from.text(), ip: l.ip.text(), topic: l.topic.clone(), payload: l.payload.clone() })
 }
 
 /// Answers a message. That the other one gets it is not known here.
-pub fn answer_letter(id: str, ip: str, payload: [u8]) needs { Node } fails { Lost } { if !Node.answer(id_in(id)?, address_to(ip)?, payload.to_vec()) { fail Lost { http: 503, text: NODE_OFF } } }
-
-/// Does what comes over the links of the node, and what time brings, until its task is cancelled.
-pub fn run_links() needs { Node, router.mesh.Wires, std.tasks.Tasks } {
-    scope {
-        let until = std.tasks.scope_token()
-        let room: Vec<u8> = Vec.filled(512, 0u8)
-        let ms: i64 = 0
-        while !until.is_cancelled() {
-            let poll = Node.poller()
-            if poll < 0 { if until.wait_timeout(100000000) { break }; continue }
-            let n = router.mesh.Wires.wait(poll, mut room, std.num.min(ms, 200).to_i32())
-            // It was turned off or on in between.
-            if n < 0 { let _ = until.wait_timeout(10000000); continue }
-            ms = Node.turn([std.bytes.load_u64_le(room, i * 8) for i in 0..n.to_u64()])
-        }
-    }
+pub fn answer_letter(id: str, ip: str, payload: [u8]) needs { Node } fails { Lost } {
+    let (n, to) = (id_in(id)?, node_at(ip)?)
+    Node.reply(n, to, payload) catch { e => fail told_of(e) }
 }
 
 /// How long the caller itself wants to wait, in `x-mesh-reply-timeout-secs`, else what is usual here.

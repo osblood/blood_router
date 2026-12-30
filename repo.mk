@@ -30,9 +30,10 @@ endif
 
 # macOS has no OpenSSL to build with. Only the static library is taken, so that the program also runs on a Mac without Homebrew.
 .PHONY: openssl
-openssl: ## macOS: put the OpenSSL 3 of Homebrew where the build finds it
+openssl: libs ## macOS: put the OpenSSL 3 of Homebrew where the build finds it, for the router and for the library of the node
 ifeq ($(shell uname -s),Darwin)
 	@from=$$(brew --prefix openssl@3 2>/dev/null); [ -e "$$from/lib/libcrypto.a" ] || { echo "OpenSSL 3 is not there: brew install openssl@3" >&2; exit 1; }; \
-	cmp -s "$$from/lib/libcrypto.a" server/openssl/lib/libcrypto.a || { rm -rf server/openssl && mkdir -p server/openssl/include server/openssl/lib && cp -RL "$$from/include/openssl" server/openssl/include/ && cp -L "$$from/lib/libcrypto.a" server/openssl/lib/; }
+	for to in server lib/mycelium_node; do to=$$to/openssl; \
+	cmp -s "$$from/lib/libcrypto.a" $$to/lib/libcrypto.a || { rm -rf $$to && mkdir -p $$to/include $$to/lib && cp -RL "$$from/include/openssl" $$to/include/ && cp -L "$$from/lib/libcrypto.a" $$to/lib/; }; done
 endif
 gen: openssl

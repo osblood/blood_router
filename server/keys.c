@@ -24,10 +24,6 @@ int32_t hero_keys_ed_public(const uint8_t *seed, size_t seed_len, uint8_t *out, 
     return seed_len == 32 && out_len == 32 ? raw_public(EVP_PKEY_ED25519, seed, out) : 1;
 }
 
-int32_t hero_keys_x_public(const uint8_t *seed, size_t seed_len, uint8_t *out, size_t out_len) {
-    return seed_len == 32 && out_len == 32 ? raw_public(EVP_PKEY_X25519, seed, out) : 1;
-}
-
 int32_t hero_keys_ed_sign(const uint8_t *seed, size_t seed_len, const uint8_t *text, size_t text_len, uint8_t *out, size_t out_len) {
     if (seed_len != 32 || out_len != 64) return 1;
     size_t n = 64;
@@ -55,16 +51,6 @@ static int agree(EVP_PKEY *mine, EVP_PKEY *theirs, uint8_t *out) {
     int ok = c && theirs && EVP_PKEY_derive_init(c) == 1 && EVP_PKEY_derive_set_peer(c, theirs) == 1 && EVP_PKEY_derive(c, out, &n) == 1 && n == 32;
     EVP_PKEY_CTX_free(c);
     return ok ? 0 : 1;
-}
-
-int32_t hero_keys_x_shared(const uint8_t *seed, size_t seed_len, const uint8_t *pub, size_t pub_len, uint8_t *out, size_t out_len) {
-    if (seed_len != 32 || pub_len != 32 || out_len != 32) return 1;
-    EVP_PKEY *mine = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, seed, 32);
-    EVP_PKEY *theirs = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, pub, 32);
-    int bad = agree(mine, theirs, out);
-    EVP_PKEY_free(mine);
-    EVP_PKEY_free(theirs);
-    return bad;
 }
 
 /* A public key of P-256 from its point, 65 bytes uncompressed or 33 compressed. */

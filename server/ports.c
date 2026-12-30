@@ -1,7 +1,7 @@
 /* A port of this machine for each other Hero, all at the one door that is there: see ports.blood. The server of that door
  * waits for a listener, and an epoll handle (macOS: a kqueue) that holds many listeners can be waited for in the same way. */
 #define _GNU_SOURCE
-#include "apart.h"
+#include "../lib/mycelium_node/apart.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
