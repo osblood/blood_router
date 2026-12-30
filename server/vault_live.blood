@@ -433,7 +433,7 @@ priv fn reset(confirm: str) -> VaultReset needs { Ways, sql.Db } fails { rpcbin.
 }
 
 /// Only this Hero and its admins come here: `may_call` keeps all others out of the whole domain, as Rust does.
-pub layer VaultApi.Live: VaultApi needs { Ways, sql.Db, std.sys.Clock } {
+pub layer VaultApi.Live: VaultApi needs { Ways, store.Place, router.Node, router.usage.Tally, router.Box, std.sys.Net, std.tasks.Tasks, sql.Db, std.sys.Clock } {
     fn vault_list() -> std.Vec<Vault> fails { rpcbin.Fault } { list()? }
     fn vault_get(key: str) -> Vault fails { rpcbin.Fault } { resolve(key)? }
     fn vault_create(req: VaultCreateReq) -> Vault fails { rpcbin.Fault } { create(req)? }
@@ -458,8 +458,16 @@ pub layer VaultApi.Live: VaultApi needs { Ways, sql.Db, std.sys.Clock } {
     fn vault_foundry_repos() -> std.Vec<str> fails { rpcbin.Fault } { let all = there_now()?; all.sort(); all }
     fn vault_foundry_remote(key: str) -> std.Vec<str> fails { rpcbin.Fault } {
         if router.router_key(key)? == Ways.own_key() { let all = there_now()?; all.sort(); return all }
-        // Another Hero is asked over the network, which is not written yet.
-        rpcbin.not_made("vault_foundry_remote for another Hero")?
+        let k = router.router_key(key)?
+        let (list, _) = router.remoting.ask_far(k, "hero_foundry", "server", "server_list_repositories", "{}") catch { router.remoting.Asked { why, .. } => fail refused(match why {
+            .Refused(text) => "That Hero answers, but does not let this Hero list its Foundry repositories ($text). Ask its admin for access to hero_foundry, or type the repository name.",
+            .TooOld => "That Hero's hero_foundry cannot list repositories: type the repository name.",
+            .Away(text) => "That Hero does not answer: $text",
+        }) }
+        let names: std.Vec<str> = []
+        for r in router.elements(list) { let n = router.raw_text(r, "name"); if !n.is_empty() { names.push(n) } }
+        names.sort()
+        names
     }
     fn vault_foundry_create(req: VaultFoundryCreateReq) -> str fails { rpcbin.Fault } {
         let name = std.text.trim(req.name).clone()
@@ -485,7 +493,17 @@ pub layer VaultApi.Live: VaultApi needs { Ways, sql.Db, std.sys.Clock } {
     fn vault_router_check(key: str) -> RouterCheck fails { rpcbin.Fault } {
         let k = router.router_key(key)?
         if k == Ways.own_key() { return RouterCheck { key: k, own: true, reachable: true } }
-        rpcbin.not_made("vault_router_check for another Hero")?
+        let out = RouterCheck { key: k.clone(), name: if router.remoting.row_of(k)? is .Some(r) { r.name.clone() } else { "" } }
+        try {
+            let (_, ms) = router.remoting.ask_router(k, "remoting", "access_mine", "{}")?
+            out.reachable = true
+            out.rtt_ms = std.num.max(ms, 1)
+        } catch { router.remoting.Asked { why, ms } => match why {
+            .TooOld => { out.reachable = true; out.rtt_ms = std.num.max(ms, 1) },
+            .Refused(text) => { out.reachable = true; out.rtt_ms = std.num.max(ms, 1); out.error = "answers, but does not let this Hero in: $text" },
+            .Away(text) => { out.error = text.clone() },
+        } }
+        out
     }
     /// A stream is opened, not called: see `follow` in `main.blood`.
     fn vault_watch() -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.Follow { topic: CHANGES } }

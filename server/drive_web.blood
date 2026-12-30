@@ -1,0 +1,183 @@
+/// WebDAV in short: what a program says, and the XML it gets. Class 2, as without locks Finder makes a drive read-only.
+namespace router.drive
+
+pub const ALLOW: str = "OPTIONS, PROPFIND, PROPPATCH, HEAD, GET, PUT, DELETE, MKCOL, MOVE, COPY, LOCK, UNLOCK"
+priv const SCHEME: str = "opaquelocktoken:"
+/// How long a lock is for when the program does not say, and at most, in seconds.
+priv const LOCK_USUAL: u32 = 600
+priv const LOCK_LONGEST: u32 = 3600
+
+/// The first lines of a request.
+pub struct Head { pub method: str, pub path: str, pub lines: Vec<(str, str)> = [] }
+pub fn Head.all(h: Head, name: str) -> Vec<str> { [v.clone() for (n, v) in h.lines if n == name] }
+pub fn Head.get(h: Head, name: str) -> Option<str> { for (n, v) in h.lines { if n == name { return .Some(v.clone()) } }; .None }
+
+/// Nothing when it is no request.
+pub fn head_of(text: str) -> Option<Head> {
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { return .None }
+    let path = words[1].clone()
+    let end = path.find("?") ?? path.len()
+    let out = Head { method: words[0].clone(), path: path[0..end].clone() }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let at = line.find(":") ?? 0
+        if at == 0 { return .None }
+        out.lines.push((line[0..at].lower(), std.text.trim(line[at + 1..line.len()]).clone()))
+    }
+    .Some(out)
+}
+
+/// A browser writes `Origin` for a page, and a page that found its way here by a name of its own has another `Host`.
+pub fn from_a_program(h: Head, port: u16) -> bool {
+    let hosts = h.all("host")
+    hosts.len() == 1 && (hosts[0] == "127.0.0.1:$port" || hosts[0].lower() == "localhost:$port") && h.get("origin") is .None
+}
+
+/// What an answer is.
+pub struct Answer { pub status: u16, pub lines: Vec<(str, str)> = [], pub text: Vec<u8> = [] }
+pub fn plain(status: u16) -> Answer { Answer { status } }
+pub fn Stop.answer(s: Stop) -> Answer { Answer { status: s.status, lines: [("content-type", "text/plain; charset=utf-8")], text: std.bytes.of_str(s.text) } }
+priv fn xml(status: u16, text: str) -> Answer { Answer { status, lines: [("content-type", "application/xml; charset=utf-8")], text: std.bytes.of_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>$text") } }
+pub fn options() -> Answer { Answer { status: 200, lines: [("dav", "1, 2"), ("allow", ALLOW.clone())] } }
+
+/// The text of an address, without its `%`.
+priv fn decoded(raw: str) -> str fails { Stop } {
+    let b = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 37 { out.push(b[i]); i += 1; continue }
+        let bad = Stop { status: 400, text: "a broken % in the address" }
+        if i + 2 >= b.len() { fail bad }
+        let digits = std.text.from_utf8(b[i + 1..i + 3].to_vec()) ?? "?"
+        let n = std.num.parse_u64_radix(digits, 16) ?? 256
+        if n > 255 { fail bad }
+        out.push(n.to_u8())
+        i += 3
+    }
+    std.text.from_utf8(out) catch { _ => fail Stop { status: 400, text: "the address is not UTF-8" } }
+}
+pub fn name_of(raw: str) -> str fails { Stop } {
+    let name = decoded(raw)?
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0") { fail Stop { status: 400, text: "not a name" } }
+    name
+}
+/// `path` as an address. What is left as it is needs no escape in XML either.
+pub fn address(root: str, path: str, dir: bool) -> str {
+    let out = std.bytes.of_str("$root/")
+    for b in std.bytes.of_str(path) {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126 || b == 47 { out.push(b) }
+        else { out.append_move(std.bytes.of_str("%${std.text.fmt_hex_u64(b.to_u64(), 2).upper()}")) }
+    }
+    if dir && !path.is_empty() { out.push(47) }
+    std.text.from_utf8(out) ?? "$root/"
+}
+
+/// What the program expects to find.
+pub fn check_of(h: Head) -> VfsCheck {
+    let etag: Option<str> = .None
+    if h.get("if-match") is .Some(m) && m != "*" { etag = .Some(without_quotes(m)) }
+    VfsCheck { etag, absent: (h.get("if-none-match") ?? "") == "*", lock: lock_of(h) }
+}
+priv fn without_quotes(x: str) -> str {
+    let out = std.text.trim(x).clone()
+    while out.starts_with("\"") { out = out[1..out.len()].clone() }
+    while out.ends_with("\"") { out = out[0..out.len() - 1].clone() }
+    out
+}
+/// The lock a program says it holds, from `If: (<opaquelocktoken:...>)`.
+pub fn lock_of(h: Head) -> Option<str> {
+    let text = h.get("if") ?? ""
+    let mark = "<$SCHEME"
+    let .Ok(at) = (try { text.find(mark)? }) else { return .None }
+    let rest = text[at + mark.len()..text.len()].clone()
+    let end = rest.find(">") ?? 0
+    if end == 0 { .None } else { .Some(rest[0..end].clone()) }
+}
+/// From `Lock-Token: <opaquelocktoken:...>`.
+pub fn token_of(h: Head) -> Option<str> {
+    let t = std.text.trim(h.get("lock-token") ?? "").clone()
+    if t.starts_with("<$SCHEME") && t.ends_with(">") { .Some(t[SCHEME.len() + 1..t.len() - 1].clone()) } else { .None }
+}
+pub fn seconds_of(h: Head) -> u32 {
+    for one in (h.get("timeout") ?? "").split(",") {
+        let x = std.text.trim(one).clone()
+        if x.starts_with("Second-") { let n = std.text.parse_u64(x[7..x.len()]) ?? 0; if n > 0 { return std.num.min(n, LOCK_LONGEST.to_u64()).to_u32() } }
+    }
+    LOCK_USUAL
+}
+/// The path of the `Destination`, still written as an address and without the scheme and host.
+pub fn destination(h: Head) -> Option<str> {
+    let .Some(to) = h.get("destination") else { return .None }
+    let .Ok(at) = (try { to.find("://")? }) else { return .Some(to) }
+    let rest = to[at + 3..to.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    .Some(if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() })
+}
+/// Which part of a file a `Range` asks for.
+@derive(Copy) pub enum Piece { Whole, Part { r#from: u64, to: u64 }, Nowhere }
+pub fn piece_of(h: Head, size: u64) -> Piece {
+    let text = std.text.trim(h.get("range") ?? "").clone()
+    if !text.starts_with("bytes=") { return .Whole }
+    let rest = text[6..text.len()].clone()
+    let both = rest.split("-")
+    // More than one part, or not a range: the whole file is an answer too.
+    if both.len() != 2 { return .Whole }
+    let (a, b): (Option<u64>, Option<u64>) = (try { .Some(std.text.parse_u64(both[0])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }, try { .Some(std.text.parse_u64(both[1])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None })
+    let (start, end) = match (a, b) {
+        (.Some(x), .Some(y)) => if y < x { return .Whole } else { (x, if y >= size { size } else { y + 1 }) },
+        (.Some(x), .None) => if both[1].is_empty() { (x, size) } else { return .Whole },
+        (.None, .Some(n)) => if both[0].is_empty() { (if n > size { 0u64 } else { size - n }, size) } else { return .Whole },
+        (.None, .None) => return .Whole,
+    }
+    if start < end { .Part { r#from: start, to: end } } else { .Nowhere }
+}
+/// Whether the children are asked for too. Nothing: everything below, which the standard allows to refuse.
+pub fn with_children(h: Head) -> Option<bool> { match h.get("depth") ?? "" { "0" => .Some(false), "1" => .Some(true), _ => .None } }
+pub fn no_depth() -> Answer { xml(403, "<d:error xmlns:d=\"DAV:\"><d:propfind-finite-depth/></d:error>") }
+pub fn listing(rows: str) -> Answer { xml(207, "<d:multistatus xmlns:d=\"DAV:\">$rows</d:multistatus>") }
+/// Yes, and nothing is stored: Windows sets times and labels after every copy, and takes a refusal for a failed copy.
+pub fn patched(href: str) -> Answer { xml(207, "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>$href</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response></d:multistatus>") }
+pub fn locked(status: u16, id: str, href: str, seconds: u32) -> Answer {
+    let a = xml(status, "<d:prop xmlns:d=\"DAV:\"><d:lockdiscovery><d:activelock><d:locktype><d:write/></d:locktype><d:lockscope><d:exclusive/></d:lockscope><d:depth>infinity</d:depth><d:timeout>Second-$seconds</d:timeout><d:locktoken><d:href>$SCHEME$id</d:href></d:locktoken><d:lockroot><d:href>$href</d:href></d:lockroot></d:activelock></d:lockdiscovery></d:prop>")
+    a.lines.push(("lock-token", "<$SCHEME$id>"))
+    a
+}
+
+/// As HTTP writes a time.
+pub fn web_time(secs: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: secs * 1000000000 })
+    let day = std.time.format_date(t.date)
+    let clock = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1000000000 })
+    "${std.time.weekday_short(std.time.weekday(t.date))}, ${day[8..10]} ${std.time.month_short(t.date.month)} ${day[0..4]} ${clock[11..19]} GMT"
+}
+
+priv const LOCKS: str = "<d:supportedlock><d:lockentry><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockentry></d:supportedlock>"
+/// One entry in the answer to `PROPFIND`.
+pub fn show(mut out: str, root: str, path: str, e: VfsEntry) {
+    let what = if e.kind == .Dir { "<d:resourcetype><d:collection/></d:resourcetype>$LOCKS" } else {
+        "<d:resourcetype/><d:getcontentlength>${e.size}</d:getcontentlength><d:getetag>\"${e.etag.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}\"</d:getetag>$LOCKS"
+    }
+    out.push("<d:response><d:href>${address(root, path, e.kind == .Dir)}</d:href><d:propstat><d:prop>$what<d:getlastmodified>${web_time(e.modified.secs)}</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+}
+/// What a program writes everywhere for itself. It says something about this computer only, so it is not for a service.
+pub fn stays_here(name: str) -> bool { name == ".DS_Store" || name.starts_with("._") || name.starts_with("~$$") }
+
+test "addresses, parts and locks" {
+    assert name_of("a%20b%C3%A9")? == "a bé" && address("/r", "a bé/x", true) == "/r/a%20b%C3%A9/x/"
+    for bad in ["%2f", "..", "%zz", "a%2", "%ff"] { assert (try { let _ = name_of(bad)?; true } catch { Stop { .. } => false }) == false }
+    let h = head_of("PUT /dav/k/a?x=1 HTTP/1.1\r\nHost: 127.0.0.1:18900\r\nIf: (<opaquelocktoken:abc>)\r\nTimeout: Infinite, Second-99999\r\nDestination: http://127.0.0.1:18900/dav/k/b%20c\r\nIf-Match: \"v1\"")
+    let .Some(h) = h else { assert false; return () }
+    assert h.path == "/dav/k/a" && lock_of(h) == std.Option.Some("abc") && seconds_of(h) == 3600
+    assert destination(h) == std.Option.Some("/dav/k/b%20c") && check_of(h).etag == std.Option.Some("v1")
+    assert from_a_program(h, 18900) && !from_a_program(h, 18901)
+    assert web_time(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    for (range, from, to) in [("bytes=0-3", 0u64, 4u64), ("bytes=5-", 5u64, 10u64), ("bytes=-3", 7u64, 10u64), ("bytes=8-99", 8u64, 10u64)] {
+        let asked = Head { method: "GET", path: "/", lines: [("range", range.clone())] }
+        match piece_of(asked, 10) { .Part { r#from: a, to: b } => { assert a == from && b == to }, _ => { assert false } }
+    }
+    assert piece_of(Head { method: "GET", path: "/", lines: [("range", "bytes=10-")] }, 10) is .Nowhere
+    assert piece_of(Head { method: "GET", path: "/", lines: [("range", "bytes=1-2,4-5")] }, 10) is .Whole
+}

@@ -1,0 +1,422 @@
+/// Sessions with other Heroes for packed calls. Another Hero opens one here and calls the services it may call: as
+/// `bin_session.rs` of hero_router. The way out is in lines_out.blood.
+namespace router.frames
+
+priv const IDLE_SECS: i64 = 1800
+priv const STRANGER_IDLE_SECS: i64 = 300
+priv const NONCE_SECS: i64 = 300
+priv const PIECES_IDLE_SECS: i64 = 300
+priv const MOST_EACH: u64 = 32
+priv const MOST: u64 = 1024
+/// Anybody can make a key, so those without a grant have limits of their own and never take the place of one with a grant.
+priv const MOST_EACH_STRANGER: u64 = 8
+priv const MOST_STRANGERS: u64 = 256
+priv const MOST_NONCES_EACH: u64 = 64
+priv const MOST_NONCES: u64 = 1024
+/// Messages of strangers that are worked on at once: half of all.
+priv const STRANGERS_AT_WORK: u64 = router.LETTER_HANDS / 2
+priv const STRANGER_FRAME: u64 = 65536
+priv const MOST_FRAME: u64 = rpcbin.MAX_CALL + 64
+priv const CALL_SECS: u64 = 600
+priv const STRANGER_SECS: u64 = 60
+priv const KEPT_REPLIES: u64 = 16384
+priv const LARGE_EACH: u64 = 4
+
+/// A method that a session may call: its service, `domain/method`, and what the service then said of its methods.
+@derive(Eq) pub struct Aim { pub name: str, pub method: str, pub build: Vec<u8> }
+
+/// A session of another Hero here.
+pub struct Guest {
+    pub peer: str, pub stranger: bool, pub of: rpcbin.LocalSession, pub view_id: Vec<u8>, pub services: Vec<str>,
+    pub allowed: Map<Vec<u8>, Aim>, pub used: i64,
+}
+
+/// A large call that is being put together.
+pub struct Held { pub peer: str, pub session: Vec<u8>, pub method: Vec<u8>, pub size: u64, pub data: Vec<u8>, pub used: i64 }
+pub struct Once { pub peer: str, pub at: i64, pub answer: Option<Vec<u8>> }
+
+/// A session of ours with another Hero.
+pub struct Mine { pub session: Vec<u8>, pub view_id: Vec<u8>, pub seq: u64, pub used: i64 }
+pub struct NoLine { pub at: i64, pub why: str }
+
+/// A service of another Hero with a socket here.
+@derive(Eq) pub struct Mount { pub hero: str, pub name: str, pub path: str, pub raw: i32 }
+
+pub struct Book {
+    pub guests: Map<Vec<u8>, Guest> = Map.new(), pub onces: Map<str, Once> = Map.new(), pub held: Map<Vec<u8>, Held> = Map.new(), pub strangers: u64 = 0,
+    pub mine: Map<str, Mine> = Map.new(), pub silent: Map<str, NoLine> = Map.new(), pub mounts: Map<str, Mount> = Map.new(), pub dropped: Vec<i32> = [],
+}
+
+/// What is known of all sessions with other Heroes. It is in memory: after a new start they are opened again.
+pub shareable service Lines {
+    fn guest(session: Vec<u8>, peer: str, stranger: bool, at: i64) -> Option<Guest>
+    fn welcome(session: Vec<u8>, g: Guest) fails { rpcbin.Fault }
+    fn leave(session: Vec<u8>)
+    /// `.Some`: this opening was done already, with this answer. Else it is noted, and is done now.
+    fn once(peer: str, nonce: Vec<u8>, at: i64) -> Option<Once> fails { rpcbin.Fault }
+    fn keep_once(peer: str, nonce: Vec<u8>, answer: Option<Vec<u8>>, at: i64)
+    /// Keeps a piece. `.Some`: the whole call, which is to be made now.
+    fn piece(session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault }
+    /// Whether one more message of a stranger can be worked on.
+    fn enter() -> bool
+    fn exit()
+    /// The number of the next call in our session, and that session.
+    fn mine(mark: str, at: i64) -> Option<Mine>
+    fn keep_mine(mark: str, m: Mine)
+    fn forget(mark: str, session: Vec<u8>)
+    fn silent(mark: str, at: i64) -> Option<str>
+    fn keep_silent(mark: str, why: str, at: i64)
+    fn mount(m: Mount)
+    fn unmount(path: str)
+    fn mounts() -> Vec<Mount>
+    /// The listeners nobody needs any more: who listens closes them.
+    fn dropped() -> Vec<i32>
+}
+
+priv fn copy_of(g: Guest, used: i64) -> Guest { Guest { peer: g.peer.clone(), stranger: g.stranger, of: g.of.clone(), view_id: g.view_id.clone(), services: g.services.clone(), allowed: g.allowed.clone(), used } }
+priv fn busy(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 7, code: -32057, text: text.clone() } }
+
+priv fn expire(mut b: Book, at: i64) {
+    for k in [k.clone() for (k, g) in b.guests.entries() if at - g.used >= (if g.stranger { STRANGER_IDLE_SECS } else { IDLE_SECS })] { let _ = b.guests.remove(k) }
+    for k in [k.clone() for (k, o) in b.onces.entries() if at - o.at >= NONCE_SECS] { let _ = b.onces.remove(k) }
+    for k in [k.clone() for (k, h) in b.held.entries() if at - h.used >= PIECES_IDLE_SECS] { let _ = b.held.remove(k) }
+}
+
+/// Makes room for one more session: of a key with too many the least used ends, and of all strangers too.
+priv fn make_room(mut b: Book, peer: str, stranger: bool) fails { rpcbin.Fault } {
+    let of_peer: u64 = 0
+    let alike: u64 = 0
+    let old_peer: Option<(i64, Vec<u8>)> = .None
+    let old: Option<(i64, Vec<u8>)> = .None
+    for (k, g) in b.guests.entries() {
+        if g.stranger != stranger { continue }
+        alike += 1
+        if old is .Some((t, _)) && t <= g.used {} else { old = .Some((g.used, k.clone())) }
+        if g.peer != peer { continue }
+        of_peer += 1
+        if old_peer is .Some((t, _)) && t <= g.used {} else { old_peer = .Some((g.used, k.clone())) }
+    }
+    if of_peer >= (if stranger { MOST_EACH_STRANGER } else { MOST_EACH }) { if old_peer is .Some((_, k)) { let _ = b.guests.remove(k) } }
+    else if alike >= (if stranger { MOST_STRANGERS } else { MOST }) {
+        if !stranger { fail busy("too many binary sessions") }
+        if old is .Some((_, k)) { let _ = b.guests.remove(k) }
+    }
+}
+
+priv fn put_together(mut b: Book, session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } {
+    let bad = rpcbin.Fault { status: 2, code: -32600, text: "" }
+    if p.size > rpcbin.MAX_LOCAL_CALL { fail rpcbin.Fault { text: too_large(p.size, rpcbin.MAX_LOCAL_CALL), ..bad } }
+    let key = joined(session, p.id)
+    if p.at == 0 && b.held.get_view(key) is .None {
+        let (count, theirs, all) = (0u64, 0u64, 0u64)
+        for (_, h) in b.held.entries() { all += h.size; if h.peer == peer { count += 1; theirs += h.size } }
+        if count >= LARGE_EACH || theirs + p.size > 2 * rpcbin.MAX_LOCAL_CALL || all + p.size > 8 * rpcbin.MAX_LOCAL_CALL { fail rpcbin.Fault { text: "too many large calls at once, try again", ..bad } }
+        let _ = b.held.insert(key.clone(), Held { peer: peer.clone(), session: session.clone(), method: p.method.clone(), size: p.size, data: [], used: at })
+    }
+    let .Some(h) = b.held.remove(key) else { fail rpcbin.Fault { text: "the first pieces of this call are not here, send it again", ..bad } }
+    if h.method != p.method || h.size != p.size { let _ = b.held.insert(key, h); fail rpcbin.Fault { text: "the first pieces of this call are not here, send it again", ..bad } }
+    if p.at > h.data.len() { let _ = b.held.insert(key, h); fail rpcbin.Fault { text: "a piece of this call is missing, send it again", ..bad } }
+    if p.at == p.size { return .Some(h.data) }
+    // One that was sent again, because its answer was lost, is here already.
+    if p.at == h.data.len() { h.data.append_copy(p.data) }
+    h.used = at
+    let _ = b.held.insert(key, h)
+    .None
+}
+
+pub layer Lines.Kept(all: std.sync.Mutex<Book>): Lines {
+    fn guest(session: Vec<u8>, peer: str, stranger: bool, at: i64) -> Option<Guest> {
+        all.with { mut b =>
+            expire(mut b, at)
+            let none: Option<Guest> = .None
+            let .Some(g) = b.guests.remove(session) else { return none }
+            if g.peer != peer { let _ = b.guests.insert(session.clone(), g); return none }
+            // It was opened without a grant and has one now, or the other way round.
+            if g.stranger != stranger { return none }
+            let out = copy_of(g, at)
+            let _ = b.guests.insert(session.clone(), copy_of(g, at))
+            .Some(out)
+        }
+    }
+    fn welcome(session: Vec<u8>, g: Guest) fails { rpcbin.Fault } { all.with { mut b => make_room(mut b, g.peer, g.stranger)?; let _ = b.guests.insert(session.clone(), copy_of(g, g.used)) } }
+    fn leave(session: Vec<u8>) { all.with { mut b => let _ = b.guests.remove(session) } }
+    fn once(peer: str, nonce: Vec<u8>, at: i64) -> Option<Once> fails { rpcbin.Fault } {
+        all.with { mut b =>
+            expire(mut b, at)
+            let key = "$peer/${rpcbin.hex(nonce)}"
+            if b.onces.get_view(key) is .Some(o) { return .Some(Once { peer: o.peer.clone(), at: o.at, answer: o.answer.clone() }) }
+            let theirs: u64 = 0
+            for (_, o) in b.onces.entries() { if o.peer == peer { theirs += 1 } }
+            if b.onces.len() >= MOST_NONCES || theirs >= MOST_NONCES_EACH { fail busy("too many OPEN nonces, try again later") }
+            let _ = b.onces.insert(key, Once { peer: peer.clone(), at, answer: .None })
+            .None
+        }
+    }
+    fn keep_once(peer: str, nonce: Vec<u8>, answer: Option<Vec<u8>>, at: i64) { all.with { mut b => let _ = b.onces.insert("$peer/${rpcbin.hex(nonce)}", Once { peer: peer.clone(), at, answer: answer.clone() }) } }
+    fn piece(session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } { all.with { mut b => expire(mut b, at); put_together(mut b, session, peer, p, at)? } }
+    fn enter() -> bool { all.with { mut b => let good = b.strangers < STRANGERS_AT_WORK; if good { b.strangers += 1 }; good } }
+    fn exit() { all.with { mut b => b.strangers -= 1 } }
+    fn mine(mark: str, at: i64) -> Option<Mine> {
+        all.with { mut b =>
+            // They end a session that is not used; ours goes a little earlier.
+            for k in [k.clone() for (k, m) in b.mine.entries() if at - m.used >= IDLE_SECS - 60] { let _ = b.mine.remove(k) }
+            let none: Option<Mine> = .None
+            let .Some(m) = b.mine.remove(mark) else { return none }
+            let _ = b.mine.insert(mark.clone(), Mine { session: m.session.clone(), view_id: m.view_id.clone(), seq: m.seq + 1, used: at })
+            .Some(m)
+        }
+    }
+    fn keep_mine(mark: str, m: Mine) { all.with { mut b => let _ = b.silent.remove(mark); let _ = b.mine.insert(mark.clone(), Mine { session: m.session.clone(), view_id: m.view_id.clone(), seq: m.seq, used: m.used }) } }
+    fn forget(mark: str, session: Vec<u8>) { all.with { mut b => let same = match b.mine.get_view(mark) { .Some(m) => m.session == session, .None => false }; if same { let _ = b.mine.remove(mark) } } }
+    fn silent(mark: str, at: i64) -> Option<str> { all.with { mut b => match b.silent.get_view(mark) { .Some(n) => if at - n.at < 60 { Option.Some(n.why.clone()) } else { Option.None }, .None => Option.None } } }
+    fn keep_silent(mark: str, why: str, at: i64) { all.with { mut b => let _ = b.silent.insert(mark.clone(), NoLine { at, why: why.clone() }) } }
+    fn mount(m: Mount) { all.with { mut b => if b.mounts.remove(m.path) is .Some(old) { b.dropped.push(old.raw) }; let _ = b.mounts.insert(m.path.clone(), m.clone()) } }
+    fn unmount(path: str) { all.with { mut b => if b.mounts.remove(path) is .Some(old) { b.dropped.push(old.raw) } } }
+    fn mounts() -> Vec<Mount> { all.with { mut b => [m.clone() for (_, m) in b.mounts.entries()] } }
+    fn dropped() -> Vec<i32> { all.with { mut b => std.mem.take(mut b.dropped) } }
+}
+
+priv fn refusal(status: u8, text: str) -> rpcbin.Reply { rpcbin.Reply { status, result: rpcbin.pack(rpcbin.ErrorBody { code: -32000, text: text.clone(), data: .None }) } }
+priv fn empty(status: u8) -> rpcbin.Reply { rpcbin.Reply { status, result: [] } }
+
+/// May this key make this call now? A visitor nobody knows gets nothing of the rights of the router it comes through.
+priv fn may_now(peer: str, of: rpcbin.LocalSession, right: str, method: str) -> bool needs { router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let parts = method.split("/")
+    if of.anonymous && !router.remoting.is_open_call(right, parts[0], parts[1]) { return false }
+    router.remoting.check(peer, right, parts[0], .Some(parts[1].clone()))?.allowed
+}
+
+/// Is this key a device of that person?
+priv fn is_device(peer: str, user: Option<str>) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(u) = user else { return true }
+    (router.users.named(peer, router.now())? ?? "") == u
+}
+
+/// A service here as it runs now: its build, and its methods with their ids.
+priv struct Hosted { priv name: str, priv right: str, priv path: str, priv commit: Vec<u8>, priv build: Vec<u8>, priv methods: Vec<(str, Vec<u8>)> }
+priv fn hosted(name: str) -> Option<Hosted> needs { router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    if !router.is_name(name) { return .None }
+    let (here, right) = router.meant_as(name)
+    let path = router.socket_at(router.Box.sockets(), here)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let seen = router.look(router.Box.sockets(), here)
+    let .Some(info) = seen.info else { return .None }
+    let (build, methods) = router.Interfaces.methods(here)
+    .Some(Hosted { name: here, right, path, commit: info.commit.bytes.clone(), build, methods })
+}
+
+priv fn open_here(peer: str, stranger: bool, o: Opening) -> Opened
+    needs { Lines, router.Box, router.Interfaces, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    if o.services.len() > (if stranger { 4u64 } else { 64 }) || o.first_calls.len() > (if stranger { 0u64 } else { 16 }) { fail store.refused("OPEN names too many services or first calls") }
+    let user: Option<str> = .None
+    if o.user_key is .Some(k) {
+        // The claim is not said back: it is as long as its sender likes.
+        let .Some(good) = router.hex_key(k, 40) else { fail store.refused("user_key is not a 40-hex user key") }
+        if !is_device(peer, .Some(good.clone()))? { fail store.refused("this router key is not a device of that user") }
+        if o.anonymous { fail store.refused("a visitor nobody knows has no key") }
+        user = .Some(good)
+    }
+    if o.vid < 0 { fail store.refused("a vault has no negative number") }
+    let of = rpcbin.LocalSession { r#service: router.NAME, flow: o.flow.clone(), vid: o.vid.to_u64(), lang: o.lang.clone(), user_key: user, router_key: if o.anonymous { .None } else { .Some(peer.clone()) }, anonymous: o.anonymous }
+    let allowed: Map<Vec<u8>, Aim> = Map.new()
+    let entries: Vec<Entry> = []
+    let names: Vec<str> = []
+    for name in o.services {
+        if names.contains(name) { continue }
+        names.push(name.clone())
+        let .Some(h) = hosted(name) else { continue }
+        let flags: Vec<bool> = []
+        let ids: Vec<Vec<u8>> = []
+        for (method, id) in h.methods {
+            let good = may_now(peer, of, h.right, method)?
+            flags.push(good)
+            if !good { continue }
+            ids.push(id.clone())
+            let _ = allowed.insert(id.clone(), Aim { name: name.clone(), method: method.clone(), build: h.build.clone() })
+        }
+        // A stranger does not hear of a service it may not call.
+        if stranger && ids.is_empty() { continue }
+        let all = ids.len() == flags.len()
+        entries.push(Entry { r#service: name.clone(), commit: rpcbin.Bin { bytes: h.commit.clone() }, all, may: rpcbin.Bin { bytes: if all { [] } else { bits_of(flags) } }, calls: rpcbin.Bin { bytes: mark_of_calls(ids) } })
+    }
+    if stranger && entries.is_empty() { fail store.refused("this router key holds no grant here") }
+    let view_id = mark_of_view(entries)
+    let id = router.random(16)?
+    Lines.welcome(id, Guest { peer: peer.clone(), stranger, of, view_id: view_id.clone(), services: names, allowed, used: router.now() })?
+    Opened { session_id: rpcbin.Bin { bytes: id }, view_id: rpcbin.Bin { bytes: view_id }, entries }
+}
+
+/// What a service here carries, or which there are, for who may call one of its methods.
+priv fn tell(g: Guest, id: Vec<u8>, name: str) -> rpcbin.Reply
+    needs { router.Box, router.Interfaces, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let bytes: Vec<u8> = []
+    if asks_meta(id) is .Some(part) {
+        // One that is not there and one that is not for them look the same.
+        let none = "this Hero has no such service for you"
+        let .Some(h) = hosted(name) else { return refusal(14, none) }
+        if !may_any(g, h)? { return refusal(14, none) }
+        bytes = rpcbin.ask_meta(h.path, part) catch { rpcbin.Fault { status, text, .. } => return refusal(status, text) }
+        if part == rpcbin.META_API { bytes = std.compress.zstd.compress(bytes) }
+    } else {
+        let theirs: Vec<router.services.ServiceMetadata> = []
+        for s in router.services.running()? { if hosted(s.r#service) is .Some(h) && may_any(g, h)? { theirs.push(s.clone()) } }
+        bytes = std.compress.zstd.compress(std.bytes.of_str(std.json.encode(theirs)))
+    }
+    if bytes.len() > rpcbin.MAX_ANSWER { refusal(2, "${bytes.len()} bytes, and between Heroes an answer has at most ${rpcbin.MAX_ANSWER}") } else { rpcbin.Reply { status: 0, result: bytes } }
+}
+priv fn may_any(g: Guest, h: Hosted) -> bool needs { router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    for (method, _) in h.methods { if may_now(g.peer, g.of, h.right, method)? { return true } }
+    false
+}
+
+/// The answer to a call in a session of another Hero, and what it was for.
+priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str) -> rpcbin.Reply
+    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    // The rights are those of the call it is a piece of.
+    let method = c.id.method.clone()
+    let params = c.params.clone()
+    let piece: Option<Piece> = .None
+    if method == piece_id() && !g.stranger {
+        let .Some(p) = get_piece(params) else { return refusal(2, "a piece that cannot be read") }
+        method = p.method.clone()
+        piece = .Some(p)
+    }
+    if !is_device(g.peer, g.of.user_key)? { return empty(5) }
+    if method == list_id() || asks_meta(method) is .Some(_) {
+        target = "${std.text.from_utf8(params) ?? "?"}/metadata/get"
+        return if piece is .Some(_) { empty(14) } else { tell(g, method, std.text.from_utf8(params) ?? "")? }
+    }
+    let .Some(found) = g.allowed.get_view(method) else {
+        // It may be a method of another build than this session was opened with, or one that a new right allows.
+        for name in g.services {
+            let .Some(h) = hosted(name) else { continue }
+            for (m, id) in h.methods { if id == method { target = "${h.right}/$m"; return empty(if may_now(g.peer, g.of, h.right, m)? { 5 } else { 4 }) } }
+        }
+        // With words: without them it is a router that knows no pieces.
+        return refusal(14, "unknown_method")
+    }
+    let aim = found.to_owned()
+    let (name, right) = router.meant_as(aim.name)
+    target = "$right/${aim.method}"
+    if !may_now(g.peer, g.of, right, aim.method)? { return empty(5) }
+    if piece is .Some(p) {
+        let .Some(whole) = Lines.piece(session, g.peer, p, router.now()) catch { rpcbin.Fault { status, text, .. } => return refusal(status, text) } else { return empty(0) }
+        params = whole
+    }
+    let counted = router.lazy.Bedroom.enter(name, std.sys.Clock.now() / 1000000000, router.now()) is .Some(_)
+    defer if counted { router.lazy.Bedroom.leave(name, std.sys.Clock.now() / 1000000000) }
+    if counted { if router.awake(name) is .Some(why) { return refusal(8, "$name was asleep and did not wake: $why") } }
+    let path = router.socket_at(router.Box.sockets(), name)
+    if !(std.sys.Fs.exists(path) ?? false) { return empty(5) }
+    let secs = if g.stranger { STRANGER_SECS } else { CALL_SECS }
+    with_timeout(std.time.millis(secs.to_i64() * 1000)) { pass_on(path, g.of, method, params)? } catch {
+        std.tasks.Timeout { .. } => refusal(9, "$name: no answer in $secs s"),
+        rpcbin.Fault { status, text, .. } => refusal(if status == 8 { 8 } else { 9 }, "$name: $text"),
+    }
+}
+
+priv fn pass_on(path: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let m = rpcbin.call_head(rpcbin.KIND_CALL, router.session_of(of, false)?, method)
+    m.append_copy(params)
+    let r = router.send_up(path, m)?
+    // Our own session ended first: once more, with a new one.
+    if r.status != 3 { return r }
+    let again = rpcbin.call_head(rpcbin.KIND_CALL, router.session_of(of, true)?, method)
+    again.append_copy(params)
+    router.send_up(path, again)?
+}
+
+/// One CALL, in the session it names.
+priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut status: u8) -> Vec<u8>
+    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Damaged }
+{
+    let id = id_of_call(b)?
+    // It ended, or this router started again: nothing was done, and the caller opens another.
+    let .Some(g) = Lines.guest(id.session, peer, stranger, router.now()) else { status = 5; return put_reply(5, [], no_view(), id) }
+    let c = get_call(b, g.view_id)?
+    let r = do_call(g, id.session, c, mut target) catch { rpcbin.Fault { text, .. } => refusal(9, text) }
+    status = r.status
+    put_reply(r.status, r.result, g.view_id, id)
+}
+
+/// Whether a message is one of these. JSON never begins so.
+pub fn is_frame(b: [u8]) -> bool { b.len() > 0 && b[0] >= 0x20 && b[0] <= 0x2f }
+
+/// The answer to one message, what it was for, and what became of it in the words of HTTP. `.None`: nothing can be said.
+pub fn answer_frame(peer: str, b: Vec<u8>) -> (Option<Vec<u8>>, str, u16)
+    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let stranger = try { !router.remoting.is_admin(peer)? && router.remoting.grant_of(peer, router.now())? is .None } catch { rpcbin.Fault { .. } => true }
+    let target = "?/?/?"
+    if b.len() > (if stranger { STRANGER_FRAME } else { MOST_FRAME }) {
+        // One with a session hears it at once, and does not wait for an answer.
+        if !stranger && b[0] == CALL { if (try id_of_call(b[0..std.num.min(b.len(), 64)].to_vec())) is .Ok(id) { if Lines.guest(id.session, peer, false, router.now()) is .Some(g) {
+            let r = refusal(2, too_large(b.len(), rpcbin.MAX_CALL))
+            return (.Some(put_reply(2, r.result, g.view_id, id)), target, 413)
+        } } }
+        return (.None, target, 413)
+    }
+    if stranger && !Lines.enter() {
+        let out: Option<Vec<u8>> = if b[0] == CALL { try { .Some(put_reply(5, [], no_view(), id_of_call(b)?)) } catch { Damaged { .. } => .None } } else { .Some(put_opened(no_session("too many calls of routers without a grant, try again"))) }
+        return (out, target, 429)
+    }
+    defer if stranger { Lines.exit() }
+    try {
+        match b[0] {
+            OPEN => {
+                let o = get_opening(b)?
+                target = "${if o.services.is_empty() { "?" } else { o.services[0].clone() }}/session/open"
+                if o.peer_router_key.lower() != peer { fail damaged("OPEN peer_router_key does not match Mycelium src_pk") }
+                let r = open_all(peer, stranger, o) catch { rpcbin.Fault { text, .. } => no_session(text) }
+                (.Some(put_opened(r)), target, if r.refused is .Some(_) { 403 } else { 200 })
+            },
+            CALL => {
+                let status: u8 = 0
+                let out = take_call(peer, stranger, b, mut target, mut status)?
+                (.Some(out), target, match status { 0 => 200, 1 | 6 => 400, 4 => 403, 5 => 409, 8 => 503, 9 => 504, 14 => 404, _ => 500 })
+            },
+            CLOSE => {
+                target = "?/session/close"
+                if b.len() < 19 { fail damaged("the frame is cut") }
+                let session = b[2..18].to_vec()
+                let .Some(g) = Lines.guest(session, peer, stranger, router.now()) else { fail damaged("unknown or expired session") }
+                let seq = get_close(b, g.view_id)?
+                Lines.leave(session)
+                (.Some(put_reply(0, [], g.view_id, CallId { session, method: Vec.filled(8, 0u8), seq })), target, 200)
+            },
+            _ => (.None, target, 400),
+        }
+    } catch { Damaged { .. } => (.None, target, 400) }
+}
+priv fn no_session(why: str) -> Opened { Opened { session_id: rpcbin.Bin { bytes: no_view() }, view_id: rpcbin.Bin { bytes: no_view() }, refused: .Some(why.clone()) } }
+
+/// An opening, with the calls that came in it. Those are done only when the caller already knew what it may call.
+priv fn open_all(peer: str, stranger: bool, o: Opening) -> Opened
+    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let nonce: Option<Vec<u8>> = if o.nonce is .Some(n) && !stranger { .Some(n.bytes.clone()) } else { .None }
+    if nonce is .Some(n) {
+        if n.len() != 16 { fail store.refused("a nonce is 16 bytes") }
+        if Lines.once(peer, n, router.now())? is .Some(was) {
+            let .Some(bytes) = was.answer else { fail store.refused("this OPEN ran already and its replies are not kept") }
+            return rpcbin.unpack<Opened>(bytes) catch { rpcbin.Malformed { .. } => fail store.refused("this OPEN ran already and its replies are not kept") }
+        }
+    }
+    let out = open_here(peer, stranger, o)?
+    if o.view_id is .Some(v) && v.bytes == out.view_id.bytes {
+        for i in 0..o.first_calls.len() {
+            let (target, status) = ("", 0u8)
+            let c = put_call(Call { id: CallId { session: out.session_id.bytes.clone(), method: o.first_calls[i].method_id.bytes.clone(), seq: i + 1 }, params: o.first_calls[i].params.bytes.clone() }, v.bytes)
+            out.first_replies.push(rpcbin.Bin { bytes: take_call(peer, stranger, c, mut target, mut status) catch { Damaged { what } => fail store.refused(what) } })
+        }
+    }
+    if nonce is .Some(n) {
+        let size: u64 = 0
+        for r in out.first_replies { size += r.bytes.len() }
+        Lines.keep_once(peer, n, if size <= KEPT_REPLIES { .Some(rpcbin.pack(out)) } else { .None }, router.now())
+    }
+    out
+}

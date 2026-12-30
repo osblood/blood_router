@@ -51,22 +51,44 @@ priv fn pack_of(name: str) -> Option<Pack> needs { router.Box, std.sys.Net, std.
     if packed.is_empty() { .None } else { .Some(Pack { hash, packed }) }
 }
 
-/// Only this Hero: there is no network to others in this program yet.
-priv fn here(hero: str) fails { rpcbin.Fault } { if !(hero.is_empty() || hero == "local") { fail store.refused("this router knows no Hero `$hero`") } }
+/// The row of the Hero that is asked, or `.None` for this one.
+priv fn far(hero: str) -> Option<router.remoting.RemoteRouter> needs { sql.Db, store.Place } fails { rpcbin.Fault } { if hero.is_empty() || hero == "local" { .None } else { .Some(router.frames.row_there(hero)?) } }
 
-priv fn carried(hero: str, name: str) -> Pack needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
-    here(hero)?
+priv fn carried(hero: str, name: str) -> Pack needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    if far(hero)? is .Some(row) {
+        router.frames.need_reach(row, name)?
+        let hash = router.frames.carried_there(row.pubkey, name, rpcbin.META_HASH)?
+        if hash.len() != 32 { fail store.refused("its hash is not 32 bytes") }
+        // A service here may have the same version: then nothing travels.
+        if pack_of(name) is .Some(p) { if p.hash == hash { return p } }
+        return Pack { hash, packed: router.frames.carried_there(row.pubkey, name, rpcbin.META_FILES)? }
+    }
     pack_of(name) ?? { fail store.refused("$name does not run here, or carries nothing") }
 }
 
-priv fn files_of(hero: str, name: str) -> Vec<rpcbin.MetaFile> needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
+priv fn files_of(hero: str, name: str) -> Vec<rpcbin.MetaFile> needs { std.sys.Clock, router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
     let p = carried(hero, name)?
     rpcbin.unpack_meta(p.packed, p.hash) catch { rpcbin.BadMeta { what } => fail rpcbin.Fault { status: 9, code: -32603, text: what } }
 }
 
+/// One of the files that this router carries itself, as text.
+pub fn own_text(path: str) -> str needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
+    let .Some(p) = pack_of(router.Box.facts().name) else { fail store.refused("this router carries nothing") }
+    for f in rpcbin.unpack_meta(p.packed, p.hash) ?? [] { if f.path == path { return std.text.from_utf8(f.data) ?? "" } }
+    fail store.refused("this router does not carry $path")
+}
+
 /// Every service that runs, with what the catalog knows and what it carries.
-priv fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
-    here(hero)?
+priv fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    if far(hero)? is .Some(row) {
+        let all = std.json.decode<Vec<ServiceMetadata>>(router.frames.list_there(row.pubkey)?) catch { _ => fail store.refused("the list of `$hero` cannot be read") }
+        return [s.clone() for s in all if (try router.frames.need_reach(row, s.r#service)) is .Ok(_)]
+    }
+    running()?
+}
+
+/// Every service that runs here.
+pub fn running() -> Vec<ServiceMetadata> needs { router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
     router.catalog.Shelf.look(false)?
     let rows = provide { router.catalog.OnShelf } {
         try { if router.catalog.hero(router.catalog.LOCAL)? is .Some(h) { router.catalog.services(h, .None)? } else { [] } } catch { e => fail store.broken(e) }
@@ -85,8 +107,11 @@ priv fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.catalog.Shelf, 
 }
 
 /// The documents of all domains of a service, by their names.
-priv fn documents(hero: str, name: str) -> str needs { router.catalog.Shelf } fails { rpcbin.Fault } {
-    here(hero)?
+priv fn documents(hero: str, name: str) -> str needs { router.Box, std.sys.Net, std.sys.Clock, router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.catalog.Shelf } fails { rpcbin.Fault } {
+    if far(hero)? is .Some(row) {
+        router.frames.need_reach(row, name)?
+        return std.text.from_utf8(router.frames.carried_there(row.pubkey, name, rpcbin.META_API)?) ?? "{}"
+    }
     router.catalog.Shelf.look(false)?
     provide { router.catalog.OnShelf } {
         try {

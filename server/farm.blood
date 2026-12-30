@@ -54,13 +54,23 @@ priv fn farm_key() -> str needs { router.Box, router.Interfaces, router.Upstream
     fail Failed { why: "this box knows no build farm: set HERO_BUILD_FARM (`lab builder farm status`)" }
 }
 
-pub fn farm_call(method: str, params: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+pub fn farm_call(method: str, params: str) -> std.json.Value needs { router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     let key = farm_key()?
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${router.json_text(method)},\"params\":$params}"
+    if router.node_here() is .Some(_) {
+        let r = router.call_far(key, FARM, "build", "x-mesh-reply-timeout-secs: ${FARM_MS / 1000}\r\n", std.json.Value.parse(body) ?? std.json.Value.Null)
+        let v = std.json.Value.parse(std.text.from_utf8(router.body_bytes(r.body)) ?? "") ?? std.json.Value.Null
+        return result_of(method, v)?
+    }
+    // This router is not in the network: then hero_router asks it.
     let got = with_timeout(std.time.millis(FARM_MS)) { router.post("${router.Box.sockets()}/local/${router.CONTRACT}/rpc.sock", "/$key/$FARM/api/build/rpc", body) } catch { std.tasks.Timeout { .. } => fail Failed { why: "the build farm (build.$method): no answer in ${FARM_MS / 1000} s" } }
     let .Some(bytes) = got else { fail Failed { why: "the build farm (build.$method): it cannot be reached" } }
     let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
+    result_of(method, v)?
+}
+priv fn result_of(method: str, v: std.json.Value) -> std.json.Value fails { Failed } {
     if v.get_view("result") is .Some(r) { return r.to_owned() }
+    if v.get_view("error") is .Some(e) { if e.as_str() is .Some(text) { fail Failed { why: "the build farm (build.$method): $text" } } }
     let said = router.raw_text(router.sub(v, "error"), "message")
     fail Failed { why: "the build farm (build.$method): ${if said.is_empty() { "it gives no answer that can be read" } else { said }}" }
 }
@@ -106,11 +116,11 @@ pub fn renamed(repo: str, error: str) -> Option<str> {
     if is_slug(name) && name != repo { .Some(name) } else { .None }
 }
 
-priv fn look_up(repo: str, tag: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+priv fn look_up(repo: str, tag: str) -> std.json.Value needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     farm_call("build_lookup", "{\"req\":{\"repo\":${router.json_text(repo)},\"tag\":${router.json_text(tag)}}}")?
 }
 
-pub fn latest(repo: str, channel: str, profile: str, wanted: Vec<str>) -> Latest needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+pub fn latest(repo: str, channel: str, profile: str, wanted: Vec<str>) -> Latest needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     if repo.is_empty() { fail Failed { why: "no repo: the name is no declared service, binary or repo" } }
     let tries: Vec<str> = if repo.contains("/") { [repo.clone()] } else { [for_owner(o, repo) for o in OWNERS] }
     let last = Latest {}
@@ -223,7 +233,7 @@ pub fn verdict_of(f: ServiceFreshness) -> (FreshnessVerdict, str) {
 
 /// One name against the farm.
 pub fn compare(t: Target, channel: str, profile: str) -> ServiceFreshness
-    needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 {
     let here = platforms(router.Box.facts().machine)
     let out = ServiceFreshness {
@@ -249,7 +259,7 @@ pub fn compare(t: Target, channel: str, profile: str) -> ServiceFreshness
 
 /// All names, eight at a time.
 pub fn compare_all(all: Vec<Target>, channel: str, profile: str) -> Vec<ServiceFreshness>
-    needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 {
     let out: Vec<ServiceFreshness> = []
     let from: u64 = 0

@@ -1,0 +1,74 @@
+/// Bringing services up to date: a flow of hero_reflex has the farm build them, and installs and restarts them here.
+namespace router.router
+
+priv const FLOW: str = "upgrade_services"
+/// They come before all others, in this order.
+priv const BEFORE: [str; 2] = ["hero_lab", "hero_proc"]
+priv const OWN_NAMES: [str; 4] = ["hero_router", "hero_router_server", "hero_router_ui", "blood_router"]
+
+priv fn repo_of(name: str) -> str { let parts = name.split("/"); parts[parts.len() - 1].clone() }
+
+/// The repositories of these services, the first ones first.
+pub fn upgrade_repos(names: Vec<str>) -> Vec<str> fails { rpcbin.Fault } {
+    let all: Vec<str> = []
+    for raw in names {
+        let n = std.text.trim(raw).clone()
+        if n.is_empty() { continue }
+        for own in OWN_NAMES { if repo_of(n) == own { fail store.refused("the router itself is written in Blood, which the build farm does not build: its flow would put the router in Rust in its place. Update it with `make install` in the checkout of blood_router") } }
+        let repo = if n.contains("/") { n } else { "lhumina_code/${if n.ends_with("_server") { n[0..n.len() - 7].clone() } else if n.ends_with("_ui") { n[0..n.len() - 3].clone() } else { n }}" }
+        if !all.contains(repo) { all.push(repo) }
+    }
+    let out: Vec<str> = []
+    for first in BEFORE { for r in all { if repo_of(r) == first { out.push(r.clone()) } } }
+    for r in all { if !out.contains(r) { out.push(r.clone()) } }
+    out
+}
+
+priv fn reflex(domain: str, method: str, params: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let said = with_timeout(std.time.millis(60000)) { router.ask_here("hero_reflex", domain, method, params)? } catch {
+        std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "hero_reflex $domain.$method: no answer in 60000 ms" },
+        rpcbin.Fault { text, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "hero_reflex $domain.$method: $text" },
+    }
+    std.json.Value.parse(said) ?? std.json.Value.Null
+}
+
+/// Who builds: the one that is named, else the first Hero of the farm.
+priv fn builder(asked: str) -> str needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if !asked.is_empty() { return asked.clone() }
+    let own = if router.node_here() is .Some(f) { f.key.lower() } else { "" }
+    for part in router.told_here("HERO_BUILD_FARM").split(",") {
+        let .Some(k) = router.hex_key(std.text.trim(part), 64) else { continue }
+        if k == own { continue }
+        return if router.remoting.row_of(k)? is .Some(r) { r.name.clone() } else { "peer_${k[0..8]}" }
+    }
+    fail store.refused("No build farm orchestrator configured (set HERO_BUILD_FARM or pass builder_node)")
+}
+
+priv fn upgrade(req: UpgradeRequest) -> UpgradeRun needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let repos = upgrade_repos(if req.services.is_empty() { [router.CONTRACT.clone()].to_vec() } else { req.services.clone() })?
+    let asked = std.text.trim(req.branch ?? "").clone()
+    let branch = if asked.is_empty() { "development" } else { asked }
+    let platform = if router.Box.facts().machine == "aarch64" { "linux-musl-arm64" } else { "linux-musl-x86_64" }
+    let node = builder(std.text.trim(req.builder_node ?? "").clone())?
+    if !router.is_name(node) { fail store.refused("`$node` is not the name of a Hero") }
+    let doc = router.services.own_text("flows/$FLOW/$FLOW.hflow")?.replace("node build_farm", "node $node")
+    let made = reflex("define", "flow_import", "{\"req\":{\"format\":\"hflow\",\"content\":${std.json.encode(doc)},\"overwrite\":true,\"note\":\"blood_router ${router.VERSION}\"}}")?
+    let bad = std.text.join(router.texts(router.sub(made, "errors")), "; ")
+    let flow = router.raw_text(made, "flow_sid")
+    if !bad.is_empty() || flow.is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "$FLOW does not parse: $bad" } }
+    let seen = reflex("check", "check_flow", "{\"flow_sid\":${std.json.encode(flow)}}")?
+    if !router.is_yes(seen, "valid") {
+        let why = [ "${router.raw_text(d, "code")} ${router.raw_text(d, "location")}: ${router.raw_text(d, "message")}" for d in router.elements(router.sub(seen, "diagnostics")) if router.raw_text(d, "severity") == "error"]
+        fail rpcbin.Fault { status: 1, code: -32603, text: "$FLOW does not check: ${std.text.join(why, "; ")}" }
+    }
+    let inputs = "{\"repos\":${std.json.encode(repos)},\"channel\":${std.json.encode(branch)},\"platform\":\"$platform\",\"force\":${req.force ?? false}}"
+    let run = reflex("run", "run_flow", "{\"req\":{\"flow_sid\":${std.json.encode(flow)},\"inputs\":${std.json.encode(inputs)},\"label\":\"$FLOW\"}}")?
+    let sid = router.raw_text(run, "run_sid")
+    if sid.is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "not started: ${std.text.join(router.texts(router.sub(run, "errors")), "; ")}" } }
+    UpgradeRun { run_sid: sid.clone(), flow_name: FLOW.clone(), reflex_url: "/local/hero_reflex/ui/flow/run/$sid", builder_node: node, platform, branch, repos }
+}
+
+test "what is upgraded, and in which order" {
+    assert upgrade_repos(["hero_db_server", "hero_proc", "x/y", "hero_db", "hero_lab"])? == ["lhumina_code/hero_lab", "lhumina_code/hero_proc", "lhumina_code/hero_db", "x/y"].to_vec()
+    assert (try { let _ = upgrade_repos(["hero_router_ui"])?; "" } catch { rpcbin.Fault { text, .. } => text }).contains("written in Blood")
+}

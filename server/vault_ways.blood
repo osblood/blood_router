@@ -29,12 +29,13 @@ pub service Ways {
 
 @derive(std.Json) priv struct Node { priv node_pubkey: str = "" }
 
-pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn ask(name: str, domain: str, method: str, params: str) -> str fails { rpcbin.Fault } { router.ask_here(name, domain, method, params)? }
     fn own_key() -> str {
+        if router.node_here() is .Some(f) { return f.key.lower() }
         let known = memory.with { mut m => m.own.clone() }
         if !known.is_empty() { return known }
-        // The network is in hero_router: `mycelium` is not written here yet. The key does not change, so it is kept.
+        // This router is not in the network: then the key of this Hero is that of hero_router. It does not change, so it is kept.
         let said = router.ask_here(router.CONTRACT, "mycelium", "node_status", "{}") catch { rpcbin.Fault { .. } => "{}" }
         let node = std.json.decode<Node>(said) ?? Node {}
         let before: Option<str> = try { router.kept("mycelium", "own_key")? } catch { rpcbin.Fault { .. } => .None }

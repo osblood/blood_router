@@ -16,6 +16,8 @@ pub shareable service Interfaces {
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
     /// The ids of its live streams that are at this address.
     fn streams_at(name: str, address: str) -> Vec<Vec<u8>>
+    /// What it said in INFO of its methods, and `domain/method` with the id of each, by name.
+    fn methods(name: str) -> (Vec<u8>, Vec<(str, Vec<u8>)>)
 }
 
 pub struct Read { pub methods: Vec<u8>, pub interface: json_wire.Interface, pub about: About }
@@ -78,6 +80,18 @@ pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
             let out: Vec<Vec<u8>> = []
             if m.get_view(name) is .Some(r) { for d in r.interface.domains { for x in d.methods { if x.stream && x.at == address { out.push(x.id.clone()) } } } }
             out
+        }
+    }
+    fn methods(name: str) -> (Vec<u8>, Vec<(str, Vec<u8>)>) {
+        all.with { mut m =>
+            let mark: Vec<u8> = []
+            let out: Vec<(str, Vec<u8>)> = []
+            if m.get_view(name) is .Some(r) {
+                mark = r.methods.clone()
+                for d in r.interface.domains { for x in d.methods { out.push(("${d.name}/${x.name}", x.id.clone())) } }
+            }
+            out.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+            (mark, out)
         }
     }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {

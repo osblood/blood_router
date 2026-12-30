@@ -1,0 +1,271 @@
+/// The services of other Heroes as sockets here: a program opens a session with `hero`, and then calls
+/// `$PATH_SOCKETS/<that Hero>/<service>/rpc_bin.sock` as it calls a service of this Hero. Each call goes over in a session
+/// with the other router. As `remote_sockets.rs` of hero_router.
+namespace router.frames
+
+/// Those that pass calls on. A call takes one of them until its answer is there.
+pub const HANDS: u64 = 5
+priv const OPEN_SECS: u64 = 10
+priv const PIECE_SECS: u64 = 45
+priv const PIECE_TRIES: u64 = 5
+/// A connection that says nothing for so long is closed.
+priv const QUIET_SECS: i64 = 60
+
+/// For whom a call is made. Each has a session of its own over there.
+priv fn mark_of(hero: str, name: str, of: rpcbin.LocalSession) -> str { "$hero|$name|${of.anonymous}|${of.user_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
+
+/// Why there is no answer: it may have been done, or it cannot be read.
+priv enum Silence { NoAnswer { why: str }, Unread { why: str } }
+priv struct Silent { priv why: Silence }
+
+/// Our session over there: the one that is open, or a new one.
+priv fn session_there(hero: str, name: str, of: rpcbin.LocalSession, mark: str) -> Mine needs { Lines, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let at = router.now()
+    if Lines.mine(mark, at) is .Some(m) { return m }
+    if Lines.silent(mark, at) is .Some(why) { fail rpcbin.Fault { status: 14, code: -32058, text: why } }
+    let why = try {
+        let .Some(own) = router.node_here() else { fail router.Lost { http: 503, text: router.NODE_OFF } }
+        let asked = Opening { peer_router_key: own.key.lower(), user_key: of.user_key.clone(), services: if name.is_empty() { [] } else { [name.clone()] }, anonymous: of.anonymous, vid: of.vid.to_i64(), lang: of.lang.clone(), flow: of.flow.clone() }
+        let r = get_opened(router.send_far(hero, router.CALLS, put_opening(asked), OPEN_SECS)?)?
+        if r.refused is .Some(text) { text } else {
+            let there = name.is_empty()
+            for e in r.entries { if e.r#service == name { there = true } }
+            if there {
+                Lines.keep_mine(mark, Mine { session: r.session_id.bytes.clone(), view_id: r.view_id.bytes.clone(), seq: 2, used: at })
+                return Mine { session: r.session_id.bytes.clone(), view_id: r.view_id.bytes.clone(), seq: 1, used: at }
+            }
+            "it does not offer $name to services"
+        }
+    } catch { router.Lost { text, .. } => text, Damaged { what } => what }
+    let text = "Hero ${router.remoting.short_key(hero)}: $why"
+    // What is said about one person is not about the next one.
+    if of.user_key is .None { Lines.keep_silent(mark, text, at) }
+    // `UnknownMethod` tells the caller that nothing was done.
+    fail rpcbin.Fault { status: 14, code: -32058, text }
+}
+
+/// One message to the other router, and its answer.
+priv fn one_way(hero: str, m: Mine, method: Vec<u8>, params: Vec<u8>, secs: u64) -> rpcbin.Reply needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } fails { Silent } {
+    let id = CallId { session: m.session.clone(), method: method.clone(), seq: m.seq }
+    let got = router.send_far(hero, router.CALLS, put_call(Call { id: id.clone(), params: params.clone() }, m.view_id), secs) catch { router.Lost { text, .. } => fail Silent { why: .NoAnswer { why: text } } }
+    get_reply(got, m.view_id, id) catch { Damaged { what } => {
+        // They do not have the view of a session they do not know.
+        if (try get_reply(got, no_view(), id)) is .Ok(r) { if r.status == 5 { return r } }
+        fail Silent { why: .Unread { why: what } }
+    } }
+}
+
+/// A call that is too large for one message. A piece whose answer is lost goes again. The last one makes the call: it goes once.
+priv fn by_pieces(hero: str, first: Mine, mark: str, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { Lines, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Silent } {
+    if params.len() > rpcbin.MAX_LOCAL_CALL { return refusal(2, too_large(params.len(), rpcbin.MAX_LOCAL_CALL)) }
+    let id = router.random(16) catch { rpcbin.Fault { text, .. } => return refusal(2, text) }
+    let m = Mine { session: first.session.clone(), view_id: first.view_id.clone(), seq: first.seq, used: first.used }
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + PIECE_SIZE, params.len())
+        let bytes = put_piece(Piece { id: id.clone(), method: method.clone(), size: params.len(), at, data: params[at..end].to_vec() })
+        if at == params.len() { return one_way(hero, m, piece_id(), bytes, CALL_SECS)? }
+        let tries: u64 = 1
+        let r = loop {
+            let got = one_way(hero, m, piece_id(), bytes, PIECE_SECS) catch { Silent { why } => {
+                if why is .NoAnswer { why: text } {
+                    // The call was not made: its last message did not go.
+                    if tries >= PIECE_TRIES { return refusal(2, "the connection was lost while this was sent: $text") }
+                    tries += 1
+                    continue
+                }
+                fail Silent { why }
+            } }
+            break got
+        }
+        if r.status == 14 && r.result.is_empty() { return refusal(2, too_large(params.len(), rpcbin.MAX_CALL)) }
+        if r.status != 0 { return r }
+        at = end
+        let .Some(next) = Lines.mine(mark, router.now()) else { return empty(5) }
+        if next.session != m.session { return empty(5) }
+        m = next
+    }
+}
+
+/// A call to a service of another Hero.
+pub fn call_there(hero: str, name: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { Lines, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let from = std.sys.Clock.now()
+    let r = tries_there(hero, name, of, method, params)
+    let http: u16 = match r.status { 0 => 200, 1 | 6 => 400, 4 => 403, 8 => 503, 9 => 504, 14 => 404, _ => 502 }
+    router.usage.Tally.note(router.usage.Call { direction: .Out, key: hero.clone(), target: "${if name.is_empty() { router.CONTRACT } else { name }}/?/?", status: http, ms: (std.sys.Clock.now() - from) / 1000000, bytes_in: r.result.len(), bytes_out: params.len() }, router.now())
+    r
+}
+
+priv fn tries_there(hero: str, name: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { Lines, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let mark = mark_of(hero, name, of)
+    // A session that ended over there gives one more try: they say so before they do anything.
+    for _ in 0..2 {
+        let m = session_there(hero, name, of, mark) catch { rpcbin.Fault { status, text, .. } => return refusal(status, text) }
+        let r = try { if params.len() > rpcbin.MAX_CALL { by_pieces(hero, m, mark, method, params)? } else { one_way(hero, m, method, params, CALL_SECS)? } } catch {
+            Silent { why } => return match why { .NoAnswer { why } => refusal(9, why), .Unread { why } => refusal(2, "the answer of the other Hero cannot be read: $why") },
+        }
+        if r.status == 5 { Lines.forget(mark, m.session); continue }
+        return if r.status != 0 && r.result.is_empty() { refusal(r.status, word_of(r.status)) } else { r }
+    }
+    refusal(5, "the other Hero ended the session twice")
+}
+
+priv fn word_of(status: u8) -> str { match status { 2 => "bad_frame", 3 => "no_session", 4 => "not_allowed", 6 => "bad_params", 7 => "busy", 8 => "service_down", 9 => "timeout", 14 => "unknown_method", _ => "status $status" } }
+
+/// What a reply says when it is an error.
+pub fn text_of_error(r: rpcbin.Reply) -> str { (rpcbin.unpack<rpcbin.ErrorBody>(r.result.clone()) catch { rpcbin.Malformed { .. } => return word_of(r.status) }).text }
+
+/// This Hero itself asks what a service there carries.
+priv fn meta_there(hero: str, name: str, part: u8, through: str) -> rpcbin.Reply needs { Lines, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let r = call_there(hero, through, rpcbin.LocalSession { r#service: router.NAME }, meta_id(part), std.bytes.of_str(name))
+    if part != rpcbin.META_API || r.status != 0 { return r }
+    let text = std.compress.zstd.decompress(r.result, rpcbin.MAX_LOCAL_CALL) ?? []
+    if text.is_empty() { return refusal(2, "the definitions of $name cannot be unpacked") }
+    rpcbin.Reply { status: 0, result: text }
+}
+
+/// One part of what a service of another Hero says of itself.
+pub fn carried_there(hero: str, name: str, part: u8) -> Vec<u8> needs { Lines, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let r = meta_there(hero, name, part, "")
+    if r.status == 0 { return r.result }
+    // A Hero where this one has no grant opens only for a service that is open to everybody.
+    let again = meta_there(hero, name, part, name)
+    if again.status == 0 { return again.result }
+    let (a, b) = (text_of_error(r), text_of_error(again))
+    fail store.refused(if a == b { a } else { "$a; $b" })
+}
+
+/// The services of another Hero, as JSON, that this one may call.
+pub fn list_there(hero: str) -> str needs { Lines, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let r = call_there(hero, "", rpcbin.LocalSession { r#service: router.NAME }, list_id(), [])
+    if r.status != 0 { fail store.refused(text_of_error(r)) }
+    let bytes = std.compress.zstd.decompress(r.result, rpcbin.MAX_LOCAL_CALL) catch { _ => fail store.refused("the list of that Hero cannot be unpacked") }
+    std.text.from_utf8(bytes) ?? "[]"
+}
+
+/// The row of a Hero, by its name or its key.
+pub fn row_there(node: str) -> router.remoting.RemoteRouter needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for r in store.all<router.remoting.RemoteRouter>()? { if r.name == node || r.pubkey == node.lower() { return r.clone() } }
+    fail store.refused("this router knows no Hero `$node`")
+}
+pub fn need_reach(row: router.remoting.RemoteRouter, name: str) fails { rpcbin.Fault } { if row.services is .Some(all) { if !all.is_empty() && !all.contains(name) { fail store.refused("`${row.name}` does not reach $name") } } }
+
+/// Gives a service of another Hero its socket here.
+pub fn mount(node: str, name: str) needs { Lines, sql.Db, store.Place, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
+    if !router.is_name(name) { fail store.refused("`$name` is not the name of a service") }
+    let row = row_there(node)?
+    need_reach(row, name)?
+    let place = if router.hex_key(node, 64) is .Some(k) { k[0..16].clone() } else { node.clone() }
+    if !router.is_name(place) || place == "local" { fail store.refused("`$node` is not the name of another Hero") }
+    let folder = "${router.Box.sockets()}/$place/$name"
+    let path = "$folder/rpc_bin.sock"
+    for m in Lines.mounts() { if m.path == path && m.hero == row.pubkey && (std.sys.Fs.exists(path) ?? false) { return () } }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        // What is left of an earlier router, or of the Hero that had this name.
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let raw = std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode(path, 128, 0o600)? })
+        Lines.mount(Mount { hero: row.pubkey.clone(), name: name.clone(), path: path.clone(), raw })
+    } catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "no socket at $path: ${kind.message()}" } }
+}
+
+/// A connection of a program here to a service there.
+pub struct Talk { pub conn: u64, pub raw: i32, pub hero: str, pub name: str }
+
+/// Answers one message. `false`: the connection is over.
+priv fn answer_one(t: Talk) -> bool needs { Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let fd = std.os.from_raw(t.raw)
+    // Only lent: who listens closes it.
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let .Some(m) = rpcbin.read_message_within(fd, rpcbin.MAX_LOCAL_CALL + 64, 60000)? else { return false }
+        let r = reply_to(t, m)
+        let out: Vec<u8> = [rpcbin.KIND_REPLY, r.status]
+        out.append_copy(r.result)
+        rpcbin.send_message_within(fd, out, 60000)?
+        true
+    } catch { std.sys.IoError { .. } => false, std.tasks.Timeout { .. } => false }
+}
+
+priv fn reply_to(t: Talk, m: Vec<u8>) -> rpcbin.Reply needs { Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    if m[0] == rpcbin.KIND_INFO { return rpcbin.Reply { status: 0, result: rpcbin.pack(rpcbin.ServiceInfo { name: t.name.clone(), version: "", commit: rpcbin.Bin { bytes: [] }, methods: rpcbin.Bin { bytes: [] }, ready: true, problem: "" }) } }
+    // It is this Hero that asks: a program here that may open the socket may know how to use it.
+    if m[0] == rpcbin.KIND_META && m.len() == 2 { return meta_there(t.hero, t.name, m[1], t.name) }
+    if m[0] != rpcbin.KIND_CALL || m.len() < 26 { return refusal(2, "another kind of message") }
+    let session = m[1..17].to_vec()
+    let (_, at) = number(m, 25) catch { Damaged { what } => return refusal(2, what) }
+    let .Some(s) = router.sessions.Table.get(session, std.sys.Clock.now() / 1000000000) else { return refusal(3, "a call needs a session: open one at the router") }
+    if s.of.hero is .None { return refusal(4, "this session is for calls on this Hero: open one for the other Hero") }
+    if s.of.router_key is .Some(_) { return refusal(4, "a call to another Hero is made for this Hero or for a person, never for another machine") }
+    let of = rpcbin.LocalSession { r#service: s.of.r#service.clone(), flow: s.of.flow.clone(), vid: s.of.vid, lang: s.of.lang.clone(), user_key: s.of.user_key.clone(), anonymous: s.of.anonymous }
+    call_there(t.hero, t.name, of, m[17..25].to_vec(), m[at..m.len()].to_vec())
+}
+
+/// Does what the connections ask, one message after the other.
+pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let t = todo.recv() catch { std.sync.ChannelClosed { .. } => return () }
+        let more = answer_one(t)
+        let _ = done.try_send((t.conn, more))
+    }
+}
+
+priv struct Link { priv raw: i32, priv hero: str, priv name: str, priv since: i64, priv busy: bool }
+
+/// Waits at all sockets of other Heroes, and hands on each connection that says something.
+pub fn stand_by(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { Lines, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            wait_here(until, todo, done) catch { std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("the sockets of other Heroes: ${kind.message()}"); let _ = until.wait_timeout(1000000000) } }
+        }
+    }
+    for m in Lines.mounts() { std.sys.Net.close_quiet(std.os.from_raw(m.raw)); std.sys.Fs.remove(m.path) ?? () }
+}
+
+priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { Lines, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    // A listener has its own number, and a connection the ones above.
+    let doors: Map<u64, Mount> = Map.new()
+    let links: Map<u64, Link> = Map.new()
+    defer { for (_, l) in links.entries() { std.sys.Net.close_quiet(std.os.from_raw(l.raw)) } }
+    let last: u64 = 1000000
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    while !until.is_cancelled() {
+        for raw in Lines.dropped() { if doors.remove(raw.to_u64()) is .Some(_) { std.sys.Poll.deregister(mut p, raw) ?? () }; std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for m in Lines.mounts() { if doors.get_view(m.raw.to_u64()) is .None { watch(mut p, m.raw.to_u64(), m.raw)?; let _ = doors.insert(m.raw.to_u64(), m.clone()) } }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(20000000))?
+        let at = router.now()
+        while done.try_recv() is .Ok((conn, more)) {
+            let .Some(l) = links.remove(conn) else { continue }
+            if !more { std.sys.Net.close_quiet(std.os.from_raw(l.raw)); continue }
+            watch(mut p, conn, l.raw)?
+            let _ = links.insert(conn, Link { busy: false, since: at, ..l })
+        }
+        for e in events {
+            let id = e.token.raw
+            if doors.get_view(id) is .Some(m) {
+                let door = std.os.from_raw(m.raw)
+                let got = try { std.os.into_raw(std.sys.Net.accept(door)?) } catch { std.sys.IoError { .. } => -1i32 }
+                let _ = std.os.into_raw(move door)
+                if got < 0 { continue }
+                if links.len() >= 512 { std.sys.Net.close_quiet(std.os.from_raw(got)); continue }
+                last += 1
+                watch(mut p, last, got)?
+                let _ = links.insert(last, Link { raw: got, hero: m.hero.clone(), name: m.name.clone(), since: at, busy: false })
+                continue
+            }
+            let .Some(l) = links.remove(id) else { continue }
+            if !l.busy {
+                std.sys.Poll.deregister(mut p, l.raw)?
+                let _ = todo.try_send(Talk { conn: id, raw: l.raw, hero: l.hero.clone(), name: l.name.clone() })
+            }
+            let _ = links.insert(id, Link { busy: true, ..l })
+        }
+        for k in [k for (k, l) in links.entries() if !l.busy && at - l.since >= QUIET_SECS] {
+            if links.remove(k) is .Some(l) { std.sys.Poll.deregister(mut p, l.raw) ?? (); std.sys.Net.close_quiet(std.os.from_raw(l.raw)) }
+        }
+    }
+}
+priv fn watch(mut p: std.sys.Poller, id: u64, raw: i32) needs { std.sys.Poll } fails { std.sys.IoError } { std.sys.Poll.register(mut p, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))? }

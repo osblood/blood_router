@@ -51,7 +51,7 @@ priv fn wanted(x: router.Seen, filter: ServiceFindArgs) -> bool {
     match filter.status { .None => true, .Some(.Healthy) => x.info is .Some(_), .Some(.Inactive) => x.info is .None, _ => false }
 }
 
-pub layer ServicesApi.Live: ServicesApi needs { rpcbin.Caller, router.catalog.Shelf, router.servicedir.Desk, router.Box, router.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+pub layer ServicesApi.Live: ServicesApi needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, rpcbin.Caller, router.catalog.Shelf, router.servicedir.Desk, router.Box, router.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
     fn service_list() -> std.Vec<ServiceEntry> fails { rpcbin.Fault } {
         let t = router.now()
         [entry(x, t) for x in router.scan(router.Box.sockets())]

@@ -40,6 +40,9 @@ is "the other one of ours has a node too" "$(far mycelium node_enable)" "a['enab
 FAR=$(far mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_pubkey"])')
 SELF=$(call remoting remote_router_set "{\"data\":{\"pubkey\":\"$FAR\",\"name\":\"test-far-$MARK\",\"ui_source_local\":false}}" | tr -d '"')
 R=/test-rust-$MARK
+is "is it there" "$(call vault vault_router_check "{\"key\":\"$THEM\"}")" "a['reachable'] and not a['own'] and a['rtt_ms'] >= 1 and a['name'] == 'test-rust-$MARK'"
+is "one that nobody has is not" "$(call vault vault_router_check "{\"key\":\"$(printf '7e%.0s' $(seq 32))\"}")" "not a['reachable'] and a['error']"
+is "its repositories are its own" "$(call vault vault_foundry_remote "{\"key\":\"$THEM\"}")" "'does not let this Hero list' in a"
 O=/test-far-$MARK
 sleep 3.2
 is "the other router says what we may not" "$(rpc $R/hero_router/api/router/rpc "$(q router_info)")" "a['status'] == 403 and 'has no access to hero_router/router/router_info' in a['error']"
@@ -77,6 +80,39 @@ EVENTS=$(curl -sSN -m 20 --unix-socket "$DOOR" "http://localhost$O/hero_router/a
 is "a stream, live, from there" "$(printf %s "$EVENTS" | python3 -c 'import json,sys; print(json.dumps([json.loads(l[6:])["event"] for l in sys.stdin if l.startswith("data: ")]))')" "len(a) >= 1 and a[-1] in ('chat.error', 'chat.failed', 'chat.done')"
 is "a service there knows who asks" "$(get "http://localhost$O/hero_proc/api/logs/events?job_sid=x" -H 'accept: text/event-stream')" "'only this box itself and the administrators' in a"
 is "no stream there" "$(get "http://localhost$O/hero_proc/api/nope/events" -H 'accept: text/event-stream' -o /dev/null -w '%{http_code}')" "a >= 400"
+
+# Packed calls to a service of another Hero, over a socket of this one.
+packed() { python3 "$(dirname "$0")/packed.py" "$@"; }
+SOCKETS=$HOME/hero/var/sockets
+idof() { "$BIN" services "$1" | awk -v m="$2" '$1 == m { print $2 }'; }
+sess() { call sessions session_open_local "{\"req\":$1}" | python3 -c 'import json,sys; print(bytes(json.load(sys.stdin)["rpc_session"]).hex())'; }
+PING=$(idof hero_proc system/ping) SECRET=$(idof hero_proc jobs/job_get)
+is "a session for nothing there" "$(call sessions session_open_local "{\"req\":{\"service\":\"test\",\"hero\":\"test-far-$MARK\"}}")" "'name the services to call' in a"
+is "and for a Hero nobody knows" "$(call sessions session_open_local '{"req":{"service":"test","hero":"test-nobody","clients":[{"service":"hero_proc","commit":[]}]}}')" "'knows no Hero' in a"
+S1=$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]},{\"service\":\"hero_router\",\"commit\":[]}]}")
+AT=$SOCKETS/test-far-$MARK/hero_proc/rpc_bin.sock
+is "what its socket says" "$(packed "$AT" info)" "a['status'] == 0 and a['bytes'] > 9"
+is "a packed call goes and comes" "$(packed "$AT" call "$S1" "$PING")" "a['status'] == 0"
+is "a hundred, one after the other" "$(packed "$AT" call "$S1" "$PING" "" 100)" "a['status'] == 0 and a['times'] == 100"
+is "an error of the service" "$(packed "$AT" call "$S1" "$SECRET" test_nobody_has_this)" "a['status'] != 0 and a['text']"
+is "one of 5 MB, in pieces" "$(packed "$AT" call "$S1" "$SECRET" @5000000)" "a['status'] == 1 and a['text'] and 'large' not in a['text'] and 'piece' not in a['text']"
+is "a method that is none" "$(packed "$AT" call "$S1" 0011223344556677)" "a['status'] == 14"
+is "without a session" "$(packed "$AT" call "$(printf '0%.0s' $(seq 32))" "$PING")" "a['status'] == 3"
+is "with one for this Hero" "$(packed "$AT" call "$(sess '{"service":"test"}')" "$PING")" "a['status'] == 4"
+is "for a person who is none there" "$(packed "$AT" call "$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}],\"user_key\":\"$(printf '7e%.0s' $(seq 20))\"}")" "$PING")" "a['status'] == 14 and 'not a device of that user' in a['text']"
+is "for a visitor" "$(packed "$AT" call "$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}],\"anonymous\":true}")" "$PING")" "a['status'] == 4"
+is "its definitions" "$(packed "$AT" meta 1 | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["status"]))')" "a == 0"
+is "what runs there" "$(call services metadata_list "{\"hero\":\"test-far-$MARK\"}")" "any(s['service'] == 'hero_proc' for s in a) and not any(s['service'] == 'hero_db' for s in a)"
+is "what a service there carries" "$(call services metadata_file_list "{\"req\":{\"hero\":\"test-far-$MARK\",\"service\":\"hero_proc\"}}")" "any(f['path'].endswith('service.otoml') for f in a)"
+is "one we may not ask" "$(call services metadata_openrpc "{\"req\":{\"hero\":\"test-far-$MARK\",\"service\":\"hero_db\"}}")" "'no such service for you' in a or 'does not offer' in a or 'no grant' in a"
+# hero_router in Rust knows us not: it opens what is open to every key, and no more.
+OPENLY=$(idof hero_router services/service_list) CLOSED=$(idof hero_router router/router_info)
+S2=$(sess "{\"service\":\"test\",\"hero\":\"test-rust-$MARK\",\"clients\":[{\"service\":\"hero_router\",\"commit\":[]},{\"service\":\"hero_proc\",\"commit\":[]}]}")
+AT2=$SOCKETS/test-rust-$MARK/hero_router/rpc_bin.sock
+is "a packed call to the router in Rust" "$(packed "$AT2" call "$S2" "$OPENLY")" "a['status'] == 0 and a['bytes'] > 100"
+is "and one it refuses" "$(packed "$AT2" call "$S2" "$CLOSED")" "a['status'] in (4, 14)"
+is "a service it does not open" "$(packed "$SOCKETS/test-rust-$MARK/hero_proc/rpc_bin.sock" call "$S2" "$PING")" "a['status'] == 14 and a['text']"
+is "what it carries itself" "$(call services metadata_file_list "{\"req\":{\"hero\":\"test-rust-$MARK\",\"service\":\"hero_router\"}}")" "any(f['path'] == 'services/hero_router/service.otoml' for f in a)"
 
 is "the calls are counted" "$(call usage usage_keys '{"q":{"direction":"in"}}')" "any(k['pubkey'] == '$THEM' and k['total']['denied'] >= 2 and k['total']['allowed'] >= 1 for k in a)"
 is "where they went" "$(call usage usage_by_service "{\"q\":{\"direction\":\"out\",\"pubkey\":\"$THEM\"}}")" "any(t['target'] == 'hero_router/router/router_info' and t['counters']['denied'] >= 2 for t in a)"

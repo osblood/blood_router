@@ -1,0 +1,122 @@
+/// The interface for files that services have (the domain `vfs`), as far as the network drive uses it.
+namespace router.drive
+
+/// What one call carries at most.
+pub const MOST_BYTES: u64 = 1000000
+
+@derive(rpcbin.Wire, std.Json, std.Copy, std.Eq, std.Show) @std.Json(rename_all: "snake_case") pub enum VfsFeature { Write, Blocks, Changes }
+@derive(rpcbin.Wire, std.Json) pub struct VfsInfo { pub id: str, pub name: str, pub description: std.Option<str> = .None, pub features: std.Vec<VfsFeature> = [], pub used: std.Option<u64> = .None, pub free: std.Option<u64> = .None }
+@derive(rpcbin.Wire, std.Json) pub struct VfsPage { pub items: std.Vec<VfsInfo> = [], pub next: std.Option<str> = .None }
+@derive(rpcbin.Wire, std.Json, std.Copy, std.Eq, std.Show) @std.Json(rename_all: "snake_case") pub enum VfsKind { File, Dir }
+@derive(rpcbin.Wire, std.Json) pub struct VfsEntry { pub name: str = "", pub kind: VfsKind, pub size: u64 = 0, pub etag: str = "", pub modified: rpcbin.Time, pub mime: std.Option<str> = .None, pub writable: bool = false }
+@derive(rpcbin.Wire, std.Json) pub struct VfsEntries { pub items: std.Vec<VfsEntry> = [], pub next: std.Option<str> = .None }
+@derive(rpcbin.Wire, std.Json) pub struct VfsCheck { pub etag: std.Option<str> = .None, pub absent: bool = false, pub lock: std.Option<str> = .None }
+@derive(rpcbin.Wire, std.Json) pub struct VfsUpload { pub id: str, pub path: str, pub received: u64 = 0, pub ends_at: rpcbin.Time }
+@derive(rpcbin.Wire, std.Json) pub struct VfsLock { pub id: str = "", pub path: str, pub holder: str = "", pub ends_at: rpcbin.Time }
+@derive(rpcbin.Wire, std.Json) pub struct VfsPath { pub vfs: str, pub path: str = "" }
+@derive(rpcbin.Wire, std.Json) pub struct DirListReq { pub vfs: str, pub path: str = "", pub after: std.Option<str> = .None }
+@derive(rpcbin.Wire, std.Json) pub struct FileReadReq { pub vfs: str, pub path: str, pub etag: str, pub offset: u64 = 0, pub size: u32 = 0 }
+@derive(rpcbin.Wire, std.Json) pub struct FilePutReq { pub vfs: str, pub path: str, pub data: rpcbin.Bin, pub check: VfsCheck }
+@derive(rpcbin.Wire, std.Json) pub struct VfsChangeReq { pub vfs: str, pub path: str, pub check: VfsCheck }
+@derive(rpcbin.Wire, std.Json) pub struct UploadWriteReq { pub upload: str, pub offset: u64 = 0, pub data: rpcbin.Bin }
+@derive(rpcbin.Wire, std.Json) pub struct UploadCommitReq { pub upload: str, pub size: u64 = 0 }
+@derive(rpcbin.Wire, std.Json) pub struct VfsMoveReq { pub vfs: str, pub r#from: str, pub to: str, pub replace: bool = false, pub check: VfsCheck }
+@derive(rpcbin.Wire, std.Json) pub struct LockTakeReq { pub vfs: str, pub path: str, pub seconds: u32 = 0 }
+@derive(rpcbin.Wire, std.Json) pub struct LockRenewReq { pub lock: str, pub seconds: u32 = 0 }
+
+/// Why something did not go, as the program is told.
+pub struct Stop { pub status: u16, pub text: str = "" }
+
+/// The errors a method declares, in the order of the schema: N not found, F forbidden, C changed, L locked, S no space,
+/// U not supported. The place in it is the code, and all of them are part of the id of the method.
+priv fn errors_of(method: str) -> str {
+    match method {
+        "dir_list" | "entry_get" => "NF",
+        "file_read" => "NFC",
+        "file_put" | "upload_open" | "path_copy" => "NFCLSU",
+        "upload_write" => "NS",
+        "upload_commit" => "NFCLS",
+        "dir_create" => "NFCU",
+        "path_move" => "NFCLU",
+        "path_delete" => "NFCL",
+        "lock_take" => "NFL",
+        "lock_renew" => "N",
+        _ => "",
+    }
+}
+priv fn error_lines(method: str) -> str {
+    let out = ""
+    let all = errors_of(method)
+    for i in 0..all.len() {
+        let at = all.len() - 1 - i
+        let more = match all[at..at + 1] { "C" => "\"etag\"?:str,", "L" => "\"holder\":str,", _ => "" }
+        out.push("error -${32000 + at} #0{\"error\"?:#1{$more\"message\":str,},}\n")
+    }
+    out
+}
+
+/// What an answer of a service is for the program.
+pub fn stop_of(method: str, f: rpcbin.Fault) -> Stop {
+    if f.status != 1 { return Stop { status: match f.status { 3 => 401, 4 => 403, 6 => 400, 14 => 501, 8 | 9 => 503, _ => 502 }, text: f.text.clone() } }
+    let all = errors_of(method)
+    let at = -32000 - f.code
+    let why = if at >= 0 && at < all.len().to_i64() { all[at.to_u64()..at.to_u64() + 1].clone() } else { "" }
+    Stop { status: match why { "N" => 404, "F" => 403, "C" => 412, "L" => 423, "S" => 507, "U" => 501, _ => 502 }, text: f.text.clone() }
+}
+
+/// One call to the files of a service, for the user of the drive.
+pub fn ask<P: rpcbin.Wire, R: rpcbin.Wire>(service: str, user: str, method: str, param: str, p: P) -> R
+    needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop }
+{
+    let of = session_for(user)
+    let allowed = router.sessions.may(of, service, "vfs", method) catch { rpcbin.Fault { text, .. } => fail Stop { status: 502, text } }
+    if !allowed { fail Stop { status: 403, text: "this user may not call $service/vfs/$method" } }
+    let (id, params) = (rpcbin.method1<P, R>(service, "vfs", method, param, "", error_lines(method), 0, "").id, rpcbin.pack_param<P>(p))
+    for again in [false, true] {
+        let session = router.session_of(rpcbin.LocalSession { r#service: router.sessions.DRIVE, user_key: .Some(user.clone()), flow: "webdav drive" }, again) catch { rpcbin.Fault { text, .. } => fail Stop { status: 401, text } }
+        let m = rpcbin.call_head(rpcbin.KIND_CALL, session, id)
+        m.append_copy(params)
+        let path = router.socket_at(router.Box.sockets(), service)
+        let r = with_timeout(std.time.millis(30000)) { rpcbin.exchange(path, m)? } catch {
+            std.tasks.Timeout { .. } => fail Stop { status: 503, text: "$service does not answer" },
+            std.sys.IoError { .. } => fail Stop { status: 503, text: "$service does not run" },
+            rpcbin.Fault { status, code, text, data } => fail stop_of(method, rpcbin.Fault { status, code, text, data }),
+        }
+        if r.status == 0 { return rpcbin.unpack<R>(r.result) catch { _ => fail Stop { status: 502, text: "$service: an answer that cannot be read" } } }
+        if r.status == 3 && !again { continue }
+        let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result) catch { _ => fail Stop { status: 502, text: "$service: an error that cannot be read" } }
+        fail stop_of(method, rpcbin.Fault { status: r.status, code: e.code, text: e.text })
+    }
+    fail Stop { status: 401, text: "no session" }
+}
+pub fn session_for(user: str) -> router.sessions.LocalSession { router.sessions.LocalSession { r#service: router.sessions.DRIVE, user_key: .Some(user.clone()), flow: "webdav drive" } }
+
+test "the ids of the methods are those of every service" {
+    // As blood_foundry and hero_foundry publish them.
+    let f = "hero_foundry"
+    let ids = [
+        ("fb0bdebc2b34c791", rpcbin.method1<VfsPath, VfsEntry>(f, "vfs", "entry_get", "req", "", error_lines("entry_get"), 0, "").id),
+        ("6f76339083377d52", rpcbin.method1<FileReadReq, rpcbin.Bin>(f, "vfs", "file_read", "req", "", error_lines("file_read"), 0, "").id),
+        ("2fce6e7b42f9c934", rpcbin.method1<FilePutReq, VfsEntry>(f, "vfs", "file_put", "req", "", error_lines("file_put"), 0, "").id),
+        ("7f51cee62f3d5336", rpcbin.method1<VfsChangeReq, VfsUpload>(f, "vfs", "upload_open", "req", "", error_lines("upload_open"), 0, "").id),
+        ("5b3106748049e923", rpcbin.method1<UploadWriteReq, VfsUpload>(f, "vfs", "upload_write", "req", "", error_lines("upload_write"), 0, "").id),
+        ("8c25d6342934403b", rpcbin.method1<UploadCommitReq, VfsEntry>(f, "vfs", "upload_commit", "req", "", error_lines("upload_commit"), 0, "").id),
+        ("052729991886f24f", rpcbin.method1<str, bool>(f, "vfs", "upload_abort", "upload", "", error_lines("upload_abort"), 0, "").id),
+        ("2e5f1f451e67d586", rpcbin.method1<VfsPath, VfsEntry>(f, "vfs", "dir_create", "req", "", error_lines("dir_create"), 0, "").id),
+        ("f4babcd9eb53c986", rpcbin.method1<VfsMoveReq, VfsEntry>(f, "vfs", "path_move", "req", "", error_lines("path_move"), 0, "").id),
+        ("8254a3efdba90a45", rpcbin.method1<VfsMoveReq, VfsEntry>(f, "vfs", "path_copy", "req", "", error_lines("path_copy"), 0, "").id),
+        ("7af21acfa8e346a5", rpcbin.method1<VfsChangeReq, bool>(f, "vfs", "path_delete", "req", "", error_lines("path_delete"), 0, "").id),
+        ("a2a7cd1e6a7313e0", rpcbin.method1<LockTakeReq, VfsLock>(f, "vfs", "lock_take", "req", "", error_lines("lock_take"), 0, "").id),
+        ("963aacea510091a2", rpcbin.method1<LockRenewReq, VfsLock>(f, "vfs", "lock_renew", "req", "", error_lines("lock_renew"), 0, "").id),
+        ("0b259e9a2dc1508a", rpcbin.method1<str, bool>(f, "vfs", "lock_release", "lock", "", error_lines("lock_release"), 0, "").id),
+        ("53b737141cf8c299", rpcbin.method1<Option<str>, VfsPage>(f, "vfs", "vfs_list", "after", "", error_lines("vfs_list"), 0, "").id),
+        ("cccb6c1d47f09b2a", rpcbin.method1<DirListReq, VfsEntries>(f, "vfs", "dir_list", "req", "", error_lines("dir_list"), 0, "").id),
+    ]
+    let wrong: Vec<str> = []
+    for (known, own) in ids { if !rpcbin.hex(own).starts_with(known) { wrong.push("$known ${rpcbin.hex(own)}") } }
+    assert std.text.join(wrong, ", ") == ""
+    assert error_lines("file_read") == "error -32002 #0{\"error\"?:#1{\"etag\"?:str,\"message\":str,},}\nerror -32001 #0{\"error\"?:#1{\"message\":str,},}\nerror -32000 #0{\"error\"?:#1{\"message\":str,},}\n"
+    assert stop_of("lock_take", rpcbin.Fault { status: 1, code: -32002, text: "" }).status == 423
+    assert stop_of("path_move", rpcbin.Fault { status: 1, code: -32004, text: "" }).status == 501
+    assert stop_of("vfs_list", rpcbin.Fault { status: 1, code: -32000, text: "" }).status == 502
+}

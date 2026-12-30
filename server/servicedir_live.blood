@@ -218,7 +218,7 @@ priv fn core_need(name: str, c: Catalog, now: Vec<ServiceCurrency>) -> CoreDepSt
 
 priv fn find_set(name: str, all: Vec<router.Manifest>) -> DeploymentEntry fails { rpcbin.Fault } { if find_deployment(name) is .Some(d) { entry_of(d, all) } else { fail store.refused("no deployment named '$name'") } }
 
-pub layer ServicedirApi.Live: ServicedirApi needs { std.sys.Process, Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer ServicedirApi.Live: ServicedirApi needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn catalog_get() -> CatalogResult fails { rpcbin.Fault } { let c = catalog(); CatalogResult { entries: c.rows, warnings: c.warnings, forge_url: .Some(FORGE) } }
     fn catalog_page(args: CatalogPageArgs) -> CatalogPage fails { rpcbin.Fault } {
         let c = catalog()

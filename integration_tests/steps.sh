@@ -162,7 +162,7 @@ is "and it is changed" "$(call users user_view_get "{\"user_key\":\"$PERSON\"}")
 is "a folder must be there" "$(call remoting plan '{"dir":"/test_nope"}')" "a == 'error -32602: dir: no such directory \`/test_nope\`'"
 is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"TEST_ONE"}')$(secret setting_get '{"key":"TEST_X_UPDATE"}')" "a.startswith('error -32001') and a.endswith('\"\"')"
 is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
-is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and 'not written yet' in a"
+is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and a.endswith('true')"
 is "a person gets no secret through the door" "$(curl -sS -m 10 --unix-socket "$HOME/hero/var/sockets/local/$SERVICE/rpc.sock" "http://x/local/$SERVICE/api/secrets/rpc" -H 'X-Hero-Person: root' -d '{"id":1,"method":"secret_list_full"}')" "a['error']['code'] == -32054"
 # Which method fits a request, from what the services say themselves.
 is "a method by plain words" "$(call intent intent_match '{"args":{"query":"restart every service that failed","module":"hero_proc","limit":2}}')" "a[0]['method'] == 'service_restart_failed' and a[0]['route'] == '/local/hero_proc/api/jobs/rpc'"
@@ -199,7 +199,7 @@ is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | 
 is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test_nope","hero_db"],"action":"stop"}}')" "'core service' in a"
 is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
 is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
-is "a method that is not written says so" "$(call router drive_get)" "'not written yet' in a"
+is "a method that is not written says so" "$(call droppool store_info)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
 door() { curl -sS -m 10 --unix-socket "$DOOR" "http://x$1" "${@:2}" 2>&1 || true; }
@@ -387,5 +387,27 @@ is "no web search without a role for it" "$(ai ai_web_search '{"req":{"query":"b
 is "no vectors, sound or picture either" "$(ai ai_embed '{"req":{"name":"test_live","texts":["a"]}}')$(ai ai_speak '{"req":{"name":"test_live","text":"a"}}')$(ai ai_image '{"req":{"name":"test_live","prompt":"a"}}')" "'is a completion model, not a embedding model' in a and 'not a tts model' in a and 'not a image model' in a"
 is "a test measures and is kept" "$(ai ai_model_test '{"req":{"model":"test_live","samples":1,"prompt_tokens":200,"output_tokens":100}}')$(ai ai_benchmark_list '{"model":"test_live"}')" "json.loads(a.split('][')[0] + ']')[0]['ok'] and json.loads(a.split('][')[0] + ']')[0]['latency_ms'] > 0 and a.count('tested_at') == 2"
 is "they all go again" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(for m in $M1 $M2 $M3; do ai ai_model_delete "{\"sid\":\"$m\"}"; done) $(for c in $C $D; do ai ai_connection_delete "{\"sid\":\"$c\"}"; done)" "a.split() == ['true'] * 6"
+
+# The network drive: a user of this test, no file of anybody.
+DRIVER=7e58$(printf "%036x" "$(date +%s%N)")
+web() { curl -s -m 20 -o /dev/null -w '%{http_code}' "$@" || true; }
+body() { curl -s -m 20 "$@" || true; }
+is "no drive" "$(call router drive_get)" "a == {'open': False, 'services': []}"
+is "a drive is of a user" "$(call router drive_open "{\"user_key\":\"$DRIVER\"}")" "'no user of this Hero' in a"
+DRV=$(call users user_set "{\"data\":{\"user_key\":\"$DRIVER\",\"name\":\"test_drive\",\"admin\":true}}" | tr -d '"')
+STATE=$(call router drive_open "{\"user_key\":\"$DRIVER\"}")
+is "a drive" "$STATE" "a['open'] and 18900 <= a['port'] < 19000 and a['user_key'] == '$DRIVER' and a['url'].endswith('/local/')"
+URL=$(printf %s "$STATE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])'); TOP=${URL%local/}
+is "the same one again" "$(call router drive_open "{\"user_key\":\"$DRIVER\"}")" "a['url'] == '$URL'"
+is "its folders" "$(body -X PROPFIND -H 'Depth: 1' "$TOP")" "a.count('<d:response>') == 2 and '/local/</d:href>' in a"
+is "a folder of the router is only looked at" "$(web -X PUT -d x "$URL"new)$(web -X DELETE "$URL")$(web "$URL")" "a == 404403405"
+is "no depth, a page, another key, another host" "$(web -X PROPFIND "$URL")$(web -H 'Origin: http://x' "$URL")$(web "${URL/hk_/hk_0}")$(web -H 'Host: evil.test' "$URL")" "a == 403403404403"
+STAY=$(head -c 3000000 /dev/zero | web -T - "$URL".DS_Store)$(body "$URL".DS_Store | wc -c)$(web -X MOVE -H "Destination: ${URL}._b" "$URL".DS_Store)$(web -I "$URL".DS_Store)$(web -X DELETE "$URL"._b)
+is "what a program writes for itself stays here" "$STAY" "a == 2013000000201404204"
+is "its key is among the secrets" "$(call secrets secret_find '{"req":{"key":"HERO_DRIVE_KEY"}}')$(call secrets secret_get_by_key '{"key":"HERO_DRIVE_KEY"}' | grep -c hk_)" "a.endswith('1')"
+is "closed" "$(call router drive_close)$(call router drive_close)$(web "$URL")" "a == 'truefalse000'"
+call users user_delete "{\"sid\":\"$DRV\"}" >/dev/null
+is "the farm does not build this router" "$(call router router_upgrade '{"req":{}}')$(call router router_upgrade '{"req":{"services":["hero_db","hero_router"]}}')" "a.count('written in Blood') == 2"
+is "a builder has a name" "$(call router router_upgrade '{"req":{"services":["hero_db"],"builder_node":"a b"}}')" "'is not the name of a Hero' in a"
 
 echo "$good steps are good"

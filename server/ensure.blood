@@ -62,7 +62,7 @@ priv fn head_of(repo: str, branch: str) -> str needs { std.sys.Process, std.task
 
 /// Has the farm build for this machine and follows that. Gives the report to install from.
 priv fn build(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> str
-    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     step(j.id, group, .Building, "asking the farm to build")
     // The farm gives out only what the branch points at. An older commit is asked for only when the head cannot be read.
@@ -106,7 +106,7 @@ priv fn wait(id: str, seconds: i64) needs { Desk, std.sys.Clock, std.tasks.Tasks
 priv enum Todo { Nothing, Newest, This { drop: str }, Ended }
 
 priv fn todo_of(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> Todo
-    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     if f.verdict == .Unknown { fail Failed { why: f.note.clone() } }
     if f.verdict == .Current { return .Nothing }
@@ -140,7 +140,7 @@ priv fn install_one(j: Job, repo: str, todo: Todo) needs { Desk, rpcbin.Live, ro
 
 /// Starts what has programs, and looks again. `false`: it did not start, and may be tried later.
 priv fn finish(j: Job, group: Vec<u64>, last: bool) -> bool
-    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     let repo = label(j.id, group)
     if j.order.start {
@@ -183,7 +183,7 @@ priv fn up(id: str, name: str) -> str needs { Desk, rpcbin.Live, router.Box, rou
 
 /// One repository from the first look to the last. `false`: its start is tried once more at the end.
 priv fn one_repo(j: Job, group: Vec<u64>) -> bool
-    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     try {
         must_go_on(j.id)?
@@ -211,7 +211,7 @@ priv fn one_repo(j: Job, group: Vec<u64>) -> bool
     }
 }
 
-priv fn some(j: Job, first: u64) -> Vec<u64> needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn some(j: Job, first: u64) -> Vec<u64> needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let late: Vec<u64> = []
     let i = first
     while i < j.groups.len() { if !one_repo(j, j.groups[i]) { late.push(i) }; i += j.order.report.parallel.to_u64() }
@@ -220,7 +220,7 @@ priv fn some(j: Job, first: u64) -> Vec<u64> needs { std.sys.Process, Desk, rpcb
 
 /// The whole job.
 pub fn ensure_all(id: str)
-    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed }
+    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed }
 {
     let .Some(o) = Desk.order_of(id) else { fail Failed { why: "the report is gone" } }
     let until = router.now() + o.seconds

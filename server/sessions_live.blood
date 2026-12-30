@@ -6,6 +6,8 @@ namespace router.sessions
 priv const IDLE_SECS: u64 = 600
 priv const LONGEST_SECS: u64 = 86400
 priv const MOST: u64 = 10000
+/// The service that the network drive says it is. Its sessions are for files only, and never of an admin.
+pub const DRIVE: str = "hero_router_drive"
 
 pub struct Open { pub of: LocalSession, pub made: u64, pub used: u64, pub ends_at: i64 }
 
@@ -90,15 +92,16 @@ priv fn info(id: rpcbin.Bin, of: LocalSession, ends_at: i64) -> SessionInfo need
     if of.router_key is .Some(key) {
         admin = router.remoting.is_admin(key)?
         if user is .None { user = router.users.named(key, router.now())? }
-    } else if user is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin }
+    } else if user is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin && of.r#service != DRIVE }
     SessionInfo {
         rpc_session: id.clone(), box, admin, router_key: of.router_key.clone(), user_key: user, anonymous: of.anonymous,
-        vid: of.vid, flow: of.flow.clone(), lang: of.lang.clone(), ends_at: rpcbin.Time { secs: ends_at },
+        access_key: if of.r#service == DRIVE { .Some("drive") } else { .None }, vid: of.vid, flow: of.flow.clone(), lang: of.lang.clone(), ends_at: rpcbin.Time { secs: ends_at },
     }
 }
 
 pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs { sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Clock } fails { rpcbin.Fault } {
     if is_box(of) { return true }
+    if of.r#service == DRIVE && domain != "vfs" { return false }
     if of.router_key is .Some(key) { return router.remoting.check(key, name, domain, .Some(method.clone()))?.allowed }
     let .Some(k) = of.user_key else { return false }
     let .Some(u) = router.users.live_user(k, router.now())? else { return false }
@@ -107,7 +110,7 @@ pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs 
     false
 }
 
-pub layer SessionsApi.Live: SessionsApi needs { Table, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
+pub layer SessionsApi.Live: SessionsApi needs { Table, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
     fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } {
         let s = found(rpc_session)?
         info(rpc_session, s.of, s.ends_at)?
@@ -120,7 +123,10 @@ pub layer SessionsApi.Live: SessionsApi needs { Table, router.remoting.Known, ro
     fn session_may(req: MayQuestion) -> bool fails { rpcbin.Fault } { may(found(req.rpc_session)?.of, req.r#service, req.domain, req.method)? }
     fn session_open_local(req: LocalSession) -> SessionInfo fails { rpcbin.Fault } {
         let of = checked(req)?
-        if of.hero is .Some(_) { rpcbin.not_made<()>("session_open_local for another Hero")? }
+        if of.hero is .Some(h) {
+            if of.clients.is_empty() { fail store.refused("name the services to call on the other Hero") }
+            for c in of.clients { router.frames.mount(h, c.r#service)? }
+        }
         let id = rpcbin.Bin { bytes: std.sys.Random.bytes(16) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } }
         let ends_at = router.now() + LONGEST_SECS.to_i64()
         let opened = info(id, of, ends_at)?

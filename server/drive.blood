@@ -1,0 +1,522 @@
+/// This Hero as a network drive: the file systems of its services as one WebDAV tree, for the programs of this computer.
+///
+///     http://127.0.0.1:<port>/dav/<key>/local/<service>/<file system>/<path>
+///
+/// It has a port of its own, so a page in a file never has the rights of the pages of the router. Only who has the address
+/// comes in: the key is in it. The rights are those of one user, for files only. The HTTP library does not know the words of
+/// WebDAV, so the few lines of HTTP that a drive needs are here.
+namespace router.drive
+
+priv const FIRST: u16 = 18900
+priv const AFTER: u16 = 19000
+/// Where the key is among the secrets.
+pub const KEY_NAME: str = "HERO_DRIVE_KEY"
+priv const HERO: str = "local"
+/// A program asks for the names of the file systems with every step it takes: they are kept this long, in ms.
+priv const NAMES_MS: i64 = 5000
+/// What is kept in memory of `.DS_Store` and the like.
+priv const OWN_FILE_MOST: u64 = 4194304
+priv const OWN_FILES_MOST: u64 = 33554432
+priv const HEAD_MOST: u64 = 65536
+/// How long a program may be silent, in ms.
+priv const SILENT_MS: i64 = 30000
+/// So many requests are answered at a time.
+pub const HANDS: u64 = 4
+
+@derive(std.Json) pub struct Row { pub user_key: str, pub port: u16, pub made_at: i64 = 0 }
+pub struct Live { pub row: Row, pub root: str }
+pub struct State { pub live: Option<Live> = .None, pub heard: str = "", pub error: str = "", pub names: Map<str, (i64, Vec<VfsInfo>)> = Map.new(), pub files: Map<str, Vec<u8>> = Map.new() }
+
+/// The drive that is open, and what is remembered for it.
+pub shareable service Drive {
+    fn now() -> Option<Live>
+    fn set(live: Option<Live>, error: str)
+    fn error() -> str
+    /// The root that is listened for at its port.
+    fn heard() -> str
+    fn hear(root: str)
+    fn names(service: str, now: i64) -> Option<Vec<VfsInfo>>
+    fn keep_names(service: str, now: i64, all: Vec<VfsInfo>)
+    fn file(at: str) -> Option<Vec<u8>>
+    fn keep_file(at: str, bytes: Vec<u8>)
+    fn drop_file(at: str)
+}
+pub layer Drive.Kept(all: std.sync.Mutex<State>): Drive {
+    fn now() -> Option<Live> { all.with { mut s => s.live.clone() } }
+    fn set(live: Option<Live>, error: str) { all.with { mut s => s = State { live: live.clone(), error: error.clone(), heard: s.heard.clone() } } }
+    fn error() -> str { all.with { mut s => s.error.clone() } }
+    fn heard() -> str { all.with { mut s => s.heard.clone() } }
+    fn hear(root: str) { all.with { mut s => s.heard = root.clone() } }
+    fn names(service: str, now: i64) -> Option<Vec<VfsInfo>> { all.with { mut s => match s.names.get_view(service) { .Some(x) => { let (at, list) = x.to_owned(); if now - at < NAMES_MS { std.Option.Some(list) } else { std.Option.None } }, .None => std.Option.None } } }
+    fn keep_names(service: str, now: i64, all_names: Vec<VfsInfo>) { all.with { mut s => let _ = s.names.insert(service.clone(), (now, all_names.clone())) } }
+    fn file(at: str) -> Option<Vec<u8>> { all.with { mut s => if s.files.get_view(at) is .Some(b) { std.Option.Some(b.to_owned()) } else { std.Option.None } } }
+    fn keep_file(at: str, bytes: Vec<u8>) {
+        all.with { mut s =>
+            let _ = s.files.remove(at)
+            let held = bytes.len()
+            for (_, b) in s.files.entries() { held += b.len() }
+            // More than fits: a program makes again what it wrote before.
+            if held > OWN_FILES_MOST { s.files.clear() }
+            let _ = s.files.insert(at.clone(), bytes.clone())
+        }
+    }
+    fn drop_file(at: str) { all.with { mut s => let _ = s.files.remove(at) } }
+}
+
+// Open, close, and what there is.
+
+priv fn listener(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }, std.sys.ListenOptions { backlog: 128 })? }
+priv fn is_free(port: u16) -> bool needs { std.sys.Net } { try { std.sys.Net.close_quiet(listener(port)?); true } catch { std.sys.IoError { .. } => false } }
+
+/// The drive that was open is open again. At the start of the router.
+pub fn resume() needs { Drive, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Stdio } {
+    let why = try {
+        let .Some(text) = router.kept("router", "drive")? else { return () }
+        let row = std.json.decode<Row>(text) catch { _ => fail store.refused("its row cannot be read: open the drive again") }
+        let .Some(s) = router.secrets.find(KEY_NAME)? else { fail store.refused("its key is gone: open the drive again") }
+        Drive.set(.Some(Live { row, root: "/dav/${s.value}" }), "")
+        ""
+    } catch { rpcbin.Fault { text, .. } => text }
+    if !why.is_empty() { std.sys.Stdio.eprintln("the network drive is not open: $why"); Drive.set(.None, why) }
+}
+
+priv fn whose(asked: Option<str>) -> str needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    if asked is .Some(k) {
+        let key = std.text.trim(k).lower()
+        if router.hex_key(key, 40) is .None || router.users.live_user(key, router.now())? is .None { fail store.refused("that is no user of this Hero") }
+        return key
+    }
+    let all = router.users.admins()?
+    if all.is_empty() { fail store.refused("this Hero has no admin user: a drive is for a user, name one") }
+    if all.len() > 1 { fail store.refused("this Hero has more than one admin user: name whose drive it is") }
+    all[0].clone()
+}
+
+pub fn open(user: Option<str>) needs { Drive, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let user_key = whose(user)?
+    if Drive.now() is .Some(l) && l.row.user_key == user_key { return () }
+    let _ = close()?
+    let port = for p in FIRST..AFTER { if is_free(p) { break p } } else { 0u16 }
+    if port == 0 { fail store.refused("no free port from $FIRST to ${AFTER - 1}") }
+    let row = Row { user_key, port, made_at: router.now() }
+    let secret = "hk_${rpcbin.hex(router.random(24)?)}"
+    let at = router.secrets.now_ms()
+    let _ = router.secrets.write([router.secrets.Kept { key: KEY_NAME.clone(), value: secret.clone(), description: "The key in the address of this Hero's network drive (router.drive_open)", created_at: at, updated_at: at }])?
+    router.keep_as("router", "drive", std.json.encode(row))?
+    let root = "/dav/$secret"
+    Drive.set(.Some(Live { row, root: root.clone() }), "")
+    // The address is good when somebody listens there.
+    for _ in 0..150 { if Drive.heard() == root || Drive.now() is .None { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    if Drive.heard() != root { fail store.refused(if Drive.error().is_empty() { "the drive does not start" } else { Drive.error() }) }
+}
+
+/// Ends the key. False: there was none.
+pub fn close() -> bool needs { Drive, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let there = router.kept("router", "drive")? is .Some(_)
+    Drive.set(.None, "")
+    router.drop_kept("router", "drive")?
+    let _ = router.secrets.drop_secret(KEY_NAME)?
+    // When this is done, nobody listens there any more.
+    for _ in 0..75 { if Drive.heard().is_empty() { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    there
+}
+
+/// The services with files that the user may see.
+priv fn services(user: str) -> Vec<str> needs { Drive, router.Box, router.Interfaces, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let now = router.signing.clock_ms()
+    let all: Vec<str> = []
+    if Drive.names("", now) is .Some(known) { all = [v.name.clone() for v in known] } else {
+        for name in router.socket_names(router.Box.sockets()) {
+            let about = router.Interfaces.about(name)
+            let domains = if about is .Some(a) { a.domains.clone() } else { router.look(router.Box.sockets(), name).about.domains.clone() }
+            if domains.contains("vfs") { all.push(name.clone()) }
+        }
+        all.sort()
+        Drive.keep_names("", now, [VfsInfo { id: "", name: n.clone() } for n in all])
+    }
+    [n.clone() for n in all if router.sessions.may(session_for(user), n, "vfs", "vfs_list") ?? false]
+}
+
+pub fn state(near: bool) -> router.router.DriveState needs { Drive, router.Box, router.Interfaces, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let error = Drive.error()
+    let .Some(l) = Drive.now() else { return router.router.DriveState { error: if error.is_empty() { .None } else { .Some(error) } } }
+    // Whoever has the address has the files: it is not for a caller on another machine.
+    router.router.DriveState { open: true, url: if near { .Some("http://127.0.0.1:${l.row.port}${l.root}/$HERO/") } else { .None }, port: .Some(l.row.port), user_key: .Some(l.row.user_key.clone()), services: services(l.row.user_key), error: if error.is_empty() { .None } else { .Some(error) } }
+}
+
+// The port.
+
+/// Listens as long as a drive is open. `line` takes the connections to who answers.
+pub fn listen(line: std.sync.Channel<i32>) needs { Drive, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(100000000) {
+            let .Some(l) = Drive.now() else { continue }
+            let why = try { take_all(l, line)?; "" } catch { std.sys.IoError { kind, .. } => "port ${l.row.port} cannot be listened on: ${kind.message()}" }
+            Drive.hear("")
+            // The address is in the programs that use the drive, so a port that is taken means no drive, never another port.
+            if !why.is_empty() { Drive.set(.None, why); std.sys.Stdio.eprintln("the network drive is not open: $why") }
+        }
+    }
+}
+priv fn take_all(l: Live, line: std.sync.Channel<i32>) needs { Drive, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let at = listener(l.row.port)?
+    defer std.sys.Net.close_quiet(move at)
+    Drive.hear(l.root)
+    loop {
+        if Drive.now() is .Some(n) && n.root == l.root {} else { return () }
+        let raw = with_timeout(std.time.millis(500)) { std.os.into_raw(std.sys.Net.accept(at)?) } catch { std.tasks.Timeout { .. } => continue, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+        if line.try_send(raw) is .Err(_) { return () }
+    }
+}
+
+/// Answers one connection after the other.
+pub fn work(line: std.sync.Channel<i32>) needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let raw = line.recv() catch { std.sync.ChannelClosed { .. } => return () }
+        let fd = std.os.from_raw(raw)
+        defer std.sys.Net.close_quiet(move fd)
+        // A program that hangs up is no trouble of ours.
+        let _ = try { one(fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// What a request brings after its first lines.
+priv struct Coming { priv held: Vec<u8> = [], priv left: u64 = 0, priv chunked: bool = false, priv done: bool = false }
+
+/// More of the request, or nothing at its end.
+priv fn receive(fd: std.os.Fd, most: u64) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } fails { Stop } {
+    with_timeout(std.time.millis(SILENT_MS)) { some_bytes(fd, most)? } catch { std.tasks.Timeout { .. } => fail Stop { status: 408, text: "nothing came" }, std.sys.IoError { .. } => fail Stop { status: 400, text: "the connection broke off" } }
+}
+priv fn some_bytes(fd: std.os.Fd, most: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, most)?
+    std.bytes.Bytes.into_vec(move rx)
+}
+priv fn Coming.line(mut c: Coming, fd: std.os.Fd) -> str needs { std.sys.Net, std.tasks.Tasks } fails { Stop } {
+    loop {
+        for i in 1u64..c.held.len() {
+            if c.held[i] == 10 && c.held[i - 1] == 13 {
+                let text = std.text.from_utf8(c.held[0..i - 1].to_vec()) ?? ""
+                c.held = c.held[i + 1..c.held.len()].to_vec()
+                return text
+            }
+        }
+        if c.held.len() > 4096 { fail Stop { status: 400, text: "a line that is too long" } }
+        let more = receive(fd, 65536)?
+        if more.is_empty() { fail Stop { status: 400, text: "the file broke off" } }
+        c.held.append_move(more)
+    }
+}
+/// The next piece of what the request brings. Nothing: that was all.
+priv fn Coming.next(mut c: Coming, fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } fails { Stop } {
+    if c.left == 0 && c.chunked && !c.done {
+        let line = c.line(fd)?
+        let end = line.find(";") ?? line.len()
+        c.left = std.num.parse_u64_radix(std.text.trim(line[0..end]), 16) catch { _ => fail Stop { status: 400, text: "a chunk without its length" } }
+        if c.left == 0 { c.done = true; while !c.line(fd)?.is_empty() {} } else { c.left += 2 }
+    }
+    if c.done || c.left == 0 { return [] }
+    if c.held.is_empty() {
+        c.held = receive(fd, 262144)?
+        if c.held.is_empty() { fail Stop { status: 400, text: "the file broke off" } }
+    }
+    let n = std.num.min(c.left, c.held.len())
+    let out = c.held[0..n].to_vec()
+    c.held = c.held[n..c.held.len()].to_vec()
+    c.left -= n
+    if c.chunked {
+        // The two signs at the end of a chunk are no part of it.
+        let over = if c.left < 2 { 2 - c.left } else { 0 }
+        out = out[0..out.len() - std.num.min(over, out.len())].to_vec()
+        if out.is_empty() { return c.next(fd)? }
+    }
+    out
+}
+priv fn Coming.all(mut c: Coming, fd: std.os.Fd, most: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.tasks.Tasks } fails { Stop } {
+    let out: Vec<u8> = []
+    loop {
+        let more = c.next(fd)?
+        if more.is_empty() { return .Some(out) }
+        if out.len() + more.len() > most { return .None }
+        out.append_move(more)
+    }
+}
+
+priv fn word_of(status: u16) -> str {
+    match status { 200 => "OK", 201 => "Created", 204 => "No Content", 206 => "Partial Content", 207 => "Multi-Status", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 412 => "Precondition Failed", 416 => "Range Not Satisfiable", 423 => "Locked", 501 => "Not Implemented", 507 => "Insufficient Storage", _ => "Answer" }
+}
+priv fn first_lines(a: Answer, size: u64) -> Vec<u8> {
+    let out = "HTTP/1.1 ${a.status} ${word_of(a.status)}\r\nconnection: close\r\n"
+    for (n, v) in a.lines { out.push("$n: ${v.replace("\r", "").replace("\n", "")}\r\n") }
+    if a.status != 204 { out.push("content-length: $size\r\n") }
+    out.push("\r\n")
+    std.bytes.of_str(out)
+}
+
+/// An answer, or a file that is read while it goes out.
+enum Out { Said(Answer), File { head: Answer, r#from: Reading } }
+/// A part of a file of a service that is being read.
+struct Reading { service: str = "", user: str = "", vfs: str = "", path: str = "", etag: str = "", at: u64 = 0, end: u64 = 0 }
+fn Reading.next(mut r: Reading) -> Vec<u8> needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    if r.at >= r.end { return [] }
+    let b = ask<FileReadReq, rpcbin.Bin>(r.service, r.user, "file_read", "req", FileReadReq { vfs: r.vfs.clone(), path: r.path.clone(), etag: r.etag.clone(), offset: r.at, size: std.num.min(r.end - r.at, MOST_BYTES).to_u32() })?
+    if b.bytes.is_empty() { fail Stop { status: 502, text: "the file ended too early" } }
+    r.at += b.bytes.len()
+    b.bytes
+}
+
+priv fn one(fd: std.os.Fd) needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let got: Vec<u8> = []
+    let end: u64 = 0
+    while end == 0 {
+        let more = receive(fd, 65536) catch { Stop { .. } => return () }
+        if more.is_empty() || got.len() > HEAD_MOST { return () }
+        let start = if got.len() > 3 { got.len() - 3 } else { 0 }
+        got.append_move(more)
+        for i in start..got.len() { if i + 4 <= got.len() && got[i] == 13 && got[i + 1] == 10 && got[i + 2] == 13 && got[i + 3] == 10 { end = i; break } }
+    }
+    let .Some(h) = head_of(std.text.from_utf8(got[0..end].to_vec()) ?? "") else { std.sys.Net.send(fd, first_lines(plain(400), 0))?; return () }
+    let chunked = (h.get("transfer-encoding") ?? "").lower().contains("chunked")
+    let c = Coming { held: got[end + 4..got.len()].to_vec(), left: if chunked { 0 } else { std.text.parse_u64(h.get("content-length") ?? "0") ?? 0 }, chunked }
+    let is_head = h.method == "HEAD"
+    let out = try { answer(h, mut c, fd)? } catch { Stop { status, text } => Out.Said(Stop { status, text }.answer()) }
+    match move out {
+        .Said(a) => {
+            std.sys.Net.send(fd, first_lines(a, a.text.len()))?
+            if !is_head { std.sys.Net.send(fd, a.text)? }
+        },
+        .File { head, r#from: r } => {
+            std.sys.Net.send(fd, first_lines(head, r.end - r.at))?
+            // The answer has begun: it can only break off, so that no program takes half a file for a whole one.
+            while !is_head { let b = r.next() catch { Stop { .. } => return () }; if b.is_empty() { break }; std.sys.Net.send(fd, b)? }
+        },
+    }
+    // What the program still sends is read, else it would lose the answer.
+    std.sys.Net.shutdown_write(fd)?
+    for _ in 0..32 { let more = receive(fd, 262144) catch { Stop { .. } => break }; if more.is_empty() { break } }
+}
+
+// What a program asks.
+
+/// The names in an address after the key. Nothing: not with this key.
+priv fn names_in(l: Live, at: str) -> Option<Vec<str>> fails { Stop } {
+    if !at.starts_with("/dav/") { return .None }
+    let parts = at.split("/")
+    if !std.crypto.ct_eq(std.bytes.of_str("/dav/${parts[2]}"), std.bytes.of_str(l.root)) { return .None }
+    let out: Vec<str> = []
+    for i in 3..parts.len() { if !parts[i].is_empty() { out.push(name_of(parts[i])?) } }
+    .Some(out)
+}
+priv fn joined(names: Vec<str>, start: u64) -> str { if names.len() <= start { "" } else { std.text.join([n.clone() for n in names[start..names.len()]], "/") } }
+
+/// One file system, for the user of the drive.
+struct Files { service: str, user: str, vfs: str, root: str }
+enum Place { Folder(Vec<str>), In(Files) }
+priv fn elsewhere() -> Stop { Stop { status: 502, text: "the destination is not in this file system" } }
+
+priv fn place(l: Live, names: Vec<str>) -> Place needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let none = Stop { status: 404, text: "not in this drive" }
+    if names.is_empty() { return .Folder([HERO.clone()]) }
+    if names[0] != HERO { fail none }
+    let user = l.row.user_key.clone()
+    let all = services(user)
+    if names.len() == 1 { return .Folder(all) }
+    let service = names[1].clone()
+    if !all.contains(service) { fail none }
+    let now = router.signing.clock_ms()
+    let found: Vec<VfsInfo> = []
+    if Drive.names(service, now) is .Some(known) { found = known.clone() } else {
+        let after: Option<str> = .None
+        loop {
+            let page = ask<Option<str>, VfsPage>(service, user, "vfs_list", "after", after)?
+            for v in page.items { found.push(v.clone()) }
+            after = page.next.clone()
+            if after is .None { break }
+        }
+        Drive.keep_names(service, now, found)
+    }
+    if names.len() == 2 { return .Folder([v.name.clone() for v in found]) }
+    for v in found { if v.name == names[2] { return .In(Files { service, user, vfs: v.id.clone(), root: address(l.root, joined(names[0..3].to_vec(), 0), false) }) } }
+    fail none
+}
+
+priv fn answer(h: Head, mut c: Coming, fd: std.os.Fd) -> Out needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let .Some(l) = Drive.now() else { return .Said(plain(404)) }
+    if !from_a_program(h, l.row.port) { fail Stop { status: 403, text: "this is for programs, not for pages" } }
+    let .Some(names) = names_in(l, h.path)? else { return .Said(plain(404)) }
+    if h.method == "OPTIONS" { return .Said(options()) }
+    if (h.get("expect") ?? "").lower() == "100-continue" { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")) catch { std.sys.IoError { .. } => fail Stop { status: 400, text: "the connection broke off" } } }
+    let at = address(l.root, joined(names, 0), false)
+    if !names.is_empty() && stays_here(names[names.len() - 1]) { return .Said(own_file(l, h, at, joined(names, 0), mut c, fd)?) }
+    let f = match place(l, names)? { .Folder(children) => return .Said(folder(l, h, names, children)), .In(f) => f.clone() }
+    let path = joined(names, 3)
+    match h.method {
+        "MOVE" | "COPY" => {
+            let .Some(to) = destination(h) else { fail Stop { status: 400, text: "missing Destination header" } }
+            let .Some(there) = names_in(l, to)? else { fail elsewhere() }
+            if !there.is_empty() && stays_here(there[there.len() - 1]) { fail elsewhere() }
+            if there.len() < 3 || there[1] != names[1] || there[2] != names[2] || there[0] != names[0] { return .Said(across(l, h, f, path, there, fd)?) }
+            let keep = (h.get("overwrite") ?? "").lower() == "f"
+            let _ = ask<VfsMoveReq, VfsEntry>(f.service, f.user, if h.method == "MOVE" { "path_move" } else { "path_copy" }, "req", VfsMoveReq { vfs: f.vfs.clone(), r#from: path, to: joined(there, 3), replace: !keep, check: check_of(h) })?
+            .Said(plain(201))
+        },
+        "MKCOL" => { let _ = f.entry_at<VfsPath>("dir_create", VfsPath { vfs: f.vfs.clone(), path })?; .Said(plain(201)) },
+        "PUT" => {
+            let from = Source { net: c.clone(), near: true }
+            let e = save(f, path, check_of(h), mut from, fd)?
+            .Said(Answer { status: 201, lines: [("etag", "\"${e.etag}\"")] })
+        },
+        "GET" | "HEAD" => read(f, path, h)?,
+        "PROPFIND" => .Said(found_at(f, path, h)?),
+        "DELETE" => { let _ = ask<VfsChangeReq, bool>(f.service, f.user, "path_delete", "req", VfsChangeReq { vfs: f.vfs.clone(), path, check: check_of(h) })?; .Said(plain(204)) },
+        "LOCK" => .Said(lock(f, path, h, mut c, fd)?),
+        "UNLOCK" => {
+            let .Some(id) = token_of(h) else { fail Stop { status: 400, text: "missing Lock-Token header" } }
+            .Said(plain(if ask<str, bool>(f.service, f.user, "lock_release", "lock", id)? { 204 } else { 409 }))
+        },
+        "PROPPATCH" => { let e = f.entry(path)?; .Said(patched(address(f.root, path, e.kind == .Dir))) },
+        _ => .Said(plain(405)),
+    }
+}
+
+fn Files.entry_at<P: rpcbin.Wire>(f: Files, method: str, p: P) -> VfsEntry needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } { ask<P, VfsEntry>(f.service, f.user, method, "req", p)? }
+fn Files.entry(f: Files, path: str) -> VfsEntry needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } { f.entry_at<VfsPath>("entry_get", VfsPath { vfs: f.vfs.clone(), path: path.clone() })? }
+
+/// The folders above a file system: they are only looked at.
+priv fn folder(l: Live, h: Head, names: Vec<str>, children: Vec<str>) -> Answer {
+    if h.method == "GET" || h.method == "HEAD" { return plain(405) }
+    if h.method != "PROPFIND" { return Stop { status: 403, text: "this folder is made by hero_router: change what is in a file system" }.answer() }
+    let .Some(deep) = with_children(h) else { return no_depth() }
+    let e = VfsEntry { kind: .Dir, modified: rpcbin.Time { secs: l.row.made_at } }
+    let (rows, own) = ("", joined(names, 0))
+    show(mut rows, l.root, own, e)
+    if deep { for child in children { show(mut rows, l.root, if own.is_empty() { child.clone() } else { "$own/$child" }, e) } }
+    listing(rows)
+}
+
+priv fn found_at(f: Files, path: str, h: Head) -> Answer needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let .Some(deep) = with_children(h) else { return no_depth() }
+    let own = f.entry(path)?
+    let rows = ""
+    show(mut rows, f.root, path, own)
+    if deep && own.kind == .Dir {
+        let after: Option<str> = .None
+        loop {
+            let page = ask<DirListReq, VfsEntries>(f.service, f.user, "dir_list", "req", DirListReq { vfs: f.vfs.clone(), path: path.clone(), after })?
+            for e in page.items { if !stays_here(e.name) { show(mut rows, f.root, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, e) } }
+            after = page.next.clone()
+            if after is .None { break }
+        }
+    }
+    listing(rows)
+}
+
+priv fn read(f: Files, path: str, h: Head) -> Out needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let e = f.entry(path)?
+    if e.kind == .Dir { return .Said(plain(405)) }
+    let a = Answer { status: 200, lines: [("etag", "\"${e.etag}\""), ("accept-ranges", "bytes")] }
+    let (start, end) = match piece_of(h, e.size) {
+        .Whole => (0u64, e.size),
+        .Part { r#from: x, to } => { a.status = 206; a.lines.push(("content-range", "bytes $x-${to - 1}/${e.size}")); (x, to) },
+        .Nowhere => { a.status = 416; a.lines.push(("content-range", "bytes */${e.size}")); (0u64, 0u64) },
+    }
+    // For HEAD nothing is read, and the length is that of the file: it is said here, and not counted.
+    if h.method == "HEAD" { a.text = []; return .File { head: a, r#from: Reading { at: start, end } } }
+    .File { head: a, r#from: Reading { service: f.service.clone(), user: f.user.clone(), vfs: f.vfs.clone(), path: path.clone(), etag: e.etag.clone(), at: start, end } }
+}
+
+/// Where the content of a file comes from: the program, or another file system.
+struct Source { net: Coming = Coming {}, other: Reading = Reading {}, near: bool = false }
+priv fn more_of(mut s: Source, fd: std.os.Fd) -> Vec<u8> needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    if s.near { s.net.next(fd)? } else { s.other.next()? }
+}
+
+/// Saves what comes in: a small file in one call, a large one as an upload.
+priv fn save(f: Files, path: str, check: VfsCheck, mut s: Source, fd: std.os.Fd) -> VfsEntry needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let upload = ""
+    try { save_in(f, path, check, mut s, fd, mut upload)? } catch { Stop { status, text } => {
+        // It ends by itself too, only later.
+        if !upload.is_empty() { let _ = ask<str, bool>(f.service, f.user, "upload_abort", "upload", upload) ?? false }
+        fail Stop { status, text }
+    } }
+}
+priv fn save_in(f: Files, path: str, check: VfsCheck, mut s: Source, fd: std.os.Fd, mut upload: str) -> VfsEntry needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let held: Vec<u8> = []
+    let (sent, ended) = (0u64, false)
+    loop {
+        while !ended && held.len() <= MOST_BYTES { let more = more_of(mut s, fd)?; if more.is_empty() { ended = true } else { held.append_move(more) } }
+        if ended && upload.is_empty() && held.len() <= MOST_BYTES { return f.entry_at<FilePutReq>("file_put", FilePutReq { vfs: f.vfs.clone(), path: path.clone(), data: rpcbin.Bin { bytes: held.clone() }, check: check.clone() })? }
+        if ended && held.is_empty() { return f.entry_at<UploadCommitReq>("upload_commit", UploadCommitReq { upload: upload.clone(), size: sent })? }
+        if upload.is_empty() { upload = ask<VfsChangeReq, VfsUpload>(f.service, f.user, "upload_open", "req", VfsChangeReq { vfs: f.vfs.clone(), path: path.clone(), check: check.clone() })?.id }
+        let n = std.num.min(held.len(), MOST_BYTES)
+        let _ = ask<UploadWriteReq, VfsUpload>(f.service, f.user, "upload_write", "req", UploadWriteReq { upload: upload.clone(), offset: sent, data: rpcbin.Bin { bytes: held[0..n].to_vec() } })?
+        sent += n
+        held = held[n..held.len()].to_vec()
+    }
+}
+
+/// A file from one file system to another. The old one goes only when the new one is safe.
+priv fn across(l: Live, h: Head, f: Files, path: str, there: Vec<str>, fd: std.os.Fd) -> Answer needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let into = match place(l, there)? { .In(x) => x.clone(), .Folder(_) => fail elsewhere() }
+    let (e, target) = (f.entry(path)?, joined(there, 3))
+    // A folder: the program does it file by file then.
+    if e.kind == .Dir || target.is_empty() { fail elsewhere() }
+    let keep = (h.get("overwrite") ?? "").lower() == "f"
+    let from = Source { other: Reading { service: f.service.clone(), user: f.user.clone(), vfs: f.vfs.clone(), path: path.clone(), etag: e.etag.clone(), at: 0, end: e.size } }
+    let _ = save(into, target, VfsCheck { absent: keep }, mut from, fd)?
+    if h.method == "MOVE" { let _ = ask<VfsChangeReq, bool>(f.service, f.user, "path_delete", "req", VfsChangeReq { vfs: f.vfs.clone(), path: path.clone(), check: VfsCheck { etag: .Some(e.etag.clone()) } })? }
+    plain(201)
+}
+
+/// With a text, a new lock; without, the one it holds for longer. A lock on a name that is not there makes an empty file, as
+/// the standard says.
+priv fn lock(f: Files, path: str, h: Head, mut c: Coming, fd: std.os.Fd) -> Answer needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
+    let .Some(asked) = c.all(fd, 65536)? else { fail Stop { status: 400, text: "the lock request is too long" } }
+    let (seconds, href) = (seconds_of(h), address(f.root, path, false))
+    if asked.is_empty() {
+        let .Some(held) = lock_of(h) else { fail Stop { status: 400, text: "a lock is renewed with an If header" } }
+        let given = ask<LockRenewReq, VfsLock>(f.service, f.user, "lock_renew", "req", LockRenewReq { lock: held, seconds }) catch { Stop { status, text } => {
+            // The program held a lock that is over: it has to know that.
+            if status == 404 { return plain(412) }
+            fail Stop { status, text }
+        } }
+        return locked(200, given.id, href, seconds)
+    }
+    let there = try { let _ = f.entry(path)?; true } catch { Stop { status, text } => if status == 404 { false } else { fail Stop { status, text } } }
+    if !there { let _ = f.entry_at<FilePutReq>("file_put", FilePutReq { vfs: f.vfs.clone(), path: path.clone(), data: rpcbin.Bin { bytes: [] }, check: VfsCheck { absent: true } })? }
+    let given = ask<LockTakeReq, VfsLock>(f.service, f.user, "lock_take", "req", LockTakeReq { vfs: f.vfs.clone(), path: path.clone(), seconds })?
+    locked(if there { 200 } else { 201 }, given.id, href, seconds)
+}
+
+/// `.DS_Store`, `._name` and `~$$name` never reach a service.
+priv fn own_file(l: Live, h: Head, at: str, path: str, mut c: Coming, fd: std.os.Fd) -> Answer needs { Drive, std.sys.Net, std.tasks.Tasks } fails { Stop } {
+    let there = Drive.file(at)
+    match h.method {
+        "PUT" => { let .Some(b) = c.all(fd, OWN_FILE_MOST)? else { return plain(507) }; Drive.keep_file(at, b); return plain(201) },
+        "LOCK" => { if there is .None { Drive.keep_file(at, []) }; return locked(200, "here", at, LOCK_USUAL) },
+        "UNLOCK" => return plain(204),
+        "MKCOL" | "COPY" => return plain(403),
+        _ => (),
+    }
+    let .Some(b) = there else { return plain(404) }
+    match h.method {
+        "GET" | "HEAD" => Answer { status: 200, text: b.clone() },
+        "DELETE" => { Drive.drop_file(at); plain(204) },
+        "PROPPATCH" => patched(at),
+        "PROPFIND" => {
+            let rows = ""
+            show(mut rows, l.root, path, VfsEntry { kind: .File, size: b.len(), etag: rpcbin.hex(std.hash.blake3(b)[0..8]), modified: rpcbin.Time { secs: l.row.made_at }, writable: true })
+            listing(rows)
+        },
+        "MOVE" => {
+            let .Some(to) = destination(h) else { fail elsewhere() }
+            let .Some(names) = names_in(l, to)? else { fail elsewhere() }
+            if names.is_empty() || !stays_here(names[names.len() - 1]) { fail elsewhere() }
+            Drive.drop_file(at)
+            Drive.keep_file(address(l.root, joined(names, 0), false), b)
+            plain(201)
+        },
+        _ => plain(404),
+    }
+}

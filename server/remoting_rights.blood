@@ -2,6 +2,9 @@
 /// a few things that are open to every key.
 namespace router.remoting
 
+/// Whether every caller may ask this, also a visitor nobody knows.
+pub fn is_open_call(name: str, domain: str, method: str) -> bool { has(OPEN_CALLS, "$name/$domain/$method") }
+
 pub const EVERYONE: str = "*"
 pub const ADMINS_ONLY: str = "this is for the router's admins only"
 

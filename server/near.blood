@@ -83,6 +83,8 @@ priv fn meant(name: str) -> Meant needs { Box, std.sys.Fs } {
     if name == own || name == CONTRACT || name == NAME { Meant { name: own, right: CONTRACT, own: true } } else { Meant { name: running_name(Box.sockets(), name), right: name.clone(), own: false } }
 }
 
+pub fn meant_as(name: str) -> (str, str) needs { Box, std.sys.Fs } { let m = meant(name); (m.name.clone(), m.right.clone()) }
+
 /// For whom the call is done: the other Hero, or a visitor it passes on.
 priv fn sent_by(from: str, v: std.json.Value) -> rpcbin.LocalSession fails { rpcbin.Fault } {
     let out = rpcbin.LocalSession { r#service: NAME }
@@ -243,9 +245,19 @@ priv fn serve_stream(from: str, v: std.json.Value, l: Letter) -> Option<Said>
 
 /// Does what one message asks, and answers it.
 priv fn take(l: Letter)
-    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let from = std.sys.Clock.now()
+    if router.frames.is_frame(l.payload) {
+        let (out, target, status) = router.frames.answer_frame(l.from, l.payload)
+        let size: u64 = 0
+        if out is .Some(bytes) {
+            size = bytes.len()
+            answer_letter(l.id, l.ip, bytes) catch { Lost { text, .. } => std.sys.Stdio.eprintln("the network: an answer did not leave: $text") }
+        }
+        router.usage.Tally.note(router.usage.Call { direction: .In, key: l.from.clone(), ip: l.ip.clone(), target, status, ms: since(from), bytes_in: l.payload.len(), bytes_out: size }, now())
+        return ()
+    }
     let v = std.json.Value.parse(std.text.from_utf8(l.payload) ?? "") ?? std.json.Value.Null
     let said: Option<Said> = if !(v is .Object { .. }) { .Some(refused(400, "invalid envelope JSON", ["?/?/?"])) } else {
         match raw_text(v, "kind") { "http" => .Some(serve_page(l.from, v)), "stream" => serve_stream(l.from, v, l), _ => .Some(serve_call(l.from, v)) }
@@ -263,7 +275,7 @@ priv fn take(l: Letter)
 
 /// Takes messages, one after the other, until its task is cancelled.
 priv fn letter_hand()
-    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     scope {
         let until = std.tasks.scope_token()
@@ -277,7 +289,7 @@ priv fn letter_hand()
 
 /// All that answers other Heroes, until its task is cancelled.
 pub fn answer_heroes()
-    needs { Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
@@ -290,7 +302,7 @@ pub fn answer_heroes()
 
 /// A layer can only lend what came in as a param.
 priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>)
-    needs { Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     provide { Taps.Kept(water, bell) } {
         provide { Readers.Kept(reads) } {
