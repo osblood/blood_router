@@ -3,9 +3,9 @@
 runs that are there already."""
 import datetime, json, os, re, socket, statistics as st, subprocess, sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-SOCKET = os.path.expanduser("~/hero/var/sockets/local/hero_reflex/rpc.sock")
+SOCKET = os.path.expanduser("~/hero/var/sockets/local/hero_router/rpc.sock")
 def rpc(domain, method, params):
-    out = subprocess.run(["curl", "-sS", "-m", "20", "--unix-socket", SOCKET, f"http://x/api/{domain}/rpc", "--data-binary", "@-"],
+    out = subprocess.run(["curl", "-sS", "-m", "20", "--unix-socket", SOCKET, f"http://x/local/hero_reflex/api/{domain}/rpc", "--data-binary", "@-"],
                          input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}), capture_output=True, text=True).stdout
     d = json.loads(out)
     if "error" in d: sys.exit(f"{method}: {d['error']}")

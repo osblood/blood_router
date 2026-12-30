@@ -46,11 +46,16 @@ empty)
 archive)
   V=$(vid_of test_lumen)
   is "it is archived" "$(vault vault_archive "{\"vid\":$V}")" '.result.state == "archived"'
-  until_ 15 "a write is refused" '.error.code == -32006' company Late "$V"
-  until_ 15 "in Planner too" '.error.code == -32006' project Late "$V"
+  is "a write directly after is refused" "$(company Late "$V")" '.error.code == -32006'
+  is "in Planner too" "$(project Late "$V")" '.error.code == -32006'
   is "a read is not" "$(companies "$V")" '[.result[].name] | index("Lumen") != null'
   is "it is in use again" "$(vault vault_unarchive "{\"vid\":$V}")" '.result.state == "active"'
-  until_ 15 "and written in" '.result | length > 0' company Again "$V" ;;
+  is "and written in at once" "$(company Again "$V")" '.result | length > 0'
+  is "another place" "$(vault vault_instance_create "{\"req\":{\"vid\":$V,\"category\":\"business\",\"instance\":\"second\"}}")" '.result.path == "_osis/business/second"'
+  is "a write directly after goes" "$(company Moved "$V")" '.result | length > 0'
+  until_ 10 "it is in the new place" '.result.files | map(select(.path | endswith(".otoml"))) | length == 1' files test_lumen_data '_osis/business/second/crm/company/*'
+  is "and not in the old one" "$(files test_lumen_data '_osis/business/test_lumen/crm/company/*')" '.result.files | map(select(.path | endswith(".otoml"))) | length == 2'
+  until_ 10 "a read shows the new place only" '[.result[].name] == ["Moved"]' companies "$V" ;;
 again)
   is "the vault with a place" "$(vault vault_create '{"req":{"name":"test_stays"}}')" '.result.vid > 0'
   V=$(vid_of test_stays)

@@ -75,11 +75,12 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 | `make -C integration_tests drops` | drops and pools, alone and between two routers over the network |
 | `make test-compat` | the same questions to `hero_router` and `blood_router`, both running |
 | `make -C integration_tests live` | takes the place of `hero_router` on this Hero for about 10 seconds, asks every service something, and puts it back. First `make -C integration_tests start` |
+| `lab test --hflow --scenario vaults .` | a Hero in a container with this router, blood_foundry, blood_business and blood_planner: apps on vaults, about 25 seconds |
 | `make -C integration_tests/e2e performance` | both routers in containers under the same load, about 4 minutes; writes [docs/performance.md](docs/performance.md) |
 | `make -C integration_tests clean` | takes the test service and its databases away |
 
-In the place of `hero_router` (30 December 2026) every running service knew who called, except hero_planner and hero_proxy: they
-asked for the vaults, which were not written then; it was not tried again since.
+In the place of `hero_router` (30 December 2026, 11 seconds, `make -C integration_tests live`) 19 of the 20 services that ran gave their
+answer; hflow_planner was stopped by `hero_proc` together with `hero_router`. Drops, signing keys, logins and containers stayed as they were.
 
 ## Layout
 

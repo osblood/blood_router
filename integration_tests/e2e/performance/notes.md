@@ -23,4 +23,4 @@ Measured 2026-12-30 on the same machine (16 processors).
 | Debug, one line changed | | 5 s |
 | The program | 141 MB | 24 MB |
 
-Rust: `lab build` forced, not on the farm. On the build farm 53 builds of it in 14 days took 317 to 1,831 s, half of them more than 615 s. The Rust program holds the user interface and more code than the Blood one (278,000 lines against 35,000 written by hand), so this is the time for each router as it is, not for equal code.
+Rust: `lab build` forced, not on the farm. On the build farm 53 builds of it in 14 days took 317 to 1,831 s, half of them more than 615 s. The Rust program holds the user interface and more code: about 85,000 lines for the router itself, without tests, comments and the interface, against 35,000 of Blood, whose lines are longer, so this is the time for each router as it is, not for equal code.
