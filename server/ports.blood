@@ -8,6 +8,7 @@ pub shareable extern service Ports {
     priv fn accept_any() -> i32 = "hero_ports_accept"
     priv fn open(port: i32) -> i32 = "hero_ports_open"
     priv fn close(port: i32) = "hero_ports_close"
+    priv fn never_waits(fd: i32) -> i32 = "hero_ports_never_waits"
     fn end() = "hero_ports_end"
 }
 
@@ -27,6 +28,14 @@ pub layer AnyPort: std.sys.Unix needs { std.sys.Unix, Ports } {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fd = Ports.accept_any()
         if fd >= 0 { std.os.from_raw(fd) } else { fail std.sys.IoError { kind: if fd == AGAIN { .WouldBlock } else { .Other { code: 0 - fd } }, path: "" } }
+    }
+    ..
+}
+
+/// The server first tells its listener not to wait. On macOS the handle for all ports refuses that, and never waits anyway.
+pub layer AnyPortNet: std.sys.Net needs { std.sys.Net, Ports } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        if Ports.never_waits(fd.borrow().raw_fd()) == 0 { std.sys.Net.set_nonblocking(fd, on)? }
     }
     ..
 }

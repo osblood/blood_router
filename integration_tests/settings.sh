@@ -2,6 +2,7 @@
 # The node gets its settings again and again while the router answers many others: nobody may lose an answer by that, and
 # its links are there again each time. settings.sh BIN SERVICE
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
 BIN=$1 S=$2 HERE=$(cd "$(dirname "$0")" && pwd)
 "$HERE/nodes.sh" start "$BIN"; trap '"$HERE/nodes.sh" stop' EXIT
 cc -O2 -pthread "$HERE/e2e/performance/load.c" -o "$HERE/../target/load"

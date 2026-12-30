@@ -1,8 +1,16 @@
 /* Which account opened a TCP connection on this machine: see guard.blood. */
 #include <arpa/inet.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <netinet/tcp_fsm.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/proc_info.h>
+#else
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
@@ -39,6 +47,95 @@ static int is_loopback(int family, const uint32_t at[4]) {
     return at[0] == 0 && at[1] == 0 && at[2] == 0 && at[3] == htonl(1);
 }
 
+#ifdef __APPLE__
+/* macOS keeps the list of all connections for programs of Apple, and tells a program that is not root only what the
+ * processes of its own account have open. So the other end is looked for there: found is our own account, and all else is
+ * UNKNOWN. That also holds for root, whose processes cannot be seen: on macOS root does not come in at this door. */
+#define MOST_PROCESSES 16384
+#define MOST_FILES 65536
+
+struct ends { int family; uint32_t them[4], us[4]; uint16_t their_port, our_port; };
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t last; /* had the connection before this one: most often it has this one too */
+
+static int same_address(int family, const uint32_t want[4], const struct in4in6_addr *v4, const struct in6_addr *v6) {
+    return family == AF_INET ? v4->i46a_addr4.s_addr == want[0] : memcmp(v6->s6_addr, want, 16) == 0;
+}
+
+/* Whether this process has the other end open. The account that is told with a socket is always 0, so it is not used. */
+static int has(pid_t pid, const struct ends *w, struct proc_fdinfo **files, int *room) {
+    int n;
+    for (;;) {
+        n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, *files, *room);
+        if (n <= 0) return 0;
+        if (n < *room) break;
+        if (*room >= MOST_FILES * (int)sizeof **files) break;
+        struct proc_fdinfo *more = realloc(*files, (size_t)*room * 2);
+        if (!more) return 0;
+        *files = more;
+        *room *= 2;
+    }
+    for (int i = 0; i < n / (int)sizeof **files; i++) {
+        struct socket_fdinfo f;
+        if ((*files)[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        if (proc_pidfdinfo(pid, (*files)[i].proc_fd, PROC_PIDFDSOCKETINFO, &f, sizeof f) != (int)sizeof f || f.psi.soi_kind != SOCKINFO_TCP) continue;
+        const struct tcp_sockinfo *t = &f.psi.soi_proto.pri_tcp;
+        const struct in_sockinfo *s = &t->tcpsi_ini;
+        if ((uint16_t)s->insi_lport != w->their_port || (uint16_t)s->insi_fport != w->our_port) continue;
+        if (s->insi_vflag != (w->family == AF_INET ? INI_IPV4 : INI_IPV6)) continue;
+        int open = t->tcpsi_state == TCPS_ESTABLISHED || t->tcpsi_state == TCPS_CLOSE_WAIT || t->tcpsi_state == TCPS_FIN_WAIT_1 || t->tcpsi_state == TCPS_FIN_WAIT_2;
+        if (open && same_address(w->family, w->them, &s->insi_laddr.ina_46, &s->insi_laddr.ina_6)
+            && same_address(w->family, w->us, &s->insi_faddr.ina_46, &s->insi_faddr.ina_6)) return 1;
+    }
+    return 0;
+}
+
+/* Whether a process is of our account now: `last` may be the number of another one by this time. */
+static int is_ours(pid_t pid) {
+    struct proc_bsdshortinfo b;
+    return pid > 0 && proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &b, sizeof b) == (int)sizeof b && b.pbsi_uid == geteuid();
+}
+
+static int64_t ask(const struct ends *w) {
+    int room = 1024 * (int)sizeof(struct proc_fdinfo);
+    struct proc_fdinfo *files = malloc((size_t)room);
+    pid_t *all = malloc(MOST_PROCESSES * sizeof *all);
+    int64_t who = UNKNOWN;
+    pthread_mutex_lock(&lock);
+    pid_t first = last;
+    pthread_mutex_unlock(&lock);
+    if (files && all) {
+        if (is_ours(first) && has(first, w, &files, &room)) who = geteuid();
+        else {
+            int n = proc_listpids(PROC_UID_ONLY, geteuid(), all, MOST_PROCESSES * (int)sizeof *all) / (int)sizeof *all;
+            for (int i = 0; i < n && who == UNKNOWN; i++) if (all[i] > 0 && has(all[i], w, &files, &room)) {
+                who = geteuid();
+                pthread_mutex_lock(&lock);
+                last = all[i];
+                pthread_mutex_unlock(&lock);
+            }
+        }
+    }
+    free(files);
+    free(all);
+    return who;
+}
+
+/* The account of the other end of `fd`, or ELSEWHERE for another machine, or UNKNOWN. */
+int64_t hero_peer_account(int32_t fd) {
+    struct sockaddr_storage us, them;
+    socklen_t n = sizeof us, m = sizeof them;
+    struct ends w;
+    if (getsockname(fd, (struct sockaddr *)&us, &n) != 0 || getpeername(fd, (struct sockaddr *)&them, &m) != 0) return UNKNOWN;
+    w.family = plain(&them, w.them, &w.their_port);
+    if (w.family == 0 || plain(&us, w.us, &w.our_port) != w.family) return UNKNOWN;
+    if (!is_loopback(w.family, w.them)) return ELSEWHERE;
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return ask(&w);
+}
+#else
 /* The account of the other end of `fd`, or ELSEWHERE for another machine, or UNKNOWN. The kernel is asked for the one
  * socket that has our two ends the other way round. */
 int64_t hero_peer_account(int32_t fd) {
@@ -81,5 +178,21 @@ int64_t hero_peer_account(int32_t fd) {
     close(nl);
     return who;
 }
+#endif
 
 int64_t hero_peer_self(void) { return geteuid(); }
+
+/* Where this program stands, and how long that is. 0 on Linux, where /proc says it. */
+int32_t hero_peer_program(uint8_t *out, size_t len) {
+#ifdef __APPLE__
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    int n = proc_pidpath(getpid(), path, sizeof path);
+    if (n <= 0 || (size_t)n > len) return 0;
+    memcpy(out, path, (size_t)n);
+    return n;
+#else
+    (void)out;
+    (void)len;
+    return 0;
+#endif
+}

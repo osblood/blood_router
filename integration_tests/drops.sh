@@ -2,6 +2,7 @@
 # Drops and pools: what one router does alone, and what the two test routers do together over the network between Heroes.
 # Both have a folder of drops of their own. All pools and drops it makes are gone at the end.
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
 BIN=$1 SERVICE=$2 OTHER=$3
 good=0
 call() { timeout 100 "$BIN" call "$SERVICE" "$@" 2>&1 || true; }

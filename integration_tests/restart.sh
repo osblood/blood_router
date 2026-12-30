@@ -2,6 +2,7 @@
 # The router ends itself with a failure, hero_proc starts it again, and what it kept is still there. Then it ends itself without
 # one: hero_proc starts that again too, since a server is not supposed to end. Only hero_proc itself stops it for good.
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
 BIN=$1 SERVICE=$2
 call() { timeout 10 "$BIN" call "$SERVICE" "$@" 2>&1 || true; }
 pid() { call router router_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])' 2>/dev/null || echo 0; }

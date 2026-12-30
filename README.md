@@ -41,7 +41,7 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `signing` | people (masters), their keys, signing, checking, messages, requests, policies, and approving a key of another device. The files are those of `hero_router`; it and `gpg` accept what we sign, and we read what `gpg` encrypts (`make -C integration_tests signing`). Keys are in the software vault only: no TPM or other chip, and no RSA in a certificate. Keys for accounts on NEAR are there too: a transaction is read before it is signed. A new device is linked with a key to scan (bonds, also for guest Heroes), a key is asked for from a master on another Hero through a sealed talk (X25519 with ML-KEM-768, checked with a vector that the Rust library made), and a signed policy goes to other Heroes |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works. An access key (`hk_...`) is refused as invalid: nothing gives one out, in `hero_router` neither. Any other `Authorization` header is let pass and not handed to the service |
 | MCP | every service as tools at `/local/<service>/mcp` and `/local/mcp/<service>[/<domain>]`, and `find_tool` at `/local/mcp`. The tool lists are the same as those of hero_router. There is no stream from us to the agent (`GET` is refused, as MCP allows), and a service is not told that an agent calls |
-| The TCP port | on `127.0.0.1` and `[::1]` only, the first free one from 9988 (`HROUTER_PORT` says another first one; a router with another name than `hero_router` or `blood_router` has a port only then). Programs of this account and of root come in, others are told no; so are another host name (`ROUTER_ALLOWED_HOSTS` adds some), what a page of another site sends, and who asks for secrets without a code. That another account is told no was not tried with a real other account |
+| The TCP port | on `127.0.0.1` and `[::1]` only, the first free one from 9988 (`HROUTER_PORT` says another first one; a router with another name than `hero_router` or `blood_router` has a port only then). Programs of this account and of root come in, others are told no (on macOS root is told no too, see below); so are another host name (`ROUTER_ALLOWED_HOSTS` adds some), what a page of another site sends, and who asks for secrets without a code. That another account is told no was not tried with a real other account |
 | Pages | the web app of a service (compressed, by range, with its theme and `ETag`), `docs`, `api`, `html`, the clients and the flow files, at the addresses of `hero_router`; compared with it by `compatibility_test/door.sh`. Not: a service with a web server of its own (`web.sock`, `admin.sock`) and websockets |
 | Live streams | `text/event-stream` at the addresses the definitions give, over both doors. One task of each door follows them all; a reader who leaves 4 MB lying is dropped; at most 256 at once for each door |
 
@@ -58,13 +58,22 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 
 ## Differences from Rust
 
-- Secrets are encrypted with ChaCha20-Poly1305 by the OpenSSL 3 of the system (`libcrypto.so.3` must be there), because the cryptography of Blood says itself that it is not audited. Rust uses XChaCha20-Poly1305.
+- Secrets are encrypted with ChaCha20-Poly1305 by the OpenSSL 3 of the system (`libcrypto.so.3` must be there; on macOS it is inside the program), because the cryptography of Blood says itself that it is not audited. Rust uses XChaCha20-Poly1305.
 - The key is in a file beside the database, `<database>.key`, for this account only (mode 0600). Rust also seals its key with the TPM or the Secure Enclave when there is one; here a copy of both files gives the secrets. When the file is gone the secrets are locked, and no new key is made.
 - An encrypted copy that asks for more than 10 million rounds is refused, because opening it would keep the router busy. An import is one transaction: all of it or nothing.
 - The key that names this Hero in builds and vaults is asked at `hero_router` and then kept. In `remoting` it is the key of the node this router uses.
 - The title and description of a service come from what the service carries, not from a checkout.
 - A service is one that has a socket now. Rust also lists those that were declared or seen before.
 - Changing `user_key` of a user is ignored; Rust refuses it.
+
+## On macOS
+
+It needs `brew install openssl@3` to build, and nothing of Homebrew to run. What is different:
+
+- macOS tells only programs of Apple whose connection it is. So the TCP port looks for the other end in the processes of this account
+  (`server/peer.c`): what is not found there is refused, also when it is of root. A connection from a program that was not there before costs some 4 ms, the next ones 0.01 ms.
+- Whether the discovery of other Heroes on the own network works was tried between two sockets on one Mac, not between two machines.
+- `integration_tests/mac.sh` has the few commands that the tests miss there. `live`, `pair` and the containers were not tried.
 
 ## Tests
 

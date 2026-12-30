@@ -309,7 +309,7 @@ priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.Serv
     give(stop, move handle)
     provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } {
         try {
-            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
+            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, AnyPortNet, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
         } catch {
             http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
                 | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: name.clone() },
@@ -503,8 +503,8 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
     let facts = Facts {
         name: name.clone(), stands_in: std.sys.Env.var("HROUTER_STANDS_IN") is .Some("1"),
         home: std.sys.Env.var("HOME") ?? "",
-        user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? ""), pid: std.sys.Process.pid(),
-        machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
+        user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: own_program(), pid: std.sys.Process.pid(),
+        host: std.sys.Env.hostname() ?? "", machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
         database: file.clone(), started: now(),
     }
     let server = rpcbin.Server { workers: CALL_WORKERS, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }

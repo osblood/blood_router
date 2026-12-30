@@ -2,6 +2,8 @@
 # This router and two others over the network between Heroes; nodes.sh starts what they need. One is the hero_router in Rust
 # of this account: it is only asked what it refuses, or an echo. The other is a second one of ours, which gives rights.
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
+NONE='{}'
 BIN=$1 SERVICE=$2 OTHER=$3
 good=0
 call() { timeout 60 "$BIN" call "$SERVICE" "$@" 2>&1 || true; }
@@ -18,7 +20,7 @@ DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
 RUST=$HOME/hero/var/sockets/local/hero_router/rpc.sock
 get() { curl -sS -m 60 --unix-socket "$DOOR" "$@" 2>&1 || true; }
 rpc() { local at=$1 body=$2; shift 2; get "http://localhost$at" -H 'content-type: application/json' -d "$body" "$@"; }
-q() { printf '{"jsonrpc":"2.0","id":7,"method":"%s","params":%s}' "$1" "${2:-{\}}"; }
+q() { printf '{"jsonrpc":"2.0","id":7,"method":"%s","params":%s}' "$1" "${2:-$NONE}"; }
 MARK=$(date +%s%N | tail -c 9)
 
 is "its node is in use" "$(call mycelium node_enable)" "a['enabled'] and len(a['node_pubkey']) == 64 and a['peer_count'] >= 1 and a['node_ip'][0] in '45'"

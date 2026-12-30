@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Every step asks the running service, in JSON, through the codec of the router itself.
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
 BIN=$1 SERVICE=$2
 # A new person each run: the last step leaves the one it used without rights.
 PERSON=7e57$(printf "%036x" "$(date +%s%N)")
@@ -31,7 +32,7 @@ is "probe a method" "$(call services service_probe '{"req":{"service":"hero_proc
 is "probe a method that is not there" "$(call services service_probe '{"req":{"service":"hero_proc","domain":"system","method":"nope"}}')" "a['answers'] and not a['serves_method']"
 is "surfaces" "$(call router surface_get '{"name":"hero_proc"}')" "a['api'] and 'jobs' in a['domains']"
 
-SID=$(call users user_set "{\"data\":{\"user_key\":\"${PERSON^^}\",\"name\":\"test_person\",\"access\":[{\"service\":\"hero_*\",\"domain\":\"*\",\"method\":\"*_get\"}],\"devices\":[{\"router_key\":\"aa\",\"working_key\":\"bb\"}]}}" | tr -d '"')
+SID=$(call users user_set "{\"data\":{\"user_key\":\"$(tr a-z A-Z <<< "$PERSON")\",\"name\":\"test_person\",\"access\":[{\"service\":\"hero_*\",\"domain\":\"*\",\"method\":\"*_get\"}],\"devices\":[{\"router_key\":\"aa\",\"working_key\":\"bb\"}]}}" | tr -d '"')
 is "a user is stored, its key in lower case and no devices" "$(call users user_view_get "{\"user_key\":\"$PERSON\"}")" "a['user']['user_key'] == '$PERSON' and a['user']['devices'] == []"
 is "one row for one key" "$(call users user_set "{\"data\":{\"user_key\":\"$PERSON\"}}")" "str(a).startswith('error')"
 is "a rule has no slash" "$(call users user_set '{"data":{"user_key":"7e57000000000000000000000000000000000002","access":[{"service":"a/b"}]}}')" "str(a).startswith('error -32602')"

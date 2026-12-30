@@ -48,7 +48,7 @@ priv fn upgrade(req: UpgradeRequest) -> UpgradeRun needs { router.Node, router.B
     let repos = upgrade_repos(if req.services.is_empty() { [router.CONTRACT.clone()].to_vec() } else { req.services.clone() })?
     let asked = std.text.trim(req.branch ?? "").clone()
     let branch = if asked.is_empty() { "development" } else { asked }
-    let platform = if router.Box.facts().machine == "aarch64" { "linux-musl-arm64" } else { "linux-musl-x86_64" }
+    let platform = router.servicedir.platforms(router.Box.facts().machine)[0].clone()
     let node = builder(std.text.trim(req.builder_node ?? "").clone())?
     if !router.is_name(node) { fail store.refused("`$node` is not the name of a Hero") }
     let doc = router.services.own_text("flows/$FLOW/$FLOW.hflow")?.replace("node build_farm", "node $node")
