@@ -1,0 +1,167 @@
+/// What the doors remember for a short time: the codes that open the secrets to a browser, and how pages look here.
+namespace router
+
+priv const CODE_SECS: i64 = 60
+pub const OPEN_SECS: i64 = 600
+priv const MOST_WRONG: u64 = 5
+priv const LETTERS: str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+priv const CODE_LEN: u64 = 10
+pub const COOKIE: str = "hero_secrets"
+priv const LOOK_SECS: i64 = 30
+
+/// Codes and cookies are only here as their hash.
+pub struct Doorkeeper { pub code: str = "", pub code_until: i64 = 0, pub wrong: u64 = 0, pub open: Map<str, i64> = Map.new(), pub look: str = "", pub hosts: str = "", pub look_until: i64 = 0 }
+
+pub shareable service Gates {
+    /// This code opens the secrets once, until then. The one before it does no more.
+    fn expect(code: str, until: i64)
+    /// Gives a cookie for a code.
+    fn trade(code: str, cookie: str, at: i64) -> bool
+    fn is_open(cookie: str, at: i64) -> bool
+    /// What a page needs to know of light, dark and colour, and the host names that are allowed. `.None`: ask again.
+    fn look(at: i64) -> Option<(str, str)>
+    fn keep_look(look: str, hosts: str, at: i64)
+}
+
+priv fn mark_of_code(x: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str(x))[..].to_vec()) }
+
+pub layer Gates.Kept(all: std.sync.Mutex<Doorkeeper>): Gates {
+    fn expect(code: str, until: i64) { all.with { mut d => d.code = mark_of_code(code); d.code_until = until; d.wrong = 0 } }
+    fn trade(code: str, cookie: str, at: i64) -> bool {
+        all.with { mut d =>
+            if d.code.is_empty() || d.code_until <= at || mark_of_code(code) != d.code {
+                d.wrong += 1
+                if d.wrong >= MOST_WRONG { d.code = "" }
+                return false
+            }
+            d.code = ""
+            d.wrong = 0
+            for k in [k.clone() for (k, until) in d.open.entries() if until <= at] { let _ = d.open.remove(k) }
+            let _ = d.open.insert(mark_of_code(cookie), at + OPEN_SECS)
+            true
+        }
+    }
+    fn is_open(cookie: str, at: i64) -> bool { all.with { mut d => (d.open.get(mark_of_code(cookie)) ?? 0) > at } }
+    fn look(at: i64) -> Option<(str, str)> { all.with { mut d => if d.look_until > at { .Some((d.look.clone(), d.hosts.clone())) } else { .None } } }
+    fn keep_look(look: str, hosts: str, at: i64) { all.with { mut d => d.look = look.clone(); d.hosts = hosts.clone(); d.look_until = at + LOOK_SECS } }
+}
+
+/// A new code for who sits at this machine, and until when it is good.
+pub fn new_code() -> (str, i64) needs { Gates, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let letters = std.bytes.of_str(LETTERS)
+    let code: Vec<u8> = []
+    while code.len() < CODE_LEN {
+        // Above the last whole turn of the letters some would come more often.
+        for b in std.sys.Random.bytes(32) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } { if code.len() < CODE_LEN && b.to_u64() < 256 / letters.len() * letters.len() { code.push(letters[b.to_u64() % letters.len()]) } }
+    }
+    let text = std.text.from_utf8(code) ?? ""
+    let until = now() + CODE_SECS
+    Gates.expect(text, until)
+    (text, until)
+}
+
+/// The cookie of a request that opened the secrets.
+pub fn has_opened(a: Asked) -> bool needs { Gates, std.sys.Clock } {
+    for line in values_of(a.lines, "cookie") { for c in line.split(";") { let one = std.text.trim(c); if one.starts_with("$COOKIE=") && Gates.is_open(one[COOKIE.len() + 1..one.len()], now()) { return true } } }
+    false
+}
+
+pub fn unlock_page() -> http.Response {
+    text_reply(200, "text/html; charset=utf-8", std.text.join([l.clone() for l in UNLOCK_PAGE], "\n")).with_header("cache-control", "no-store").with_header("x-frame-options", "DENY")
+        .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+}
+
+@derive(std.Json) priv struct CodeSent { priv code: str = "" }
+
+/// The answer to a code: a cookie that opens the secrets to this one browser.
+pub fn unlock_with(body: [u8]) -> http.Response needs { Gates, std.sys.Random, std.sys.Clock } {
+    let sent = std.json.decode<CodeSent>(std.text.from_utf8(body.to_vec()) ?? "") ?? CodeSent {}
+    let code: Vec<u8> = []
+    for b in std.bytes.of_str(sent.code.upper()) { if b >= 48 && b <= 57 || b >= 65 && b <= 90 { code.push(b) } }
+    let cookie = rpcbin.hex(std.sys.Random.bytes(32) catch { _ => return plain_reply(500, "no random numbers") })
+    if !Gates.trade(std.text.from_utf8(code) ?? "", cookie, now()) { return plain_reply(403, "this code is wrong or too old") }
+    empty_reply(204).with_header("set-cookie", "$COOKIE=$cookie; Path=/; HttpOnly; SameSite=Strict; Max-Age=$OPEN_SECS")
+}
+
+/// How pages look on this Hero: what it is set to, and what the person at it chose.
+pub struct Look { pub family: str = "", pub mode: str = "", pub person: str = "", pub colour: Option<str> = .None }
+
+priv fn one_of(x: str, all: [str], other: str) -> str { let w = std.text.trim(x).lower(); for a in all { if w == a { return a.clone() } }; other.clone() }
+
+/// What goes into the head of each page. `colour` is `.None` when nobody can say it, and then the page keeps its own.
+pub fn Look.head(l: Look) -> str {
+    let person = one_of(l.person, ["light", "dark"], "")
+    let who = if person.is_empty() { "" } else { "<meta name=\"hero-person-mode\" content=\"$person\">" }
+    let accent = match l.colour { .None => "", .Some(c) => accent_of(c) }
+    "<!-- hero-theme:begin --><meta name=\"hero-theme-family\" content=\"${one_of(l.family, ["clean", "default"], "clean")}\"><meta name=\"hero-theme-mode\" content=\"${one_of(l.mode, ["light", "dark", "auto"], "auto")}\">$who$accent${THEME_SCRIPT[0]}<!-- hero-theme:end -->"
+}
+
+@derive(Copy) priv struct Rgb { priv r: u64, priv g: u64, priv b: u64 }
+priv const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+priv const NIGHT: Rgb = Rgb { r: 18, g: 18, b: 17 }
+
+priv fn rgb_of(x: str) -> Option<Rgb> {
+    let b = std.bytes.of_str(x)
+    if b.len() != 7 || b[0] != 35 { return .None }
+    let d: Vec<u64> = []
+    for i in 1..7 { let .Some(h) = hex_digit(b[i]) else { return .None }; d.push(h.to_u64()) }
+    .Some(Rgb { r: d[0] * 16 + d[1], g: d[2] * 16 + d[3], b: d[4] * 16 + d[5] })
+}
+priv fn Rgb.text(c: Rgb) -> str { "#${rpcbin.hex([c.r.to_u8(), c.g.to_u8(), c.b.to_u8()])}" }
+priv fn light_of(v: u64) -> f64 { let x = v.to_f64() / 255.0; if x <= 0.03928 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+priv fn Rgb.light(c: Rgb) -> f64 { 0.2126 * light_of(c.r) + 0.7152 * light_of(c.g) + 0.0722 * light_of(c.b) }
+priv fn contrast(a: Rgb, b: Rgb) -> f64 { let x = a.light(); let y = b.light(); if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) } }
+priv fn mixed(a: u64, b: u64, part: u64) -> u64 { if b >= a { a + ((b - a) * part + 50) / 100 } else { a - ((a - b) * part + 49) / 100 } }
+
+/// The colour, lighter or darker until it can be read as text.
+priv fn readable(c: Rgb, dark: bool) -> Rgb {
+    let to = if dark { WHITE } else { Rgb { r: 0, g: 0, b: 0 } }
+    let on = if dark { Rgb { r: 31, g: 31, b: 30 } } else { Rgb { r: 235, g: 233, b: 227 } }
+    for t in 0..101 {
+        let m = Rgb { r: mixed(c.r, to.r, t), g: mixed(c.g, to.g, t), b: mixed(c.b, to.b, t) }
+        if contrast(m, on) >= 4.5 { return m }
+    }
+    to
+}
+
+priv fn colours(c: Rgb, dark: bool) -> str {
+    let hex = c.text()
+    let text = readable(c, dark)
+    let on = if contrast(c, WHITE) >= contrast(c, NIGHT) { "#ffffff" } else { "#121211" }
+    "{--hero-cta:$hex;--hero-cta-hover:color-mix(in srgb,$hex 85%,${if dark { "#ffffff" } else { "#000000" }});--hero-on-cta:$on;--hero-iris:${text.text()};--hero-iris-rgb:${text.r},${text.g},${text.b};--hero-iris-solid:$hex;}"
+}
+
+/// The colour a person chose, as style. A colour that cannot be read gives none.
+pub fn accent_of(colour: str) -> str {
+    let c = std.text.trim(colour)
+    if c.is_empty() { return "<meta name=\"hero-accent\" content=\"\">" }
+    let .Some(rgb) = rgb_of(c) else { return "" }
+    let root = "html:root[data-hero-theme=\"clean\"]"
+    let light = "$root:not([data-bs-theme=\"dark\"]):not([data-hero-theme-mode=\"dark\"]),$root [data-bs-theme=\"light\"]:not([data-hero-theme]),html:root .app[data-hero-theme=\"clean\"]:not([data-theme=\"dark\"]),$root .app:not([data-theme=\"dark\"])"
+    let dark = "$root[data-bs-theme=\"dark\"],$root[data-hero-theme-mode=\"dark\"],$root [data-bs-theme=\"dark\"]:not([data-hero-theme]),html:root .app[data-hero-theme=\"clean\"][data-theme=\"dark\"],$root .app[data-theme=\"dark\"]"
+    "<style id=\"hero-accent-style\">$light${colours(rgb, false)}$dark${colours(rgb, true)}</style><meta name=\"hero-accent\" content=\"${rgb.text()}\">"
+}
+
+priv fn code_test(all: std.sync.Mutex<Doorkeeper>) -> bool {
+    provide { Gates.Kept(all) } {
+        Gates.expect("ABC", 100)
+        let wrong = Gates.trade("ABD", "c", 50)
+        let late = Gates.trade("ABC", "c", 100)
+        let good = Gates.trade("ABC", "c", 50)
+        let twice = Gates.trade("ABC", "d", 50)
+        !wrong && !late && good && !twice && Gates.is_open("c", 60) && !Gates.is_open("d", 60) && !Gates.is_open("c", 50 + OPEN_SECS)
+    }
+}
+
+test "a code opens once and not for long" {
+    let all: std.sync.Mutex<Doorkeeper> = std.sync.Mutex.new(Doorkeeper {})
+    let good = code_test(all)
+    let _ = std.sync.Mutex.into_inner(move all)
+    assert good
+}
+
+test "a colour that is chosen can be read" {
+    assert accent_of("") == "<meta name=\"hero-accent\" content=\"\">" && accent_of("red") == "" && accent_of("#12345g") == ""
+    assert accent_of("#0D6EFD").contains("--hero-cta:#0d6efd;") && accent_of("#0d6efd").contains("--hero-on-cta:#ffffff")
+    assert Look {}.head().contains("content=\"clean\"><meta name=\"hero-theme-mode\" content=\"auto\"><script>")
+}

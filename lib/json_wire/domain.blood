@@ -10,6 +10,8 @@ pub struct Method {
     pub result: u64,
     /// It is a live stream: opened, not called.
     pub stream: bool = false,
+    /// Where it is at an HTTP door, from the root of the service: `/api/jobs/events`. Empty: it is no stream.
+    pub at: str = "",
     /// `@auth(public)`: anybody may call it.
     pub public: bool = false,
 }
@@ -78,14 +80,24 @@ priv fn read_method(mut l: Loader, all: std.json.DocNode, m: std.json.DocNode, s
     let text = ""
     for e in errors { text.push("error ${e.code} ${if e.ty is .Some(t) { l.schema.describe(t) } else { "" }}\n") }
     let stream = false
+    let at = ""
     if m.get("x-sse") is .Some(sse) && sse.is_object() {
         stream = true
+        at = stream_at(domain, text_at(sse, "endpoint"))
         if sse.get("emits") is .Some(emits) && emits.is_object() { text.push(event_lines(mut l, all, emits, name)?) }
     }
     let public = if m.get("x-auth") is .Some(a) { text_at(a, "mode") == "public" } else { false }
     let full = "$service/$domain/$name"
     let id = rpcbin.method_id(full, l.schema.describe(params), l.schema.describe(result), text)
-    Method { domain: domain.clone(), name: name.clone(), id, params, result, stream, public }
+    Method { domain: domain.clone(), name: name.clone(), id, params, result, stream, at, public }
+}
+
+/// `/events` in the domain `jobs` is `/api/jobs/events`. The endpoint may have that `/api` already, with or without the
+/// domain.
+priv fn stream_at(domain: str, endpoint: str) -> str {
+    let own = "/api/$domain"
+    let rest = if endpoint.is_empty() { "/events" } else if endpoint.starts_with("$own/") { endpoint[own.len()..endpoint.len()].clone() } else if endpoint.starts_with("/api") { endpoint[4..endpoint.len()].clone() } else { endpoint.clone() }
+    if rest.starts_with("/") { "$own$rest" } else { "$own/$rest" }
 }
 
 /// The events that have a type count for the id too.

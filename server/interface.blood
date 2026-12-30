@@ -14,6 +14,8 @@ pub shareable service Interfaces {
     /// The params are all of `doc`, or its field `params`. It is read before, so that nobody waits for that.
     fn pack_doc(name: str, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
+    /// The ids of its live streams that are at this address.
+    fn streams_at(name: str, address: str) -> Vec<Vec<u8>>
 }
 
 pub struct Read { pub methods: Vec<u8>, pub interface: json_wire.Interface, pub about: About }
@@ -70,6 +72,13 @@ pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
     }
     fn pack_doc(name: str, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault } {
         all.with { mut m => match m.get_view(name) { .Some(r) => pack_in(r, domain, method, doc, inside)?, .None => fail not_here(name) } }
+    }
+    fn streams_at(name: str, address: str) -> Vec<Vec<u8>> {
+        all.with { mut m =>
+            let out: Vec<Vec<u8>> = []
+            if m.get_view(name) is .Some(r) { for d in r.interface.domains { for x in d.methods { if x.stream && x.at == address { out.push(x.id.clone()) } } } }
+            out
+        }
     }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
         all.with { mut m => match m.get_view(name) { .Some(r) => show_in(r, domain, method, bytes)?, .None => fail not_here(name) } }

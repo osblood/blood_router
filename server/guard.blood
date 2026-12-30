@@ -1,0 +1,152 @@
+/// Who may come in through the TCP door: programs of this account and of root, on this machine. Anybody on the machine
+/// can open the port, so the kernel is asked whose connection it is, before a byte of it is read.
+namespace router
+
+pub shareable extern service Accounts {
+    fn of(fd: i32) -> i64 = "hero_peer_account"
+    fn own() -> i64 = "hero_peer_self"
+}
+
+priv const ELSEWHERE: i64 = -2
+priv const NOT_YOURS: str = "this router answers only its own Hero account on loopback"
+priv const NOT_FROM_THERE: str = "this router is reached over mycelium only; remote TCP is closed"
+pub const NO_SUCH_HOST: str = "this router answers only requests addressed to an IP address or localhost; a host name it does not know is how a web page reaches it through DNS rebinding (an operator serving it under a name of their own lists that name in the secret ROUTER_ALLOWED_HOSTS — read live, no restart)"
+pub const OTHER_SITE: str = "this router does not serve requests a web page of another site sends"
+
+/// Somebody who may not come in, and what to say.
+pub struct Stranger { pub raw: i32, pub away: bool }
+
+/// The sockets of the server, where a stranger never gets to the server: `strangers` takes them.
+pub layer Guarded(strangers: std.sync.Channel<Stranger>): std.sys.Unix needs { std.sys.Unix, std.sys.Net, Accounts } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        loop {
+            let fd = std.sys.Unix.accept(listener)?
+            let raw = std.os.into_raw(move fd)
+            let who = Accounts.of(raw)
+            if who == 0 || who == Accounts.own() { return std.os.from_raw(raw) }
+            if strangers.try_send(Stranger { raw, away: who == ELSEWHERE }) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        }
+    }
+    ..
+}
+
+/// Tells strangers no, one after the other. Only `/health` is for all.
+pub fn turn_away(strangers: std.sync.Channel<Stranger>, own: str) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let s = strangers.recv() catch { std.sync.ChannelClosed { .. } => return () }
+        let fd = std.os.from_raw(s.raw)
+        defer std.sys.Net.close_quiet(move fd)
+        let line: str = try { with_timeout(std.time.millis(1000)) { first_line_from(fd)? } } catch { _ => "" }
+        let open = line.starts_with("GET /health ") || line.starts_with("GET /health.json ")
+        let (status, kind, text) = if open { ("200 OK", "application/json", health_text(own)) } else { ("403 Forbidden", "text/plain; charset=utf-8", if s.away { NOT_FROM_THERE.clone() } else { NOT_YOURS.clone() }) }
+        try { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"))? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// The head of a request is read whole: a connection that is closed with bytes unread loses its answer.
+priv fn first_line_from(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    while head.len() < 8192 && !(head.to_str() ?? "\r\n\r\n").contains("\r\n\r\n") { if std.sys.Net.recv(fd, mut head)? == 0 { break } }
+    let all = head.to_str() ?? ""
+    all[0..all.find("\r\n") ?? all.len()].clone()
+}
+
+pub fn health_text(own: str) -> str { "{\"service\":\"$own\",\"status\":\"ok\"}" }
+
+/// The name in a `Host` header, without its port.
+priv fn bare_host(value: str) -> str {
+    let v = std.text.trim(value).lower()
+    let colon = v.find(":") ?? v.len()
+    // More than one colon is an IPv6 address without a port.
+    let name = if v.starts_with("[") { v[1..v.find("]") ?? v.len()].clone() } else if colon < v.len() && !v[colon + 1..v.len()].contains(":") { v[0..colon].clone() } else { v }
+    while name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    name
+}
+
+priv fn is_address(x: str) -> bool {
+    if x.contains(":") { for b in std.bytes.of_str(x) { if hex_digit(b) is .None && b != 58 && b != 46 { return false } }; return true }
+    let parts = x.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts { if p.is_empty() || p.len() > 3 || (std.text.parse_u64(p) ?? 256) > 255 { return false } }
+    true
+}
+
+/// A page of another site can name this machine by a name of its own. `more` is what the operator allows, with commas.
+pub fn host_is_ours(host: str, more: str) -> bool {
+    let name = bare_host(host)
+    if is_address(name) || name == "localhost" || name.ends_with(".localhost") { return true }
+    for m in more.split(",") { if !std.text.trim(m).is_empty() && bare_host(m) == name { return true } }
+    false
+}
+
+priv fn with_port(authority: str, port: str) -> str {
+    let a = std.text.trim(authority).lower()
+    let parts = a.split(":")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() < 2 || last.contains("]") { return "$a:$port" }
+    let name = a[0..a.len() - last.len() - 1].clone()
+    while name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    "$name:$last"
+}
+
+/// Whether a web page of another site sent this. A browser says so itself, and a page cannot change that.
+pub fn is_other_site(method: http.Method, a: Asked) -> bool {
+    let upgrade = a.first("upgrade").lower().contains("websocket")
+    if (method == .Get || method == .Head || method == .Options) && !upgrade { return false }
+    let sites = values_of(a.lines, "sec-fetch-site")
+    if !sites.is_empty() { for s in sites { if s.lower() != "same-origin" && s.lower() != "none" { return true } }; return false }
+    if !a.has("origin") { return false }
+    let origin = a.first("origin").lower()
+    let host = a.first("host")
+    if host.is_empty() { return true }
+    if origin.starts_with("http://") { return with_port(origin[7..origin.len()], "80") != with_port(host, "80") }
+    if origin.starts_with("https://") { return with_port(origin[8..origin.len()], "443") != with_port(host, "443") }
+    true
+}
+
+/// Whether an address is one of the domain `secrets`, however it is written.
+pub fn is_for_secrets(path: str) -> bool {
+    let plain = percent_decoded(percent_decoded(path.replace("+", "%2B")).replace("+", "%2B")).lower()
+    let parts = [p.clone() for p in plain.split("/") if !p.is_empty() && p != "."]
+    if parts.is_empty() { return false }
+    let last = parts[parts.len() - 1].clone()
+    if last == "openrpc.json" || last == "instructions.md" { return false }
+    let api = false
+    for p in parts {
+        if p == "secrets" { return api }
+        if (p == "ui" || p == "docs") && !parts.contains("..") { return false }
+        if p == "api" { api = true }
+    }
+    false
+}
+
+/// Header lines without those that only a router or a relay writes, and whether there were any that name somebody.
+pub fn without_relay(lines: str) -> (str, bool) {
+    let out = ""
+    let named = false
+    for line in lines.split("\n") {
+        let name = std.text.trim(line.split(":")[0]).lower()
+        if name.starts_with("x-hero-") || name.starts_with("x-proxy-") { if name != "x-hero-flow" { named = true }; continue }
+        out.push("$line\n")
+    }
+    (out, named)
+}
+
+priv fn of(lines: str) -> Asked { Asked { path: "/", query: "", lines: lines.clone() } }
+
+test "a page of another site gets nothing" {
+    assert host_is_ours("127.0.0.1:9988", "") && host_is_ours("[::1]:9988", "") && host_is_ours("LOCALHOST.:9988", "") && host_is_ours("hero.localhost", "")
+    assert !host_is_ours("attacker.example:9988", "") && !host_is_ours("127.0.0.1.attacker.example", "") && host_is_ours("my.hero:9988", "a.b, My.Hero.")
+    assert is_other_site(.Post, of("Sec-Fetch-Site: cross-site\r\n")) && !is_other_site(.Post, of("Sec-Fetch-Site: same-origin\r\n")) && !is_other_site(.Get, of("Sec-Fetch-Site: cross-site\r\n"))
+    assert is_other_site(.Get, of("Sec-Fetch-Site: cross-site\r\nUpgrade: WebSocket\r\n")) && !is_other_site(.Post, of(""))
+    assert !is_other_site(.Post, of("Origin: http://localhost:9988\r\nHost: localhost:9988\r\n")) && is_other_site(.Post, of("Origin: http://evil.example\r\nHost: localhost:9988\r\n"))
+    assert is_other_site(.Post, of("Origin: null\r\nHost: localhost\r\n")) && !is_other_site(.Post, of("Origin: http://localhost\r\nHost: localhost:80\r\n"))
+}
+
+test "the secrets are found however they are written" {
+    assert is_for_secrets("/local/hero_router/api/secrets/rpc") && is_for_secrets("/api/secrets/unlock") && is_for_secrets("/local/hero_router/api/%73ecrets/rpc") && is_for_secrets("/local/hero_router/api/%2573ecrets/rpc")
+    assert is_for_secrets("/local/hero_router/API//Secrets/rpc") && is_for_secrets("/local/x/ui/../api/secrets/rpc")
+    assert !is_for_secrets("/local/hero_router/api/secrets/openrpc.json") && !is_for_secrets("/local/hero_router/ui/api/secrets") && !is_for_secrets("/local/hero_router/api/users/rpc")
+    let (left, named) = without_relay("Host: x\r\nX-Hero-Person: ab\r\nX-Hero-Flow: f\r\nX-VID: 1\r\n")
+    assert named && !left.contains("Hero") && left.contains("X-VID")
+}

@@ -1,0 +1,413 @@
+/// What the door gives to a browser and to who reads about a service: pages, lists and made files. The words and the
+/// headers are those of hero_router, so that its pages work here unchanged.
+namespace router
+
+/// One GET at the door.
+pub struct Asked {
+    /// Without its query, as it was sent.
+    pub path: str, pub query: str,
+    /// Its header lines.
+    pub lines: str,
+}
+
+pub fn Asked.first(a: Asked, name: str) -> str { let all = values_of(a.lines, name); if all.is_empty() { "" } else { all[0].clone() } }
+pub fn Asked.has(a: Asked, name: str) -> bool { !values_of(a.lines, name).is_empty() }
+
+/// The media ranges of `Accept` that are not refused with `q=0`.
+priv fn ranges(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in value.lower().split(",") {
+        let bits = part.split(";")
+        let refused = false
+        for i in 1..bits.len() { let p = std.text.trim(bits[i]); if p.starts_with("q=") && (std.num.parse_f64(p[2..p.len()]) ?? 1.0) <= 0.0 { refused = true } }
+        if !refused { out.push(std.text.trim(bits[0]).clone()) }
+    }
+    out
+}
+
+/// It says that it wants a page, as only browsers do.
+pub fn Asked.wants_page(a: Asked) -> bool { ranges(a.first("accept")).contains("text/html") }
+priv fn Asked.takes_page(a: Asked) -> bool {
+    if !a.has("accept") { return true }
+    for r in a.first("accept").lower().split(",") { let m = std.text.trim(r.split(";")[0]); if m == "*/*" || m == "text/*" || m == "text/html" { return true } }
+    false
+}
+priv fn Asked.wants_json(a: Asked) -> bool { a.first("accept").contains("application/json") || a.first("content-type").contains("application/json") }
+priv fn Asked.goes_to_page(a: Asked) -> bool { a.wants_page() && a.first("sec-fetch-mode").lower() == "navigate" }
+
+pub fn text_reply(status: u16, kind: str, text: str) -> http.Response { http.Response.bytes(status, std.bytes.of_str(text)).with_content_type(kind) }
+pub fn plain_reply(status: u16, text: str) -> http.Response { text_reply(status, "text/plain; charset=utf-8", text) }
+pub fn empty_reply(status: u16) -> http.Response { http.Response.status(status) }
+pub fn go_to(status: u16, address: str) -> http.Response { http.Response.status(status).with_header("location", address) }
+
+pub fn escaped(x: str) -> str { x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+/// `%name%` for each name, in one pass: what is filled in is never filled in again.
+priv fn filled(lines: [str], names: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len {
+        if i > 0 { out.push_str("\n") }
+        let parts = lines[i].split("%")
+        for p in 0..parts.len() {
+            if p % 2 == 1 && p + 1 < parts.len() {
+                let found = false
+                for (name, value) in names { if parts[p] == name { out.push_str(value); found = true; break } }
+                if found { continue }
+            }
+            // Not a name: its two signs stay.
+            if p % 2 == 1 { out.push_str("%") }
+            out.push_str(parts[p])
+            if p % 2 == 1 && p + 1 < parts.len() { out.push_str("%") }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// What is wrong with an address, in the words of hero_router.
+pub struct Trouble { pub code: str, pub http: u16, pub name: str, pub what: str, pub reason: str, pub again: bool = false, pub hints: Vec<str> = [] }
+
+priv fn hints_of(name: str, which: [str]) -> Vec<str> {
+    if name == "hero_proc" { return ["lab service proc start", "lab service core start"] }
+    [w.replace("%", name) for w in which]
+}
+
+pub fn Trouble.no_service(name: str, what: str) -> Trouble {
+    Trouble { code: "unknown_service", http: 404, name: name.clone(), what: what.clone(), reason: "no service named '$name' is known here", hints: ["hero_proc service list", "lab install $name"] }
+}
+pub fn Trouble.no_kind(name: str, what: str) -> Trouble {
+    Trouble { code: "surface_not_declared", http: 404, name: name.clone(), what: what.clone(), reason: "service '$name' declares no '$what' surface", hints: hints_of(name, ["hero_proc service status %"]) }
+}
+pub fn Trouble.not_running(name: str, what: str) -> Trouble {
+    Trouble { code: "socket_absent", http: 503, name: name.clone(), what: what.clone(), again: true, reason: "service is known but its '$what' socket is not present — not running",
+        hints: hints_of(name, ["hero_proc service start %", "hero_proc service status %", "lab install %"]) }
+}
+pub fn Trouble.no_wake(name: str, what: str, why: str) -> Trouble {
+    Trouble { code: "wake_failed", http: 503, name: name.clone(), what: what.clone(), again: true, reason: "service '$name' was asleep and did not wake: $why",
+        hints: ["the router starts it through hero_proc: see the Sleep view of the hero_router admin, or lazy.lazy_events for '$name'", "hero_proc service status $name"] }
+}
+priv fn no_bundle(name: str) -> Trouble {
+    Trouble { code: "no_bundle", http: 404, name: name.clone(), what: "ui", reason: "no UI bundle at var/www/$name",
+        hints: ["publish the app bundle: lab build + place the dx bundle at $$PATH_ROOT/var/www/$name", "bundles appear instantly once placed — no router restart needed"] }
+}
+priv fn machine_path(name: str, path: str) -> Trouble {
+    Trouble { code: "machine_path", http: 404, name: name.clone(), what: "ui", reason: "machine-API path '$path' addressed UI bundle '$name' — the SPA shell is never served for RPC-shaped paths",
+        hints: ["the machine API is served at /<service>/api/<domain>/rpc through hero_router, never under a UI bundle mount",
+            "an RPC URL resolving under the SPA mount usually means broken URL composition (a relative URL joined against the app's <base href>)"] }
+}
+priv fn no_page_wanted(name: str, path: str) -> Trouble {
+    Trouble { code: "not_navigation", http: 404, name: name.clone(), what: "ui",
+        reason: "'$path' is not a file in UI bundle '$name' and the request's Accept does not include text/html — the SPA shell is only served to navigations",
+        hints: ["a non-HTML Accept on a route-shaped path usually means a misrouted machine call — check the caller's URL composition",
+            "browser navigations send Accept: text/html and keep receiving the shell for client-side routes"] }
+}
+
+priv fn Trouble.json(t: Trouble) -> str {
+    let hints = std.text.join([json_text(h) for h in t.hints], ",")
+    "{\"error\":${json_text(t.code)},\"hints\":[$hints],\"layer\":\"hero_router\",\"reason\":${json_text(t.reason)},\"retryable\":${t.again},\"service\":${json_text(t.name)},\"surface\":${json_text(t.what)}}"
+}
+
+/// Where the app is that a request came through, for the links of a page: only an address on this same door.
+pub fn base_of(a: Asked) -> str {
+    let p = a.first("x-forwarded-prefix")
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    "$p/"
+}
+
+priv fn home_of(a: Asked) -> str {
+    let h = base_of(a)
+    if h.starts_with("//") || !h.starts_with("/") { return "/" }
+    for b in std.bytes.of_str(h) { if b < 32 || b == 127 || b == 92 || b == 34 || b == 60 || b == 62 || b == 32 || b == 63 || b == 35 { return "/" } }
+    h
+}
+
+/// A page in the frame of the router. `body` is HTML.
+pub fn framed(a: Asked, status: u16, title: str, body: str) -> http.Response {
+    let page = filled(ERROR_PAGE, [("title", title.clone()), ("home", escaped(home_of(a))), ("body", body.clone())])
+    text_reply(status, "text/html; charset=utf-8", page).with_header("cache-control", "no-store").with_header("vary", "Accept")
+}
+
+pub fn Trouble.reply(t: Trouble, a: Asked) -> http.Response {
+    let r = if a.wants_page() {
+        let name = escaped(t.name)
+        framed(a, t.http, "$name is not available", filled(RETRY_PART, [("name", name.clone()), ("reason", escaped(t.reason))]))
+    } else if a.wants_json() { text_reply(t.http, "application/json", t.json()) } else { plain_reply(t.http, "${t.code}: ${t.reason}") }
+    if t.http == 503 { r = r.with_header("retry-after", "2") }
+    r.with_header("x-hero-error", t.code)
+}
+
+/// The programs of a page are in `<www>/<service>/<kind>`, beside the folder of the sockets.
+pub fn www_of(folder: str) -> str {
+    let parts = folder.split("/")
+    "${folder[0..folder.len() - parts[parts.len() - 1].len()]}www"
+}
+
+priv fn file_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return .None }
+    if s.kind == .File { .Some(s) } else { .None }
+}
+
+pub fn has_page(www: str, name: str, kind: str) -> bool needs { std.sys.Fs } { is_name(name) && is_name(kind) && file_at("$www/$name/$kind/index.html") is .Some(_) }
+
+priv fn kind_of(path: str) -> str {
+    let parts = path.split("/")
+    let bits = parts[parts.len() - 1].split(".")
+    if bits.len() < 2 { "" } else { bits[bits.len() - 1].lower() }
+}
+
+/// What a file is, by its name.
+pub fn media_of(path: str) -> str {
+    match kind_of(path) {
+        "html" | "htm" => "text/html; charset=utf-8", "js" | "mjs" => "text/javascript; charset=utf-8", "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8", "wasm" => "application/wasm", "svg" => "image/svg+xml", "ico" => "image/x-icon",
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "avif" => "image/avif",
+        "woff2" => "font/woff2", "woff" => "font/woff", "ttf" => "font/ttf", "otf" => "font/otf", "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8", "xml" => "text/xml; charset=utf-8", "csv" => "text/csv; charset=utf-8", "pdf" => "application/pdf",
+        "webmanifest" => "application/manifest+json; charset=utf-8", "mp4" => "video/mp4", "webm" => "video/webm", "mp3" => "audio/mpeg", "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn packs_well(path: str) -> bool { is_word(kind_of(path), ["html", "htm", "js", "mjs", "css", "wasm", "json", "svg", "map", "txt", "xml"]) }
+priv fn is_word(x: str, all: [str]) -> bool { for w in all { if x == w { return true } }; false }
+
+/// A name with the hash of its content in it never gets another content.
+pub fn is_hashed(path: str) -> bool {
+    for part in path.split("/") {
+        let dots = part.split(".")
+        let stem = if dots.len() > 1 && !dots[0].is_empty() || dots.len() > 2 { part[0..part.len() - dots[dots.len() - 1].len() - 1].clone() } else { part.clone() }
+        let pieces = stem.replace(".", "-").split("-")
+        let tail = pieces[pieces.len() - 1]
+        let hex = if tail.starts_with("dxh") { tail[3..tail.len()].clone() } else { tail.clone() }
+        if hex.len() >= 8 && all_hex(hex) { return true }
+    }
+    false
+}
+priv fn all_hex(x: str) -> bool { for b in std.bytes.of_str(x) { if hex_digit(b) is .None { return false } }; true }
+
+/// FNV-1a: the mark of a page in its ETag.
+priv fn fnv(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] { out.push(e.name.clone()) }
+    out.sort_by() { a, b => std.text.cmp(a, b) }
+    out
+}
+
+priv fn is_safe(x: str) -> bool {
+    for b in std.bytes.of_str(x) { if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 46 || b == 95 || b == 45) { return false } }
+    !x.is_empty()
+}
+
+/// What a browser may fetch before it has read the page, and the icon of the app.
+priv fn head_of(root: str) -> (str, str) needs { std.sys.Fs } {
+    let names = names_in("$root/assets")
+    let icon = ""
+    for end in [".svg", ".ico"] {
+        for n in names {
+            let plain = if n.ends_with(".br") { n[0..n.len() - 3].clone() } else { n.clone() }
+            if is_safe(n) && n.starts_with("favicon") && plain.ends_with(end) && (end == ".svg" || n == plain) {
+                icon.push("<link rel=\"icon\" type=\"${if end == ".svg" { "image/svg+xml" } else { "image/x-icon" }}\" href=\"assets/$plain\">")
+                break
+            }
+        }
+    }
+    if icon.is_empty() { icon = ICON_TAG[0].clone() }
+    let rest = ""
+    let wasm = [n.clone() for n in names if n.ends_with(".wasm")]
+    if wasm.len() > 1 { wasm = [n.clone() for n in wasm if n.contains("_bg")] }
+    if wasm.len() == 1 { rest.push("<link rel=\"preload\" href=\"assets/${wasm[0]}\" as=\"fetch\" crossorigin>") }
+    for n in names { if n.ends_with(".css") { rest.push("<link rel=\"preload\" href=\"assets/$n\" as=\"style\">") } }
+    (icon, rest)
+}
+
+/// Whether the head of a page names its icon.
+priv fn names_icon(page: str) -> bool {
+    let low = page.lower()
+    let head = low[0..low.find("</head") ?? low.len()].clone()
+    for part in head.split("<link") {
+        let tag = part.split(">")[0]
+        if tag.contains("rel=\"icon\"") || tag.contains("rel='icon'") || tag.contains("rel=\"shortcut icon\"") || tag.contains("rel=icon") { return true }
+    }
+    false
+}
+
+priv enum Slice { All, Some { from: u64, to: u64 }, Nowhere }
+
+/// The part of a file that `Range` asks for. What is not understood gets all of it.
+priv fn part_of(a: Asked, len: u64, tag: str) -> Slice {
+    let raw = a.first("range")
+    if !raw.starts_with("bytes=") || raw.contains(",") { return .All }
+    let of = a.first("if-range")
+    if !of.is_empty() && of.replace("W/", "") != tag { return .All }
+    let asked = raw[6..raw.len()].clone()
+    let ends = asked.split("-")
+    if ends.len() != 2 { return .All }
+    let from = std.text.trim(ends[0]); let to = std.text.trim(ends[1])
+    if from.is_empty() && to.is_empty() { return .All }
+    if len == 0 { return .Nowhere }
+    if from.is_empty() {
+        let n = std.text.parse_u64(to) catch { _ => return .All }
+        if n == 0 { return .Nowhere }
+        return .Some { from: len - std.num.min(n, len), to: len - 1 }
+    }
+    let start = std.text.parse_u64(from) catch { _ => return .All }
+    let end = if to.is_empty() { len - 1 } else { std.text.parse_u64(to) catch { _ => return .All } }
+    if start >= len || start > end { return .Nowhere }
+    .Some { from: start, to: std.num.min(end, len - 1) }
+}
+
+/// Whether a path is one that programs call, not a view of an app.
+priv fn is_call_path(rel: str) -> bool {
+    let parts = [p.clone() for p in rel.split("/") if !p.is_empty()]
+    if parts.is_empty() { return false }
+    let last = parts[parts.len() - 1]
+    if last == "rpc" { return true }
+    if last != "events" && last != "openrpc.json" { return false }
+    for i in 0..parts.len() - 1 { if parts[i] == "api" { return true } }
+    false
+}
+
+priv fn with_care(move r: http.Response, tag: str, hashed: bool, packs: bool, turned: bool) -> http.Response {
+    let vary = std.text.join([v.clone() for v in [if packs { "accept-encoding" } else { "" }, if turned { "Accept, Sec-Fetch-Mode" } else { "" }] if !v.is_empty()], ", ")
+    let out = r.with_header("etag", tag).with_header("cache-control", if hashed { "public, max-age=31536000, immutable" } else { "public, no-cache" })
+    if vary.is_empty() { out } else { out.with_header("vary", vary) }
+}
+
+/// A file of an app that stands in `root` and is reached at `mount`. An address that is no file is a view of the app
+/// itself, so it gets the first page. `look` is what says light or dark.
+pub fn app_file(root: str, mount: str, rest: str, name: str, a: Asked, look: str) -> http.Response needs { std.sys.Fs } {
+    let rel = rest.clone()
+    while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+    for part in rel.split("/") { if part == ".." || part.contains("\\") || part.contains("\0") { return plain_reply(400, "bad path") } }
+    let wanted = if rel.is_empty() { "index.html" } else { rel.clone() }
+    let seen = file_at("$root/$wanted")
+    let packed_only = seen is .None && packs_well(wanted) && file_at("$root/$wanted.br") is .Some(_)
+    let last = rel.split("/")
+    let dotted = kind_of(rel) != "" && !last[last.len() - 1].starts_with(".")
+    let turned = seen is .None && !packed_only && dotted
+    if seen is .None && !packed_only {
+        if dotted && !a.goes_to_page() { return plain_reply(404, "not found").with_header("vary", "Accept, Sec-Fetch-Mode") }
+        if is_call_path(rel) { return machine_path(name, rel).reply(a) }
+        if !a.takes_page() { return no_page_wanted(name, rel).reply(a) }
+        wanted = "index.html"
+        seen = file_at("$root/index.html")
+    }
+    let packs = packs_well(wanted)
+    let page = kind_of(wanted) == "html" || kind_of(wanted) == "htm"
+    let takes = ranges(a.first("accept-encoding"))
+    // A page is changed before it goes out, so it goes out as it is read.
+    let way = if !packs || page && !packed_only { "" } else if takes.contains("br") { "br" } else if takes.contains("gzip") { "gz" } else { "" }
+    if !way.is_empty() && file_at("$root/$wanted.$way") is .None { way = "" }
+    if packed_only && way != "br" { return plain_reply(406, "$wanted is only here packed with br") }
+    let .Some(about) = (if packed_only { file_at("$root/$wanted.br") } else { seen }) else { return no_bundle(name).reply(a) }
+    let hashed = is_hashed(wanted)
+    let bytes: Vec<u8> = []
+    let head = ""
+    if page {
+        bytes = std.sys.Fs.read("$root/$wanted") catch { _ => return no_bundle(name).reply(a) }
+        let parts = wanted.split("/")
+        let inner = wanted[0..wanted.len() - parts[parts.len() - 1].len()]
+        let base = if a.has("x-forwarded-prefix") { base_of(a) } else { "$mount/" }
+        head = "<base href=\"$base$inner\">${if hashed { "" } else { look }}"
+        if inner.is_empty() {
+            let (icon, more) = head_of(root)
+            if !names_icon(std.text.from_utf8(bytes.clone()) ?? "") { head.push(icon) }
+            head.push(more)
+        }
+    }
+    let kind = media_of(wanted)
+    let how = if way.is_empty() { "id" } else { way.clone() }
+    let mark = if page { "$how-${hex_of(fnv("$kind$head"))}" } else { how }
+    let tag = "\"${hex_of(about.len)}-${hex_of(about.modified.ns.to_u64())}-$mark\""
+    for c in a.first("if-none-match").split(",") {
+        let one = std.text.trim(c)
+        if one == "*" || one.replace("W/", "") == tag { return with_care(empty_reply(304), tag, hashed, packs, turned) }
+    }
+    if page {
+        let text = std.text.from_utf8(bytes.clone()) ?? ""
+        let at = text.find("<head>") ?? text.len()
+        if at < text.len() { bytes = std.bytes.of_str("${text[0..at + 6]}$head${text[at + 6..text.len()]}") }
+    } else {
+        bytes = std.sys.Fs.read(if way.is_empty() { "$root/$wanted" } else { "$root/$wanted.$way" }) catch { _ => return plain_reply(404, "not found") }
+    }
+    let total = bytes.len()
+    let r = match part_of(a, total, tag) {
+        .All => http.Response.bytes(200, bytes).with_content_type(kind),
+        .Some { from, to } => http.Response.bytes(206, bytes[from..to + 1].to_vec()).with_content_type(kind).with_header("content-range", "bytes $from-$to/$total"),
+        .Nowhere => empty_reply(416).with_header("content-range", "bytes */$total"),
+    }
+    if !way.is_empty() { r = r.with_header("content-encoding", if way == "gz" { "gzip" } else { "br" }) }
+    r = with_care(move r.with_header("accept-ranges", "bytes"), tag, hashed, packs, turned)
+    if kind_of(wanted) == "js" { r = r.with_header("service-worker-allowed", if a.has("x-forwarded-prefix") { base_of(a) } else { "$mount/" }) }
+    r
+}
+
+priv fn hex_of(x: u64) -> str {
+    if x == 0 { return "0" }
+    let out: Vec<u8> = []
+    let left = x
+    while left > 0 { let d = (left % 16).to_u8(); out.push(if d < 10 { d + 48 } else { d + 87 }); left = left / 16 }
+    out.reverse()
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The lists and links of the page with the methods of a service.
+pub fn docs_page(node: str, name: str, title: str, domains: Vec<str>) -> str {
+    let root = "/$node/$name"
+    let chosen = if domains.is_empty() { "main" } else { domains[0].clone() }
+    let options = ""
+    for d in domains {
+        let guide = "data-hflow-url=\"$root/hflow/$d/instructions.md\" data-jsflow-url=\"$root/jsflow/$d/instructions.md\" data-pyflow-url=\"$root/pyflow/$d/instructions.md\""
+        options.push("\n            <option value=\"$d\"${if d == chosen { " selected" } else { "" }} data-spec-url=\"$root/api/$d/openrpc.json\" data-rpc-url=\"$root/api/$d/rpc\" data-document-url=\"$root/html/$d\" $guide>$d</option>\n            ")
+    }
+    let picker = if domains.is_empty() { "" } else {
+        "\n          <label for=\"hero-domain-select\" class=\"text-secondary small mb-0\">Domain</label>\n          <select id=\"hero-domain-select\" class=\"form-select form-select-sm w-auto\"\n                  data-service=\"$name\">\n            $options\n          </select>\n          "
+    }
+    let id = if domains.is_empty() { "" } else { " id=\"hero-api-docs-view\"" }
+    let end = if domains.is_empty() { "\n      " } else { "\n${std.text.join([l.clone() for l in DOCS_SCRIPT], "\n")}      " }
+    let body = "\n      <hero-api-docs$id\n        spec-url=\"$root/api/$chosen/openrpc.json\"\n        rpc-url=\"$root/api/$chosen/rpc\">\n      </hero-api-docs>$end"
+    let document = if domains.is_empty() { "$root/html" } else { "$root/html/$chosen" }
+    filled(DOCS_PAGE, [("title", escaped(title)), ("picker", picker), ("body", body), ("spec_url", "$root/api/$chosen/openrpc.json"), ("document_url", document), ("service_root", root.clone()),
+        ("hflow_url", "$root/hflow/$chosen/instructions.md"), ("jsflow_url", "$root/jsflow/$chosen/instructions.md"), ("pyflow_url", "$root/pyflow/$chosen/instructions.md")])
+}
+
+/// What a service has at the door, as JSON.
+pub fn api_index(node: str, name: str, x: About) -> str {
+    let root = "/$node/$name"
+    let ends = std.text.join(["{\"domain\":\"$d\",${if x.streams.contains(d) { "\"events\":\"$root/api/$d/events\"," } else { "" }}\"openrpc\":\"$root/api/$d/openrpc.json\",\"rpc\":\"$root/api/$d/rpc\"}" for d in x.domains], ",")
+    let names = std.text.join(["\"$d\"" for d in x.domains], ",")
+    "{\"docs\":\"$root/docs\",\"domains\":[$names],\"endpoints\":[$ends],\"hflow\":\"$root/hflow\",\"html\":\"$root/html\",\"jsflow\":\"$root/jsflow\",\"mcp\":\"$root/mcp\",\"node\":\"$node\",\"pyflow\":\"$root/pyflow\",\"service\":\"$name\",\"status\":\"healthy\"}"
+}
+
+/// An address whose first part is no Hero.
+pub fn no_node(node: str, path: str) -> http.Response {
+    if is_word(node, ["api", "docs", "js", "python", "mcp"]) {
+        return plain_reply(404, "`$node` is a reserved surface on this router, not a node, and it serves nothing at `$path`. The router's own API is `/api/<domain>/rpc` for one of its declared domains; a service is reached at `/<node>/<service>/api/<domain>/rpc`.")
+    }
+    plain_reply(404, "`$node` is not a node on this router. Every path names the node it addresses first: `/local$path` for this box, or `/<remote>$path` for a router registered with `remoting.remote_router_set`.")
+}
+
+test "a page says what is wrong, for a person and for a program" {
+    let t = Trouble.no_service("a<b", "ui")
+    let person = t.reply(Asked { path: "/", query: "", lines: "Accept: text/html\r\n" })
+    let program = t.reply(Asked { path: "/", query: "", lines: "Accept: application/json\r\n" })
+    assert person.status == 404 && person.content_type.starts_with("text/html") && program.content_type == "application/json"
+    assert !Asked { path: "/", query: "", lines: "Accept: text/html;q=0\r\n" }.wants_page()
+    let text = filled(RETRY_PART, [("name", escaped("a<b")), ("reason", "%name%")])
+    assert text.contains("a&lt;b") && text.contains("<p>%name%</p>")
+}
+
+test "names with a hash, parts of a file, links home" {
+    assert is_hashed("assets/app-dxhe04e6f14bb9ea52a.js") && is_hashed("a/x.12345678.css") && !is_hashed("index.html") && !is_hashed("assets/logo.svg")
+    let a = Asked { path: "/", query: "", lines: "Range: bytes=2-\r\nX-Forwarded-Prefix: //evil.example\r\n" }
+    assert part_of(a, 10, "") is .Some { from: 2, to: 9 }
+    assert part_of(a, 2, "") is .Nowhere
+    assert home_of(a) == "/"
+    assert is_call_path("api/kvs/events") && is_call_path("x/rpc") && !is_call_path("events")
+    assert hex_of(255) == "ff" && hex_of(0) == "0" && fnv("") == 0xcbf29ce484222325
+}
