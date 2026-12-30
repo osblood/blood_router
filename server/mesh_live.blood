@@ -1,0 +1,346 @@
+/// The node of Mycelium as it runs: its links to other nodes over TCP, who it dials and who comes, and the calls on the own
+/// network by which nodes find each other. One thread does all that comes; who sends does it at once, on its own thread.
+namespace router.mesh
+
+/// How a node is to run. Port 0: one that is free, which then has to be kept.
+pub struct Settings { pub port: u16 = 0, pub peers: Vec<str> = [], pub discovery: bool = false, pub calls: u16 = CALLS_PORT }
+pub const CALLS_PORT: u16 = 9650
+/// The nodes of ThreeFold, by which a node that knows nobody comes into the network.
+pub const FIRST_PEERS: [str; 10] = [
+    "tcp://188.40.132.242:9651", "tcp://136.243.47.186:9651", "tcp://185.69.166.7:9651", "tcp://185.69.166.8:9651", "tcp://65.21.231.58:9651",
+    "tcp://65.109.18.113:9651", "tcp://209.159.146.190:9651", "tcp://5.78.122.16:9651", "tcp://5.223.43.251:9651", "tcp://142.93.217.194:9651",
+]
+priv const RING: u64 = 1
+priv const LISTEN: u64 = 2
+priv const EAR: u64 = 3
+/// Numbers of links begin after these.
+priv const FIRST_LINK: u64 = 16
+priv const MOST_INBOUND: u64 = 1024
+priv const READ_BYTES: u64 = 262144
+/// So often one link is read before others get their turn.
+priv const READS: u64 = 4
+priv const DIAL_FOR: i64 = 10 * SEC
+priv const SOON: i64 = SEC
+priv const LATER: i64 = 5 * SEC
+priv const QUICK_TRIES: u64 = 10
+priv const FOUND_TRIES: u64 = 3
+priv const NAME_FOR: i64 = 60 * SEC
+priv const CALL_EVERY: i64 = 60 * SEC
+priv const AGAIN: i64 = -11
+/// Bells of threads. A number above these is that of a socket which can be waited for with others.
+pub const BELLS: u64 = 512
+pub const SOCKET_BELL: u64 = 1000000
+
+/// A node that is dialled for as long as it stands here.
+pub struct Target {
+    pub host: str, pub port: u16, pub kind: Kind = .Static, pub at: Option<Address> = .None, pub scope: u32 = 0, pub named: i64 = 0,
+    pub next: i64 = 0, pub tries: u64 = 0, pub wins: u64 = 0,
+    /// The number of its link, or of the socket that is being connected.
+    pub peer: u64 = 0, pub fd: i32 = -1, pub up: bool = false, pub since: i64 = 0, pub found: i64 = 0, pub tx: u64 = 0, pub rx: u64 = 0,
+}
+
+pub struct Air {
+    pub on: bool = false, pub settings: Settings = Settings {}, pub m: Mesh, pub c: Letters,
+    pub poll: i32 = -1, pub bell: i32 = -1, pub listener: i32 = -1, pub ear: i32 = -1, pub port: u16 = 0,
+    pub targets: Map<str, Target> = Map.new(), pub more: Vec<u64> = [], pub buf: Vec<u8> = Vec.filled(READ_BYTES, 0u8),
+    pub free: Vec<u64>, pub sitting: Map<str, Vec<u64>> = Map.new(),
+    /// Until when its thread sleeps, when nothing wakes it.
+    pub sleeps: i64 = 0, pub ticked: i64 = 0, pub called: i64 = 0, pub trouble: str = "",
+}
+
+pub fn new_air(seed: Vec<u8>, public: Vec<u8>, run: Vec<u8>, sip: std.crypto.SipKey, now: i64) -> Air {
+    let k = if public.len() == 32 { key_at(public, 0) } else { Key {} }
+    let part: u64 = if run.len() == 8 { std.bytes.load_u64_be(run, 0) & 0x0000ffffffffffff } else { 0 }
+    let m = new_mesh(RouterId { a: k.a, b: k.b, c: k.c, d: k.d, run: part }, sip, now)
+    m.last_link = FIRST_LINK
+    Air { m: move m, c: new_letters(seed, sip, now), free: [i for i in 0..BELLS] }
+}
+
+/// `tcp://host:port`: the host and the port.
+pub fn endpoint(text: str) -> Option<(str, u16)> {
+    if !text.starts_with("tcp://") { return .None }
+    let rest = text["tcp://".len()..text.len()].clone()
+    let at = rest.len()
+    while at > 0 && rest.byte(at - 1) != ':' { at -= 1 }
+    if at < 2 { return .None }
+    let port = std.num.parse_u16(rest[at..rest.len()]) catch { _ => return .None }
+    let host = rest[0..at - 1].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() } else if host.contains(":") { return .None }
+    if host.is_empty() || port == 0 { return .None }
+    .Some((host, port))
+}
+pub fn address_in(text: str) -> Option<Address> {
+    match http.parse_ip(text) { .Some(.V6 { hi, lo }) => .Some(Address { hi, lo }), .Some(.V4 { addr }) => .Some(Address { lo: 0xffff00000000 | addr.to_u64() }), .None => .None }
+}
+priv fn is_four(a: Address) -> bool { a.hi == 0 && a.lo >> 32 == 0xffff }
+priv fn socket_text(a: Address, port: u16) -> str { if is_four(a) { "${std.sys.Ipv4Addr { addr: (a.lo & 0xffffffff).to_u32() }.text()}:$port" } else { "[${a.text()}]:$port" } }
+
+// On and off.
+
+pub fn turn_on(mut a: Air, s: Settings, now: i64) needs { Wires } {
+    turn_off(mut a, now)
+    a.settings = Settings { port: s.port, peers: s.peers.clone(), discovery: s.discovery, calls: s.calls }
+    a.on = true
+    a.trouble = ""
+    a.poll = Wires.poll_new()
+    a.bell = Wires.bell()
+    let _ = Wires.watch(a.poll, a.bell, RING, 0)
+    a.ticked = 0
+    a.called = 0
+    for p in s.peers { if endpoint(p) is .Some((host, port)) { let at = address_in(host); let _ = a.targets.insert(p.clone(), Target { host, port, at, found: now }) } }
+    open_door(mut a)
+}
+
+/// Listens, or tries again later: after a restart the port may still be that of the one before.
+priv fn open_door(mut a: Air) needs { Wires } {
+    if a.listener >= 0 { return () }
+    let fd = Wires.listen(a.settings.port.to_i32())
+    if fd < 0 { a.trouble = "port ${a.settings.port} cannot be opened: error ${-fd}"; return () }
+    a.trouble = ""
+    a.listener = fd
+    a.port = Wires.port(fd).to_u16()
+    let _ = Wires.watch(a.poll, fd, LISTEN, 0)
+}
+
+pub fn turn_off(mut a: Air, now: i64) needs { Wires } {
+    if !a.on { return () }
+    a.on = false
+    // What stands there goes, as far as it can.
+    flush(mut a)
+    let all = a.m.links.keys()
+    a.m.links.for_each() { _, l => Wires.shut(l.fd) }
+    links_down(mut a.m, all, now)
+    for t in a.targets.values_view() { if t.fd >= 0 { Wires.shut(t.fd) } }
+    a.targets.clear()
+    a.more.clear()
+    for fd in [a.listener, a.ear, a.bell, a.poll] { if fd >= 0 { Wires.shut(fd) } }
+    a.listener = -1; a.ear = -1; a.bell = -1; a.poll = -1; a.port = 0
+    let late: Vec<u64> = []
+    a.c.waits.for_each() { _, w => late.push(w.0) }
+    a.c.waits.clear()
+    a.c.rings.append_move(late)
+    close_keys(mut a.c)
+}
+
+// Links.
+
+priv fn add_link(mut a: Air, peer: u64, name: str, kind: Kind, fd: i32, at: Address, now: i64) {
+    // The engine says that a link over IPv4 costs a little more, and one of `::ffff:` is such a one.
+    link_up(mut a.m, peer, Link { name: name.clone(), kind, fd, still: if is_four(at) { 15 } else { 10 } }, now)
+}
+
+priv fn drop_link(mut a: Air, peer: u64, now: i64) needs { Wires } {
+    let (fd, tx, rx): (i32, u64, u64) = if a.m.links.get_view(peer) is .Some(l) { (l.fd, l.sent, l.got) } else { return () }
+    Wires.shut(fd)
+    links_down(mut a.m, [peer], now)
+    a.targets.for_each_mut() { _, mut t => if t.peer == peer { t.peer = 0; t.fd = -1; t.up = false; t.tries = 0; t.next = now + SOON; t.tx += tx; t.rx += rx } }
+}
+
+/// Reads what came over one link and does it. `false`: the link is gone. It stays in `more` when there may be more.
+priv fn read_link(mut a: Air, peer: u64, now: i64) needs { Wires } {
+    let fd: i32 = -1
+    let have: u64 = 0
+    let buf = std.mem.take(mut a.buf)
+    let _ = a.m.links.modify(peer) { mut l => fd = l.fd; have = l.rest.len(); let _ = std.slice.copy_bytes(mut buf.items.slice_mut(0, have), l.rest); l.rest.clear() }
+    if fd < 0 { a.buf = move buf; return () }
+    let good = true
+    let turns: u64 = 0
+    while good && turns < READS {
+        let n = Wires.recv(fd, mut buf.items.slice_mut(have, READ_BYTES))
+        if n == AGAIN { break }
+        if n <= 0 { good = false; break }
+        let end = have + n.to_u64()
+        let _ = a.m.links.modify(peer) { mut l => l.got += n.to_u64() }
+        let at: u64 = 0
+        let view = buf.view_of()[0..end]
+        while good {
+            match read_frame(view, at) {
+                .Data { size, src, dst, hops, from, to } => { at += size; on_data(mut a.m, mut a.c, src, dst, hops, view[from..to], now) }
+                .Control { size, tlv } => { at += size; on_tlv(mut a.m, peer, tlv, now) }
+                .Skip { size } => at += size,
+                .Part => break,
+                .Broken => good = false,
+            }
+        }
+        have = end - at
+        if have > 0 && at > 0 { let left = buf[at..end].to_vec(); let _ = std.slice.copy_bytes(mut buf.items.slice_mut(0, have), left) }
+        turns += 1
+    }
+    if good && have > 0 { let left = buf[0..have].to_vec(); let _ = a.m.links.modify(peer) { mut l => l.rest = left.clone() } }
+    a.buf = move buf
+    if !good { drop_link(mut a, peer, now) } else if turns == READS { a.more.push(peer) }
+}
+
+/// Gives each link as much as it takes. The rest goes when the socket says that there is room.
+priv fn flush(mut a: Air) needs { Wires } {
+    a.m.links.for_each_mut() { _, mut l =>
+        while l.gone < l.out.len() {
+            let n = Wires.send(l.fd, l.out.view_of()[l.gone..l.out.len()])
+            // A link that broke is found when it is read.
+            if n <= 0 { break }
+            l.gone += n.to_u64()
+            l.sent += n.to_u64()
+        }
+        if l.gone == l.out.len() { l.out.clear(); l.gone = 0 } else if l.gone > 1048576 { l.out.consume(l.gone); l.gone = 0 }
+    }
+}
+
+priv fn let_in(mut a: Air, now: i64) needs { Wires } {
+    let from: Vec<u8> = Vec.filled(16, 0u8)
+    let port: Vec<u8> = Vec.filled(2, 0u8)
+    loop {
+        let fd = Wires.accept(a.listener, mut from, mut port)
+        if fd < 0 { break }
+        let n: u64 = 0
+        a.m.links.for_each() { _, l => if l.kind == .Inbound { n += 1 } }
+        if n >= MOST_INBOUND { Wires.shut(fd); continue }
+        let at = address_at(from, 0)
+        let peer = next_link(mut a.m)
+        if Wires.watch(a.poll, fd, peer, 1) != 0 { Wires.shut(fd); continue }
+        add_link(mut a, peer, socket_text(at, std.bytes.load_u16_be(port, 0)), .Inbound, fd, at, now)
+    }
+}
+
+// Who is dialled.
+
+priv fn failed(mut t: Target, now: i64) { t.peer = 0; t.fd = -1; t.up = false; t.tries += 1; t.named = 0; t.next = now + (if t.wins > 0 && t.tries < QUICK_TRIES { SOON } else { LATER }) }
+
+priv fn dial_all(mut a: Air, now: i64) needs { Wires } {
+    for name in a.targets.keys() {
+        let .Some(found) = a.targets.shift_remove(name) else { continue }
+        let t = move found
+        if t.peer != 0 && !t.up && now - t.next > DIAL_FOR { Wires.shut(t.fd); failed(mut t, now) }
+        if t.peer == 0 && now >= t.next {
+            if t.at is .Some(at) {
+                let b = std.bytes.Bytes.with_capacity(16)
+                at.put(mut b)
+                let fd = Wires.dial(b.view_of(), t.port.to_i32(), t.scope)
+                t.next = now
+                if fd < 0 { failed(mut t, now) } else {
+                    t.peer = next_link(mut a.m)
+                    t.fd = fd
+                    if Wires.watch(a.poll, fd, t.peer, 1) != 0 { Wires.shut(fd); failed(mut t, now) }
+                }
+            }
+        }
+        if t.kind == .Discovered && t.tries >= FOUND_TRIES { continue }
+        let _ = a.targets.insert(name.clone(), move t)
+    }
+}
+
+/// The socket of one that is dialled says something. `false`: it is none of those.
+priv fn dialled(mut a: Air, peer: u64, now: i64) -> bool needs { Wires } {
+    let hit: Option<str> = .None
+    a.targets.for_each() { name, t => if t.peer == peer && !t.up { hit = .Some(name.clone()) } }
+    let .Some(name) = hit else { return false }
+    let up: Option<(Address, i32, Kind)> = .None
+    let _ = a.targets.modify(name) { mut t =>
+        if Wires.dialed(t.fd) != 0 { Wires.shut(t.fd); failed(mut t, now) } else {
+            t.up = true
+            t.tries = 0
+            t.wins += 1
+            t.since = now
+            up = .Some((t.at ?? Address {}, t.fd, t.kind))
+        }
+    }
+    if up is .Some((at, fd, kind)) { add_link(mut a, peer, name, kind, fd, at, now); read_link(mut a, peer, now) }
+    true
+}
+
+/// Whether a node is a neighbour already.
+priv fn is_next_to(a: Air, k: Key) -> bool {
+    if a.m.table.get_view(Subnet.of(address_of(k), 64)) is .Some(d) { for w in d.ways { if w.metric == 0 && a.m.links.contains(w.peer) { return true } } }
+    false
+}
+
+/// Calls on the own network, about each minute.
+priv fn call_out(mut a: Air, now: i64) needs { Wires } {
+    if !a.settings.discovery || a.port == 0 || a.called != 0 && now - a.called < CALL_EVERY { return () }
+    if a.ear < 0 {
+        a.ear = Wires.ear(a.settings.calls.to_i32())
+        if a.ear >= 0 { let _ = Wires.watch(a.poll, a.ear, EAR, 0) }
+    }
+    if a.ear >= 0 { let _ = Wires.call(a.ear, a.settings.calls.to_i32(), put_call(a.port, a.m.id)); a.called = now }
+}
+
+priv fn hear_calls(mut a: Air, now: i64) needs { Wires } {
+    let b: Vec<u8> = Vec.filled(64, 0u8)
+    let from: Vec<u8> = Vec.filled(16, 0u8)
+    let scope: Vec<u8> = Vec.filled(4, 0u8)
+    for _ in 0u64..64 {
+        let n = Wires.hear(a.ear, mut b, mut from, mut scope)
+        if n < 0 { break }
+        let .Some((port, id)) = read_call(b[0..std.num.min(n.to_u64(), 64)]) else { continue }
+        if id.key() == a.m.id.key() || port == 0 || is_next_to(a, id.key()) { continue }
+        let at = address_at(from, 0)
+        let net = std.bytes.load_u32_be(scope, 0)
+        let name = "tcp://[${at.text()}%$net]:$port"
+        if a.targets.contains(name) || a.targets.len() >= MOST_INBOUND { continue }
+        let _ = a.targets.insert(name, Target { host: at.text(), port, kind: .Discovered, at: .Some(at), scope: net, found: now })
+        // It may not have heard us, when it came later than our last call.
+        a.called = 0
+    }
+}
+
+/// Names that have to be looked up, which takes time and is done elsewhere.
+pub fn names_due(a: Air, now: i64) -> Vec<str> { if !a.on { return [] }; [t.host.clone() for t in a.targets.values_view() if t.peer == 0 && address_in(t.host) is .None && t.kind == .Static && (t.named == 0 || now - t.named > NAME_FOR)] }
+pub fn name_found(mut a: Air, host: str, at: Option<Address>, now: i64) { a.targets.for_each_mut() { _, mut t => if t.host == host { t.at = at; t.named = now } } }
+
+// The thread of the links.
+
+/// Does what came, and what is due. Gives how long it may sleep, in milliseconds.
+pub fn turn(mut a: Air, events: Vec<u64>, wall: i64, now: i64) -> i64 needs { Wires } {
+    if !a.on { return 200 }
+    a.sleeps = 0
+    a.c.count.wall = wall
+    let more = std.mem.take(mut a.more)
+    for e in events {
+        match e {
+            RING => Wires.quiet(a.bell),
+            LISTEN => let_in(mut a, now),
+            EAR => hear_calls(mut a, now),
+            _ => if !dialled(mut a, e, now) { read_link(mut a, e, now) },
+        }
+    }
+    for p in more { if !a.more.contains(p) { read_link(mut a, p, now) } }
+    if now - a.ticked >= SEC {
+        a.ticked = now
+        open_door(mut a)
+        tick(mut a.m, now)
+        for p in std.mem.take(mut a.m.dead) { drop_link(mut a, p, now) }
+        dial_all(mut a, now)
+        call_out(mut a, now)
+        letters_sweep(mut a.c, now)
+    }
+    letters_tick(mut a.m, mut a.c, now)
+    done(mut a, now)
+    if !a.more.is_empty() { return 0 }
+    let until = a.ticked + SEC
+    if a.c.next_due != 0 { until = std.num.min(until, a.c.next_due) }
+    a.sleeps = until
+    std.num.clamp((until - now + 999) / 1000, 0, 1000)
+}
+
+/// After anything was done: what is ready goes out, and the thread wakes in time for what comes of it.
+pub fn done(mut a: Air, now: i64) needs { Wires } {
+    let_go(mut a.m, mut a.c, now)
+    flush(mut a)
+    if a.sleeps != 0 && a.c.next_due != 0 && a.c.next_due < a.sleeps { a.sleeps = 0; Wires.ring(a.bell) }
+}
+
+/// The bells to ring now: of those whose answer came, and one for each message on a topic.
+pub fn rings(mut a: Air) -> Vec<u64> {
+    let out = std.mem.take(mut a.c.rings)
+    if a.c.came.is_empty() { return out }
+    for t in std.mem.take(mut a.c.came) { let _ = a.sitting.modify(t) { mut all => if (try all.pop()).ok() is .Some(b) { out.push(b) } } }
+    out
+}
+
+test "endpoints" {
+    assert endpoint("tcp://1.2.3.4:9651") is .Some((h, p)) && h == "1.2.3.4" && p == 9651
+    assert endpoint("tcp://[2a01:4f8::1]:9651") is .Some((h, _)) && h == "2a01:4f8::1"
+    assert endpoint("tcp://node.example.org:1") is .Some((h, _)) && h == "node.example.org"
+    for bad in ["quic://1.2.3.4:1", "tcp://1.2.3.4", "tcp://:9", "tcp://a:0", "tcp://a:99999", "tcp://1::2:3"] { assert endpoint(bad) is .None }
+    let a = address_in("10.1.2.3") ?? Address {}
+    assert is_four(a) && socket_text(a, 5) == "10.1.2.3:5"
+}
