@@ -36,10 +36,13 @@ pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Box, ro
         if !known.is_empty() { return known }
         // The network is in hero_router: `mycelium` is not written here yet. The key does not change, so it is kept.
         let said = router.ask_here(router.CONTRACT, "mycelium", "node_status", "{}") catch { rpcbin.Fault { .. } => "{}" }
-        let node = std.json.decode<Node>(said) catch { _ => Node {} }
+        let node = std.json.decode<Node>(said) ?? Node {}
         let before: Option<str> = try { router.kept("mycelium", "own_key")? } catch { rpcbin.Fault { .. } => .None }
         let key: str = if router.hex_key(node.node_pubkey, 64) is .Some(k) { k } else if before is .Some(b) { b.clone() } else { "" }
-        if !key.is_empty() && before is .None { router.keep_as("mycelium", "own_key", key) catch { rpcbin.Fault { .. } => () } }
+        if !key.is_empty() && before is .None {
+            // Not kept is no harm: it is asked again after the next start.
+            router.keep_as("mycelium", "own_key", key) ?? ()
+        }
         memory.with { mut m => m.own = key.clone() }
         key
     }

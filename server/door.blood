@@ -70,7 +70,7 @@ pub fn vid_asked(query: str) -> Option<str> {
     .None
 }
 
-@derive(std.Json) priv struct Numbered { priv vid: u64 }
+@derive(std.Json, Copy) priv struct Numbered { priv vid: u64 }
 
 /// The number of a vault. The workers of the door have no database, so the router asks itself.
 priv fn vault_here(key: str) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {

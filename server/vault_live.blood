@@ -41,7 +41,7 @@ pub fn resolve(key: str) -> Vault needs { sql.Db } fails { rpcbin.Fault } {
     let digits = !k.is_empty()
     for b in std.bytes.of_str(k) { if b < 48 || b > 57 { digits = false } }
     if digits {
-        let n = std.text.parse_u64(k) catch { _ => 65536 }
+        let n = std.text.parse_u64(k) ?? 65536
         if n > 65535 { fail rpcbin.declared(5, "No vault with id $k on this Hero (a vid is 0 to 65535).", .None) }
         return get(n.to_u16())?
     }
@@ -164,7 +164,7 @@ priv fn read_collections(repo: str, branch: str) -> Vec<(str, str, str)> needs {
                 continue
             }
             if !e.name.starts_with(COLLECTION) || e.name.len() == COLLECTION.len() { continue }
-            let named = first_line(read_text(repo, branch, e.path) catch { rpcbin.Fault { .. } => "" })
+            let named = first_line(read_text(repo, branch, e.path) ?? "")
             let parts = dir.split("/")
             let name = if !named.is_empty() { named } else if dir.is_empty() { repo.clone() } else { parts[parts.len() - 1].clone() }
             out.push((e.name[COLLECTION.len()..e.name.len()].clone(), name, dir.clone()))
@@ -514,7 +514,7 @@ test "the number of a new vault" {
     top.vid = 65535
     top.name = "top"
     a.vid = 1
-    assert number_for(0, "x", [v.clone(), a.clone(), top.clone()])? == 2
+    assert number_for(0, "x", [v.clone(), a.clone(), top])? == 2
     assert (try { let _ = number_for(1, "x", [v.clone(), a.clone()])?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
-    assert (try { let _ = number_for(0, "lumen", [v.clone(), a.clone()])?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
+    assert (try { let _ = number_for(0, "lumen", [v.clone(), a])?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
 }
