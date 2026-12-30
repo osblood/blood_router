@@ -1,0 +1,131 @@
+/// The methods of a service, from what it says of itself, each with the id it is called by.
+namespace json_wire
+
+pub struct Method {
+    pub domain: str,
+    pub name: str,
+    pub id: Vec<u8>,
+    /// Always an object.
+    pub params: u64,
+    pub result: u64,
+    /// It is a live stream: opened, not called.
+    pub stream: bool = false,
+    /// `@auth(public)`: anybody may call it.
+    pub public: bool = false,
+}
+
+pub struct Domain {
+    pub name: str,
+    pub schema: Schema,
+    pub methods: Vec<Method>,
+    /// The methods that have no packed form, and why.
+    pub refused: Vec<str> = [],
+}
+
+/// All that can be called of one service.
+pub struct Interface { pub service: str, pub domains: Vec<Domain> }
+
+/// A text that is not what a service says of itself.
+pub struct NotDefinitions { pub what: str }
+
+pub fn Interface.domain(x: Interface, name: str) -> Option<u64> {
+    for i in 0..x.domains.len() { if x.domains[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Domain.method(d: Domain, name: str) -> Option<u64> {
+    for i in 0..d.methods.len() { if d.methods[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Over all method ids. It is what the service itself says in INFO when we read its types as it does.
+pub fn Interface.fingerprint(x: Interface) -> Vec<u8> {
+    let ids: Vec<Vec<u8>> = []
+    for d in x.domains { for m in d.methods { ids.push(m.id.clone()) } }
+    rpcbin.fingerprint(ids)
+}
+
+priv struct ErrorLine { priv code: i64, priv ty: Option<u64> }
+
+/// One method, or why it has no packed form.
+priv fn read_method(mut l: Loader, all: std.json.DocNode, m: std.json.DocNode, service: str, domain: str, name: str) -> Method fails { NoType } {
+    let fields: Vec<Field> = []
+    if m.get("params") is .Some(ps) {
+        for i in 0..ps.len() {
+            let .Some(p) = ps.at(i) else { break }
+            let param = text_at(p, "name")
+            let required = if p.get("required") is .Some(r) { r.as_bool() ?? false } else { false }
+            let .Some(schema) = p.get("schema") else { fail no_type("$name params.$param", "has no type (`any`)") }
+            fields.push(read_field(mut l, all, param, schema, required, "$name params")?)
+        }
+    }
+    let object = object_of(l, fields)
+    let params = l.push(object)
+    let result: u64 = if m.get("result") is .Some(r) && !r.is_null() {
+        let .Some(schema) = r.get("schema") else { fail no_type("$name result", "has no type (`any`)") }
+        load(mut l, all, schema, "$name result")?
+    } else { l.push(Type.Unit) }
+    let errors: Vec<ErrorLine> = []
+    if m.get("errors") is .Some(es) {
+        for i in 0..es.len() {
+            let .Some(e) = es.at(i) else { break }
+            let code: i64 = if e.get("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+            let ty: Option<u64> = if e.get("data") is .Some(d) && d.is_object() { .Some(load(mut l, all, d, "$name error")?) } else { .None }
+            errors.push(ErrorLine { code, ty })
+        }
+    }
+    errors.sort_by() { a, b => a.code.cmp(b.code) }
+    let text = ""
+    for e in errors { text.push("error ${e.code} ${if e.ty is .Some(t) { l.schema.describe(t) } else { "" }}\n") }
+    let stream = false
+    if m.get("x-sse") is .Some(sse) && sse.is_object() {
+        stream = true
+        if sse.get("emits") is .Some(emits) && emits.is_object() { text.push(event_lines(mut l, all, emits, name)?) }
+    }
+    let public = if m.get("x-auth") is .Some(a) { text_at(a, "mode") == "public" } else { false }
+    let full = "$service/$domain/$name"
+    let id = rpcbin.method_id(full, l.schema.describe(params), l.schema.describe(result), text)
+    Method { domain: domain.clone(), name: name.clone(), id, params, result, stream, public }
+}
+
+/// The events that have a type count for the id too.
+priv fn event_lines(mut l: Loader, all: std.json.DocNode, emits: std.json.DocNode, name: str) -> str fails { NoType } {
+    let lines: Vec<(str, u64)> = []
+    let it = emits.fields()
+    while it.next(emits) is .Some(f) {
+        let topic = f.key_str()
+        lines.push((topic.clone(), load(mut l, all, f.value, "$name $topic")?))
+    }
+    lines.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+    let out = ""
+    for (topic, ty) in lines { out.push("event ${quoted(topic)} ${l.schema.describe(ty)}\n") }
+    out
+}
+
+priv fn read_domain(service: str, name: str, doc: std.json.DocNode) -> Domain fails { NotDefinitions } {
+    let .Some(methods) = doc.get("methods") else { fail NotDefinitions { what: "$service/$name: not an OpenRPC document" } }
+    let nothing = std.json.Doc.parse("{}") catch { _ => fail NotDefinitions { what: "no memory" } }
+    let l = Loader.new()
+    let out: Vec<Method> = []
+    let refused: Vec<str> = []
+    let components: Option<std.json.DocNode> = if doc.get("components") is .Some(c) { c.get("schemas") } else { .None }
+    let all = components ?? nothing.root()
+    for i in 0..methods.len() {
+        let .Some(m) = methods.at(i) else { break }
+        let method = text_at(m, "name")
+        if method.is_empty() { continue }
+        try { out.push(read_method(mut l, all, m, service, name, method)?) } catch { NoType { at, what } => refused.push("$name.$method: $at: $what") }
+    }
+    Domain { name: name.clone(), schema: l.schema.clone(), methods: out, refused }
+}
+
+/// From the answer to META, part `META_API`: a JSON object of each domain to its OpenRPC document.
+pub fn Interface.read(service: str, json: [u8]) -> Interface fails { NotDefinitions } {
+    let doc = std.json.Doc.parse_bytes(json) catch { _ => fail NotDefinitions { what: "$service: what it says of itself is not JSON" } }
+    let root = doc.root()
+    if !root.is_object() { fail NotDefinitions { what: "$service: what it says of itself is no object" } }
+    let domains: Vec<Domain> = []
+    let it = root.fields()
+    while it.next(root) is .Some(f) { domains.push(read_domain(service, f.key_str(), f.value)?) }
+    Interface { service: service.clone(), domains }
+}

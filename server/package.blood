@@ -1,11 +1,12 @@
 /// hero_router in Blood: finds the services of a Hero, says who calls, and brings calls to them.
 Package {
     name: "router"
-    // `hero_carried_*`: services/hero_router in the program, from `oschema meta`.
-    ffi: Ffi { symbols: ["hero_carried_*"], common: Link { c_sources: ["gen/carried.c"], include_dirs: ["gen"] } }
+    // `mallopt`: see memory.blood. `hero_carried_*`: services/hero_router in the program, from `oschema meta`.
+    ffi: Ffi { symbols: ["hero_carried_*", "mallopt"], common: Link { c_sources: ["gen/carried.c"], include_dirs: ["gen"] } }
     deps: [
         Dep { name: "rpcbin" },
         Dep { name: "command_line" },
+        Dep { name: "json_wire", source: .Path { path: "../lib/json_wire" } },
         Dep { name: "store", caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },

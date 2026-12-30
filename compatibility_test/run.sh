@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# The same question to hero_router in Rust and to blood_router, both running here. Only what both can know is compared:
+# Rust also reads the checkouts, and keeps services that are gone.
+set -euo pipefail
+BIN=${BIN:-../target/hrouter} OURS=${OURS:-blood_router}
+"$BIN" services > /dev/null
+python3 - "$BIN" "$OURS" <<'P'
+import json, subprocess, sys
+bin_, ours = sys.argv[1:]
+def ask(svc, domain, method, params=None):
+    r = subprocess.run([bin_, 'call', svc, domain, method] + ([json.dumps(params)] if params is not None else []), capture_output=True, text=True)
+    return json.loads(r.stdout) if r.returncode == 0 else r.stderr.strip()
+bad = same = 0
+def compare(what, a, b):
+    global bad, same
+    if a == b: same += 1
+    else: bad += 1; print(f'WRONG {what}\n  rust  {str(a)[:300]}\n  blood {str(b)[:300]}')
+def both(what, d, m, p=None, pick=lambda x: x): compare(what, pick(ask('hero_router', d, m, p)), pick(ask(ours, d, m, p)))
+# Not the title and description: Rust takes those from a checkout, we from what the service carries.
+fields = ['service_id', 'version', 'domains', 'methods_count', 'status', 'source_kind', 'protocols', 'sse_count']
+brief = lambda x: {f: sorted(x[f]) if f == 'domains' else x[f] for f in fields}
+rust = {x['service_id']: x for x in ask('hero_router', 'services', 'service_brief_find', {'filter': {'status': 'healthy'}})}
+blood = {x['service_id']: x for x in ask(ours, 'services', 'service_brief_find', {'filter': {'status': 'healthy'}})}
+both_have = sorted((rust.keys() & blood.keys()) - {'hero_router', ours})
+assert len(both_have) >= 3, both_have
+for name in both_have: compare(name, brief(rust[name]), brief(blood[name]))
+print(f'{len(both_have)} services; only Rust: {sorted(rust.keys() - blood.keys())}, only Blood: {sorted(blood.keys() - rust.keys())}')
+both('whoami', 'router', 'whoami'); both('router_whoami', 'router', 'router_whoami')
+both('router_info', 'router', 'router_info', pick=lambda x: (x['os'], x['arch'], x['user']))
+both('surface_get', 'router', 'surface_get', {'name': 'hero_db'}, lambda x: (x['name'], x['api'], x['domains'], x['server_types']))
+both('surface_get of nothing', 'router', 'surface_get', {'name': 'nope'})
+for q in [{'service': 'hero_db', 'domain': 'system', 'method': 'nope'}, {'service': 'hero_db'}, {'service': 'nope'}, {'service': 'hero_proc', 'domain': 'system', 'method': 'ping'}]:
+    both(f'probe {q}', 'services', 'service_probe', {'req': q}, lambda x: (x['answers'], x['serves_method'], x['error']))
+both('unknown service', 'services', 'service_get', {'service_id': 'nope'})
+both('user_mine', 'users', 'user_mine')
+both('unknown user', 'users', 'user_view_get', {'user_key': '7e57' + '0' * 36})
+both('no user key', 'users', 'user_view_get', {'user_key': 'x'})
+for q in [{}, {'anonymous': True}, {'user_key': '7e57' + '0' * 36}, {'user_key': 'x'}, {'router_key': 'x'}, {'anonymous': True, 'user_key': '7e57' + '0' * 36}, {'hero': '../x'}]:
+    def pick(x):
+        return x if isinstance(x, str) else {k: v for k, v in x.items() if k not in ('rpc_session', 'ends_at')}
+    a, b = (ask(s, 'sessions', 'session_open_local', {'req': {'service': 'test_compare', **q}}) for s in ('hero_router', ours))
+    compare(f'session {q}', pick(a), pick(b))
+    for s, x in (('hero_router', a), (ours, b)):
+        if isinstance(x, dict): ask(s, 'sessions', 'session_close', {'rpc_session': x['rpc_session']})
+print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
+P

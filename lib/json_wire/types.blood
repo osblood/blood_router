@@ -1,0 +1,323 @@
+/// The types of a domain, read from its OpenRPC document. The same rules as `herolib_rpc::wire` in Rust, so that both
+/// give each method the same id. Every field has a type: a method with `any` is refused, by name.
+namespace json_wire
+
+pub enum Type {
+    Unit,
+    Bool,
+    Uint { max: u64 },
+    Int { min: i64, max: i64 },
+    Time,
+    F32,
+    F64,
+    Str,
+    Bin,
+    /// One of these words, sent as its place.
+    Words { words: Vec<str> },
+    Numbers { numbers: Vec<i64> },
+    List { of: u64 },
+    Tuple { each: Vec<u64> },
+    Map { of: u64 },
+    /// Its fields by name, and how many bits stand in front of them.
+    Object { fields: Vec<Field>, bits: u64 },
+    OneOf { each: Vec<u64> },
+    Nullable { of: u64 },
+}
+
+pub struct Field {
+    pub name: str,
+    /// Its place in [[Schema]].
+    pub ty: u64,
+    pub optional: bool = false,
+    pub nullable: bool = false,
+    /// What an omitted field means, as JSON. Such a field is always sent.
+    pub default: Option<str> = .None,
+}
+
+/// All types of one document; one type names another by its place.
+pub struct Schema { pub types: Vec<Type> }
+
+/// Why a type has no packed form, and where it stands.
+pub struct NoType { pub at: str, pub what: str }
+
+pub fn NoType.text(e: NoType) -> str { "${e.at}: ${e.what}" }
+
+pub fn Schema.is_bool(s: Schema, ty: u64) -> bool { s.types[ty] is .Bool }
+
+/// Whether a value of this type can take no bytes at all.
+pub fn Schema.can_be_empty(s: Schema, ty: u64) -> bool {
+    match s.types[ty] {
+        .Unit => true,
+        .Object { fields, bits } => {
+            if bits > 0 { return false }
+            for f in fields { if !s.can_be_empty(f.ty) { return false } }
+            true
+        },
+        .Tuple { each } => {
+            for t in each { if !s.can_be_empty(t) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ── the shape of a type, as text: what a method id is made from ─────────────
+
+priv fn quoted(x: str) -> str { "\"${x.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn describe_each(s: Schema, each: Vec<u64>, mut met: Vec<u64>, mut out: str) {
+    for t in each {
+        describe_into(s, t, mut met, mut out)
+        out.push(",")
+    }
+}
+
+priv fn describe_into(s: Schema, ty: u64, mut met: Vec<u64>, mut out: str) {
+    match s.types[ty] {
+        .Unit => out.push("unit"),
+        .Bool => out.push("bool"),
+        .Uint { max } => out.push("u$max"),
+        .Int { min, max } => out.push("i$min..$max"),
+        .Time => out.push("time"),
+        .F32 => out.push("f32"),
+        .F64 => out.push("f64"),
+        .Str => out.push("str"),
+        .Bin => out.push("bin"),
+        .Words { words } => out.push("enum[${std.text.join([quoted(w) for w in words], ", ")}]"),
+        .Numbers { numbers } => out.push("intenum[${std.text.join(["$n" for n in numbers], ", ")}]"),
+        .List { of } => { out.push("["); describe_into(s, of, mut met, mut out); out.push("]") },
+        .Map { of } => { out.push("map{"); describe_into(s, of, mut met, mut out); out.push("}") },
+        .Nullable { of } => { out.push("null|"); describe_into(s, of, mut met, mut out) },
+        .Tuple { each } => { out.push("("); describe_each(s, each, mut met, mut out); out.push(")") },
+        .OneOf { each } => { out.push("oneof("); describe_each(s, each, mut met, mut out); out.push(")") },
+        .Object { fields, .. } => {
+            // One that holds itself: the second time only its number.
+            for i in 0..met.len() { if met[i] == ty { out.push("#$i"); return () } }
+            out.push("#${met.len()}{")
+            met.push(ty)
+            for f in fields {
+                out.push(quoted(f.name))
+                if f.optional { out.push("?") }
+                if f.nullable { out.push("~") }
+                out.push(":")
+                describe_into(s, f.ty, mut met, mut out)
+                out.push(",")
+            }
+            out.push("}")
+        },
+    }
+}
+
+pub fn Schema.describe(s: Schema, ty: u64) -> str {
+    let met: Vec<u64> = []
+    let out = ""
+    describe_into(s, ty, mut met, mut out)
+    out
+}
+
+// ── reading JSON Schema ─────────────────────────────────────────────────────
+
+priv const COMPONENT: str = "#/components/schemas/"
+
+/// What is known while a document is read.
+pub struct Loader {
+    priv schema: Schema,
+    /// The components that have a place, and those that are being read now.
+    priv named: Map<str, u64>,
+    priv loading: Vec<str>,
+    /// Those that failed: each use says the same.
+    priv failed: Map<str, NoType>,
+}
+
+pub fn Loader.new() -> Loader { Loader { schema: Schema { types: [] }, named: Map.new(), loading: [], failed: Map.new() } }
+
+priv fn text_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn no_type(at: str, what: str) -> NoType { NoType { at: at.clone(), what: what.clone() } }
+
+priv fn component_name(n: std.json.DocNode) -> Option<str> {
+    let r = text_at(n, "$$ref")
+    if r.starts_with(COMPONENT) { .Some(r[COMPONENT.len()..r.len()].clone()) } else { .None }
+}
+
+pub fn Loader.push(mut l: Loader, move t: Type) -> u64 {
+    l.schema.types.push(t)
+    l.schema.types.len() - 1
+}
+
+/// The type of a component, by its name.
+priv fn component(mut l: Loader, all: std.json.DocNode, name: str, at: str) -> u64 fails { NoType } {
+    // While it is being read this is a type that holds itself.
+    if l.named.get_view(name) is .Some(id) { return id.clone() }
+    if l.failed.get_view(name) is .Some(e) { fail NoType { at: e.at.clone(), what: e.what.clone() } }
+    let .Some(n) = all.get(name) else { fail no_type(at, "there is no type $name") }
+    // It has its place before its content is read, for a type that holds itself.
+    let id = l.push(Type.Unit)
+    l.named.insert(name.clone(), id)
+    l.loading.push(name.clone())
+    let read: Result<Type, NoType> = try read_type(mut l, all, n, name)
+    let _ = try l.loading.pop()
+    match read {
+        .Ok(t) => { l.schema.types[id] = t.clone(); id },
+        .Err(e) => {
+            let _ = l.named.remove(name)
+            l.failed.insert(name.clone(), e.clone())
+            fail NoType { at: e.at.clone(), what: e.what.clone() }
+        },
+    }
+}
+
+/// The type of a schema, wherever it stands. `at` says where, for errors.
+priv fn load(mut l: Loader, all: std.json.DocNode, n: std.json.DocNode, at: str) -> u64 fails { NoType } {
+    if component_name(n) is .Some(name) { return component(mut l, all, name, at)? }
+    let t = read_type(mut l, all, n, at)?
+    l.push(t)
+}
+
+priv fn read_field(mut l: Loader, all: std.json.DocNode, name: str, n: std.json.DocNode, required: bool, at: str) -> Field fails { NoType } {
+    let ty = load(mut l, all, n, "$at.$name")?
+    let nullable = false
+    // In an object the null of a field is one of its bits.
+    if l.schema.types[ty] is .Nullable { of } { nullable = true; ty = of }
+    let given: Option<str> = if n.get("default") is .Some(d) && !d.is_null() { .Some(d.encode()) } else { .None }
+    Field { name: name.clone(), ty, optional: !required && given is .None, nullable, default: if required { .None } else { given } }
+}
+
+priv fn object_of(l: Loader, fields: Vec<Field>) -> Type {
+    let sorted = fields.clone()
+    sorted.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    let bits: u64 = 0
+    for f in sorted {
+        if f.optional { bits += 1 }
+        if f.nullable { bits += 1 }
+        if l.schema.is_bool(f.ty) { bits += 1 }
+    }
+    Type.Object { fields: sorted, bits }
+}
+
+priv fn read_choice(mut l: Loader, all: std.json.DocNode, variants: std.json.DocNode, at: str) -> Type fails { NoType } {
+    let ids: Vec<u64> = []
+    let nullable = false
+    for i in 0..variants.len() {
+        let .Some(v) = variants.at(i) else { break }
+        if text_at(v, "type") == "null" { nullable = true; continue }
+        ids.push(load(mut l, all, v, "$at|${ids.len()}")?)
+    }
+    choice_of(mut l, ids, nullable)
+}
+
+priv fn choice_of(mut l: Loader, ids: Vec<u64>, nullable: bool) -> Type {
+    if ids.is_empty() { return Type.Unit }
+    if !nullable { return Type.OneOf { each: ids.clone() } }
+    if ids.len() == 1 { return Type.Nullable { of: ids[0] } }
+    Type.Nullable { of: l.push(Type.OneOf { each: ids.clone() }) }
+}
+
+priv fn read_type(mut l: Loader, all: std.json.DocNode, n: std.json.DocNode, at: str) -> Type fails { NoType } {
+    if component_name(n) is .Some(name) {
+        // A component that is only another name for one.
+        let id = component(mut l, all, name, at)?
+        if l.loading.contains(name) { fail no_type(at, "a type that is only itself") }
+        return l.schema.types[id].clone()
+    }
+    if n.get("oneOf") is .Some(v) && v.is_array() { return read_choice(mut l, all, v, at)? }
+    if n.get("anyOf") is .Some(v) && v.is_array() { return read_choice(mut l, all, v, at)? }
+    if n.get("const") is .Some(v) {
+        if v.as_str() is .Some(word) { return Type.Words { words: [word] } }
+        if v.is_null() { return Type.Unit }
+        if v.is_number() && v.as_i64() is .Some(x) { return Type.Numbers { numbers: [x] } }
+        fail no_type(at, "a fixed value that is not text or a number")
+    }
+    let .Some(t) = n.get("type") else {
+        if n.get("properties") is .Some(_) { return simple(mut l, all, "object", n, at)? }
+        fail no_type(at, "has no type (`any`). A call needs a type for every field, or `obin`")
+    }
+    if t.as_str() is .Some(word) { return simple(mut l, all, word, n, at)? }
+    // `["string", "null"]` says the same as a `oneOf` of the two.
+    let ids: Vec<u64> = []
+    let nullable = false
+    for i in 0..t.len() {
+        let .Some(one) = t.at(i) else { break }
+        let word = one.as_str() ?? ""
+        if t.len() == 1 { return simple(mut l, all, word, n, at)? }
+        if word == "null" { nullable = true; continue }
+        let read = simple(mut l, all, word, n, "$at|${ids.len()}")?
+        ids.push(l.push(read))
+    }
+    choice_of(mut l, ids, nullable)
+}
+
+/// Its words, or numbers, or an error for something else.
+priv fn words_of(n: std.json.DocNode, at: str) -> Vec<str> fails { NoType } {
+    let out: Vec<str> = []
+    for i in 0..n.len() {
+        if n.at(i) is .Some(w) && w.as_str() is .Some(word) { out.push(word) } else { fail no_type(at, "a word list with other values") }
+    }
+    out
+}
+
+priv fn numbers_of(n: std.json.DocNode, at: str) -> Vec<i64> fails { NoType } {
+    let out: Vec<i64> = []
+    for i in 0..n.len() {
+        if n.at(i) is .Some(w) && w.as_i64() is .Some(x) { out.push(x) } else { fail no_type(at, "a number list with other values") }
+    }
+    out
+}
+
+priv fn whole_type(n: std.json.DocNode, format: str) -> Type {
+    let min: Option<i64> = if n.get("minimum") is .Some(x) { x.as_i64() } else { .None }
+    let max: Option<u64> = if n.get("maximum") is .Some(x) { x.as_u64() } else { .None }
+    if format == "uint32" { return Type.Uint { max: max ?? 4294967295 } }
+    if format == "uint64" { return Type.Uint { max: max ?? std.u64.MAX } }
+    if format == "int32" && min is .None { return Type.Int { min: -2147483648, max: 2147483647 } }
+    if min is .Some(m) && m >= 0 { return Type.Uint { max: max ?? std.u64.MAX } }
+    let most: Option<i64> = if n.get("maximum") is .Some(x) { x.as_i64() } else { .None }
+    Type.Int { min: min ?? std.i64.MIN, max: most ?? std.i64.MAX }
+}
+
+priv fn simple(mut l: Loader, all: std.json.DocNode, t: str, n: std.json.DocNode, at: str) -> Type fails { NoType } {
+    let format = text_at(n, "format")
+    let listed = if n.get("enum") is .Some(e) { e.is_array() } else { false }
+    match t {
+        "null" => Type.Unit,
+        "boolean" => Type.Bool,
+        "string" => if listed && n.get("enum") is .Some(e) { Type.Words { words: words_of(e, at)? } } else { Type.Str },
+        "integer" => {
+            if format == "otime" { return Type.Time }
+            if listed && n.get("enum") is .Some(e) { return Type.Numbers { numbers: numbers_of(e, at)? } }
+            whole_type(n, format)
+        },
+        "number" => {
+            let bits: Option<u64> = if n.get("x-bits") is .Some(b) { b.as_u64() } else { .None }
+            if format == "float" || bits == Option.Some(32) { Type.F32 } else { Type.F64 }
+        },
+        "array" => {
+            if format == "obin" { return Type.Bin }
+            if n.get("prefixItems") is .Some(p) && p.is_array() {
+                if p.len() > 0 { return tuple(mut l, all, p, at)? }
+            } else if n.get("items") is .Some(p) && p.is_array() && p.len() > 0 { return tuple(mut l, all, p, at)? }
+            let .Some(items) = n.get("items") else { fail no_type(at, "a list without a type") }
+            Type.List { of: load(mut l, all, items, "$at[]")? }
+        },
+        "object" => {
+            if n.get("additionalProperties") is .Some(v) && v.is_object() { return Type.Map { of: load(mut l, all, v, "$at{}")? } }
+            let .Some(props) = n.get("properties") else { fail no_type(at, "an object without fields (`any`)") }
+            let needed: Vec<str> = []
+            if n.get("required") is .Some(r) { for i in 0..r.len() { if r.at(i) is .Some(x) { needed.push(x.as_str() ?? "") } } }
+            let fields: Vec<Field> = []
+            let it = props.fields()
+            while it.next(props) is .Some(f) {
+                let name = f.key_str()
+                fields.push(read_field(mut l, all, name, f.value, needed.contains(name), at)?)
+            }
+            object_of(l, fields)
+        },
+        _ => fail no_type(at, "unknown type $t"),
+    }
+}
+
+priv fn tuple(mut l: Loader, all: std.json.DocNode, items: std.json.DocNode, at: str) -> Type fails { NoType } {
+    let each: Vec<u64> = []
+    for i in 0..items.len() { if items.at(i) is .Some(x) { each.push(load(mut l, all, x, "$at.$i")?) } }
+    Type.Tuple { each }
+}

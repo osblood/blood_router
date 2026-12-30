@@ -1,0 +1,44 @@
+# The Blood router as a real service: hero_proc runs it under a name of its own, with a new database for each run,
+# and steps.sh asks it everything over its socket. `make clean` takes the service and its data away.
+SHELL := /usr/bin/env bash -eu -o pipefail
+BIN := $(abspath ../target)/hrouter
+SERVICE := test_hero_router_blood
+DATA := $(HOME)/hero/var/$(SERVICE)
+SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
+NR := $(shell date +%Y%m%d_%H%M%S)
+FILE := $(DATA)/$(NR)_integration.sqlite
+
+.PHONY: all build run start steps compare stop logs clean
+all: ## build, start, every step, stop
+	@$(MAKE) --no-print-directory build
+	@$(MAKE) --no-print-directory run
+
+build:
+	@$(MAKE) --no-print-directory -C .. release
+
+run: ## start, every step, stop
+	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s start NR=$(NR); $(MAKE) -s steps
+
+start: ## put the server under hero_proc and wait until it answers
+	@mkdir -p $(DATA)
+	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_test clean"
+	hero_proc -q service add-job $(SERVICE) server --exec "exec $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hero_proc -q service start $(SERVICE)
+	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
+	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
+
+steps: ## every step, against the server that `start` started
+	@./steps.sh $(BIN) $(SERVICE)
+
+compare: ## the same questions to hero_router in Rust and to the server that `start` started
+	@BIN=$(BIN) OURS=$(SERVICE) ../compatibility_test/run.sh
+
+stop: ## stop it
+	@hero_proc -q service stop $(SERVICE)
+
+logs: ## what it printed
+	@hero_proc service logs $(SERVICE) -n 50
+
+clean: stop ## take it out of hero_proc, with its databases
+	hero_proc -q service remove $(SERVICE)
+	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration.sqlite*

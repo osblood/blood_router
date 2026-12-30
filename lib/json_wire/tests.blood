@@ -1,0 +1,101 @@
+/// The bytes and words of `herolib_rpc` in Rust: its own test cases, so that both agree.
+namespace json_wire
+
+priv fn domain_with(schema: str) -> Domain fails { NotDefinitions } {
+    let doc = "{\"d\":{\"methods\":[{\"name\":\"m\",\"params\":[],\"result\":{\"schema\":$schema}}],\"components\":{\"schemas\":{\"Node\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"next\":{\"$$ref\":\"#/components/schemas/Node\"}}}}}}}"
+    let x = Interface.read("s", std.bytes.of_str(doc))?
+    if x.domains[0].methods.is_empty() { fail NotDefinitions { what: x.domains[0].refused[0].clone() } }
+    x.domains[0].clone()
+}
+
+priv fn packed(d: Domain, json: str) -> Vec<u8> fails { BadValue } {
+    let doc = std.json.Doc.parse(json) catch { _ => fail bad("not JSON") }
+    let out: Vec<u8> = []
+    put_value(d.schema, d.methods[0].result, doc.root(), 0, mut out)?
+    out
+}
+
+priv fn why_not(d: Domain, json: str) -> str { try { let _ = packed(d, json)?; "" } catch { BadValue { field, what } => BadValue { field, what }.text() } }
+
+/// A value, its bytes, and the value again.
+priv fn both_ways(schema: str, json: str, bytes: Vec<u8>) -> bool fails { NotDefinitions, BadValue } {
+    let d = domain_with(schema)?
+    packed(d, json)? == bytes && d.show_result(d.methods[0], bytes)? == json
+}
+
+test "each type has the bytes of the book" {
+    assert both_ways("{\"type\":\"string\"}", "\"hé\"", [3, 104, 195, 169])?
+    assert both_ways("{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}", "\"b\"", [1])?
+    assert both_ways("{\"type\":\"integer\",\"minimum\":0}", "300", [172, 2])?
+    assert both_ways("{\"type\":\"integer\"}", "-2", [3])?
+    assert both_ways("{\"type\":\"integer\",\"format\":\"otime\"}", "1", [2])?
+    assert both_ways("{\"type\":\"number\"}", "1.5", [0, 0, 0, 0, 0, 0, 248, 63])?
+    assert both_ways("{\"type\":\"boolean\"}", "true", [1])?
+    assert both_ways("{\"type\":\"array\",\"format\":\"obin\"}", "[0,1,255]", [3, 0, 1, 255])?
+    assert both_ways("{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0}}", "[1,2]", [2, 1, 2])?
+    assert both_ways("{\"type\":\"object\",\"additionalProperties\":{\"type\":\"boolean\"}}", "{\"a\":true}", [1, 1, 97, 1])?
+}
+
+test "the largest and smallest numbers" {
+    let whole = "{\"type\":\"integer\"}"
+    let most: Vec<u8> = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    assert both_ways(whole, "-9223372036854775808", most)?
+    assert both_ways("{\"type\":\"integer\",\"minimum\":0}", "18446744073709551615", most)?
+    assert why_not(domain_with(whole)?, "9223372036854775808") == "9223372036854775808 is not between -9223372036854775808 and 9223372036854775807"
+    assert why_not(domain_with("{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}")?, "-1") == "-1 is not between 0 and 9"
+    assert why_not(domain_with(whole)?, "1.5") == "needs a whole number, got a number with a fraction"
+}
+
+test "bits come first, and the lowest first" {
+    let d = domain_with("{\"type\":\"object\",\"required\":[\"b\",\"n\"],\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"boolean\"},\"n\":{\"type\":[\"string\",\"null\"]},\"z\":{\"type\":\"boolean\"}}}")?
+    assert packed(d, "{\"b\":true,\"n\":null}")? == [2]
+    assert packed(d, "{\"z\":true,\"n\":\"r\",\"a\":\"q\",\"b\":false}")? == [29, 1, 113, 1, 114]
+    assert d.show_result(d.methods[0], [29, 1, 113, 1, 114])? == "{\"a\":\"q\",\"b\":false,\"n\":\"r\",\"z\":true}"
+}
+
+test "a default is always sent" {
+    let d = domain_with("{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20},\"tag\":{\"type\":\"string\"}}}")?
+    assert packed(d, "{}")? == packed(d, "{\"limit\":20}")?
+    assert packed(d, "{\"limit\":null,\"tag\":null}")? == packed(d, "{\"limit\":20}")?
+}
+
+test "an error names the field" {
+    let d = domain_with("{\"type\":\"object\",\"required\":[\"jobs\"],\"properties\":{\"jobs\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"}}}}}}")?
+    assert why_not(d, "{\"jobs\":[{\"name\":\"a\"},{\"name\":3}]}") == "field `jobs[1].name`: needs text, got a whole number"
+    assert why_not(d, "{\"jobs\":[{}]}") == "field `jobs[0].name`: is missing"
+    assert why_not(d, "{\"jobs\":[],\"more\":1}") == "field `more`: the schema has no such field"
+    assert why_not(d, "{\"jobs\":[],\"jobs\":[]}") == "field `jobs`: is there twice"
+}
+
+test "a choice takes the first that fits" {
+    let d = domain_with("{\"type\":[\"string\",\"integer\",\"null\"]}")?
+    assert packed(d, "\"ab\"")? == [1, 0, 2, 97, 98]
+    assert packed(d, "-7")? == [1, 1, 13]
+    assert packed(d, "null")? == [0]
+    assert !why_not(d, "true").is_empty()
+}
+
+test "a type that holds itself, and one without a type" {
+    let d = domain_with("{\"$$ref\":\"#/components/schemas/Node\"}")?
+    let json = "{\"name\":\"a\",\"next\":{\"name\":\"b\"}}"
+    assert d.show_result(d.methods[0], packed(d, json)?)? == json
+    assert d.schema.describe(d.methods[0].result) == "#0{\"name\":str,\"next\"?:#0,}"
+    assert (try { let _ = domain_with("{\"properties\":{\"x\":{}}}")?; false } catch { NotDefinitions { what } => what.contains("has no type") })
+}
+
+test "bytes that are no value are refused" {
+    let d = domain_with("{\"type\":\"object\",\"required\":[\"b\"],\"properties\":{\"b\":{\"type\":\"boolean\"}}}")?
+    let wrong: Vec<Vec<u8>> = [[], [2], [1, 0]]
+    for bytes in wrong {
+        assert (try { let _ = d.show_result(d.methods[0], bytes)?; false } catch { BadValue { .. } => true })
+    }
+    let list = domain_with("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}")?
+    assert (try { let _ = list.show_result(list.methods[0], [255, 255, 255, 127])?; false } catch { BadValue { .. } => true })
+}
+
+test "too deep is an error" {
+    let d = domain_with("{\"$$ref\":\"#/components/schemas/Node\"}")?
+    let json = "{\"name\":\"x\"}"
+    for _ in 0..70 { json = "{\"name\":\"a\",\"next\":$json}" }
+    assert why_not(d, json).contains("levels deep")
+}

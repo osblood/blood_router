@@ -1,0 +1,264 @@
+/// A JSON value to bytes, led by its type. The same words for what is wrong as in Rust: a caller reads them.
+namespace json_wire
+
+/// Deepest nesting a value may have, in both directions.
+pub const MAX_DEPTH: u64 = 64
+
+/// A value that does not fit its type, or bytes that are not a value of it.
+pub struct BadValue {
+    /// The field that is wrong, `jobs[3].name`. Empty: the value itself.
+    pub field: str = "",
+    pub what: str,
+}
+
+pub fn BadValue.text(e: BadValue) -> str { if e.field.is_empty() { e.what.clone() } else { "field `${e.field}`: ${e.what}" } }
+
+/// The same error, seen from one level up.
+priv fn within(outer: str, field: str, what: str) -> BadValue {
+    let sep = if field.is_empty() || field.starts_with("[") { "" } else { "." }
+    BadValue { field: "$outer$sep$field", what: what.clone() }
+}
+
+priv fn bad(what: str) -> BadValue { BadValue { what: what.clone() } }
+
+priv fn kind_of(t: Type) -> str {
+    match t {
+        .Unit => "nothing",
+        .Bool => "yes or no",
+        .Uint { .. } | .Int { .. } | .Numbers { .. } => "a whole number",
+        .Time => "a time in seconds",
+        .F32 | .F64 => "a number",
+        .Str => "text",
+        .Bin => "bytes",
+        .Words { .. } => "one of its words",
+        .List { .. } => "a list",
+        .Tuple { .. } => "a fixed list",
+        .Map { .. } => "a map",
+        .Object { .. } => "an object",
+        .OneOf { .. } => "one of its types",
+        .Nullable { .. } => "a value or null",
+    }
+}
+
+priv fn mismatch(t: Type, got: str) -> BadValue { bad("needs ${kind_of(t)}, got $got") }
+
+priv fn zigzag(v: i64) -> u64 { if v >= 0 { v.to_u64() << 1 } else { ((0 - (v + 1)).to_u64() << 1) | 1 } }
+
+priv fn push_all(mut out: Vec<u8>, more: Vec<u8>) { for b in more { out.push(b) } }
+
+priv fn put_float(mut out: Vec<u8>, bits: u64, bytes: u64) { for i in 0..bytes { out.push(((bits >> (8 * i)) & 255).to_u8()) } }
+
+/// A number as it was written: whole from 0, whole below 0, or with a fraction.
+priv enum Number { Up { v: u64 }, Down { v: i64 }, Fraction { v: f64 } }
+
+priv fn number_of(n: std.json.DocNode) -> Number fails { BadValue } {
+    let text = std.text.from_utf8(n.raw_bytes().to_vec()) ?? ""
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        if n.as_u64() is .Some(v) && !text.starts_with("-") { return Number.Up { v } }
+        // `-0` has a fraction: a whole number has no such value.
+        if n.as_i64() is .Some(v) && v != 0 { return Number.Down { v } }
+    }
+    if n.as_f64() is .Some(v) && std.f64.is_finite(v) { return Number.Fraction { v } }
+    fail bad("$text is not a number it can hold")
+}
+
+priv fn put_whole(t: Type, x: Number, mut out: Vec<u8>) fails { BadValue } {
+    let shown = match x { .Up { v } => "$v", .Down { v } => "$v", .Fraction { v } => "$v" }
+    match t {
+        .Uint { max } => {
+            if x is .Up { v } && v <= max { rpcbin.put_varint(mut out, v) } else { fail bad("$shown is not between 0 and $max") }
+        },
+        .Int { min, max } => {
+            let v: i64 = match x {
+                .Up { v } => if v <= std.i64.MAX.to_u64() { v.to_i64() } else { fail bad("$shown is not between $min and $max") },
+                .Down { v } => v,
+                .Fraction { .. } => 0,
+            }
+            if v < min || v > max { fail bad("$v is not between $min and $max") }
+            rpcbin.put_varint(mut out, zigzag(v))
+        },
+        .Time => put_whole(Type.Int { min: std.i64.MIN, max: std.i64.MAX }, x, mut out)?,
+        .Numbers { numbers } => {
+            for i in 0..numbers.len() { if "${numbers[i]}" == shown { rpcbin.put_varint(mut out, i); return () } }
+            fail bad("$shown is not one of [${std.text.join(["$n" for n in numbers], ", ")}]")
+        },
+        _ => fail mismatch(t, "a whole number"),
+    }
+}
+
+priv fn put_number(t: Type, n: std.json.DocNode, mut out: Vec<u8>) fails { BadValue } {
+    let x = number_of(n)?
+    let as_float = match x { .Up { v } => v.to_f64(), .Down { v } => v.to_f64(), .Fraction { v } => v }
+    match t {
+        .F64 => put_float(mut out, as_float.to_bits(), 8),
+        .F32 => put_float(mut out, as_float.to_f32().to_bits().to_u64(), 4),
+        _ => if x is .Fraction { .. } { fail mismatch(t, "a number with a fraction") } else { put_whole(t, x, mut out)? },
+    }
+}
+
+/// What a field tells the object that holds it, in its bits.
+@derive(Copy)
+priv struct Slot { priv null_allowed: bool, priv null: bool = false, priv yes: bool = false }
+
+priv fn put_value(s: Schema, ty: u64, n: std.json.DocNode, depth: u64, mut out: Vec<u8>) fails { BadValue } {
+    if depth > MAX_DEPTH { fail bad("more than $MAX_DEPTH levels deep") }
+    match s.types[ty] {
+        // The value does not say which type it is: the first that takes it is the one.
+        .OneOf { each } => {
+            let first: Option<str> = .None
+            for i in 0..each.len() {
+                let one: Vec<u8> = []
+                rpcbin.put_varint(mut one, i)
+                let fits = try { put_value(s, each[i], n, depth + 1, mut one)?; true } catch { BadValue { field, what } => {
+                    if first is .None { first = .Some(BadValue { field, what }.text()) }
+                    false
+                } }
+                if fits { push_all(mut out, one); return () }
+            }
+            if first is .Some(why) { fail bad("fits none of the types it may have ($why)") }
+            fail bad("no type to choose from")
+        },
+        .Nullable { of } => {
+            if n.is_null() { out.push(0) } else { out.push(1); put_value(s, of, n, depth, mut out)? }
+        },
+        .Bool => {
+            let slot = Slot { null_allowed: false }
+            put_plain(s, ty, n, depth, mut slot, mut out)?
+            out.push(if slot.yes { 1 } else { 0 })
+        },
+        _ => {
+            let slot = Slot { null_allowed: false }
+            put_plain(s, ty, n, depth, mut slot, mut out)?
+        },
+    }
+}
+
+/// A value whose type is no choice. Whether it is null, and a yes or no, go in `slot`.
+priv fn put_plain(s: Schema, ty: u64, n: std.json.DocNode, depth: u64, mut slot: Slot, mut out: Vec<u8>) fails { BadValue } {
+    let t: view Type = s.types[ty]
+    match n.kind() {
+        .Null => {
+            if slot.null_allowed { slot.null = true; return () }
+            if t is .Unit { return () }
+            fail bad("needs ${kind_of(t)}, got nothing")
+        },
+        .Bool => if t is .Bool { slot.yes = n.as_bool() ?? false } else { fail mismatch(t, "yes or no") },
+        .Number => put_number(t, n, mut out)?,
+        .Str => {
+            let x = n.as_str() ?? ""
+            match t {
+                .Str => rpcbin.put_text(mut out, x),
+                .Words { words } => {
+                    for i in 0..words.len() { if words[i] == x { rpcbin.put_varint(mut out, i); return () } }
+                    fail bad("${quoted(x)} is not one of [${std.text.join([quoted(w) for w in words], ", ")}]")
+                },
+                _ => fail mismatch(t, "text"),
+            }
+        },
+        .Array => put_list(s, t, n, depth, mut out)?,
+        .Object => match t {
+            .Map { of } => put_map(s, of, n, depth, mut out)?,
+            .Object { fields, bits } => put_object(s, fields, bits, n, depth, mut out)?,
+            _ => fail mismatch(t, "an object"),
+        },
+    }
+}
+
+priv fn put_list(s: Schema, t: Type, n: std.json.DocNode, depth: u64, mut out: Vec<u8>) fails { BadValue } {
+    let count = n.len()
+    match t {
+        .List { .. } | .Bin => rpcbin.put_varint(mut out, count),
+        .Tuple { each } => if count != each.len() { fail bad("needs ${each.len()} items, got ${if count > each.len() { "more" } else { "$count" }}") },
+        _ => fail mismatch(t, "a list"),
+    }
+    let i: u64 = 0
+    let it = n.elems()
+    while it.next(n) is .Some(x) {
+        match t {
+            .Bin => {
+                let v = if x.is_number() { x.as_u64() } else { Option<u64>.None }
+                if v is .Some(b) && b <= 255 { out.push(b.to_u8()) } else { fail BadValue { field: "[$i]", what: "bytes are whole numbers from 0 to 255" } }
+            },
+            .List { of } => try { put_value(s, of, x, depth + 1, mut out)? } catch { BadValue { field, what } => fail within("[$i]", field, what) },
+            .Tuple { each } => try { put_value(s, each[i], x, depth + 1, mut out)? } catch { BadValue { field, what } => fail within("[$i]", field, what) },
+            _ => (),
+        }
+        i += 1
+    }
+}
+
+priv fn put_map(s: Schema, of: u64, n: std.json.DocNode, depth: u64, mut out: Vec<u8>) fails { BadValue } {
+    let entries: Vec<(str, Vec<u8>)> = []
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        let bytes: Vec<u8> = []
+        rpcbin.put_text(mut bytes, key)
+        try { put_value(s, of, f.value, depth + 1, mut bytes)? } catch { BadValue { field, what } => fail within(key, field, what) }
+        entries.push((key, bytes))
+    }
+    entries.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+    rpcbin.put_varint(mut out, entries.len())
+    for i in 0..entries.len() {
+        if i > 0 && entries[i - 1].0 == entries[i].0 { fail BadValue { field: entries[i].0.clone(), what: "is there twice" } }
+        push_all(mut out, entries[i].1)
+    }
+}
+
+/// One field that was given: its bits, and its bytes.
+priv struct Given { priv there: bool = false, priv not_null: bool = false, priv yes: bool = false, priv bytes: Vec<u8> = [] }
+
+priv fn give(s: Schema, f: Field, n: std.json.DocNode, depth: u64) -> Given fails { BadValue } {
+    // Null where a field may only be absent, or has a default, says that it is not there: JSON programs write both.
+    let slot = Slot { null_allowed: f.nullable || f.optional || f.default is .Some(_) }
+    let g = Given {}
+    try {
+        if s.types[f.ty] is .OneOf { .. } {
+            // A choice is made on the value, which null must not reach.
+            if n.is_null() && slot.null_allowed { slot.null = true } else { put_value(s, f.ty, n, depth + 1, mut g.bytes)? }
+        } else if depth + 1 > MAX_DEPTH { fail bad("more than $MAX_DEPTH levels deep") } else { put_plain(s, f.ty, n, depth + 1, mut slot, mut g.bytes)? }
+    } catch { BadValue { field, what } => fail within(f.name, field, what) }
+    // As if it was never named: absent, or its default.
+    if slot.null && !f.nullable { return Given {} }
+    g.there = true
+    g.not_null = !slot.null
+    g.yes = slot.yes
+    g
+}
+
+priv fn put_object(s: Schema, fields: Vec<Field>, bits: u64, n: std.json.DocNode, depth: u64, mut out: Vec<u8>) fails { BadValue } {
+    let all: Vec<Given> = [Given {} for _ in fields]
+    let it = n.fields()
+    while it.next(n) is .Some(x) {
+        let place: Option<u64> = .None
+        for i in 0..fields.len() { if x.key_eq(fields[i].name) { place = .Some(i); break } }
+        let .Some(i) = place else { fail BadValue { field: x.key_str(), what: "the schema has no such field" } }
+        if all[i].there { fail BadValue { field: fields[i].name.clone(), what: "is there twice" } }
+        all[i] = give(s, fields[i], x.value, depth)?
+    }
+    for i in 0..fields.len() {
+        let f: view Field = fields[i]
+        if all[i].there || f.optional { continue }
+        let .Some(json) = f.default else { fail BadValue { field: f.name.clone(), what: "is missing" } }
+        let doc = std.json.Doc.parse(json) catch { _ => fail BadValue { field: f.name.clone(), what: "its default is not JSON" } }
+        all[i] = give(s, f, doc.root(), depth)?
+    }
+    let b = rpcbin.open_object(mut out, bits)
+    for i in 0..fields.len() {
+        let g: view Given = all[i]
+        if fields[i].optional { rpcbin.put_bit(mut out, mut b, g.there) }
+        if fields[i].nullable { rpcbin.put_bit(mut out, mut b, g.there && g.not_null) }
+        if s.is_bool(fields[i].ty) { rpcbin.put_bit(mut out, mut b, g.yes) }
+    }
+    for g in all { push_all(mut out, g.bytes) }
+}
+
+/// The params of a call. No params is an object without fields.
+pub fn Domain.pack_params(d: Domain, m: Method, params: Option<std.json.DocNode>) -> Vec<u8> fails { BadValue } {
+    let out: Vec<u8> = []
+    if params is .Some(n) { put_value(d.schema, m.params, n, 0, mut out)? } else {
+        let empty = std.json.Doc.parse("{}") catch { _ => fail bad("no params") }
+        put_value(d.schema, m.params, empty.root(), 0, mut out)?
+    }
+    out
+}

@@ -1,0 +1,29 @@
+/// Which services are here, and whether they answer: their sockets are looked at each time somebody asks.
+namespace router
+
+/// A service that has not said who it is by then does not answer.
+priv const PATIENCE_MS: i64 = 2000
+
+pub struct Seen {
+    pub name: str,
+    pub path: str,
+    /// Nothing: it does not answer.
+    pub info: Option<rpcbin.ServiceInfo> = .None,
+    pub about: About,
+    pub problem: str = "",
+}
+
+pub fn look(folder: str, name: str) -> Seen needs { Interfaces, std.sys.Net, std.tasks.Tasks } {
+    let path = socket_at(folder, name)
+    let out = Seen { name: name.clone(), path: path.clone(), about: Interfaces.about(name) ?? About { title: title_of(name) } }
+    try {
+        out.info = .Some(with_timeout(std.time.millis(PATIENCE_MS)) { learn(path, name)? })
+        out.about = Interfaces.about(name) ?? out.about.clone()
+    } catch {
+        std.tasks.Timeout { .. } => { out.problem = "it does not answer in time" },
+        rpcbin.Fault { status, text, .. } => { out.problem = if status == 8 { "it does not answer on its binary socket" } else { text } },
+    }
+    out
+}
+
+pub fn scan(folder: str) -> Vec<Seen> needs { Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } { [look(folder, name) for name in socket_names(folder)] }

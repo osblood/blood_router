@@ -1,0 +1,216 @@
+/// The router as a service: its wiring, and its server. The standard commands, such as `--start` and `--status`, are
+/// in the library `command_line`.
+namespace router
+
+pub const NAME: str = "blood_router"
+pub const VERSION: str = "0.1.0"
+priv const ABOUT: str = "The door of a Hero: its services, users and calls. hero_router, written in Blood"
+/// Whose schemas these are. The rows have this name in the database.
+pub const CONTRACT: str = "hero_router"
+
+priv const OWN: str = "
+  --server NAME FILE   run the server here under another name, with another database: for tests
+  services             every service here, and whether its methods have the ids we give them
+  call SERVICE DOMAIN METHOD [JSON]
+                       one JSON call to a service of this Hero, as this Hero
+"
+
+/// `COMMIT` is in `stamp.blood`, which `make` writes.
+priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.About { name: NAME, version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
+
+/// `<domain>/<method>`, whatever name the service runs under.
+priv fn short(full: str) -> str { let parts = full.split("/"); if parts.len() == 3 { "${parts[1]}/${parts[2]}" } else { "" } }
+
+/// Domains whose rows are made by `oschema` but whose rules are not written. Their rows must not be used before that:
+/// a secret would be kept as plain text, a grant would be kept and never looked at.
+priv const UNWRITTEN: [str; 5] = ["aimodels", "deployer", "droppool", "remoting", "secrets"]
+
+/// What anybody with a session may ask. All else is for this Hero itself and its admins, so a new method is closed.
+priv const OPEN: [str; 13] = [
+    "router/router_status", "router/router_info", "router/router_whoami", "router/whoami", "router/surface_get", "router/surface_list",
+    "services/service_list", "services/service_find", "services/service_brief_find", "services/service_get", "services/service_openrpc", "services/service_probe",
+    "users/user_mine",
+]
+
+priv fn unwritten(domain: str) -> bool {
+    for d in UNWRITTEN { if domain == d { return true } }
+    false
+}
+
+priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
+    let name = short(full)
+    let domain = name.split("/")[0]
+    // A program asks these before it can have a session. Only programs of this Hero can open the socket.
+    if domain == "sessions" { return () }
+    if unwritten(domain) { rpcbin.not_made<()>(name)? }
+    if who.box || who.admin { return () }
+    for o in OPEN { if name == o { return () } }
+    fail rpcbin.Fault { status: 4, code: -32054, text: "$full is only for this Hero and its admins" }
+}
+
+/// What runs for each call. A call that writes is one transaction: all of it, or nothing.
+priv layer App(methods: Vec<rpcbin.Method>): rpcbin.Handler needs { sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
+    fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
+        may_call(methods[index].full, who)?
+        if methods[index].reads || !short(methods[index].full).starts_with("users/") { return answer(index, who, params)? }
+        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { answer(index, who, params)? } }? } catch {
+            rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+            rpcbin.Malformed { what } => fail rpcbin.Malformed { what },
+            e => fail store.broken(e),
+        }
+    }
+    fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } {
+        may_call(methods[index].full, who)?
+        rpcbin.no_stream()?
+    }
+}
+
+/// The methods, where those of `sessions` ask for no session.
+priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
+    let out = rpc_methods(name)
+    for i in 0..out.len() { if short(out[i].full).starts_with("sessions/") { out[i].auth = "public" } }
+    out
+}
+
+/// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> needs { sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
+    provide { rpcbin.Caller.Is(who) } {
+        provide {
+            router.aimodels.AimodelsRows.Stored, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
+            router.remoting.RemotingRows.Stored, router.secrets.SecretsRows.Stored, router.users.UsersRows.Stored,
+            router.aimodels.AimodelsApi.Live, router.catalog.CatalogApi.Live, router.codegen.CodegenApi.Live, router.deployer.DeployerApi.Live,
+            router.droppool.DroppoolApi.Live, router.intent.IntentApi.Live, router.lazy.LazyApi.Live, router.messages.MessagesApi.Live,
+            router.mycelium.MyceliumApi.Live, router.remoting.RemotingApi.Live, router.router.RouterApi.Live, router.secrets.SecretsApi.Live,
+            router.servicedir.ServicedirApi.Live, router.services.ServicesApi.Live, router.sessions.SessionsApi.Live, router.signing.SigningApi.Live,
+            router.sshkeys.SshkeysApi.Live, router.uicache.UicacheApi.Live, router.usage.UsageApi.Live, router.users.UsersApi.Live, router.vault.VaultApi.Live,
+        } { rpc_dispatch(index, who, params)? }
+    }
+}
+
+/// Opens what is stored. The index of a domain is made again when the schema has other `@index` fields.
+priv fn open_all() needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    router.aimodels.open_rows()?
+    router.deployer.open_rows()?
+    router.droppool.open_rows()?
+    router.remoting.open_rows()?
+    router.secrets.open_rows()?
+    router.users.open_rows()?
+}
+
+priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
+    needs { sql.Db, store.Place, Box, Interfaces, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    let bus = rpcbin.Bus.new()
+    defer rpcbin.Bus.close(move bus)
+    provide { App(server.methods) } { rpcbin.serve_until_told(server, bus, watch) }
+}
+
+/// The server, with the task that brings its rows to the disk.
+priv fn run(server: rpcbin.Server) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let watch = rpcbin.stop_signals()?
+    let code: u8 = scope {
+        let disk = fork { store.keep_on_disk() }
+        let code = serve(server, watch)
+        std.tasks.Task.cancel(move disk)
+        code
+    }
+    std.sys.Signals.close(move watch) ?? ()
+    code
+}
+
+/// The folder of all sockets.
+priv fn sockets_of(name: str) -> str needs { std.sys.Env } { rpcbin.socket_of(name).replace("/local/$name/rpc_bin.sock", "") }
+
+/// `call`: with a session of the router that runs, which ends with it.
+priv fn call_once(name: str, domain: str, method: str, params: Option<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let all: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
+    let code = call_with(all, name, domain, method, params)
+    let _ = std.sync.Mutex.into_inner(move all)
+    code
+}
+
+/// A layer can only lend what came in as a param.
+priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, method: str, params: Option<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    provide { Interfaces.Kept(all), rpcbin.Sessions.Remote(rpcbin.router()) } {
+        try {
+            if !is_name(name) { fail not_here(name) }
+            let who = rpcbin.Sessions.session_open_local(rpcbin.LocalSession { r#service: NAME, clients: [rpcbin.ClientVersion { r#service: name.clone(), commit: rpcbin.Bin { bytes: [] } }] })?
+            let said: Result<str, rpcbin.Fault> = try call_json(rpcbin.socket_of(name), name, who.rpc_session.bytes, domain, method, params)
+            let _ = rpcbin.Sessions.session_close(who.rpc_session) ?? false
+            match said { .Ok(text) => command_line.say(text), .Err(e) => fail rpcbin.Fault { status: e.status, code: e.code, text: e.text.clone(), data: e.data.clone() } }
+            0
+        } catch { rpcbin.Fault { code, text, .. } => { std.sys.Stdio.eprintln("error $code: $text"); 1 } }
+    }
+}
+
+/// `--server`: opens the rows and serves until it is told to stop.
+priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
+    let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
+    let code = serve_with(known, sessions, name, file, about)
+    let _ = std.sync.Mutex.into_inner(move known)
+    let _ = std.sync.Mutex.into_inner(move sessions)
+    code
+}
+
+/// A layer can only lend what came in as a param.
+priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, name: str, file: str, about: command_line.About) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    let facts = Facts {
+        user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? ""), pid: std.sys.Process.pid(),
+        machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
+        database: file.clone(), started: now(),
+    }
+    let server = rpcbin.Server { path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
+    try {
+        provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), Box.At(sockets_of(name), facts), Interfaces.Kept(known), router.sessions.Table.Kept(sessions) } {
+            store.make_tables()?
+            open_all()?
+            run(server)?
+        }
+    } catch {
+        rpcbin.Fault { text, .. } => { std.sys.Stdio.eprintln("$file: $text"); 1 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$name: $kind"); 1 },
+        e => { std.sys.Stdio.eprintln("$file: $e"); 1 },
+    }
+}
+
+/// The usual database. Its folder is made when it is not there.
+priv fn usual_file() -> str needs { std.sys.Env, std.sys.Fs } {
+    let folder = "${std.sys.Env.var("PATH_VAR") ?? "${std.sys.Env.var("HOME") ?? ""}/hero/var"}/$NAME"
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    "$folder/$NAME.sqlite"
+}
+
+pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator } {
+    let args = std.os.args()
+    // All of services/hero_router is in this program: see gen/carried.blood.
+    let about = about(carried())
+    // First the standard commands: none of them makes a file.
+    if command_line.standard(about, args) is .Some(code) { return code }
+    if args.len() == 1 && args[0] == "services" { return if check_all(sockets_of(NAME)) == 0 { 0 } else { 1 } }
+    if (args.len() == 4 || args.len() == 5) && args[0] == "call" { return call_once(args[1], args[2], args[3], if args.len() == 5 { .Some(args[4].clone()) } else { .None }) }
+    if args[0] != "--server" || args.len() == 2 || args.len() > 3 { return command_line.wrong_command(NAME) }
+    keep_little()
+    if args.len() == 3 { serve_as(args[1], args[2], about) } else { serve_as(NAME, usual_file(), about) }
+}
+
+test "who is no admin only gets what is open, and nobody the rows without rules" {
+    let session = rpcbin.Bin { bytes: [] }
+    let guest = rpcbin.SessionInfo { rpc_session: session.clone(), user_key: .Some("ab"), ends_at: rpcbin.Time { secs: 0 } }
+    let hero = rpcbin.SessionInfo { rpc_session: session, box: true, ends_at: rpcbin.Time { secs: 0 } }
+    let open: u64 = 0
+    for m in rpc_methods(NAME) {
+        if (try { may_call(m.full, guest)?; true } catch { rpcbin.Fault { .. } => false }) { open += 1 }
+        let domain = short(m.full).split("/")[0]
+        assert (try { may_call(m.full, hero)?; true } catch { rpcbin.Fault { .. } => false }) == !unwritten(domain)
+    }
+    // Those, and the five of `sessions`.
+    assert open == OPEN.len() + 5
+}

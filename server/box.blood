@@ -1,0 +1,50 @@
+/// This Hero: where its services listen, and since when this router runs.
+namespace router
+
+pub shareable service Box {
+    /// The folder of all sockets, `~/hero/var/sockets`.
+    fn sockets() -> str
+    fn facts() -> Facts
+}
+
+/// What does not change while this router runs. A worker may not ask the environment itself.
+pub struct Facts {
+    /// The account it runs as.
+    pub user: str = "unknown",
+    pub program: str = "",
+    pub machine: str = "",
+    pub pid: u32 = 0,
+    pub commit: str = "",
+    pub database: str = "",
+    /// Seconds since 1970.
+    pub started: i64 = 0,
+}
+
+pub layer Box.At(folder: str, all: Facts): Box {
+    fn sockets() -> str { folder.clone() }
+    fn facts() -> Facts { all.clone() }
+}
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// A key as it is written here: so many hex digits, in lower case.
+pub fn hex_key(x: str, digits: u64) -> Option<str> {
+    let k = std.text.trim(x).lower()
+    if k.len() != digits { return .None }
+    for b in std.bytes.of_str(k) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return .None } }
+    .Some(k)
+}
+
+pub fn user_key(x: str) -> str fails { rpcbin.Fault } {
+    if hex_key(x, 40) is .Some(k) { k } else { fail store.refused("not a user key (the 40-hex fingerprint of an OpenPGP master key): $x") }
+}
+
+pub fn router_key(x: str) -> str fails { rpcbin.Fault } {
+    if hex_key(x, 64) is .Some(k) { k } else { fail store.refused("not a 64-hex mycelium public key: $x") }
+}
+
+test "a key has one form" {
+    assert user_key("  ${"AB".repeat(20)} ")? == "ab".repeat(20)
+    assert hex_key("ab", 40) is .None
+    assert hex_key("zz".repeat(20), 40) is .None
+}

@@ -1,0 +1,90 @@
+/// The three fields of an access rule. Each is a list of globs with commas between: it matches when one of them does and
+/// no `!` glob does. An empty field matches all, and so does one with only `!` globs.
+namespace router
+
+/// `*` is any run of characters, also none; `?` is exactly one. Upper and lower case are the same.
+pub fn glob(pattern: str, text: str) -> bool {
+    let p = std.bytes.of_str(pattern.lower())
+    let t = std.bytes.of_str(text.lower())
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == 42 {
+            star = .Some(pi)
+            mark = ti
+            pi += 1
+        } else if pi < p.len() && (p[pi] == 63 || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if star is .Some(s) {
+            pi = s + 1
+            mark += 1
+            ti = mark
+        } else { return false }
+    }
+    while pi < p.len() { if p[pi] != 42 { return false }; pi += 1 }
+    true
+}
+
+pub fn matches(expr: str, text: str) -> bool {
+    let wanted = false
+    let found = false
+    for part in expr.split(",") {
+        let g = std.text.trim(part)
+        if g.is_empty() { continue }
+        if g.starts_with("!") {
+            if glob(std.text.trim(g[1..g.len()]), text) { return false }
+            continue
+        }
+        wanted = true
+        if glob(g, text) { found = true }
+    }
+    found || !wanted
+}
+
+/// A service that got another name, and the one that rules may still give it.
+priv const NOW: str = "hero_build_orchestration"
+priv const FORMER: str = "hero_build_master"
+
+/// A rule that keeps a service out under one name keeps it out under both.
+priv fn service_matches(expr: str, name: str) -> bool {
+    if name != NOW && name != FORMER { return matches(expr, name) }
+    for part in expr.split(",") {
+        let g = std.text.trim(part)
+        if g.starts_with("!") {
+            let glob_of = std.text.trim(g[1..g.len()])
+            if glob(glob_of, NOW) || glob(glob_of, FORMER) { return false }
+        }
+    }
+    matches(expr, name) || matches(expr, FORMER)
+}
+
+pub fn rule_matches(rule: router.remoting.AccessRule, name: str, domain: str, method: str) -> bool {
+    service_matches(rule.r#service, name) && matches(rule.domain, domain) && matches(rule.method, method)
+}
+
+test "globs, as in Rust" {
+    assert glob("*", "hero_proc") && glob("hero_*", "hero_proc") && glob("HERO_?ROC", "hero_proc") && glob("a*b*c", "axxbyyc") && glob("*", "")
+    assert !glob("hero_db", "hero_proc") && !glob("a*b", "ac")
+}
+
+test "lists, and what is kept out" {
+    assert matches("jobs,logs", "logs") && !matches("jobs,logs", "secrets")
+    assert matches("*_get,*_list", "job_get") && !matches("*_get,*_list", "job_delete")
+    assert matches("*,!*_delete", "job_get") && !matches("*,!*_delete", "job_delete")
+    assert !matches("!*_delete", "job_delete") && matches("!*_delete", "job_get")
+    assert matches("", "anything") && matches(" ", "anything") && matches("JOBS", "jobs")
+}
+
+test "a rule needs all three, and knows a former name" {
+    let rule = router.remoting.AccessRule { r#service: "hero_*", domain: "*", method: "*,!*_delete" }
+    assert rule_matches(rule, "hero_proc", "jobs", "job_get")
+    assert !rule_matches(rule, "hero_proc", "jobs", "job_delete")
+    assert !rule_matches(rule, "other", "jobs", "job_get")
+    for (line, admits) in [(NOW, true), (FORMER, true), ("hero_build*", true), ("!$NOW", false), ("*,!$FORMER", false), ("hero_db", false)] {
+        assert rule_matches(router.remoting.AccessRule { r#service: line.clone(), domain: "build", method: "*" }, NOW, "build", "build_status") == admits
+    }
+    assert !rule_matches(router.remoting.AccessRule { r#service: NOW }, FORMER, "build", "x")
+}

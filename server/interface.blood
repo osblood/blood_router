@@ -1,0 +1,195 @@
+/// The interfaces of the services of this Hero, each read from the running service itself, and a JSON call to any of them.
+namespace router
+
+/// A call as its service takes it.
+pub struct Packed { pub id: Vec<u8>, pub params: Vec<u8> }
+
+/// What is known of the services: read once for each build of a service, since it is large.
+pub shareable service Interfaces {
+    /// Whether these methods of the service are known. `methods` is what it says in INFO.
+    fn has(name: str, methods: Vec<u8>) -> bool
+    fn keep(name: str, methods: Vec<u8>, x: json_wire.Interface, about: About)
+    fn about(name: str) -> Option<About>
+    fn serves(name: str, domain: str, method: str) -> bool
+    fn pack(name: str, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault }
+    fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
+}
+
+pub struct Read { pub methods: Vec<u8>, pub interface: json_wire.Interface, pub about: About }
+
+/// A service in short.
+pub struct About {
+    pub title: str,
+    pub line: str = "",
+    pub domains: Vec<str> = [],
+    pub methods: u64 = 0,
+    /// The domains with a live stream.
+    pub streams: Vec<str> = [],
+}
+
+priv fn unknown(domain: str, method: str) -> rpcbin.Fault { rpcbin.Fault { status: 14, code: -32601, text: "unknown method $domain.$method" } }
+
+priv fn place_of(r: Read, domain: str, method: str) -> (u64, u64) fails { rpcbin.Fault } {
+    let .Some(d) = r.interface.domain(domain) else { fail unknown(domain, method) }
+    let .Some(m) = r.interface.domains[d].method(method) else {
+        for why in r.interface.domains[d].refused { if why.starts_with("$domain.$method: ") { fail rpcbin.Fault { status: 14, code: -32601, text: why.clone() } } }
+        fail unknown(domain, method)
+    }
+    (d, m)
+}
+
+priv fn pack_in(r: Read, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault } {
+    let (d, m) = place_of(r, domain, method)?
+    let known: view json_wire.Domain = r.interface.domains[d]
+    let said = std.json.Doc.parse(params ?? "{}") catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "the params are not JSON" } }
+    let bytes = try { known.pack_params(known.methods[m], .Some(said.root()))? } catch {
+        json_wire.BadValue { field, what } => fail rpcbin.Fault { status: 6, code: -32602, text: "invalid params for $domain.$method: ${json_wire.BadValue { field, what }.text()}" },
+    }
+    Packed { id: known.methods[m].id.clone(), params: bytes }
+}
+
+priv fn show_in(r: Read, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
+    let (d, m) = place_of(r, domain, method)?
+    let known: view json_wire.Domain = r.interface.domains[d]
+    try { known.show_result(known.methods[m], bytes)? } catch {
+        json_wire.BadValue { field, what } => fail rpcbin.Fault { status: 9, code: -32603, text: "$domain.$method gave what its schema does not say: ${json_wire.BadValue { field, what }.text()}" },
+    }
+}
+
+pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
+    fn has(name: str, methods: Vec<u8>) -> bool { all.with { mut m => match m.get_view(name) { .Some(r) => r.methods == methods, .None => false } } }
+    fn keep(name: str, methods: Vec<u8>, x: json_wire.Interface, about: About) {
+        all.with { mut m => let _ = m.insert(name.clone(), Read { methods: methods.clone(), interface: x.clone(), about: about.clone() }) }
+    }
+    fn about(name: str) -> Option<About> { all.with { mut m => match m.get_view(name) { .Some(r) => Option.Some(r.about.clone()), .None => Option.None } } }
+    fn serves(name: str, domain: str, method: str) -> bool {
+        all.with { mut m => match m.get_view(name) { .Some(r) => (try { let _ = place_of(r, domain, method)?; true } catch { rpcbin.Fault { .. } => false }), .None => false } }
+    }
+    fn pack(name: str, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault } {
+        all.with { mut m => match m.get_view(name) { .Some(r) => pack_in(r, domain, method, params)?, .None => fail not_here(name) } }
+    }
+    fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
+        all.with { mut m => match m.get_view(name) { .Some(r) => show_in(r, domain, method, bytes)?, .None => fail not_here(name) } }
+    }
+}
+
+pub fn not_here(name: str) -> rpcbin.Fault { rpcbin.Fault { status: 8, code: -32058, text: "no rpc socket for service '$name' on this box (unknown, or its socket is absent)" } }
+
+/// A name of a service is a folder in the sockets: nothing that leaves it.
+pub fn is_name(x: str) -> bool {
+    if x.is_empty() || x.len() > 100 || x.starts_with(".") { return false }
+    for b in std.bytes.of_str(x) {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn socket_at(folder: str, name: str) -> str { "$folder/local/$name/rpc_bin.sock" }
+
+/// The interface of a running service, from the service.
+pub fn read_interface(path: str, name: str) -> json_wire.Interface needs { std.sys.Net } fails { rpcbin.Fault } {
+    let text = rpcbin.ask_meta(path, rpcbin.META_API)?
+    json_wire.Interface.read(name, text) catch { json_wire.NotDefinitions { what } => fail rpcbin.Fault { status: 9, code: -32059, text: what } }
+}
+
+/// `hero_proc` is `Hero Proc`: the title of a service that gives none.
+pub fn title_of(name: str) -> str {
+    let words = ["${w[0..1].upper()}${w[1..w.len()]}" for w in name.split("_") if !w.is_empty()]
+    std.text.join(words, " ")
+}
+
+/// The value of `key = ".."` at the top of `service.otoml`.
+priv fn told(text: str, key: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with("[") { break }
+        let parts = line.split("=")
+        if parts.len() < 2 || std.text.trim(parts[0]) != key { continue }
+        let value = std.text.trim(line[parts[0].len() + 1..line.len()])
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { return std.json.decode<str>(value) ?? "" }
+    }
+    ""
+}
+
+/// What a service says of itself in its metadata. One without any has only its name.
+priv fn about_of(path: str, name: str, x: json_wire.Interface) -> About needs { std.sys.Net } {
+    let out = About { title: title_of(name) }
+    for d in x.domains {
+        out.domains.push(d.name.clone())
+        out.methods += d.methods.len() + d.refused.len()
+        for m in d.methods { if m.stream { out.streams.push(d.name.clone()); break } }
+    }
+    let hash = rpcbin.ask_meta(path, rpcbin.META_HASH) ?? []
+    let packed = if hash.is_empty() { [] } else { rpcbin.ask_meta(path, rpcbin.META_FILES) ?? [] }
+    if packed.is_empty() { return out }
+    for f in rpcbin.unpack_meta(packed, hash) ?? [] {
+        if !f.path.ends_with("/service.otoml") || f.path.split("/").len() != 3 { continue }
+        let text = std.text.from_utf8(f.data) ?? ""
+        let title = told(text, "title")
+        if !title.is_empty() { out.title = title }
+        out.line = told(text, "description")
+    }
+    out
+}
+
+/// Reads what a service says of itself, when this build of it is new here. Gives its version.
+pub fn learn(path: str, name: str) -> rpcbin.ServiceInfo needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
+    let info = rpcbin.info(path)?
+    if Interfaces.has(name, info.methods.bytes) { return info }
+    // The name it says is the one in its method ids, also when its socket has another.
+    let x = read_interface(path, info.name)?
+    Interfaces.keep(name, info.methods.bytes, x, about_of(path, name, x))
+    info
+}
+
+/// One JSON call to a service of this Hero, in a session of the router. The answer is JSON.
+pub fn call_json(path: str, name: str, session: Vec<u8>, domain: str, method: str, params: Option<str>) -> str needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
+    let _ = learn(path, name)?
+    let call = Interfaces.pack(name, domain, method, params)?
+    let m = rpcbin.call_head(rpcbin.KIND_CALL, session, call.id)
+    for b in call.params { m.push(b) }
+    let r = try { rpcbin.exchange(path, m)? } catch { std.sys.IoError { .. } => fail not_here(name), _ => ? }
+    if r.status == 0 { return Interfaces.show(name, domain, method, r.result)? }
+    let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "$name: an error that cannot be read" } }
+    fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
+}
+
+/// `services`: every service here, and whether we give its methods the ids it gives them itself. The number of
+/// services where that is not so.
+pub fn check_all(folder: str) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let wrong: u64 = 0
+    for name in socket_names(folder) {
+        let path = socket_at(folder, name)
+        let info = rpcbin.info(path) catch { rpcbin.Fault { .. } => { command_line.say("$name: does not answer"); continue } }
+        let from = std.sys.Clock.now()
+        let x = read_interface(path, info.name) catch { rpcbin.Fault { text, .. } => { command_line.say("$name: $text"); continue } }
+        let ms = (std.sys.Clock.now() - from) / 1000000
+        let methods: u64 = 0
+        for d in x.domains { methods += d.methods.len(); for why in d.refused { command_line.say("  $why") } }
+        let same = x.fingerprint() == info.methods.bytes
+        if !same { wrong += 1 }
+        command_line.say("$name: ${x.domains.len()} domains, $methods methods, $ms ms, ${if same { "same ids" } else { "OTHER IDS" }}")
+    }
+    wrong
+}
+
+/// The services that have a socket for calls, by name.
+pub fn socket_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$folder/local") ?? [] {
+        if is_name(e.name) && (std.sys.Fs.exists(socket_at(folder, e.name)) ?? false) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+test "a name stays in its folder" {
+    assert is_name("hero_proc") && is_name("a-b.c2")
+    assert !is_name("") && !is_name("..") && !is_name("a/b") && !is_name(".x") && !is_name("a b")
+}
+
+test "the title of a service" {
+    assert title_of("hero_proc") == "Hero Proc"
+    let text = "O:\nname = \"x\"\ntitle       = \"A = \\\"b\\\"\"\n[run]\ndescription = \"no\"\n"
+    assert told(text, "title") == "A = \"b\""
+    assert told(text, "description") == ""
+}

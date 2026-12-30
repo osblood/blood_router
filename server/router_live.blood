@@ -1,20 +1,62 @@
 /// What the domain `router` does. This file is yours: `oschema` made it once, and never writes it again.
 namespace router.router
 
-pub layer RouterApi.Live: RouterApi {
-    fn router_status() -> RouterStatus fails { rpcbin.Fault } { rpcbin.not_made("router_status")? }
-    fn router_info() -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("router_info")? }
+/// What can be made from the definitions of a service.
+priv const FROM_API: [str; 9] = ["api", "docs", "mcp", "js", "python", "html", "hflow", "jsflow", "pyflow"]
+
+/// What a service serves. Pages are not looked for yet: only its methods.
+priv fn surfaces(name: str) -> ServiceSurfaces needs { router.Box, router.Interfaces, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out = ServiceSurfaces { name: name.clone() }
+    if !router.is_name(name) { return out }
+    let x = router.look(router.Box.sockets(), name)
+    if x.info is .None { return out }
+    out.api = true
+    out.domains = x.about.domains.clone()
+    out.server_types = [t.clone() for t in FROM_API]
+    out
+}
+
+pub layer RouterApi.Live: RouterApi needs { router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    fn router_status() -> RouterStatus fails { rpcbin.Fault } {
+        let seen = router.scan(router.Box.sockets())
+        let well: u32 = 0
+        for x in seen { if x.info is .Some(_) { well += 1 } }
+        let all = seen.len().to_u32()
+        let t = router.now()
+        // Every question looks again, so the last look is now. There is no TCP door yet.
+        RouterStatus {
+            last_scan_at: .Some(rpcbin.Time { secs: t }), uptime_secs: std.num.max(0, t - router.Box.facts().started).to_u64(),
+            services_total: all, services_healthy: well, services_inactive: all - well, services_auto: all,
+        }
+    }
+    fn router_info() -> RouterInfo fails { rpcbin.Fault } {
+        let f = router.Box.facts()
+        RouterInfo {
+            version: router.VERSION, commit: f.commit.clone(), pid: f.pid, started_at: rpcbin.Time { secs: f.started }, exe: f.program.clone(), user: f.user.clone(),
+            os: if std.os.linux() { "linux" } else { "macos" }, arch: f.machine.clone(), db_path: f.database.clone(), db_bytes: try { std.sys.Fs.stat(f.database)?.len } catch { std.sys.IoError { .. } => 0 },
+        }
+    }
     fn router_upgrade(req: UpgradeRequest) -> UpgradeRun fails { rpcbin.Fault } { rpcbin.not_made("router_upgrade")? }
     fn router_restart() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_restart")? }
     fn router_shutdown() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_shutdown")? }
-    fn router_whoami() -> str fails { rpcbin.Fault } { rpcbin.not_made("router_whoami")? }
-    fn whoami() -> Whoami fails { rpcbin.Fault } { rpcbin.not_made("whoami")? }
+    fn router_whoami() -> str fails { rpcbin.Fault } {
+        router.Box.facts().user.clone()
+    }
+    fn whoami() -> Whoami fails { rpcbin.Fault } {
+        let who = rpcbin.Caller.who()
+        let role: router.remoting.CallerRole = if who.box { .Box } else if who.admin { .Admin } else { .Stranger }
+        Whoami { pubkey: who.router_key.clone(), role }
+    }
     fn drive_get() -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_get")? }
     fn drive_open(user_key: std.Option<str>) -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_open")? }
     fn drive_close() -> bool fails { rpcbin.Fault } { rpcbin.not_made("drive_close")? }
     fn sse_status() -> SseStatus fails { rpcbin.Fault } { rpcbin.not_made("sse_status")? }
-    fn surface_get(name: str) -> ServiceSurfaces fails { rpcbin.Fault } { rpcbin.not_made("surface_get")? }
-    fn surface_list() -> std.Vec<ServiceSurfaces> fails { rpcbin.Fault } { rpcbin.not_made("surface_list")? }
+    fn surface_get(name: str) -> ServiceSurfaces fails { rpcbin.Fault } {
+        surfaces(name)
+    }
+    fn surface_list() -> std.Vec<ServiceSurfaces> fails { rpcbin.Fault } {
+        [surfaces(x.name) for x in router.scan(router.Box.sockets())]
+    }
     fn pages_mine() -> std.Vec<PageMine> fails { rpcbin.Fault } { rpcbin.not_made("pages_mine")? }
     fn mcp_endpoint_list() -> std.Vec<McpEndpoint> fails { rpcbin.Fault } { rpcbin.not_made("mcp_endpoint_list")? }
     fn mcp_log_list(limit: std.Option<u32>) -> std.Vec<McpLogEntry> fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_list")? }

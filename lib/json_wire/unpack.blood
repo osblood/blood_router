@@ -1,0 +1,172 @@
+/// Bytes to JSON, led by the type. Strict: every byte is used, none is missing, and every value has one form only.
+namespace json_wire
+
+/// Most items in a list whose items take no bytes.
+priv const MAX_EMPTY_ITEMS: u64 = 65536
+
+priv fn get_number(mut r: rpcbin.Reader) -> u64 fails { BadValue } { r.varint() catch { _ => fail bad("a number that is cut or badly written") } }
+
+priv fn get_bytes(mut r: rpcbin.Reader, n: u64) -> Vec<u8> fails { BadValue } {
+    if n > r.left() { fail bad("${n - r.left()} bytes are missing") }
+    r.take(n) catch { _ => fail bad("bytes are missing") }
+}
+
+/// A length: never more than what is left, so nothing large is made for it.
+priv fn get_length(mut r: rpcbin.Reader) -> u64 fails { BadValue } {
+    let n = get_number(mut r)?
+    if n > r.left() { fail bad("a length of $n, with ${r.left()} bytes left") }
+    n
+}
+
+priv fn get_text(mut r: rpcbin.Reader) -> str fails { BadValue } {
+    let n = get_length(mut r)?
+    std.text.from_utf8(get_bytes(mut r, n)?) catch { _ => fail bad("text that is not UTF-8") }
+}
+
+priv fn unzigzag(v: u64) -> i64 {
+    let half = (v >> 1).to_i64()
+    if v & 1 == 0 { half } else { 0 - half - 1 }
+}
+
+priv fn yes_no(b: u8) -> str fails { BadValue } { match b { 0 => "false", 1 => "true", _ => fail bad("$b where 0 or 1 belongs") } }
+
+/// JSON has no infinity: there it is null, as in Rust.
+priv fn push_float(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) { out.push_str("null"); return () }
+    let text = "$v"
+    out.push_str(text)
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") { out.push_str(".0") }
+}
+
+priv fn get_bits(mut r: rpcbin.Reader, bytes: u64) -> u64 fails { BadValue } {
+    let v: u64 = 0
+    let all = get_bytes(mut r, bytes)?
+    for i in 0..bytes { v |= all[i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn show(s: Schema, ty: u64, mut r: rpcbin.Reader, depth: u64, mut out: std.bytes.Bytes) fails { BadValue } {
+    if depth > MAX_DEPTH { fail bad("more than $MAX_DEPTH levels deep") }
+    match s.types[ty] {
+        .Unit => out.push_str("null"),
+        .Bool => out.push_str(yes_no(get_bytes(mut r, 1)?[0])?),
+        .Uint { max } => {
+            let v = get_number(mut r)?
+            if v > max { fail bad("$v is more than $max") }
+            out.push_str("$v")
+        },
+        .Int { min, max } => {
+            let v = unzigzag(get_number(mut r)?)
+            if v < min || v > max { fail bad("$v is not between $min and $max") }
+            out.push_str("$v")
+        },
+        .Time => out.push_str("${unzigzag(get_number(mut r)?)}"),
+        .F32 => push_float(mut out, std.f32.from_bits(get_bits(mut r, 4)?.to_u32()).to_f64()),
+        .F64 => push_float(mut out, std.f64.from_bits(get_bits(mut r, 8)?)),
+        .Str => std.json.push_str(mut out, get_text(mut r)?),
+        .Bin => {
+            // JSON has no bytes: there they are a list of numbers.
+            let n = get_length(mut r)?
+            let all = get_bytes(mut r, n)?
+            out.push_str("[")
+            for i in 0..all.len() {
+                if i > 0 { out.push_str(",") }
+                out.push_u64(all[i].to_u64())
+            }
+            out.push_str("]")
+        },
+        .Words { words } => {
+            let n = get_number(mut r)?
+            if n >= words.len() { fail bad("there is no word number $n") }
+            std.json.push_str(mut out, words[n])
+        },
+        .Numbers { numbers } => {
+            let n = get_number(mut r)?
+            if n >= numbers.len() { fail bad("there is no word number $n") }
+            out.push_str("${numbers[n]}")
+        },
+        .List { of } => {
+            let n = get_number(mut r)?
+            let most = if s.can_be_empty(of) { MAX_EMPTY_ITEMS } else { r.left() }
+            if n > most { fail bad("$n items, where $most can be") }
+            out.push_str("[")
+            for i in 0..n {
+                if i > 0 { out.push_str(",") }
+                try { show(s, of, mut r, depth + 1, mut out)? } catch { BadValue { field, what } => fail within("[$i]", field, what) }
+            }
+            out.push_str("]")
+        },
+        .Tuple { each } => {
+            out.push_str("[")
+            for i in 0..each.len() {
+                if i > 0 { out.push_str(",") }
+                try { show(s, each[i], mut r, depth + 1, mut out)? } catch { BadValue { field, what } => fail within("[$i]", field, what) }
+            }
+            out.push_str("]")
+        },
+        .Map { of } => {
+            let n = get_length(mut r)?
+            let last = ""
+            out.push_str("{")
+            for i in 0..n {
+                let key = get_text(mut r)?
+                if i > 0 {
+                    if std.text.cmp(last, key) != .Less { fail BadValue { field: key, what: "a map whose keys are not in order" } }
+                    out.push_str(",")
+                }
+                std.json.push_str(mut out, key)
+                out.push_str(":")
+                try { show(s, of, mut r, depth + 1, mut out)? } catch { BadValue { field, what } => fail within(key, field, what) }
+                last = key
+            }
+            out.push_str("}")
+        },
+        .Object { fields, bits } => show_object(s, fields, bits, mut r, depth, mut out)?,
+        .OneOf { each } => {
+            let n = get_number(mut r)?
+            if n >= each.len() { fail bad("there is no type number $n") }
+            show(s, each[n], mut r, depth + 1, mut out)?
+        },
+        .Nullable { of } => match get_bytes(mut r, 1)?[0] {
+            0 => out.push_str("null"),
+            1 => show(s, of, mut r, depth, mut out)?,
+            n => fail bad("$n where 0 or 1 belongs"),
+        },
+    }
+}
+
+priv fn show_object(s: Schema, fields: Vec<Field>, bits: u64, mut r: rpcbin.Reader, depth: u64, mut out: std.bytes.Bytes) fails { BadValue } {
+    let b = rpcbin.enter_object(mut r, bits) catch { rpcbin.Malformed { what } => fail bad(what) }
+    let first = true
+    out.push_str("{")
+    for f in fields {
+        let there = !f.optional || rpcbin.get_bit(r, mut b)
+        let not_null = !f.nullable || rpcbin.get_bit(r, mut b)
+        let is_bool = s.is_bool(f.ty)
+        let yes = is_bool && rpcbin.get_bit(r, mut b)
+        if (!there && ((f.nullable && not_null) || yes)) || (!not_null && yes) { fail BadValue { field: f.name.clone(), what: "a value for a field that is not there" } }
+        if !there { continue }
+        if !first { out.push_str(",") }
+        first = false
+        std.json.push_str(mut out, f.name)
+        out.push_str(":")
+        if !not_null { out.push_str("null") } else if is_bool { out.push_str(if yes { "true" } else { "false" }) } else {
+            try { show(s, f.ty, mut r, depth + 1, mut out)? } catch { BadValue { field, what } => fail within(f.name, field, what) }
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn show_all(s: Schema, ty: u64, bytes: Vec<u8>) -> str fails { BadValue } {
+    let r = rpcbin.Reader.new(bytes.clone())
+    let out = std.bytes.Bytes.new()
+    show(s, ty, mut r, 0, mut out)?
+    if r.left() > 0 { fail bad("${r.left()} bytes too many") }
+    out.to_str() catch { _ => fail bad("text that is not UTF-8") }
+}
+
+/// The answer of a method, as JSON.
+pub fn Domain.show_result(d: Domain, m: Method, bytes: Vec<u8>) -> str fails { BadValue } { show_all(d.schema, m.result, bytes)? }
+
+/// The params of a call, as JSON.
+pub fn Domain.show_params(d: Domain, m: Method, bytes: Vec<u8>) -> str fails { BadValue } { show_all(d.schema, m.params, bytes)? }

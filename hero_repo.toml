@@ -1,0 +1,31 @@
+# hero_repo.toml — blood_router
+
+name        = "blood_router"
+display     = "Blood Router"
+description = "The door of a Hero: its services, users and calls. The service hero_router, written in Blood."
+status      = "construction"
+forge_org   = "blood_code"
+forge_repo  = "blood_router"
+forge_repo_branch = "development"
+
+[[services]]
+name = "blood_router"
+# The code is in server/. This is the contract, that of hero_router. The router asks the running program itself.
+path = "services/hero_router"
+display = "Blood Router"
+description = "Finds the services of a Hero, says who calls, and turns JSON into packed calls: the methods of hero_router, from a program in Blood."
+version = "0.1.0"
+status = "construction"
+prefix = ""
+purpose = ["rpc"]
+implementation = "other"
+# It has one socket, rpc_bin.sock, and that is not declared: hero_router would take another name than
+# `rpc` as another service. Without one it takes the name of the repo.
+sockets = []
+dioxuswidgets = []
+dependencies = []
+
+[[services.binaries]]
+name = "hrouter"
+server_args = ["--server"]
+description = "The server (--server), the standard commands, and one JSON call to any service (call)."

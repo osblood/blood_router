@@ -1,10 +1,155 @@
-/// What the domain `sessions` does. This file is yours: `oschema` made it once, and never writes it again.
+/// Who calls: a session is opened by a program of this Hero, and each service asks here whose it is. They are in memory:
+/// a new router means new sessions.
 namespace router.sessions
 
-pub layer SessionsApi.Live: SessionsApi {
-    fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } { rpcbin.not_made("session_get")? }
-    fn session_in_group(req: GroupQuestion) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_in_group")? }
-    fn session_may(req: MayQuestion) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_may")? }
-    fn session_open_local(req: LocalSession) -> SessionInfo fails { rpcbin.Fault } { rpcbin.not_made("session_open_local")? }
-    fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_close")? }
+/// A session nobody used for this long is over, and so is one this old.
+priv const IDLE_SECS: u64 = 600
+priv const LONGEST_SECS: u64 = 86400
+priv const MOST: u64 = 10000
+
+pub struct Open { pub of: LocalSession, pub made: u64, pub used: u64, pub ends_at: i64 }
+
+pub fn is_over(s: Open, now: u64) -> bool { now >= s.made + LONGEST_SECS || now >= s.used + IDLE_SECS }
+
+/// The open sessions. Times are seconds of the clock that only goes forward.
+pub shareable service Table {
+    fn open(id: Vec<u8>, of: LocalSession, now: u64, ends_at: i64)
+    /// The session, which is used by this.
+    fn get(id: Vec<u8>, now: u64) -> Option<Open>
+    fn close(id: Vec<u8>) -> bool
+}
+
+/// Makes room: what is over goes, and when that is not enough the tenth that was used longest ago.
+pub fn make_room(mut all: Map<Vec<u8>, Open>, now: u64, most: u64) {
+    if all.len() < most { return () }
+    let ages: Vec<(u64, Vec<u8>)> = []
+    let over: Vec<Vec<u8>> = []
+    for (id, s) in all.entries() { if is_over(s, now) { over.push(id.clone()) } else { ages.push((s.used, id.clone())) } }
+    for id in over { let _ = all.remove(id) }
+    if all.len() < most { return () }
+    ages.sort_by() { a, b => a.0.cmp(b.0) }
+    for i in 0..most / 10 + 1 { if i < ages.len() { let _ = all.remove(ages[i].1) } }
+}
+
+pub layer Table.Kept(all: std.sync.Mutex<Map<Vec<u8>, Open>>): Table {
+    fn open(id: Vec<u8>, of: LocalSession, now: u64, ends_at: i64) {
+        all.with { mut m =>
+            make_room(mut m, now, MOST)
+            let _ = m.insert(id.clone(), Open { of: of.clone(), made: now, used: now, ends_at })
+        }
+    }
+    fn get(id: Vec<u8>, now: u64) -> Option<Open> {
+        all.with { mut m =>
+            let found: Option<Open> = match m.get_view(id) { .Some(s) => Option.Some(s.to_owned()), .None => Option.None }
+            match found {
+                .Some(s) => {
+                    if is_over(s, now) { let _ = m.remove(id); Option.None } else {
+                        let _ = m.insert(id.clone(), Open { of: s.of.clone(), made: s.made, used: now, ends_at: s.ends_at })
+                        Option.Some(s.clone())
+                    }
+                },
+                .None => Option.None,
+            }
+        }
+    }
+    fn close(id: Vec<u8>) -> bool { all.with { mut m => m.remove(id) is .Some(_) } }
+}
+
+/// This Hero itself: a session for nobody else.
+pub fn is_box(of: LocalSession) -> bool { !of.anonymous && of.user_key is .None && of.router_key is .None }
+
+/// Whom a session is asked for, with the keys as they are written here.
+pub fn checked(of: LocalSession) -> LocalSession fails { rpcbin.Fault } {
+    let out = of.clone()
+    if of.hero is .Some(h) {
+        let name = std.text.trim(h)
+        if name.is_empty() || name.contains("/") || name.contains("..") { fail store.refused("hero must be a remote name or 64-hex router key") }
+        // `local` is this one.
+        out.hero = if name == "local" { .None } else { .Some(name) }
+    }
+    if of.anonymous && (of.user_key is .Some(_) || of.router_key is .Some(_)) { fail store.refused("a visitor nobody knows has no key") }
+    if of.user_key is .Some(k) { out.user_key = .Some(router.user_key(k)?) }
+    if of.router_key is .Some(k) { out.router_key = .Some(router.router_key(k)?) }
+    out
+}
+
+priv fn need_id(id: rpcbin.Bin) fails { rpcbin.Fault } { if id.bytes.len() != 16 { fail store.refused("a session id is 16 bytes") } }
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
+
+priv fn found(id: rpcbin.Bin) -> Open needs { Table, std.sys.Clock } fails { rpcbin.Fault } {
+    need_id(id)?
+    if Table.get(id.bytes, clock()) is .Some(s) { s } else { fail rpcbin.Fault { status: 3, code: -32053, text: "no such session" } }
+}
+
+/// The rights of a session, as the rows say now. Those of another machine are in `remoting`, which is not written yet:
+/// until then such a session has none.
+priv fn info(id: rpcbin.Bin, of: LocalSession, ends_at: i64) -> SessionInfo needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let box = is_box(of)
+    let admin = box
+    if !box && of.router_key is .None && of.user_key is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin }
+    SessionInfo {
+        rpc_session: id.clone(), box, admin, router_key: of.router_key.clone(), user_key: of.user_key.clone(), anonymous: of.anonymous,
+        vid: of.vid, flow: of.flow.clone(), lang: of.lang.clone(), ends_at: rpcbin.Time { secs: ends_at },
+    }
+}
+
+pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    if is_box(of) { return true }
+    if of.router_key is .Some(_) { return false }
+    let .Some(k) = of.user_key else { return false }
+    let .Some(u) = router.users.live_user(k, router.now())? else { return false }
+    if u.admin { return true }
+    for rule in u.access { if router.rule_matches(rule, name, domain, method) { return true } }
+    false
+}
+
+pub layer SessionsApi.Live: SessionsApi needs { Table, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
+    fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } {
+        let s = found(rpc_session)?
+        info(rpc_session, s.of, s.ends_at)?
+    }
+    fn session_in_group(req: GroupQuestion) -> bool fails { rpcbin.Fault } {
+        let s = found(req.rpc_session)?
+        // Groups are of the access keys, which are not written yet.
+        if s.of.user_key is .None { false } else { rpcbin.not_made("session_in_group")? }
+    }
+    fn session_may(req: MayQuestion) -> bool fails { rpcbin.Fault } { may(found(req.rpc_session)?.of, req.r#service, req.domain, req.method)? }
+    fn session_open_local(req: LocalSession) -> SessionInfo fails { rpcbin.Fault } {
+        let of = checked(req)?
+        if of.hero is .Some(_) { rpcbin.not_made<()>("session_open_local for another Hero")? }
+        let id = rpcbin.Bin { bytes: std.sys.Random.bytes(16) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } }
+        let ends_at = router.now() + LONGEST_SECS.to_i64()
+        let opened = info(id, of, ends_at)?
+        Table.open(id.bytes, of, clock(), ends_at)
+        opened
+    }
+    fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { need_id(rpc_session)?; Table.close(rpc_session.bytes) }
+}
+
+test "a session ends when nobody uses it, and after a day" {
+    let s = Open { of: LocalSession {}, made: 1000, used: 1000, ends_at: 0 }
+    assert !is_over(s, 1599) && is_over(s, 1600)
+    s.used = 1000 + LONGEST_SECS - 10
+    assert !is_over(s, 1000 + LONGEST_SECS - 1) && is_over(s, 1000 + LONGEST_SECS)
+}
+
+test "above the most, what was used longest ago goes" {
+    let all: Map<Vec<u8>, Open> = Map.new()
+    for i: u64 in 0..100 { let _ = all.insert([i.to_u8()], Open { of: LocalSession {}, made: 0, used: i, ends_at: 0 }) }
+    make_room(mut all, 101, 100)
+    assert all.len() == 89
+    assert all.get_view([0]) is .None && all.get_view([10]) is .None && all.get_view([11]) is .Some(_)
+}
+
+test "only a session for nobody else is this Hero, and keys are checked" {
+    let person = "9b2e41c7d0a8f00d".repeat(3)[0..40].clone()
+    assert is_box(LocalSession {}) && !is_box(LocalSession { anonymous: true }) && !is_box(LocalSession { user_key: .Some("x") })
+    assert checked(LocalSession { user_key: .Some(person.upper()) })?.user_key == Option.Some(person.clone())
+    assert checked(LocalSession { hero: .Some("local") })?.hero is .None
+    let wrong = [
+        LocalSession { user_key: .Some("x") }, LocalSession { router_key: .Some("x") }, LocalSession { user_key: .Some(person), anonymous: true },
+        LocalSession { hero: .Some("") }, LocalSession { hero: .Some("../escape") },
+    ]
+    for w in wrong { assert (try { let _ = checked(w)?; false } catch { rpcbin.Fault { .. } => true }) }
 }

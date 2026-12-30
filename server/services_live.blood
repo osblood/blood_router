@@ -1,13 +1,88 @@
 /// What the domain `services` does. This file is yours: `oschema` made it once, and never writes it again.
 namespace router.services
 
-pub layer ServicesApi.Live: ServicesApi {
-    fn service_list() -> std.Vec<ServiceEntry> fails { rpcbin.Fault } { rpcbin.not_made("service_list")? }
-    fn service_find(filter: ServiceFindArgs) -> std.Vec<ServiceEntry> fails { rpcbin.Fault } { rpcbin.not_made("service_find")? }
-    fn service_brief_find(filter: ServiceFindArgs) -> std.Vec<ServiceBrief> fails { rpcbin.Fault } { rpcbin.not_made("service_brief_find")? }
-    fn service_get(service_id: str) -> ServiceEntry fails { rpcbin.Fault } { rpcbin.not_made("service_get")? }
-    fn service_openrpc(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_openrpc")? }
-    fn service_probe(req: ServiceProbeArgs) -> ServiceProbe fails { rpcbin.Fault } { rpcbin.not_made("service_probe")? }
+priv fn streams(x: router.Seen, now: i64) -> Vec<SseDescriptor> {
+    [SseDescriptor { channel: "${x.name}/$d", domain: d.clone(), endpoint: "/api/$d/events", last_seen: rpcbin.Time { secs: now } } for d in x.about.streams]
+}
+
+priv fn brief(x: router.Seen, now: i64) -> ServiceBrief {
+    let t = rpcbin.Time { secs: now }
+    let version = if x.info is .Some(i) { i.version.clone() } else { "" }
+    ServiceBrief {
+        service_id: x.name.clone(), title: x.about.title.clone(), version, description: x.about.line.clone(), source_kind: .Socket, source: x.path.clone(),
+        protocols: [ServiceProtocol.Openrpc], status: if x.info is .Some(_) { .Healthy } else { .Inactive }, last_checked_at: t,
+        last_seen_healthy_at: if x.info is .Some(_) { .Some(rpcbin.Time { secs: now }) } else { .None }, methods_count: x.about.methods.to_u32(),
+        domains: x.about.domains.clone(), sse_count: x.about.streams.len().to_u32(), declared_from: .Undeclared, error: x.problem.clone(),
+    }
+}
+
+/// The same with the definitions of its first domain, read from the service.
+priv fn entry(x: router.Seen, now: i64) -> ServiceEntry needs { std.sys.Net } {
+    let b = brief(x, now)
+    let openrpc = if x.info is .Some(_) { first_definitions(x.path) ?? "" } else { "" }
+    ServiceEntry {
+        service_id: b.service_id.clone(), title: b.title.clone(), version: b.version.clone(), description: b.description.clone(), source_kind: .Socket, source: b.source.clone(),
+        protocols: [ServiceProtocol.Openrpc], status: b.status, last_checked_at: rpcbin.Time { secs: now },
+        last_seen_healthy_at: if x.info is .Some(_) { .Some(rpcbin.Time { secs: now }) } else { .None }, openrpc_json: openrpc, methods_count: b.methods_count,
+        error: b.error.clone(), sse: streams(x, now), domains: b.domains.clone(), declared_from: .Undeclared,
+    }
+}
+
+priv fn first_definitions(path: str) -> str needs { std.sys.Net } fails { rpcbin.Fault } {
+    let doc = std.json.Doc.parse_bytes(rpcbin.ask_meta(path, rpcbin.META_API)?) catch { _ => fail no_definitions() }
+    let root = doc.root()
+    let it = root.fields()
+    if it.next(root) is .Some(f) { f.value.encode() } else { fail no_definitions() }
+}
+
+priv fn no_definitions() -> rpcbin.Fault { store.refused("No cached OpenRPC spec for this service") }
+
+/// One service with a socket here. An unknown one is the mistake of the caller.
+priv fn one(id: str) -> router.Seen needs { router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let folder = router.Box.sockets()
+    if !router.is_name(id) || !(std.sys.Fs.exists(router.socket_at(folder, id)) ?? false) { fail store.refused("Service not found") }
+    router.look(folder, id)
+}
+
+/// By a word in its name, title, description or socket, and by its state.
+priv fn wanted(x: router.Seen, filter: ServiceFindArgs) -> bool {
+    let word = std.text.trim(filter.query ?? "").lower()
+    if !word.is_empty() && !"${x.name}\n${x.about.title}\n${x.about.line}\n${x.path}".lower().contains(word) { return false }
+    match filter.status { .None => true, .Some(.Healthy) => x.info is .Some(_), .Some(.Inactive) => x.info is .None, _ => false }
+}
+
+pub layer ServicesApi.Live: ServicesApi needs { router.Box, router.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    fn service_list() -> std.Vec<ServiceEntry> fails { rpcbin.Fault } {
+        let t = router.now()
+        [entry(x, t) for x in router.scan(router.Box.sockets())]
+    }
+    fn service_find(filter: ServiceFindArgs) -> std.Vec<ServiceEntry> fails { rpcbin.Fault } {
+        let t = router.now()
+        [entry(x, t) for x in router.scan(router.Box.sockets()) if wanted(x, filter)]
+    }
+    fn service_brief_find(filter: ServiceFindArgs) -> std.Vec<ServiceBrief> fails { rpcbin.Fault } {
+        let t = router.now()
+        [brief(x, t) for x in router.scan(router.Box.sockets()) if wanted(x, filter)]
+    }
+    fn service_get(service_id: str) -> ServiceEntry fails { rpcbin.Fault } {
+        entry(one(service_id)?, router.now())
+    }
+    fn service_openrpc(service_id: str) -> str fails { rpcbin.Fault } {
+        let x = one(service_id)?
+        if x.info is .None { fail no_definitions() }
+        first_definitions(x.path)?
+    }
+    fn service_probe(req: ServiceProbeArgs) -> ServiceProbe fails { rpcbin.Fault } {
+        let name = std.text.trim(req.r#service)
+        let t = rpcbin.Time { secs: router.now() }
+        let folder = router.Box.sockets()
+        if !router.is_name(name) || !(std.sys.Fs.exists(router.socket_at(folder, name)) ?? false) {
+            return ServiceProbe { checked_at: t, error: "no rpc socket for service '${req.r#service}' on this box (unknown, or its socket is absent)" }
+        }
+        let x = router.look(folder, name)
+        if x.info is .None { return ServiceProbe { checked_at: t, error: "$name: ${x.problem}" } }
+        ServiceProbe { answers: true, serves_method: router.Interfaces.serves(name, std.text.trim(req.domain), std.text.trim(req.method)), checked_at: t }
+    }
     fn service_markdown(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_markdown")? }
     fn service_html(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_html")? }
     fn service_kill(service_id: str) fails { rpcbin.Fault } { rpcbin.not_made("service_kill")? }

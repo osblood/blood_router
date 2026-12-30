@@ -1,0 +1,6 @@
+/// JSON to packed calls and back, for any service, from its definitions alone: what hero_router does at its edge. The
+/// types come from the OpenRPC document of a domain, the bytes are those of `rpcbin`.
+Package {
+    name: "json_wire"
+    deps: [Dep { name: "rpcbin", source: .Path { path: "../rpcbin" } }]
+}

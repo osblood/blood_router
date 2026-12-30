@@ -56,7 +56,8 @@ Thumbs.db
 *.rej
 
 # The libraries: `make libs` brings them from ../blood_lib. lib.rev says which commit.
-/lib/
+/lib/*
+!/lib/json_wire/
 
 # `make` writes the commit in it
 /server/stamp.blood
