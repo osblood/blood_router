@@ -1,8 +1,46 @@
-/// What the domain `intent` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `intent` does: which service, domain or method fits a request in plain words.
 namespace router.intent
 
-pub layer IntentApi.Live: IntentApi {
-    fn intent_match(args: IntentMatchArgs) -> std.Vec<IntentHit> fails { rpcbin.Fault } { rpcbin.not_made("intent_match")? }
-    fn intent_coverage() -> std.Vec<IntentCoverage> fails { rpcbin.Fault } { rpcbin.not_made("intent_coverage")? }
-    fn intent_reindex() -> u32 fails { rpcbin.Fault } { rpcbin.not_made("intent_reindex")? }
+/// `/api/intent.json` of a service: what the service as a whole is for. Many have none.
+priv fn module_file(path: str) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } {
+    let got = with_timeout(std.time.millis(2000)) { router.fetch(path.replace("/rpc_bin.sock", "/rpc.sock"), "/api/intent.json") } catch { std.tasks.Timeout { .. } => .None }
+    got ?? []
+}
+
+/// Reads every service that is here and is new, or another build than before.
+priv fn read_again(all: bool) needs { Index, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    for x in router.scan(router.Box.sockets()) {
+        let .Some(i) = x.info else { continue }
+        names.push(x.name.clone())
+        let stamp = "${i.version} ${rpcbin.hex(i.commit.bytes)} ${rpcbin.hex(i.methods.bytes)}"
+        if !all && Index.stamp(x.name) == stamp { continue }
+        let api = rpcbin.ask_meta(x.path, rpcbin.META_API) ?? []
+        if api.is_empty() { continue }
+        // A service whose definitions cannot be read is not in the index.
+        let read: Option<Module> = try { .Some(module_of(x.name, stamp, if x.about.line.is_empty() { x.about.title } else { x.about.line }, api, module_file(x.path))?) } catch { std.json.Bad { .. } => .None }
+        if read is .Some(m) { Index.keep(m) }
+    }
+    Index.only(names)
+}
+
+priv fn depth(x: IntentScope) -> u64 { match x { .Module => 0, .Domain => 1, .Method => 2 } }
+
+pub layer IntentApi.Live: IntentApi needs { rpcbin.Caller, Index, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    fn intent_match(args: IntentMatchArgs) -> std.Vec<IntentHit> fails { rpcbin.Fault } {
+        let deepest: IntentScope = match std.text.trim(args.r#scope).lower() {
+            "module" | "service" => .Module,
+            "domain" => .Domain,
+            "method" | "" | "any" | "all" => .Method,
+            other => fail store.refused("scope is module, domain, method, any or \"\", not `$other`"),
+        }
+        if std.text.trim(args.query).is_empty() { fail store.refused("query is empty") }
+        read_again(false)
+        let out = Index.find(args, deepest)?
+        // The best first over all levels. Of two that are equal, a method stands before its domain, and that before its service.
+        out.sort_by() { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { depth(b.r#scope).cmp(depth(a.r#scope)) } }
+        out
+    }
+    fn intent_coverage() -> std.Vec<IntentCoverage> fails { rpcbin.Fault } { read_again(false); Index.coverage() }
+    fn intent_reindex() -> u32 fails { rpcbin.Fault } { rpcbin.Caller.who().require_admin()?; read_again(true); Index.sentences().to_u32() }
 }

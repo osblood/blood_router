@@ -1,8 +1,18 @@
-/// What the domain `uicache` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `uicache` does: the screens copied from other Heroes. No other Hero is reachable here yet, so there are
+/// none.
 namespace router.uicache
 
 pub layer UicacheApi.Live: UicacheApi {
-    fn ui_cache_list() -> std.Vec<UiCacheEntry> fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_list")? }
-    fn ui_cache_clear(r#service: std.Option<str>) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_clear")? }
-    fn ui_cache_clear_for(req: UiCacheClearFor) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_clear_for")? }
+    fn ui_cache_list() -> std.Vec<UiCacheEntry> fails { rpcbin.Fault } { [] }
+    fn ui_cache_clear(r#service: std.Option<str>) -> u32 fails { rpcbin.Fault } {
+        let name = std.text.trim(r#service ?? "").clone()
+        if !name.is_empty() && !router.is_name(name) { fail rpcbin.Fault { status: 1, code: -32603, text: "not a service name: ${std.json.encode(name)}" } }
+        0
+    }
+    fn ui_cache_clear_for(req: UiCacheClearFor) -> u32 fails { rpcbin.Fault } {
+        let remote = std.text.trim(req.remote).clone()
+        if remote.is_empty() { fail store.refused("remote is a 64-hex key or a remote's name; ui_cache_clear empties every copy") }
+        if router.hex_key(remote, 64) is .None { fail rpcbin.Fault { status: 1, code: -32002, text: "no remote named `$remote`" } }
+        0
+    }
 }

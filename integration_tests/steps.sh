@@ -106,6 +106,15 @@ is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"
 is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
 is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and 'not written yet' in a"
 is "a person gets no secret through the door" "$(curl -sS -m 10 --unix-socket "$HOME/hero/var/sockets/local/$SERVICE/rpc.sock" "http://x/local/$SERVICE/api/secrets/rpc" -H 'X-Hero-Person: root' -d '{"id":1,"method":"secret_list_full"}')" "a['error']['code'] == -32054"
+# Which method fits a request, from what the services say themselves.
+is "a method by plain words" "$(call intent intent_match '{"args":{"query":"restart every service that failed","module":"hero_proc","limit":2}}')" "a[0]['method'] == 'service_restart_failed' and a[0]['route'] == '/local/hero_proc/api/jobs/rpc'"
+is "only services" "$(call intent intent_match '{"args":{"query":"services jobs","scope":"module"}}')" "a and all(x['scope'] == 'module' and 'domain' not in x for x in a)"
+is "an unknown service has no methods" "$(call intent intent_match '{"args":{"query":"x","module":"test_nope"}}')" "a == \"error -32602: unknown module 'test_nope'\""
+is "what the services say of themselves" "$(call intent intent_coverage)" "[x for x in a if x['module'] == 'hero_proc'][0]['with_method'] > 100"
+is "all is read again" "$(call intent intent_reindex)" "a > 1000"
+is "the network is off, and says so" "$(call mycelium node_status)$(call messages topic_list)" "'\"enabled\":false' in a and a.endswith('error -32000: mycelium transport is disabled')"
+is "nobody called from elsewhere" "$(call usage caller_list)$(call uicache ui_cache_list)" "a == '[][]'"
+is "the login keys belong to the router with the real name" "$(call sshkeys sshkey_list)" "a.startswith('error -32001')"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock

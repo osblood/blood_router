@@ -55,5 +55,20 @@ for m, p in [('secret_get_by_key', {'key': 'TEST_NOPE'}), ('secret_get_by_key', 
              ('secret_export', {'request': {'passphrase': 'short'}}), ('secret_export', {'request': {'passphrase': 'long enough words', 'keys': ['TEST_NOPE']}}), ('secret_references', {'key': 'TEST_NOPE'}), ('secret_references', {'key': 'FORGE_TOKEN'}),
              ('secret_find', {'params': {'key': {'op': 'eq', 'value': 'TEST_NOPE'}}}), ('secret_take_back', {'key': 'TEST_NOPE'}), ('secret_give', {'req': {'key': 'TEST_PORT', 'value': 'x'}}), ('secret_share_add', {'req': {'router_key': 'x'}})]:
     both(f'{m} {p}', 'secrets', m, p)
+# A service without intent of its own has another line here (from what it carries, not from a checkout), so services are not compared.
+def hits(x): return x if isinstance(x, str) else [(h['scope'], h['module'], h.get('domain'), h.get('method'), round(h['score'], 5), h['matched'], h['summary'], h['route'], h.get('redirect')) for h in x if h['scope'] == 'method']
+ours_too = (blood.keys() & rust.keys()) - {'hero_router', ours}
+# hero_router keeps what it read of an earlier build with the same methods. Where it still has another `stale`, which counts 0.9, the scores differ.
+cover = [{m['module']: m for m in ask(s, 'intent', 'intent_coverage') if m['module'] in ours_too} for s in ('hero_router', ours)]
+older = {n for n in ours_too if cover[0].get(n, {}).get('stale') != cover[1].get(n, {}).get('stale')}
+if older: print(f'hero_router has an older intent of {sorted(older)}: scores not compared')
+for n in sorted(ours_too): compare(f'intent coverage of {n}', *({k: v for k, v in c.get(n, {}).items() if k != 'stale'} for c in cover))
+for name in sorted(ours_too - older):
+    for q in ['restart a service that crashed', 'list all users', 'delete a file', 'how do I find a document by its title']:
+        both(f'intent {name}: {q}', 'intent', 'intent_match', {'args': {'query': q, 'module': name, 'limit': 5}}, hits)
+for q in [{'query': ' '}, {'query': 'x', 'scope': 'y'}, {'query': 'x', 'module': 'nope'}, {'query': 'x', 'module': 'hero_proc', 'domain': 'nope'}]: both(f'intent {q}', 'intent', 'intent_match', {'args': q})
+both('no such caller', 'usage', 'caller_get', {'id': 'x'}); both('no calls', 'usage', 'usage_detail', {'q': {'pubkey': 'ab', 'direction': 'in'}})
+both('echo', 'mycelium', 'echo', {'payload': 'a'})
+for ip in ['10.0.0.1', '2001:db8::1', 'x', '']: both(f'address {ip}', 'mycelium', 'address_resolve', {'ip': ip})
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

@@ -1,0 +1,242 @@
+/// What each service, domain and method is for, and which of them fits a request in plain words. All of it is what the
+/// services say themselves: `x-hero-intent` in their definitions, and `/api/intent.json` for the service as a whole.
+namespace router.intent
+
+/// A sentence as numbers of words: two that are the same word have the same number, within one service.
+priv struct Sentence { priv text: str, priv words: Vec<u32> }
+priv struct Elsewhere { priv sentence: Sentence, priv see: str }
+
+/// A service, a domain or a method.
+pub struct Scope {
+    pub name: str
+    pub summary: str = ""
+    /// Its name, its summary and its keywords.
+    priv own: Vec<u32> = []
+    priv purposes: Vec<Sentence> = []
+    priv not_for: Vec<Elsewhere> = []
+    pub has_intent: bool = false
+    pub stale: bool = false
+}
+
+pub struct DomainScope { pub it: Scope, pub methods: Vec<Scope> = [] }
+
+pub struct Module { pub stamp: str, pub it: Scope, pub domains: Vec<DomainScope> = [], priv numbers: Map<str, u32> = Map.new() }
+
+/// Lower case, cut at every sign that is no letter and no digit.
+pub fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.lower().chars() {
+        if std.text.is_alphanumeric(c) { word.push_char(c) } else if !word.is_empty() { out.push(word); word = "" }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn number_in(mut numbers: Map<str, u32>, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in words_of(text) {
+        let n = numbers.get(w) ?? (numbers.len() + 1).to_u32()
+        if n.to_u64() > numbers.len() { let _ = numbers.insert(w.clone(), n) }
+        out.push(n)
+    }
+    out
+}
+
+priv fn text_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+priv fn texts_at(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.get(key) is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(v) && v.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+priv fn yes_at(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+priv fn full(x: str, other: str) -> str { if std.text.trim(x).is_empty() { other.clone() } else { x.clone() } }
+
+/// `said`: what the service says this is for, when it does. `summary`: what is known without it.
+priv fn scope_of(mut numbers: Map<str, u32>, name: str, summary: str, said: Option<std.json.DocNode>) -> Scope {
+    let out = Scope { name: name.clone(), summary: summary.clone() }
+    let more = ""
+    let keywords = ""
+    if said is .Some(x) && x.is_object() {
+        out.has_intent = true
+        out.stale = yes_at(x, "stale")
+        out.summary = full(text_at(x, "summary"), summary)
+        more = text_at(x, "description")
+        keywords = std.text.join(texts_at(x, "keywords"), " ")
+        for p in texts_at(x, "purposes") { if !std.text.trim(p).is_empty() { let words = number_in(mut numbers, p); out.purposes.push(Sentence { text: p.clone(), words }) } }
+        if x.get("not_for") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at(i) is .Some(e) { let text = text_at(e, "text"); let words = number_in(mut numbers, text); out.not_for.push(Elsewhere { sentence: Sentence { text, words }, see: text_at(e, "see") }) }
+            }
+        }
+    }
+    out.own = number_in(mut numbers, "$name: ${out.summary} $more $keywords")
+    out
+}
+
+/// `api`: the definitions of every domain. `index`: `/api/intent.json`, or nothing. `line`: what the service is, without intent.
+pub fn module_of(name: str, stamp: str, line: str, api: Vec<u8>, index: Vec<u8>) -> Module fails { std.json.Bad } {
+    let numbers: Map<str, u32> = Map.new()
+    let about = std.json.Doc.parse_bytes(if index.is_empty() { std.bytes.of_str("{}") } else { index })?
+    let it = scope_of(mut numbers, name, line, about.root().get("module"))
+    let doc = std.json.Doc.parse_bytes(api)?
+    let domains: Vec<DomainScope> = []
+    let root = doc.root()
+    let each = root.fields()
+    while each.next(root) is .Some(f) {
+        let .Some(info) = f.value.get("info") else { continue }
+        let d = DomainScope { it: scope_of(mut numbers, f.key_str(), std.text.trim(text_at(info, "description")).clone(), info.get("x-hero-intent")) }
+        if f.value.get("methods") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(m) = list.at(i) else { continue }
+                let method = text_at(m, "name")
+                if method.is_empty() { continue }
+                // The generator writes the bare name as the summary: that says nothing.
+                let short = text_at(m, "summary")
+                let summary = full(std.text.trim(text_at(m, "description")), if short == method { "" } else { short })
+                d.methods.push(scope_of(mut numbers, method, summary, m.get("x-hero-intent")))
+            }
+        }
+        domains.push(d)
+    }
+    Module { stamp: stamp.clone(), it, domains, numbers }
+}
+
+priv fn sentences_in(s: Scope) -> u64 { 1 + s.purposes.len() + s.not_for.len() }
+pub fn Module.sentences(m: Module) -> u64 {
+    let n = sentences_in(m.it)
+    for d in m.domains { n += sentences_in(d.it); for x in d.methods { n += sentences_in(x) } }
+    n
+}
+
+/// How many words of the request are in the text, less for a long text.
+priv fn fits(asked: Vec<u32>, words: Vec<u32>) -> f64 {
+    if asked.is_empty() || words.is_empty() { return 0.0 }
+    let n: u64 = 0
+    for a in asked { if a != 0 && words.contains(a) { n += 1 } }
+    n.to_f64() / asked.len().to_f64() / (1.0 + std.f64.ln(words.len().to_f64()))
+}
+
+/// How a scope fits: `which` sentence did (0: its own text, 1 and on: a purpose, below 0: something it is not for).
+@derive(Copy) priv struct Fit { priv score: f64, priv plain: f64, priv which: i64 }
+
+/// The best of its sentences. When the request is nearer to something it is not for, it gets half of that.
+priv fn fit(s: Scope, asked: Vec<u32>) -> Fit {
+    let best = fits(asked, s.own)
+    let which: i64 = 0
+    for i in 0..s.purposes.len() { let f = fits(asked, s.purposes[i].words); if f > best { best = f; which = i.to_i64() + 1 } }
+    let out = Fit { score: best, plain: best, which }
+    let near: f64 = 0.0
+    for i in 0..s.not_for.len() { let f = fits(asked, s.not_for[i].sentence.words); if f > near { near = f; if f > best { out.score = f * 0.5; out.which = 0 - i.to_i64() - 1 } } }
+    if s.stale { out.score = out.score * 0.9 }
+    out
+}
+
+/// One scope with its place: in which service, domain and method.
+@derive(Copy) priv struct Ranked { priv m: u64, priv d: u64, priv x: u64, priv fit: Fit }
+
+priv fn cmp(a: f64, b: f64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// Scopes that fit equally well stay in the order in which they came.
+priv fn best_first(mut all: Vec<Ranked>) {
+    all.sort_by() { a, b => { let by = cmp(a.fit.score, b.fit.score); if by != .Equal { by } else { cmp(a.fit.plain, b.fit.plain) } } }
+}
+
+priv fn hit(level: IntentScope, module: str, domain: str, s: Scope, fit: Fit) -> IntentHit {
+    let (matched, see) = if fit.which < 0 { let e: view Elsewhere = s.not_for[(0 - fit.which - 1).to_u64()]; (e.sentence.text.clone(), e.see.clone()) } else if fit.which == 0 { (s.summary.clone(), "") } else { (s.purposes[(fit.which - 1).to_u64()].text.clone(), "") }
+    let base = "/local/$module/api"
+    IntentHit {
+        r#scope: level, module: module.clone(), domain: if domain.is_empty() { .None } else { .Some(domain.clone()) }, method: if level == .Method { .Some(s.name.clone()) } else { .None },
+        score: fit.score, matched, summary: s.summary.clone(), route: .Some(if domain.is_empty() { base } else { "$base/$domain/rpc" }), redirect: if see.is_empty() { .None } else { .Some(see) },
+    }
+}
+
+/// The best `most` of each level: the services, then the domains of the best services, then every method.
+pub fn match_in(all: Vec<Module>, args: IntentMatchArgs, deepest: IntentScope) -> Vec<IntentHit> fails { rpcbin.Fault } {
+    let query = words_of(args.query)
+    let most = std.num.min(std.num.max(args.limit.to_u64(), 1), 50)
+    let out: Vec<IntentHit> = []
+    let asked = [[m.numbers.get(w) ?? 0 for w in query] for m in all]
+    let modules: Vec<Ranked> = []
+    for i in 0..all.len() { if args.module.is_empty() || all[i].it.name == args.module { modules.push(Ranked { m: i, d: 0, x: 0, fit: fit(all[i].it, asked[i]) }) } }
+    if modules.is_empty() && !args.module.is_empty() { fail store.refused("unknown module '${args.module}'") }
+    best_first(mut modules)
+    for r in modules { if out.len() < most && r.fit.score > 0.0 { out.push(hit(.Module, all[r.m].it.name, "", all[r.m].it, r.fit)) } }
+    if deepest == .Module { return out }
+
+    // Only the domains of the best services, unless one is named. When no service fits, those of all.
+    let into: Vec<u64> = []
+    if args.domain.is_empty() { for r in modules { if r.fit.score > 0.0 && into.len() < std.num.max(most, 3) { into.push(r.m) } } }
+    if into.is_empty() { for r in modules { into.push(r.m) } }
+    let domains: Vec<Ranked> = []
+    for m in into { for d in 0..all[m].domains.len() { if args.domain.is_empty() || all[m].domains[d].it.name == args.domain { domains.push(Ranked { m, d, x: 0, fit: fit(all[m].domains[d].it, asked[m]) }) } } }
+    if domains.is_empty() && !args.domain.is_empty() { fail store.refused("unknown domain '${args.domain}'") }
+    best_first(mut domains)
+    let from = out.len()
+    for r in domains { let d: view DomainScope = all[r.m].domains[r.d]; if out.len() - from < most && r.fit.score > 0.0 { out.push(hit(.Domain, all[r.m].it.name, d.it.name, d.it, r.fit)) } }
+    if deepest == .Domain { return out }
+
+    // Every method: one whose service says little of itself may fit all the same.
+    let methods: Vec<Ranked> = []
+    for i in 0..all.len() {
+        if !args.module.is_empty() && all[i].it.name != args.module { continue }
+        for d in 0..all[i].domains.len() {
+            if !args.domain.is_empty() && all[i].domains[d].it.name != args.domain { continue }
+            for x in 0..all[i].domains[d].methods.len() { let f = fit(all[i].domains[d].methods[x], asked[i]); if f.score > 0.0 { methods.push(Ranked { m: i, d, x, fit: f }) } }
+        }
+    }
+    best_first(mut methods)
+    let from = out.len()
+    for r in methods { let d: view DomainScope = all[r.m].domains[r.d]; if out.len() - from == most { break }; out.push(hit(.Method, all[r.m].it.name, d.it.name, d.methods[r.x], r.fit)) }
+    out
+}
+
+/// What was read of the services. It is large, so it is read again only for another build of a service.
+pub shareable service Index {
+    fn stamp(name: str) -> str
+    fn keep(module: Module)
+    /// Forgets every service that is not one of these.
+    fn only(names: Vec<str>)
+    fn find(args: IntentMatchArgs, deepest: IntentScope) -> Vec<IntentHit> fails { rpcbin.Fault }
+    fn coverage() -> Vec<IntentCoverage>
+    fn sentences() -> u64
+}
+
+priv fn place_in(all: Vec<Module>, name: str) -> Option<u64> { for i in 0..all.len() { if all[i].it.name == name { return .Some(i) } }; .None }
+
+priv fn coverage_of(m: Module) -> IntentCoverage {
+    let out = IntentCoverage { module: m.it.name.clone(), has_module: m.it.has_intent, domains: m.domains.len().to_u32(), stale: if m.it.stale { 1 } else { 0 }, matching: "lexical" }
+    for d in m.domains {
+        if d.it.has_intent { out.with_domain += 1 }
+        if d.it.stale { out.stale += 1 }
+        out.methods += d.methods.len().to_u32()
+        for x in d.methods { if x.has_intent { out.with_method += 1 } }
+    }
+    out
+}
+
+pub layer Index.Kept(all: std.sync.Mutex<Vec<Module>>): Index {
+    fn stamp(name: str) -> str { all.with { mut m => match place_in(m, name) { .Some(i) => m[i].stamp.clone(), .None => "" } } }
+    fn keep(module: Module) {
+        all.with { mut m =>
+            match place_in(m, module.it.name) { .Some(i) => { m[i] = module.clone() }, .None => m.push(module.clone()) }
+            m.sort_by() { a, b => std.text.cmp(a.it.name, b.it.name) }
+        }
+    }
+    fn only(names: Vec<str>) { all.with { mut m => m.retain() { x => names.contains(x.it.name) } } }
+    fn find(args: IntentMatchArgs, deepest: IntentScope) -> Vec<IntentHit> fails { rpcbin.Fault } { all.with { mut m => match_in(m, args, deepest)? } }
+    fn coverage() -> Vec<IntentCoverage> { all.with { mut m => [coverage_of(x) for x in m] } }
+    fn sentences() -> u64 { all.with { mut m => { let n: u64 = 0; for x in m { n += x.sentences() }; n } } }
+}
+
+test "the best sentence decides, and what it is not for counts against it" {
+    let api = std.bytes.of_str("{\"jobs\":{\"info\":{\"description\":\"Jobs\"},\"methods\":[{\"name\":\"service_restart\",\"summary\":\"service_restart\",\"description\":\"Restart one\",\"x-hero-intent\":{\"summary\":\"\",\"purposes\":[\"restart a service that crashed\"],\"not_for\":[{\"text\":\"delete a job\",\"see\":\"x.y\"}]}},{\"name\":\"job_list\",\"summary\":\"All jobs\"}]}}")
+    let m = module_of("hero_proc", "1", "Supervisor", api, [])?
+    assert m.sentences() == 6 && m.domains[0].methods[1].summary == "All jobs" && m.domains[0].methods[0].summary == "Restart one"
+    let hits = match_in([m.clone()], IntentMatchArgs { query: "Restart a service, that CRASHED!", limit: 3 }, .Method)?
+    assert hits[0].method == std.Option.Some("service_restart") && hits[0].matched == "restart a service that crashed"
+    let other = match_in([m], IntentMatchArgs { query: "delete a job", limit: 3 }, .Method)?
+    let found = false
+    for h in other { if h.redirect == std.Option.Some("x.y") { found = true; assert h.matched == "delete a job" } }
+    assert found
+}

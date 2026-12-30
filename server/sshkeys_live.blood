@@ -1,8 +1,147 @@
-/// What the domain `sshkeys` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `sshkeys` does: who may log in to this machine. The keys are rows here, and `~/.ssh/authorized_keys` is
+/// written from them, whole, at every change. A line that somebody added to the file by hand is taken in first.
 namespace router.sshkeys
 
-pub layer SshkeysApi.Live: SshkeysApi {
-    fn sshkey_list() -> std.Vec<SshKey> fails { rpcbin.Fault } { rpcbin.not_made("sshkey_list")? }
-    fn sshkey_add(key: str) -> SshKey fails { rpcbin.Fault } { rpcbin.not_made("sshkey_add")? }
-    fn sshkey_delete(id: str) fails { rpcbin.Fault } { rpcbin.not_made("sshkey_delete")? }
+priv const TABLE: str = "sshkeys"
+priv const FIRST_LINE: str = "# Written by hero_router from its sshkeys rows; lines added here are taken in at its next start or key change."
+
+/// Only the router that has the name of the contract keeps the file. A second one beside it would write back a key that
+/// was taken away in the first.
+priv fn ours() needs { router.Box, rpcbin.Caller } fails { rpcbin.Fault } {
+    rpcbin.Caller.who().require_admin()?
+    if router.Box.facts().name != router.CONTRACT {
+        fail rpcbin.Fault { status: 1, code: -32001, text: "SSH keys are not managed here: only the router with the name ${router.CONTRACT} keeps the file authorized_keys of this account" }
+    }
+}
+
+priv fn is_algorithm(word: str) -> bool { word.starts_with("ssh-") || word.starts_with("ecdsa-sha2-") || word.starts_with("sk-") }
+
+priv fn algorithm_of(word: str) -> SshKeyAlgorithm { std.json.decode<SshKeyAlgorithm>(std.json.encode(word)) ?? SshKeyAlgorithm.Other }
+
+priv fn words(line: str) -> Vec<str> { [w.clone() for w in line.replace("\t", " ").split(" ") if !w.is_empty()] }
+
+/// One line of the file. Options may stand before the algorithm. Its id names the key itself: it stays when the comment or
+/// the options change.
+pub fn read_line(text: str) -> Option<SshKey> {
+    let line = std.text.trim(text).clone()
+    if line.is_empty() || line.starts_with("#") { return .None }
+    let parts = words(line)
+    let at: u64 = 0
+    while at < parts.len() && !is_algorithm(parts[at]) { at += 1 }
+    if at + 1 >= parts.len() { return .None }
+    let blob = parts[at + 1]
+    let id = rpcbin.hex(std.crypto.sha256(std.bytes.of_str(blob))[0..8])
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(blob), .Standard) ?? []
+    let fingerprint = if raw.is_empty() { id.clone() } else { "SHA256:${router.base64(std.crypto.sha256(raw)).replace("=", "")}" }
+    .Some(SshKey { id, algorithm: algorithm_of(parts[at]), fingerprint, comment: std.text.join([p.clone() for p in parts[at + 2..parts.len()]], " "), line })
+}
+
+priv fn folder() -> str needs { router.Box } { "${router.Box.facts().home}/.ssh" }
+
+priv fn no_file(e: std.sys.IoError) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "authorized_keys: ${e.kind}" } }
+
+/// A key and the name of its row.
+priv struct Held { priv row: str, priv key: SshKey }
+
+priv fn held() -> Vec<Held> needs { sql.Db } fails { rpcbin.Fault } {
+    let out: Vec<Held> = []
+    for r in router.all_kept(TABLE)? {
+        let key = std.json.decode<SshKey>(r.value) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "an ssh key row is unreadable" } }
+        out.push(Held { row: r.key.clone(), key })
+    }
+    out
+}
+
+priv fn has(all: Vec<Held>, id: str) -> bool { for h in all { if h.key.id == id { return true } }; false }
+
+/// Adds a row at the end. Rows are in the order in which they came.
+priv fn append(mut all: Vec<Held>, key: SshKey) needs { sql.Db } fails { rpcbin.Fault } {
+    let last: u64 = if all.is_empty() { 0 } else { std.text.parse_u64(all[all.len() - 1].row) ?? 0 }
+    let n = "${last + 1}"
+    let row = "${"0".repeat(12 - n.len())}$n"
+    router.keep_as(TABLE, row, std.json.encode(key))?
+    all.push(Held { row, key: key.clone() })
+}
+
+/// The rows, after the lines that were added by hand.
+priv fn taken_in() -> Vec<Held> needs { sql.Db, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let all = held()?
+    let path = "${folder()}/authorized_keys"
+    let text = try { if std.sys.Fs.exists(path)? { std.text.from_utf8(std.sys.Fs.read(path)?) ?? "" } else { "" } } catch { std.sys.IoError { kind, path } => fail no_file(std.sys.IoError { kind, path }) }
+    for line in text.split("\n") { if read_line(line) is .Some(k) { if !has(all, k.id) { append(mut all, k)? } } }
+    all
+}
+
+priv fn write_file(all: Vec<Held>) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = "${folder()}/authorized_keys"
+    let body = "$FIRST_LINE\n"
+    for h in all { body.push(h.key.line); body.push("\n") }
+    try {
+        if !std.sys.Fs.exists(folder())? { std.sys.Fs.create_dir_mode(folder(), 0o700)? }
+        let file = std.sys.Fs.open("$path.tmp", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, std.bytes.of_str(body))?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.rename("$path.tmp", path)?
+    } catch { std.sys.IoError { kind, path } => fail no_file(std.sys.IoError { kind, path }) }
+}
+
+priv fn add_in(key: SshKey) needs { sql.Db, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let all = taken_in()?
+    if has(all, key.id) { fail store.refused("key already present") }
+    append(mut all, key)?
+    write_file(all)?
+}
+
+priv fn delete_in(id: str) needs { sql.Db, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let left: Vec<Held> = []
+    let gone = false
+    for h in taken_in()? { if h.key.id == id { router.drop_kept(TABLE, h.row)?; gone = true } else { left.push(h.clone()) } }
+    if !gone { fail rpcbin.Fault { status: 1, code: -32002, text: "key not found" } }
+    write_file(left)?
+}
+
+priv fn list_in() -> Vec<SshKey> needs { sql.Db, router.Box, std.sys.Fs } fails { rpcbin.Fault } { [h.key.clone() for h in taken_in()?] }
+
+/// Each is one transaction: when the file cannot be written, the rows stay as they were.
+pub layer SshkeysApi.Live: SshkeysApi needs { sql.Db, router.Box, rpcbin.Caller, std.sys.Fs } {
+    fn sshkey_list() -> std.Vec<SshKey> fails { rpcbin.Fault } {
+        ours()?
+        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { list_in()? } }? } catch {
+            rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+            e => fail store.broken(e),
+        }
+    }
+    fn sshkey_add(key: str) -> SshKey fails { rpcbin.Fault } {
+        ours()?
+        let line = std.text.trim(key).clone()
+        if line.is_empty() { fail store.refused("public key line is empty") }
+        if line.contains("\n") || line.contains("\r") { fail store.refused("public key line must not contain newlines") }
+        let .Some(k) = read_line(line) else { fail store.refused("invalid public key line") }
+        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { add_in(k)? } }? } catch {
+            rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+            e => fail store.broken(e),
+        }
+        k
+    }
+    fn sshkey_delete(id: str) fails { rpcbin.Fault } {
+        ours()?
+        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { delete_in(id)? } }? } catch {
+            rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+            e => fail store.broken(e),
+        }
+    }
+}
+
+test "a line of authorized_keys" {
+    // ssh-keygen -l says: 256 SHA256:TSybyKmbZr3sq7KOMfAwOMtXT5qXrR1jKPQTFjUcV2U
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f a test"
+    let .Some(k) = read_line("  no-pty,command=\"x\" $line ") else { fail store.refused("no key") }
+    assert k.algorithm == SshKeyAlgorithm.SshEd25519 && k.comment == "a test" && k.id.len() == 16
+    assert k.fingerprint.starts_with("SHA256:") && k.fingerprint.len() == 50
+    let .Some(same) = read_line(line) else { fail store.refused("no key") }
+    assert same.id == k.id && same.fingerprint == k.fingerprint
+    assert algorithm_of("sk-ssh-ed25519@openssh.com") == SshKeyAlgorithm.Other
+    for bad in ["", "# x", "ssh-ed25519", "not-a-key", "x y z"] { assert read_line(bad) is .None }
 }

@@ -1,15 +1,28 @@
-/// What the domain `mycelium` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `mycelium` does: the node of this Hero in the network between Heroes. The node of hero_router is a
+/// library in Rust, and there is none in Blood, so here it is off and cannot be turned on.
 namespace router.mycelium
 
+priv const OFF: str = "mycelium transport is disabled -- call mycelium.node_enable first"
+
+/// Only an address of the network, `400::/7`, names a node.
+priv fn need_overlay(raw: str) fails { rpcbin.Fault } {
+    let ip = std.text.trim(raw)
+    let hi: u64 = match http.parse_ip(ip) { .Some(.V6 { hi, .. }) => hi, .Some(.V4 { .. }) => 0, .None => fail store.refused("`$raw` is not an IP address") }
+    if hi >> 57 != 2 { fail store.refused("$ip is not a mycelium overlay address (400::/7)") }
+}
+
 pub layer MyceliumApi.Live: MyceliumApi {
-    fn node_status() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_status")? }
+    fn node_status() -> MyceliumStatus fails { rpcbin.Fault } { MyceliumStatus {} }
     fn node_enable() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_enable")? }
-    fn node_disable() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_disable")? }
-    fn config_get() -> MyceliumConfig fails { rpcbin.Fault } { rpcbin.not_made("config_get")? }
+    fn node_disable() -> MyceliumStatus fails { rpcbin.Fault } { MyceliumStatus {} }
+    fn config_get() -> MyceliumConfig fails { rpcbin.Fault } { MyceliumConfig { mode: .Off, reply_timeout_secs: 600, push_timeout_secs: 60, max_body_bytes: 2097152 } }
     fn config_set(config: MyceliumConfig) -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("config_set")? }
-    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { rpcbin.not_made("peer_list")? }
-    fn echo(payload: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("echo")? }
-    fn net_test(req: NetTestRequest) -> NetTestResult fails { rpcbin.Fault } { rpcbin.not_made("net_test")? }
-    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { rpcbin.not_made("route_list")? }
-    fn address_resolve(ip: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("address_resolve")? }
+    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { [] }
+    fn echo(payload: str) -> str fails { rpcbin.Fault } { payload.clone() }
+    fn net_test(req: NetTestRequest) -> NetTestResult fails { rpcbin.Fault } { NetTestResult { destination: req.destination.clone(), error: .Some(OFF) } }
+    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { MyceliumRouteTable {} }
+    fn address_resolve(ip: str) -> str fails { rpcbin.Fault } {
+        need_overlay(ip)?
+        fail rpcbin.Fault { status: 1, code: -32603, text: OFF }
+    }
 }

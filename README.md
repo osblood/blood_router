@@ -24,7 +24,10 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `vault` | the registry, what a vault offers (read through `hero_foundry`), instances, `vault_watch`, and `?vid=` or `X-VID` at the door. Not: asking another Hero. Git repositories are kept and not read, and sharing is refused, both as in Rust |
 | `secrets` | the encrypted store, the log of who did what, encrypted copies out and in (the format of hero_router), which services use a secret, giving one from another Hero. Not: sharing between Heroes, the code that opens a browser (there is no TCP door), notices to the owner, access keys, and taking over what hero_proc or `hero_router` had |
 | `aimodels`, `deployer`, `droppool`, `remoting` | closed, also their generated row methods: without their rules a grant would be stored and never looked at |
-| `catalog`, `codegen`, `intent`, `lazy`, `messages`, `mycelium`, `servicedir`, `signing`, `sshkeys`, `uicache`, `usage` | not written: every method says so |
+| `intent` | all: which service, domain or method fits a request in plain words |
+| `sshkeys` | all. Only the router with the name `hero_router` keeps `~/.ssh/authorized_keys`; any other refuses, because it would write back a key that was taken away in the first |
+| `mycelium`, `messages`, `usage`, `uicache` | they answer as `hero_router` does with its network off: there is no node of the network in Blood, so nobody calls from elsewhere and nothing is copied from there. `node_enable` and `config_set` are not written |
+| `catalog`, `codegen`, `lazy`, `servicedir`, `signing` | not written: every method says so |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
 | The TCP door, pages, MCP, live streams | not written |
 

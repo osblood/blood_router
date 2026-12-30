@@ -13,6 +13,8 @@ pub struct Facts {
     pub name: str = "",
     /// The account it runs as.
     pub user: str = "unknown",
+    /// Its home folder.
+    pub home: str = "",
     pub program: str = "",
     pub machine: str = "",
     pub pid: u32 = 0,
