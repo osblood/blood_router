@@ -97,8 +97,10 @@ is "a drop is deleted" "$(d drop_delete "{\"req\":{\"pool\":\"$P\",\"hash\":\"$B
 until_ "there too" "f drop_exists '{\"req\":{\"pool\":\"$P\",\"hash\":\"$BACK\"}}'" "a['exists'] is False"
 # What takes long, made short by the file for tests: a new start with it, and what was there is there again.
 QUICK='{"pull_every_secs":2,"keepalive_secs":2,"repair_every_secs":2,"delete_every_secs":1,"delete_delay_secs":1}'
-quick() { for s in "$SERVICE" "$OTHER"; do mkdir -p "$HOME/hero/var/$s/droppool"; printf '%s' "$QUICK" > "$HOME/hero/var/$s/droppool/test_timers.json"; done; }
-slow() { rm -f "$HOME/hero/var/$SERVICE/droppool/test_timers.json" "$HOME/hero/var/$OTHER/droppool/test_timers.json"; }
+# Beside the store of each: that is another folder at each start.
+TIMERS=$(for c in call far; do echo "$(dirname "$($c router router_info | field "['db_path']")")/droppool/test_timers.json"; done)
+quick() { for t in $TIMERS; do mkdir -p "$(dirname "$t")"; printf '%s' "$QUICK" > "$t"; done; }
+slow() { rm -f $TIMERS; }
 trap 'rm -f "$BIG"; slow' EXIT
 quick
 is "the other has not deleted it yet" "$(f drop_local "{\"hash\":\"$BACK\"}")" "'complete' in a.lower()"

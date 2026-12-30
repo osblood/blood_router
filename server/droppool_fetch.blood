@@ -298,25 +298,43 @@ priv fn letters_on(topic: str) needs { std.sys.Random, Depot, router.Node, route
     }
 }
 
-/// The start: first learn what was missed, then answer those that want us to write something down.
+/// The start: first learn what was missed, then answer those that want us to write something down. The pools are asked at the
+/// same time: one whose nodes are all gone must not keep the others waiting.
 priv fn begin() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = clock()
-    for pool in (held() { mut s => s.pools.keys() }) {
-        try { (held() { mut s => try s.place(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
-        let order = held() { mut s => s.pull_order(pool, now) }
-        for i in 0..std.num.min(3, order.len()) {
-            let good = try { pull_from(pool, order[i])?; true } catch { rpcbin.Fault { code, .. } => { if code == POOL_DESTROYED { ended_by_peer(pool, order[i]) }; false } }
-            if good || !(held() { mut s => s.pools.contains(pool) }) { break }
-        }
-        check_files(pool)
-        try { (held() { mut s => try s.mirror(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
-    }
+    ask_all(held() { mut s => s.pools.keys() }, now)
     held() { mut s =>
         s.started = true
         for d in s.local.values() { for p in d.pins { if p.starts_with("write:") { let pool = p[6..p.len()].clone(); s.holds.push(Hold { pool: pool.clone(), wire: pool, hash: d.hash.clone(), until: now + WRITE_SECS * 1000, next: now }) } } }
         for j in std.mem.take(mut s.early_letters) { s.add_job(j) }
     }
     Depot.ring()
+}
+priv const ASK_AT_ONCE: u64 = 8
+priv fn ask_all(pools: Vec<str>, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let crew = [fork { ask_in_turn(pools, next, now) } for _ in 0..std.num.min(ASK_AT_ONCE, pools.len())]
+        for t in move crew { std.tasks.Task.join_ok(move t) }
+    }
+}
+priv fn ask_in_turn(pools: Vec<str>, next: std.sync.Atomic<u64>, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while true {
+        let n = next.fetch_add(1, .AcqRel)
+        if n >= pools.len() { return () }
+        learn(pools[n], now)
+    }
+}
+/// What one pool did while this Hero was away.
+priv fn learn(pool: str, now: u64) needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try { (held() { mut s => try s.place(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+    let order = held() { mut s => s.pull_order(pool, now) }
+    for i in 0..std.num.min(3, order.len()) {
+        let good = try { pull_from(pool, order[i])?; true } catch { rpcbin.Fault { code, .. } => { if code == POOL_DESTROYED { ended_by_peer(pool, order[i]) }; false } }
+        if good || !(held() { mut s => s.pools.contains(pool) }) { break }
+    }
+    check_files(pool)
+    try { (held() { mut s => try s.mirror(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
 }
 
 /// Says of each drop that should be here and is not, that it is not.

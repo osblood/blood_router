@@ -11,7 +11,8 @@ PORT := 19988
 EXTRA :=
 HNAV := $(abspath ../../blood_navigator/target)/hnav
 NR := $(shell date +%Y%m%d_%H%M%S)
-FILE := $(DATA)/$(NR)_integration.sqlite
+# A folder for each start: the drops and pools of a router are beside its store, and those of a run before would come along.
+FILE := $(DATA)/$(NR)/integration.sqlite
 
 .PHONY: doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
@@ -25,7 +26,7 @@ run: ## start, every step, stop
 	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s start NR=$(NR); $(MAKE) -s steps
 
 start: ## put the server under hero_proc and wait until it answers
-	@mkdir -p $(DATA)
+	@mkdir -p $(dir $(FILE))
 	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
 	hero_proc -q service add-job $(SERVICE) server --exec "exec env $(EXTRA) HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)

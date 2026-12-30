@@ -6,9 +6,11 @@ namespace router.droppool
 priv const CALL_MOST: u64 = 16 * MIB
 priv const START_SECS: u64 = 120
 
+priv fn no_key() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "this router has no mycelium key" } }
+
 /// Waits until this Hero knows what it missed: before that it writes nothing down.
 pub fn ready() needs { Depot, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    if my_key().is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "this router has no mycelium key" } }
+    if my_key().is_empty() { fail no_key() }
     let until = clock() + START_SECS * 1000
     while !(held() { mut s => s.started }) && clock() < until { std.sys.Clock.sleep(std.time.Duration { ns: 100000000 }) }
 }
@@ -42,7 +44,8 @@ priv fn hold(h: Hold) needs { Depot } { held() { mut s => s.holds.push(h.clone()
 pub layer DroppoolApi.Live: DroppoolApi needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn pool_create(req: PoolCreate) -> Pool fails { rpcbin.Fault } {
         check_pool(req.name)?
-        ready()?
+        // A new pool has nothing that could be missed, so it does not wait for what is learned about the others.
+        if my_key().is_empty() { fail no_key() }
         let name = req.name.clone()
         if (held() { mut s => s.pools.contains(name) }) || known(name)? is .Some(_) { fail store.refused("a pool named `$name` is already known on this router") }
         let copies = req.default_copies ?? 2

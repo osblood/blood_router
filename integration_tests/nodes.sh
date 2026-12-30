@@ -8,9 +8,10 @@ port() { "$BIN" call "$1" mycelium node_status | python3 -c 'import json,sys; pr
 join() { # SERVICE PORT
   "$BIN" call "$1" mycelium config_set "{\"config\":{\"mode\":\"embedded\",\"peers\":[\"tcp://127.0.0.1:$2\"],\"extra_peers\":[],\"tcp_port\":0,\"reply_timeout_secs\":600,\"push_timeout_secs\":60,\"max_body_bytes\":2097152,\"discovery\":false}}" > /dev/null
 }
-mkdir -p "$HOME/hero/var/$FAR"
+D=$HOME/hero/var/$FAR/$(date +%Y%m%d_%H%M%S)
+mkdir -p "$D"
 hero_proc -q service add $FAR --description "second router for the test of blood_router"
-hero_proc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 $BIN --server $FAR $HOME/hero/var/$FAR/integration_$(date +%Y%m%d_%H%M%S).sqlite" --restart on-failure --restart-delay 100
+hero_proc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 $BIN --server $FAR $D/integration.sqlite" --restart on-failure --restart-delay 100
 hero_proc -q service restart $FAR 2>/dev/null || hero_proc -q service start $FAR
 S=$HOME/hero/var/sockets/local/$FAR/rpc_bin.sock
 for _ in $(seq 100); do [ -S "$S" ] && break; sleep 0.1; done
