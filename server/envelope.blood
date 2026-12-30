@@ -1,0 +1,168 @@
+/// What two routers say to each other: a call, a page or a step of a stream, as JSON in a message. The form is that of
+/// hero_router, so either of the two can be in Rust.
+namespace router
+
+/// So much of a page goes in one message.
+pub const PIECE: u64 = 1048576
+priv const NOT_CARRIED: [str; 9] = ["connection", "content-length", "host", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+/// Of an answer only these come over.
+priv const CARRIED_BACK: [str; 12] = ["accept-ranges", "cache-control", "content-encoding", "content-range", "content-type", "etag", "location", "service-worker-allowed", "set-cookie", "vary", "x-hero-error", "x-hero-flow"]
+
+priv fn is_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46) { return false } }
+    true
+}
+
+priv fn segments(path: str) -> Vec<str> { [s.clone() for s in path.split("/") if !s.is_empty()] }
+
+/// The service and the domain of the address of calls: `/api/<service>/<domain>/rpc`, or with the service first.
+pub fn call_path(path: str) -> Option<(str, str)> {
+    let s = segments(path)
+    if s.len() != 4 || s[3] != "rpc" { return .None }
+    let (name, domain) = if s[0] == "api" { (s[1].clone(), s[2].clone()) } else if s[1] == "api" { (s[0].clone(), s[2].clone()) } else { return .None }
+    if is_segment(name) && is_segment(domain) { .Some((name, domain)) } else { .None }
+}
+
+/// The address of a page or a stream: service, kind, and the rest with its slashes.
+@derive(std.Eq) pub struct Surface { pub name: str, pub kind: str, pub tail: str }
+
+/// Whether the last part of an address could be read as that of calls, which have a message of their own.
+priv fn may_be_calls(rest: Vec<str>) -> bool {
+    let x = std.text.join(rest, "/")
+    loop { let y = percent_only(x); if y == x { break }; x = y }
+    if x.contains("?") || x.contains("#") || x.contains("\0") { return true }
+    let s = segments(x.replace("\\", "/"))
+    for one in s { if one == "." || one == ".." { return true } }
+    s.len() > 0 && s[s.len() - 1].lower() == "rpc"
+}
+
+/// As `percent_decoded`, where a `+` is a `+`.
+priv fn percent_only(x: str) -> str { percent_decoded(x.replace("+", "%2B")) }
+
+pub fn surface_of(path: str) -> Surface fails { Lost } {
+    let no = Lost { http: 404, text: "not a crossable surface: $path" }
+    if path.contains("?") || path.contains("#") { fail Lost { http: 404, text: "a surface path carries no query or fragment: $path" } }
+    let s = segments(path)
+    if s.len() < 2 || !is_segment(s[0]) || !is_segment(s[1]) { fail no }
+    if s[1] == "admin" || s[1] == "mcp" { fail Lost { http: 404, text: "`${s[1]}` does not cross the bus" } }
+    if s[0] == "admin" || s[0] == "mcp" || s[0] == "api" { fail Lost { http: 404, text: "`${s[0]}` is a reserved surface, not a service" } }
+    let rest = s[2..s.len()].to_vec()
+    if s[1] == "api" && may_be_calls(rest) { fail Lost { http: 404, text: "not a GET surface: $path" } }
+    for r in rest { if r == ".." || r.contains("\\") || r.contains("\0") { fail no } }
+    Surface { name: s[0].clone(), kind: s[1].clone(), tail: if rest.is_empty() { "" } else { "/${std.text.join(rest, "/")}${if path.ends_with("/") { "/" } else { "" }}" } }
+}
+
+/// What a right for this address is named by: the domain of an address of the machine, else the kind of page.
+pub fn Surface.right(s: Surface) -> str {
+    if s.kind == "api" { let r = segments(s.tail); if r.len() >= 2 { return r[0].clone() } }
+    s.kind.clone()
+}
+pub fn Surface.path(s: Surface) -> str { "/${s.name}/${s.kind}${s.tail}" }
+
+/// The headers of a request that go along, as JSON. `more` stands in for one of the same name.
+pub fn headers_out(lines: str, more: Vec<(str, str)>, but: Vec<str>) -> str {
+    let all: Map<str, str> = Map.new()
+    for line in lines.split("\n") {
+        let at = line.find(":") ?? 0
+        if at == 0 { continue }
+        let name = std.text.trim(line[0..at]).lower()
+        if name.is_empty() || is_in(NOT_CARRIED, name) || but.contains(name) { continue }
+        let _ = all.insert(name, std.text.trim(line[at + 1..line.len()]))
+    }
+    for (k, v) in more { let _ = all.insert(k.clone(), v.clone()) }
+    let parts = ["${json_text(k)}:${json_text(v)}" for (k, v) in all.entries()]
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn is_in(all: [str], x: str) -> bool { for a in all { if a == x { break true } } else { false } }
+
+/// The headers another router sent, as lines. What only a router writes is not believed: `from` is known by its key.
+pub fn headers_in(v: std.json.Value) -> str {
+    let out = ""
+    for m in members(sub(v, "headers")) {
+        let name = m.key.lower()
+        if is_in(NOT_CARRIED, name) || name.starts_with("x-hero-") || name.starts_with("x-proxy-") { continue }
+        let value = m.node.as_str() ?? ""
+        if name.contains("\n") || name.contains(":") || value.contains("\n") || value.contains("\r") { continue }
+        out.push("$name: $value\r\n")
+    }
+    out
+}
+
+/// A header another router sent.
+pub fn sent_header(v: std.json.Value, name: str) -> Option<str> { for m in members(sub(v, "headers")) { if m.key.lower() == name { return m.node.as_str() } }; .None }
+
+/// Another router passes on somebody nobody knows: it says so with a person without a name.
+pub fn is_visitor(v: std.json.Value) -> bool { if sent_header(v, "x-hero-person") is .Some(p) { std.text.trim(p).is_empty() } else { false } }
+
+/// The headers of an answer that go back, as JSON.
+pub fn headers_back(r: http.Response) -> str {
+    let all: Vec<(str, str)> = []
+    for name in CARRIED_BACK {
+        let .Some(value) = r.header(name) else { continue }
+        // A cookie, or another place, of one Hero means nothing at the next.
+        if name == "set-cookie" && std.text.trim(value.split("=")[0]) != "hero_term_upgrade" { continue }
+        if name == "location" && (!value.starts_with("/") || value.starts_with("//") || value.starts_with("/\\")) { continue }
+        all.push((name.clone(), value))
+    }
+    "{${std.text.join(["${json_text(k)}:${json_text(v)}" for (k, v) in all], ",")}}"
+}
+
+pub fn body_bytes(b: http.Body) -> Vec<u8> { match b { .Text(t) => std.bytes.of_str(t), .Bytes(x) => x.clone(), .Empty | .SizedEmpty(_) => [] } }
+
+/// The part of a page that is asked for: first and last byte, or nothing when the whole fits.
+@derive(std.Eq, Copy) pub enum Window { Whole, Part { from: u64, to: u64 }, Past }
+
+/// `range` as it was asked, of a page of `total` bytes, and never more than one piece.
+pub fn window_of(range: str, total: u64) -> Window {
+    let x = std.text.trim(range)
+    let spec: str = x.strip_prefix("bytes=") ?? ""
+    let ends = spec.split("-")
+    if spec.contains(",") || ends.len() != 2 { return .Whole }
+    let first = std.text.trim(ends[0]).clone()
+    let last = std.text.trim(ends[1]).clone()
+    if first.is_empty() {
+        let n = std.num.min(std.text.parse_u64(last) ?? 0, PIECE)
+        return if n == 0 { .Past } else if n >= total { .Whole } else { .Part { from: total - n, to: total - 1 } }
+    }
+    let from = std.text.parse_u64(first) catch { std.Malformed { .. } => return .Whole, std.Overflow { .. } => return .Whole }
+    if from >= total { return .Past }
+    let to = std.num.min(std.num.min(std.text.parse_u64(last) ?? total - 1, total - 1), from + PIECE - 1)
+    if from == 0 && to + 1 >= total { .Whole } else { .Part { from, to } }
+}
+
+/// `bytes 0-9/100`: first, last and all.
+pub fn content_range(x: str) -> Option<(u64, u64, u64)> {
+    let spec: str = std.text.trim(x).strip_prefix("bytes ") ?? ""
+    let halves = spec.split("/")
+    if halves.len() != 2 { return .None }
+    let ends = halves[0].split("-")
+    if ends.len() != 2 { return .None }
+    let got: Option<(u64, u64, u64)> = try { .Some((std.text.parse_u64(ends[0])?, std.text.parse_u64(ends[1])?, std.text.parse_u64(halves[1])?)) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    got
+}
+
+test "addresses between Heroes" {
+    assert call_path("/api/hero_db/kvs/rpc") == Option.Some(("hero_db", "kvs")) && call_path("/hero_db/api/kvs/rpc") == Option.Some(("hero_db", "kvs"))
+    assert call_path("/hero_db/api/kvs/openrpc.json") is .None && call_path("/api/../kvs/rpc") is .None
+    let page = surface_of("/hero_db/ui/a/b/")?
+    assert page.tail == "/a/b/" && page.right() == "ui" && page.path() == "/hero_db/ui/a/b/"
+    assert surface_of("/hero_db/api/kvs/openrpc.json")?.right() == "kvs" && surface_of("/hero_db/ui")?.tail == ""
+    for bad in ["/hero_db", "/hero_db/admin/x", "/api/x/y", "/x/api/kvs/rpc", "/x/api/kvs/%72pc", "/x/api/kvs/%2572pc", "/x/ui/../y", "/x/ui?a", "/x/api/a/..%2frpc"] {
+        assert (try { let _ = surface_of(bad)?; false } catch { Lost { .. } => true })
+    }
+}
+
+test "the parts of a page" {
+    assert window_of("bytes=0-1048575", 10) == Window.Whole && window_of("", 10) == Window.Whole && window_of("bytes=0-", PIECE + 5) == Window.Part { from: 0, to: PIECE - 1 }
+    assert window_of("bytes=5-8", 10) == Window.Part { from: 5, to: 8 } && window_of("bytes=10-", 10) == Window.Past && window_of("bytes=-3", 10) == Window.Part { from: 7, to: 9 }
+    assert content_range("bytes 5-8/10") == Option.Some((5, 8, 10)) && content_range("bytes */10") is .None
+}
+
+test "what a router says of itself is not believed" {
+    let v = std.json.Value.parse("{\"headers\":{\"X-Hero-Person\":\" \",\"x-hero-admin\":\"1\",\"Accept\":\"a\",\"host\":\"h\",\"x-a\":\"b\\r\\nx-hero-peer: c\"}}")?
+    assert headers_in(v) == "accept: a\r\n" && is_visitor(v)
+    let out = std.json.Value.parse(headers_out("Host: x\r\nAccept: a\r\nX-VID: 2\r\n", [("range", "bytes=0-1")], ["x-vid"]))?
+    assert members(out).len() == 2 && raw_text(out, "accept") == "a" && raw_text(out, "range") == "bytes=0-1"
+}

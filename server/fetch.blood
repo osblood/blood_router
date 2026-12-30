@@ -8,8 +8,29 @@ priv const FETCH_MOST: u64 = 16777216
 pub fn fetch(socket: str, address: str) -> Option<Vec<u8>> needs { std.sys.Net } { request(socket, "GET $address HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n") }
 
 /// The same with a JSON body.
-pub fn post(socket: str, address: str, body: str) -> Option<Vec<u8>> needs { std.sys.Net } {
-    request(socket, "POST $address HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+pub fn post(socket: str, address: str, body: str) -> Option<Vec<u8>> needs { std.sys.Net } { request(socket, post_text(address, body)) }
+
+priv fn post_text(address: str, body: str) -> str {
+    "POST $address HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Asks, and does not wait: the number is the connection where the answer will come, for `take_answer`.
+pub fn ask_only(socket: str, address: str, body: str) -> Option<i32> needs { std.sys.Net } {
+    try {
+        let raw = std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(socket)? })
+        let good = try { let fd = std.os.from_raw(raw); defer { let _ = std.os.into_raw(move fd) }; std.sys.Net.send(fd, std.bytes.of_str(post_text(address, body)))?; true } catch { std.sys.IoError { .. } => false }
+        if good { .Some(raw) } else { hang_up(raw); .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The body that came on such a connection. Closing it is for who has it.
+pub fn take_answer(raw: i32) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let rx = std.bytes.Bytes.new()
+    let whole = try { while rx.len() < FETCH_MOST { if std.sys.Net.recv(fd, mut rx)? == 0 { break } }; true } catch { std.sys.IoError { .. } => false }
+    let all = std.bytes.Bytes.into_vec(move rx)
+    if whole { body_of(all) } else { .None }
 }
 
 priv fn request(socket: str, text: str) -> Option<Vec<u8>> needs { std.sys.Net } {

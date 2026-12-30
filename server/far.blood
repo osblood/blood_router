@@ -1,0 +1,213 @@
+/// Calls, pages and streams of another Hero: `/<its name>/<service>/...` at the door, or `destination` in a call.
+namespace router
+
+priv const TRIES: u64 = 3
+/// A page is brought in pieces, and never more of it than this.
+priv const MOST_PAGE: u64 = 67108864
+
+/// Another Hero with a name here.
+@derive(std.Json) pub struct FarHero { pub name: str = "", pub pubkey: str = "", pub description: Option<str> = .None, pub services: Option<Vec<str>> = .None, pub ui_source_local: bool = true }
+
+/// Addresses of this router itself. Asking who `api` is would ask this router, which would ask again.
+priv fn is_own_word(x: str) -> bool { match x { "" | "local" | "api" | "auth" | "health" | "heroservice.json" | "openrpc.json" | "static" | "mcp" | ".well-known" | "favicon.ico" => true, _ => false } }
+priv const NAMES_SECS: i64 = 3
+
+/// The Hero an address begins with: a name that is known here, or its key.
+pub fn far_hero(node: str) -> Option<FarHero> needs { Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if is_own_word(node) || !is_name(node) { return .None }
+    let all: Vec<FarHero> = if Node.heroes(now() - NAMES_SECS) is .Some(x) { x } else {
+        let said = ask_here(Box.facts().name, "remoting", "remote_router_list_full", "{}") catch { rpcbin.Fault { .. } => return .None }
+        let x = std.json.decode<Vec<FarHero>>(said) ?? []
+        Node.know(x, now())
+        x
+    }
+    let low = node.lower()
+    for h in all { if h.name == low || h.pubkey == low { return .Some(h.clone()) } }
+    .None
+}
+
+/// An address that names this Hero by its key.
+pub fn is_us(node: str) -> bool needs { Node, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if hex_key(node, 64) is .Some(k) { if node_here() is .Some(f) { return f.key == k } }
+    false
+}
+
+pub fn far_error(http: u16, text: str) -> http.Response { text_reply(http, "application/json", "{\"error\":${json_text(text)},\"status\":$http}") }
+
+priv fn reaches(h: FarHero, name: str) -> bool { let all = h.services ?? []; all.is_empty() || all.contains(name) }
+
+priv fn not_there(h: FarHero, name: str) -> http.Response { far_error(404, "`${h.name}` reaches only ${std.text.join(["`$s`" for s in h.services ?? []], ", ")} on that node, not `$name`") }
+
+priv fn since(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000000 }
+
+/// The methods a body asks for, one for each call in it. `.None` when one has none.
+pub fn methods_of(v: std.json.Value) -> Option<Vec<str>> {
+    let all: Vec<std.json.Value> = if v.is_array() { elements(v) } else { [v.clone()] }
+    let out: Vec<str> = []
+    for x in all { let m = raw_text(x, "method"); if m.is_empty() { return .None }; out.push(m) }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// A call for another Hero, sent as it came. `to` is its key.
+pub fn call_far(to: str, name: str, domain: str, lines: str, body: std.json.Value) -> http.Response
+    needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    if node_here() is .None { return far_error(503, NODE_OFF) }
+    let agent = if values_of(lines, "x-hero-agent").is_empty() { "" } else { ",\"is_agent\":true" }
+    let sent = std.bytes.of_str("{\"v\":1,\"path\":\"/api/$name/$domain/rpc\",\"headers\":${headers_out(lines, [], ["accept-encoding", "x-mesh-reply-timeout-secs"])},\"body\":${body.encode()}$agent}")
+    let from = std.sys.Clock.now()
+    let got: u64 = 0
+    let why: Option<str> = .None
+    let r = try {
+        let bytes = send_far(to, CALLS, sent, wait_of(lines))?
+        got = bytes.len()
+        let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
+        let status = if v.get_view("status") is .Some(n) { n.as_i64() ?? 502 } else { 502 }
+        let flow = raw_text(v, "flow")
+        let out = if status == 200 { text_reply(200, "application/json", sub(v, "body").encode()) } else {
+            let text = raw_text(v, "error")
+            why = .Some(if text.is_empty() { "remote error" } else { text.clone() })
+            far_error(if status >= 100 && status < 600 { status.to_u16() } else { 502 }, why ?? "")
+        }
+        if flow.is_empty() { out } else { out.with_header("x-hero-flow", flow) }
+    } catch { Lost { http, text } => { why = .Some(text.clone()); far_error(http, if http == 504 || http == 503 { text } else { "mycelium send failed: $text" }) } }
+    let ms = since(from)
+    let first = true
+    for m in methods_of(body) ?? ["?"] {
+        router.usage.Tally.note(router.usage.Call { direction: .Out, key: to.clone(), target: "$name/$domain/$m", status: r.status, ms, bytes_in: if first { got } else { 0 }, bytes_out: if first { sent.len() } else { 0 }, reason: why.clone() }, now())
+        first = false
+    }
+    r
+}
+
+/// What another router answered to a request for a page.
+priv struct Piece { priv status: u16, priv headers: Vec<(str, str)>, priv body: Vec<u8> }
+priv fn Piece.header(p: Piece, name: str) -> str { for (k, v) in p.headers { if k == name { return v.clone() } }; "" }
+
+priv fn read_piece(bytes: Vec<u8>, field: str) -> Piece fails { Lost } {
+    let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") catch { _ => fail Lost { http: 502, text: "invalid reply envelope from remote" } }
+    let status = if v.get_view("status") is .Some(n) { n.as_i64() ?? 502 } else { 502 }
+    let code = if status >= 100 && status < 600 { status.to_u16() } else { 502 }
+    if v.get_view("error") is .Some(e) { if e.as_str() is .Some(text) { fail Lost { http: code, text } } }
+    let .Some(body) = from_base64(raw_text(v, field)) else { fail Lost { http: 502, text: "the remote's body is not valid base64" } }
+    Piece { status: code, headers: [(m.key.lower(), m.node.as_str() ?? "") for m in members(sub(v, "headers"))], body }
+}
+
+/// One request for a page, or for a piece of it.
+priv fn ask_piece(h: FarHero, s: Surface, method: str, a: Asked, more: Vec<(str, str)>) -> Piece needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
+    let query = if a.query.is_empty() { "" } else { ",\"query\":${json_text(a.query)}" }
+    let sent = std.bytes.of_str("{\"v\":1,\"kind\":\"http\",\"path\":${json_text(s.path())},\"method\":\"$method\"$query,\"headers\":${headers_out(a.lines, more, ["x-mesh-reply-timeout-secs"])},\"keeps_slash\":true}")
+    let from = std.sys.Clock.now()
+    let last = Lost { http: 504, text: "no answer" }
+    // Reading a page again does no harm.
+    for i in 0..TRIES {
+        let got: Result<Piece, Lost> = try read_piece(send_far(h.pubkey, CALLS, sent, wait_of(a.lines))?, "body_b64")
+        let (status, n, why): (u16, u64, Option<str>) = match got { .Ok(p) => (p.status, p.body.len(), .None), .Err(e) => (e.http, 0, .Some(e.text.clone())) }
+        if status != 504 || i + 1 == TRIES {
+            router.usage.Tally.note(router.usage.Call { direction: .Out, key: h.pubkey.clone(), target: "${s.name}/${s.kind}/$method", status, ms: since(from), bytes_in: n, reason: why, counts: a.has("x-further-piece") == false }, now())
+        }
+        match move got { .Ok(p) => return p, .Err(e) => { if e.http != 504 { fail Lost { http: e.http, text: e.text.clone() } }; last = Lost { http: e.http, text: e.text.clone() } } }
+    }
+    fail last
+}
+
+/// The prefix of the addresses of a page, for its links. One before this router knows better.
+priv fn prefix_of(h: FarHero, s: Surface, a: Asked) -> (str, str) { ("x-forwarded-prefix", if a.has("x-forwarded-prefix") { a.first("x-forwarded-prefix") } else { "/${h.name}/${s.name}/${s.kind}" }) }
+
+priv fn as_response(p: Piece, body: Vec<u8>, whole: bool) -> http.Response {
+    let r = http.Response.bytes(if whole && p.status == 206 { 200 } else { p.status }, body.clone())
+    for (k, v) in p.headers { if whole && k == "content-range" { continue }; r = if k == "content-type" { r.with_content_type(v) } else { r.with_added_header(k, v) } }
+    r
+}
+
+/// A page of another Hero. It comes in pieces, which are put together here.
+priv fn page_far(h: FarHero, s: Surface, method: str, a: Asked) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let prefix = prefix_of(h, s, a)
+    let ranged = a.has("range")
+    try {
+        let first = ask_piece(h, s, method, a, if ranged { [prefix.clone()] } else { [prefix.clone(), ("range", "bytes=0-${PIECE - 1}")] })?
+        let .Some((_, end, total)) = content_range(first.header("content-range")) else { return as_response(first, first.body, !ranged) }
+        if ranged || first.status != 206 || end + 1 >= total { return as_response(first, first.body, !ranged) }
+        if total > MOST_PAGE { fail Lost { http: 502, text: "the page is $total bytes, over the $MOST_PAGE bytes that are put together here: ask for it with a `Range`" } }
+        let all = first.body.clone()
+        let tag = first.header("etag")
+        let further = Asked { path: a.path.clone(), query: a.query.clone(), lines: "${a.lines}x-further-piece: 1\r\n" }
+        while all.len() < total {
+            let more: Vec<(str, str)> = [prefix.clone(), ("range", "bytes=${all.len()}-${std.num.min(all.len() + PIECE, total) - 1}")]
+            if !tag.is_empty() { more.push(("if-range", tag.clone())) }
+            let p = ask_piece(h, s, method, further, more)?
+            let from = content_range(p.header("content-range")) ?? (0, 0, 0)
+            if p.status != 206 || from.0 != all.len() || from.2 != total || p.body.is_empty() { fail Lost { http: 502, text: "the page changed while it was brought" } }
+            all.append_copy(p.body)
+        }
+        as_response(first, all, true)
+    } catch { Lost { http, text } => far_error(http, text) }
+}
+
+/// A stream of another Hero. Its first answer comes here, the rest through `Taps`.
+priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome needs { Node, Taps, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let query = if a.query.is_empty() { "" } else { ",\"query\":${json_text(a.query)}" }
+    let sent = "{\"v\":1,\"kind\":\"stream\",\"op\":\"open\",\"path\":${json_text(s.path())}$query,\"headers\":${headers_out(a.lines, [prefix_of(h, s, a)], ["range"])}}"
+    try {
+        let bytes = send_far(h.pubkey, CALLS, std.bytes.of_str(sent), STEP_SECS)?
+        let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
+        let first = read_piece(bytes, "chunk_b64")?
+        if !is_yes(v, "open") { return .Reply(as_response(first, first.body, false)) }
+        if !Taps.open_far(key, Far { to: h.pubkey.clone(), session: raw_text(v, "session") }, now()) { return .Reply(plain_reply(429, "router: too many live streams")) }
+        if !first.body.is_empty() { Taps.pour_raw(key, first.body, now()) }
+        flowing(key)
+    } catch { Lost { http, text } => .Reply(far_error(http, text)) }
+}
+
+/// The answer to a GET or HEAD of an address of another Hero. `rest` is what comes after its name.
+pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64) -> http.Outcome
+    needs { Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    if rest.is_empty() || rest == "/" {
+        return .Reply(text_reply(200, "application/json", "{\"description\":${std.json.encode(h.description)},\"destination\":\"${h.pubkey}\",\"note\":\"the machine RPC surface and a service's UI bundle cross the mycelium bus; this router cannot list the remote's services, ask the remote itself\",\"remote\":${json_text(h.name)},\"rpc\":\"/${h.name}/<service>/api/<domain>/rpc\",\"services\":${std.json.encode(h.services ?? [])},\"ui\":\"/${h.name}/<service>/ui/\"}"))
+    }
+    let name = segments(rest)[0].clone()
+    if rest != "/auth/whoami" && !reaches(h, name) { return .Reply(not_there(h, name)) }
+    if call_path(rest) is .Some(_) { return .Reply(far_error(405, "a remote RPC call is a JSON-RPC POST")) }
+    let s = surface_of(rest) catch { Lost { .. } => return .Reply(far_error(501, "that surface does not cross the bus. A remote node serves its JSON-RPC calls (`/${h.name}/<service>/api/<domain>/rpc`), the read surfaces of its machine API, its generated docs/js/python clients, its event streams and its UI bundles — but not `web`, `admin` or `mcp`. `$rest` is one of those.")) }
+    let last = segments(s.tail)
+    let events = s.kind == "api" && last.len() > 0 && last[last.len() - 1] == "events"
+    // The page of a service that is here too is the same, and nearer.
+    if h.ui_source_local && s.kind == "ui" && !a.query.split("&").contains("ui=remote") {
+        if page_root(running_name(Box.sockets(), s.name), "ui") is .Some(root) { return .Reply(app_file(root, "/${h.name}/${s.name}/ui", if s.tail.is_empty() { "" } else { s.tail[1..s.tail.len()].clone() }, s.name, a, look_here().0)) }
+    }
+    if node_here() is .None { return .Reply(far_error(503, NODE_OFF)) }
+    if method == "GET" && (events || a.first("accept").contains("text/event-stream")) { return stream_far(h, s, a, key) }
+    .Reply(page_far(h, s, method, a))
+}
+
+/// A call to an address of another Hero.
+pub fn call_at(h: FarHero, name: str, domain: str, lines: str, body: [u8]) -> http.Response
+    needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    if !reaches(h, name) { return not_there(h, name) }
+    if node_here() is .None { return far_error(503, NODE_OFF) }
+    if !is_segment(name) || !is_segment(domain) { return far_error(404, "not a machine RPC path") }
+    let most = Node.rules().most_bytes
+    if body.len > most { return far_error(413, "a remote call's body must fit the bus limit ($most bytes)") }
+    let v = std.json.Value.parse(std.text.from_utf8(body.to_vec()) ?? "") ?? std.json.Value.Null
+    if v is .Null { return far_error(400, "a remote call's body must be a JSON-RPC request") }
+    if v.get_view("destination") is .Some(_) { return far_error(400, "the path already routes this call to `${h.name}` — remove the `destination` field") }
+    call_far(h.pubkey, name, domain, lines, v)
+}
+
+/// A call whose body says for which Hero it is. `.None`: it is for this one.
+pub fn call_to(v: std.json.Value, name: str, domain: str, lines: str) -> Option<http.Response>
+    needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(d) = v.get_view("destination") else { return .None }
+    let .Some(given) = d.as_str() else { return .None }
+    let .Some(key) = hex_key(given, 64) else {
+        let at = std.text.trim(given)
+        return .Some(far_error(400, if at.contains(":") { "routers are addressed by their 64-hex mycelium public key, not an IPv6 address ($at); ask the other router's operator for its key (Nodes panel or mycelium.node_status)" } else { "destination is neither a 64-hex public key nor a mycelium IPv6 address: $given" }))
+    }
+    if is_us(key) { return .None }
+    let parts = ["${json_text(m.key)}:${m.node.encode()}" for m in members(v) if m.key != "destination"]
+    let left = std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? std.json.Value.Null
+    .Some(call_far(key, name, domain, lines, left))
+}

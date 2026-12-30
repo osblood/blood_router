@@ -1,0 +1,305 @@
+/// Calls, pages and streams that other Heroes ask of this one. Who asks is known by the key of its node, which the network
+/// has checked; what it may do is in `remoting`.
+namespace router
+
+/// Messages that are worked on at the same time. A stream that waits for news takes none of them.
+pub const LETTER_HANDS: u64 = 8
+priv const HOLD_SECS: i64 = 20
+/// A stream that nobody asked for so long is closed.
+priv const FORGOTTEN_SECS: i64 = 90
+priv const MOST_READINGS: u64 = 256
+/// An echo needs no right, so each key has only so many in half a minute.
+priv const ECHOES: u64 = 60
+priv const NOT_FOR_VISITORS: str = "the router's own API is not open to a visitor hero_proxy relayed without a sign-in: a door forwards an app's paths, never the box's administration"
+
+/// A question for the next part of a stream, that is not answered yet.
+pub struct Waiting { pub id: str, pub ip: str, pub until: i64 }
+pub struct Reading { pub next: u64 = 0, pub asked: i64 = 0, pub waits: Vec<Waiting> = [] }
+pub struct Reads { pub all: Map<u64, Reading> = Map.new(), pub echoes: Map<str, u64> = Map.new(), pub echo_turn: i64 = 0 }
+
+pub shareable service Readers {
+    fn begin(key: u64, at: i64) -> bool
+    /// `false`: there is no such stream.
+    fn wait(key: u64, w: Waiting) -> bool
+    fn drop(key: u64)
+    /// The answers that can be given now.
+    fn turn(at: i64) -> Vec<(Waiting, str)>
+    fn may_echo(key: str, at: i64) -> bool
+}
+
+priv fn step_text(key: u64, seq: Option<u64>, bytes: [u8], open: bool) -> str { "{\"v\":1,\"status\":200,\"session\":\"${std.text.fmt_hex_u64(key, 16)}\",\"chunk_b64\":\"${base64(bytes)}\",\"open\":$open,\"seq\":${if seq is .Some(n) { "$n" } else { "null" }},\"pipelined\":true}" }
+
+pub layer Readers.Kept(all: std.sync.Mutex<Reads>): Readers needs { Taps } {
+    fn begin(key: u64, at: i64) -> bool { all.with { mut r => if r.all.len() >= MOST_READINGS { return false }; let _ = r.all.insert(key, Reading { asked: at }); true } }
+    fn wait(key: u64, w: Waiting) -> bool { all.with { mut r => let .Some(x) = r.all.remove(key) else { return false }; x.waits.push(Waiting { id: w.id.clone(), ip: w.ip.clone(), until: w.until }); x.asked = w.until; let _ = r.all.insert(key, x); true } }
+    fn drop(key: u64) { all.with { mut r => let _ = r.all.remove(key) }; Taps.leave(key) }
+    fn turn(at: i64) -> Vec<(Waiting, str)> {
+        all.with { mut r =>
+            let out: Vec<(Waiting, str)> = []
+            for key in [k for (k, x) in r.all.entries() if x.waits.is_empty() && at - x.asked > FORGOTTEN_SECS] { let _ = r.all.remove(key); Taps.leave(key) }
+            for key in [k for (k, x) in r.all.entries() if !x.waits.is_empty()] {
+                let .Some(x) = r.all.remove(key) else { continue }
+                let bytes = std.bytes.Bytes.new()
+                let step = Taps.drink(key, mut bytes)
+                let over = step == .Done || step == .Abort
+                let gives = over || bytes.len() > 0
+                let left: Vec<Waiting> = []
+                let first = gives
+                for w in x.waits {
+                    if first { first = false; out.push((Waiting { id: w.id.clone(), ip: w.ip.clone(), until: 0 }, step_text(key, .Some(x.next), bytes.view_of(), !over))) }
+                    else if w.until <= at && !over { out.push((Waiting { id: w.id.clone(), ip: w.ip.clone(), until: 0 }, step_text(key, .None, [], true))) }
+                    else { left.push(Waiting { id: w.id.clone(), ip: w.ip.clone(), until: w.until }) }
+                }
+                if over {
+                    for w in left { out.push((Waiting { id: w.id.clone(), ip: w.ip.clone(), until: 0 }, "{\"v\":1,\"status\":410,\"open\":false,\"error\":\"no such stream session on this node\"}")) }
+                    Taps.leave(key)
+                    continue
+                }
+                let _ = r.all.insert(key, Reading { next: if gives { x.next + 1 } else { x.next }, asked: x.asked, waits: left })
+            }
+            out
+        }
+    }
+    fn may_echo(key: str, at: i64) -> bool {
+        all.with { mut r =>
+            if at / 30 != r.echo_turn { r.echo_turn = at / 30; r.echoes.clear() }
+            let n = r.echoes.get(key) ?? 0
+            let _ = r.echoes.insert(key.clone(), n + 1)
+            n < ECHOES
+        }
+    }
+}
+
+priv fn send_parts() needs { Readers, Node, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } { for (w, text) in Readers.turn(now()) { answer_letter(w.id, w.ip, std.bytes.of_str(text)) ?? () } }
+
+pub layer Bell.Readers: Bell needs { Readers, Node, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } { fn ring() { send_parts() } }
+
+priv fn no(http: u16, text: str) -> str { "{\"v\":1,\"status\":$http,\"open\":false,\"error\":${json_text(text)}}" }
+
+/// The service in an address, as it is called here and in the rights.
+priv struct Meant { priv name: str, priv right: str, priv own: bool }
+priv fn meant(name: str) -> Meant needs { Box, std.sys.Fs } {
+    let own = Box.facts().name
+    if name == own || name == CONTRACT || name == NAME { Meant { name: own, right: CONTRACT, own: true } } else { Meant { name: running_name(Box.sockets(), name), right: name.clone(), own: false } }
+}
+
+/// For whom the call is done: the other Hero, or a visitor it passes on.
+priv fn sent_by(from: str, v: std.json.Value) -> rpcbin.LocalSession fails { rpcbin.Fault } {
+    let out = rpcbin.LocalSession { r#service: NAME }
+    if is_visitor(v) { out.anonymous = true } else { out.router_key = .Some(from.clone()) }
+    let lines = headers_in(v)
+    let vids = values_of(lines, "x-vid")
+    if vids.len() == 1 { out.vid = std.text.parse_u64(vids[0]) catch { _ => fail store.refused("X-VID is no vault: ${vids[0]}") } }
+    let langs = values_of(lines, "accept-language")
+    if langs.len() == 1 { out.lang = .Some(langs[0].clone()) }
+    out
+}
+
+/// What came in, and what is known of it for the counts.
+priv struct Said { priv text: str, priv status: u16, priv why: Option<str> = .None, priv targets: Vec<str>, priv counts: bool = true }
+priv fn refused(http: u16, text: str, targets: Vec<str>) -> Said { Said { text: no(http, text), status: http, why: .Some(text.clone()), targets: targets.clone() } }
+
+/// A call, or more in one list.
+priv fn serve_call(from: str, v: std.json.Value) -> Said
+    needs { Readers, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let path = raw_text(v, "path")
+    let .Some((name, domain)) = call_path(path) else { return refused(404, "not a machine RPC path: $path", ["?/?/?"]) }
+    let m = meant(name)
+    let body = sub(v, "body")
+    let .Some(methods) = methods_of(body) else { return refused(400, "a JSON-RPC call names its method", ["${m.right}/$domain/?"]) }
+    let targets = ["${m.right}/$domain/$x" for x in methods]
+    if m.own && domain == "mycelium" && methods.len() == 1 && methods[0] == "echo" && !body.is_array() {
+        if sub(body, "params").get_view("payload") is .Some(p) { if p.as_str() is .Some(text) {
+            if !Readers.may_echo(from, now()) { return refused(429, "too many echo calls from this key — try again in 30 s", targets) }
+            return Said { text: "{\"v\":1,\"status\":200,\"body\":{\"id\":${sub(body, "id").encode()},\"jsonrpc\":\"2.0\",\"result\":${json_text(text)}}}", status: 200, targets }
+        } }
+    }
+    if m.own && is_visitor(v) { return refused(403, NOT_FOR_VISITORS, targets) }
+    let of = sent_by(from, v) catch { rpcbin.Fault { text, .. } => return refused(400, text, targets) }
+    for x in methods {
+        let verdict = router.remoting.check(from, m.right, domain, .Some(x.clone())) catch { rpcbin.Fault { text, .. } => return refused(500, text, targets) }
+        if !verdict.allowed { return refused(403, verdict.reason, targets) }
+    }
+    if of.vid != 0 { of.vid = vault_of("", "", of.vid) catch { rpcbin.Fault { text, .. } => return refused(400, text, targets) } }
+    let counted = router.lazy.Bedroom.enter(m.name, seconds(), now()) is .Some(_)
+    defer if counted { router.lazy.Bedroom.leave(m.name, seconds()) }
+    if counted { if awake(m.name) is .Some(why) { return refused(503, "wake_failed: service '${m.name}' was asleep and did not wake: $why", targets) } }
+    let to = target(Box.sockets(), "local", m.name) catch { NoWay { http, text } => return refused(http, text, targets) }
+    let done: Vec<str> = []
+    let all: Vec<std.json.Value> = if body.is_array() { elements(body) } else { [body.clone()] }
+    for one in all {
+        let id = if one.get_view("id") is .Some(x) { x.to_owned().encode() } else { "null" }
+        done.push(try {
+            let doc = std.json.Doc.parse(one.encode()) catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" } }
+            "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":${forward(to, m.name, domain, doc, of)?}}"
+        } catch { rpcbin.Fault { status, code, text, data } => error_body(id, rpcbin.Fault { status, code, text, data }) })
+    }
+    Said { text: "{\"v\":1,\"status\":200,\"body\":${if body.is_array() { "[${std.text.join(done, ",")}]" } else { done[0].clone() }}}", status: 200, targets }
+}
+
+/// A page, or the start of a stream: what the door says for the same address here.
+priv fn look_at(from: str, v: std.json.Value, s: Surface, key: u64) -> http.Outcome
+    needs { Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { Lost }
+{
+    let m = meant(s.name)
+    let whoami = s.name == "auth" && s.kind == "whoami"
+    let visitor = is_visitor(v)
+    if m.own && s.kind == "api" && visitor { fail Lost { http: 403, text: NOT_FOR_VISITORS } }
+    let person = ""
+    try {
+        if !whoami {
+            let verdict = router.remoting.check(from, m.right, s.right(), .None)?
+            let page = !verdict.allowed && page_root(m.name, s.kind) is .Some(_)
+            if !verdict.allowed && !(page && router.remoting.check(from, m.right, s.right(), .Some("bundle"))?.allowed) { fail Lost { http: 403, text: verdict.reason } }
+        }
+        if !visitor { person = router.users.user_of_key(from, now())? ?? "" }
+    } catch { rpcbin.Fault { text, .. } => fail Lost { http: 500, text }, Lost { http, text } => fail Lost { http, text } }
+    let of = sent_by(from, v) catch { rpcbin.Fault { text, .. } => fail Lost { http: 400, text } }
+    if of.vid != 0 && s.kind == "api" { of.vid = vault_of("", "", of.vid) catch { rpcbin.Fault { text, .. } => fail Lost { http: 400, text } } }
+    let lines = "${headers_in(v)}${if visitor { "x-hero-person:\r\n" } else if person.is_empty() { "" } else { "x-hero-person: $person\r\n" }}"
+    let path = if whoami { "/auth/whoami" } else { "/local/${m.name}/${s.kind}${s.tail}" }
+    let a = Asked { path: path.clone(), query: raw_text(v, "query"), lines }
+    let out = visit(a, of, key)
+    // Who asks from afar cannot follow an address that is the same but for its last slash.
+    if !is_yes(v, "keeps_slash") && !path.ends_with("/") { if out is .Reply(r) { if r.status >= 300 && r.status < 400 && (r.header("location") ?? "").split("?")[0] == "$path/" { return visit(Asked { path: "$path/", query: a.query.clone(), lines: a.lines.clone() }, of, key) } } }
+    out
+}
+
+/// The part of an answer that was asked for. The whole when it fits in one message.
+priv fn cut(r: http.Response, method: str, range: Option<str>, still: Option<str>) -> str {
+    let headers = headers_back(r)
+    let body = if method == "HEAD" { [] } else { body_bytes(r.body) }
+    let same = match still { .Some(tag) => (r.header("etag") ?? "") == tag, .None => true }
+    let w = if r.status == 200 && method == "GET" && same { window_of(range ?? "bytes=0-", body.len()) } else { Window.Whole }
+    match w {
+        .Past => "{\"v\":1,\"status\":416,\"headers\":{\"content-range\":\"bytes */${body.len()}\"}}",
+        .Part { from, to } => "{\"v\":1,\"status\":206,\"headers\":${headers[0..headers.len() - 1]}${if headers == "{}" { "" } else { "," }}\"content-range\":\"bytes $from-$to/${body.len()}\"},\"body_b64\":\"${base64(body[from..to + 1])}\"}",
+        .Whole => if body.len() > PIECE { no(502, "the response is ${body.len()} bytes, over the $PIECE-byte bus chunk — ask for it with an explicit `Range`") } else { "{\"v\":1,\"status\":${r.status},\"headers\":$headers,\"body_b64\":\"${base64(body)}\"}" },
+    }
+}
+
+priv fn serve_page(from: str, v: std.json.Value) -> Said
+    needs { Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let method = raw_text(v, "method")
+    let targets: Vec<str> = ["?/?/$method"]
+    try {
+        let s = surface_of(raw_text(v, "path"))?
+        targets = ["${meant(s.name).right}/${s.kind}/$method"]
+        if method != "GET" && method != "HEAD" { fail Lost { http: if method == "POST" || (method == "PUT" || method == "DELETE") && s.kind != "api" { 404 } else { 405 }, text: "a remote surface takes GET, HEAD, POST, and PUT or DELETE outside its `api`" } }
+        let range = sent_header(v, "range")
+        let key = new_key()?
+        match look_at(from, v, s, key)? {
+            .Reply(r) => {
+                let text = cut(r, method, range, sent_header(v, "if-range"))
+                let first = range is .None || (range ?? "").starts_with("bytes=0-")
+                Said { text, status: r.status, targets, counts: first }
+            },
+            _ => { Taps.leave(key); fail Lost { http: 421, text: "`${raw_text(v, "path")}` answers with a text/event-stream; ask for it as a stream" } },
+        }
+    } catch { Lost { http, text } => refused(http, text, targets) }
+}
+
+priv fn new_key() -> u64 needs { std.sys.Random } fails { Lost } {
+    let x: u64 = 0
+    for b in random(8) catch { rpcbin.Fault { text, .. } => fail Lost { http: 500, text } } { x = (x << 8) | b.to_u64() }
+    x
+}
+
+/// A step of a stream. `.None`: its answer comes later.
+priv fn serve_stream(from: str, v: std.json.Value, l: Letter) -> Option<Said>
+    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let op = raw_text(v, "op")
+    let none: Vec<str> = []
+    // Its number is 64 random bits, and the one that has it was let in when it opened the stream.
+    let key = std.num.parse_u64_radix(raw_text(v, "session"), 16) ?? 0
+    if op == "poll" {
+        if !Readers.wait(key, Waiting { id: l.id.clone(), ip: l.ip.clone(), until: now() + HOLD_SECS }) { return .Some(refused(410, "no such stream session on this node", none)) }
+        send_parts()
+        return .None
+    }
+    if op == "close" { Readers.drop(key); return .Some(Said { text: "{\"v\":1,\"status\":200,\"open\":false}", status: 200, targets: none }) }
+    if op == "send" { return .Some(refused(410, "this stream is read-only; it cannot be written to", none)) }
+    let targets: Vec<str> = ["?/?/GET"]
+    try {
+        let s = surface_of(raw_text(v, "path"))?
+        targets = ["${meant(s.name).right}/${s.kind}/GET"]
+        if is_yes(v, "upgrade") { fail Lost { http: 501, text: "this router passes no web sockets on" } }
+        let method = raw_text(v, "method")
+        if !method.is_empty() && method != "GET" { fail Lost { http: 405, text: "a stream is opened here with a GET" } }
+        let id = new_key()?
+        if !Readers.begin(id, now()) { fail Lost { http: 503, text: "this node is already holding $MOST_READINGS streams open; close one before opening another" } }
+        let kept = false
+        defer if !kept { Readers.drop(id) }
+        match look_at(from, v, s, id)? {
+            .Reply(r) => .Some(Said { text: "{\"v\":1,\"status\":${r.status},\"headers\":${headers_back(r)},\"chunk_b64\":\"${base64(body_bytes(r.body))}\",\"open\":false}", status: r.status, targets }),
+            _ => { kept = true; .Some(Said { text: "{\"v\":1,\"status\":200,\"session\":\"${std.text.fmt_hex_u64(id, 16)}\",\"headers\":{\"cache-control\":\"no-cache\",\"content-type\":\"text/event-stream\"},\"open\":true}", status: 200, targets }) },
+        }
+    } catch { Lost { http, text } => .Some(refused(http, text, targets)) }
+}
+
+/// Does what one message asks, and answers it.
+priv fn take(l: Letter)
+    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let from = std.sys.Clock.now()
+    let v = std.json.Value.parse(std.text.from_utf8(l.payload) ?? "") ?? std.json.Value.Null
+    let said: Option<Said> = if !(v is .Object { .. }) { .Some(refused(400, "invalid envelope JSON", ["?/?/?"])) } else {
+        match raw_text(v, "kind") { "http" => .Some(serve_page(l.from, v)), "stream" => serve_stream(l.from, v, l), _ => .Some(serve_call(l.from, v)) }
+    }
+    let .Some(s) = said else { return () }
+    let out = std.bytes.of_str(s.text)
+    answer_letter(l.id, l.ip, out) catch { Lost { text, .. } => std.sys.Stdio.eprintln("the network: an answer did not leave: $text") }
+    let ms = since(from)
+    let first = true
+    for t in s.targets {
+        router.usage.Tally.note(router.usage.Call { direction: .In, key: l.from.clone(), ip: l.ip.clone(), target: t.clone(), status: s.status, ms, bytes_in: if first { l.payload.len() } else { 0 }, bytes_out: if first { out.len() } else { 0 }, reason: s.why.clone(), counts: s.counts }, now())
+        first = false
+    }
+}
+
+/// Takes messages, one after the other, until its task is cancelled.
+priv fn letter_hand()
+    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            if node_here() is .None { if until.wait_timeout(2000000000) { break }; continue }
+            let got = next_letter(CALLS, HOLD_SECS.to_u64()) catch { Lost { .. } => { if until.wait_timeout(2000000000) { break }; continue } }
+            if got is .Some(l) { take(l) }
+        }
+    }
+}
+
+/// All that answers other Heroes, until its task is cancelled.
+pub fn answer_heroes()
+    needs { Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let reads: std.sync.Mutex<Reads> = std.sync.Mutex.new(Reads {})
+    answer_with(water, bell, reads)
+    let _ = std.sync.Mutex.into_inner(move water)
+    let _ = std.sync.Mutex.into_inner(move reads)
+    let _ = std.sync.Channel.into_vec(move bell)
+}
+
+/// A layer can only lend what came in as a param.
+priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>)
+    needs { Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { Taps.Kept(water, bell) } {
+        provide { Readers.Kept(reads) } {
+            scope {
+                let ears = fork { provide { Bell.Readers } { listen_on() } }
+                let hands = [fork { letter_hand() } for _ in 0..LETTER_HANDS]
+                for h in move hands { std.tasks.Task.join_ok(move h) }
+                std.tasks.Task.cancel(move ears)
+            }
+        }
+    }
+}

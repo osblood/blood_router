@@ -10,7 +10,7 @@ PORT := 19988
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps signing restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: all build run start steps signing network restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -24,7 +24,7 @@ run: ## start, every step, stop
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(DATA)
 	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
-	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) HROUTER_NODE=test_near $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
 	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
@@ -37,6 +37,10 @@ restart: ## its own restart: not together with other tests
 
 signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
 	@./signing.sh $(BIN) $(SERVICE)
+
+network: ## calls, pages and streams between this one, itself and hero_router in Rust, with a node of the network for each
+	@./nodes.sh start $(BIN)
+	@trap './nodes.sh stop' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@$(MAKE) -s -j4 compare_answers compare_mcp compare_flows compare_pages
@@ -65,5 +69,5 @@ logs: ## what it printed
 
 clean: stop ## take it out of hero_proc, with its databases
 	hero_proc -q service remove $(SERVICE)
-	-hero_proc -q service remove test_directory_nap
+	-for s in test_directory_nap test_router_mycelium test_router_mycelium_far $(SERVICE)_far; do hero_proc -q service remove $$s; done
 	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration*.sqlite*

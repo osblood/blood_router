@@ -95,7 +95,7 @@ priv fn vault_here(key: str) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Se
 
 /// The vault a request works in: `?vid=<number or name>` or the header `X-VID`, which must not say two things. Only a
 /// vault that is here is one: a wrong number must not end in the main one, nor in a new one.
-priv fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(asked) = vid_asked(query) else {
         if sent > 65535 { fail rpcbin.declared(5, "X-VID: No vault with id $sent on this Hero (a vid is 0 to 65535).", .None) }
         if sent != 0 {
@@ -113,7 +113,7 @@ priv fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfac
 }
 
 /// All that makes one session another than the next.
-priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
+priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.router_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
 
 pub fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
     let mark = mark_of(of)
@@ -125,7 +125,7 @@ pub fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstr
 }
 
 /// The body of one JSON-RPC request, forwarded. Gives the JSON of its result.
-priv fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
+pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
     needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let root = doc.root()
@@ -161,17 +161,23 @@ pub fn ask_here(name: str, domain: str, method: str, params: str) -> str
 
 pub fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
 
-priv fn error_body(id: str, f: rpcbin.Fault) -> str {
+pub fn error_body(id: str, f: rpcbin.Fault) -> str {
     // What a service gives as the details of an error is JSON in a text.
     let more = if f.data is .Some(d) { ",\"data\":${if (try { let _ = std.json.Doc.parse(d)?; true } catch { std.json.Bad { .. } => false }) { d } else { std.json.encode(d) }}" } else { "" }
     "{\"error\":{\"code\":${f.code},\"message\":${std.json.encode(f.text)}$more},\"id\":$id,\"jsonrpc\":\"2.0\"}"
 }
 
 /// An address that leads nowhere.
-priv struct NoWay { priv http: u16, priv text: str }
+pub struct NoWay { pub http: u16, pub text: str }
+
+/// Wakes a service that sleeps, when this router does that. Gives why it does not wake.
+pub fn awake(name: str) -> Option<str> needs { router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if !router.lazy.manages() || router.lazy.Bedroom.rest(name).phase == .Awake { return .None }
+    try { let _ = router.lazy.wake(name, .Request)?; .None } catch { rpcbin.Fault { text, .. } => .Some(text), std.tasks.Cancelled { .. } => .Some("the router stops") }
+}
 
 /// The socket of a service in an address, or why there is none.
-priv fn target(folder: str, node: str, name: str) -> str needs { std.sys.Fs } fails { NoWay } {
+pub fn target(folder: str, node: str, name: str) -> str needs { std.sys.Fs } fails { NoWay } {
     if node != "local" { fail NoWay { http: 404, text: "there is no Hero $node here" } }
     if !is_name(name) { fail NoWay { http: 404, text: "there is no service with this name" } }
     let path = socket_at(folder, name)
@@ -210,10 +216,11 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
 }
 
 /// One request that a worker answers. `tcp`: it came through the port.
-pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door(tcp: bool): http.WorkerHandler needs { Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let own_call = meta.route_id == OWN_RPC
         let node = if own_call { "local" } else { req.param(0) ?? "" }
+        if node != "local" && is_us(node) { node = "local" }
         let name = if own_call { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
         let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
         let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
@@ -225,7 +232,14 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sy
             let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
             // A page needs no vault, and one that is not there is no reason to show none.
             if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
-            return visit(Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, of, connection(meta))
+            let here = Asked { path: asked.path.clone(), query: asked.query.clone(), lines }
+            let first = percent_decoded(asked.path.split("/")[1])
+            if first != "local" {
+                let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()
+                if is_us(first) { return visit(Asked { path: "/local$rest", query: here.query.clone(), lines: here.lines.clone() }, of, connection(meta)) }
+                if far_hero(first) is .Some(h) { return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta)) }
+            }
+            return visit(here, of, connection(meta))
         }
         if meta.route_id >= V1_MODELS {
             // The lines as they came: over the port one that says to be a relay is no program of this Hero either.
@@ -235,12 +249,18 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sy
         }
         if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
         if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
+        if node != "local" { if far_hero(node) is .Some(h) {
+            if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta)) }
+            if meta.route_id > MCP { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) }
+            return http.Outcome.Reply(call_at(h, req.param(1) ?? "", domain, lines, req.body_bytes()))
+        } }
+        if meta.route_id == RPC || own_call { if (std.text.from_utf8(req.body_bytes().to_vec()) ?? "").contains("\"destination\"") {
+            let v = std.json.Value.parse(std.text.from_utf8(req.body_bytes().to_vec()) ?? "") ?? std.json.Value.Null
+            if call_to(v, if own_call { CONTRACT } else { req.param(1) ?? "" }, domain, lines) is .Some(r) { return http.Outcome.Reply(r) }
+        } }
         let counted = (meta.route_id == RPC || meta.route_id > MCP) && node == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
         defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
-        if counted && router.lazy.manages() && router.lazy.Bedroom.rest(name).phase != .Awake {
-            let problem: str = try { let _ = router.lazy.wake(name, .Request)?; "" } catch { rpcbin.Fault { text, .. } => text, std.tasks.Cancelled { .. } => "the router stops" }
-            if !problem.is_empty() { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) }
-        }
+        if counted { if awake(name) is .Some(problem) { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) } }
         let path = target(Box.sockets(), node, name) catch { NoWay { http, text } => {
             if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/$node/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
             return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))

@@ -1,0 +1,180 @@
+/// The counts of calls between Heroes: per hour, direction, key and target for 48 hours, and for each caller of the last 24
+/// hours its latest calls. The counts go to the database once a minute; the single calls are only in memory.
+namespace router.usage
+
+pub const HOURS: i64 = 48
+priv const KEYS_PER_HOUR: u64 = 1000
+priv const MOST_EVENTS: u64 = 10000
+priv const CALLER_SECS: i64 = 86400
+priv const MOST_CALLERS: u64 = 1000
+priv const CALLER_EVENTS: u64 = 200
+priv const CALLER_TARGETS: u64 = 256
+priv const TABLE: str = "usage"
+/// Stands for every key that came after the first thousand in an hour.
+priv const OTHERS: str = "*"
+
+/// One call. `counts` is false for a further part of a page: its bytes count, not the call.
+pub struct Call { pub direction: UsageDirection, pub key: str, pub target: str, pub status: u16, pub ms: u64, pub bytes_in: u64 = 0, pub bytes_out: u64 = 0, pub reason: Option<str> = .None, pub counts: bool = true, pub ip: str = "" }
+
+/// The calls of one hour in one direction with one key.
+pub struct Bucket { pub hour: i64, pub direction: UsageDirection, pub key: str, pub targets: Map<str, UsageSums> = Map.new(), pub changed: bool = false, pub first: i64 = 0, pub last: i64 = 0 }
+pub struct Visitor { pub sums: UsageSums = UsageSums {}, pub ip: str = "", pub first: i64 = 0, pub last: i64 = 0, pub targets: Map<str, u64> = Map.new(), pub calls: Vec<CallerEvent> = [] }
+pub struct Counts { pub buckets: Map<str, Bucket> = Map.new(), pub events: Vec<UsageEvent> = [], pub visitors: Map<str, Visitor> = Map.new() }
+
+pub shareable service Tally {
+    fn note(c: Call, at: i64)
+    fn buckets(from: i64) -> Vec<Bucket>
+    /// The latest first.
+    fn events() -> Vec<UsageEvent>
+    fn visitors(from: i64) -> Vec<(str, Visitor)>
+    fn put(b: Bucket)
+    /// What was not kept since the last time; what is older than `from` goes.
+    fn to_keep(from: i64) -> Vec<Bucket>
+    fn clear_counts()
+    fn clear_visitors()
+}
+
+priv fn hour_of(at: i64) -> i64 { at - at % 3600 }
+pub fn window_start(now: i64) -> i64 { hour_of(now) - (HOURS - 1) * 3600 }
+priv fn word(d: UsageDirection) -> str { match d { .In => "in", .Out => "out" } }
+/// An hour as it is in a key: in the order of time.
+priv fn hour_key(at: i64) -> str { let out = ""; std.text.push_u64_pad_start(mut out, at.to_u64(), 12, std.text.Char('0')); out }
+priv fn name_of(b: Bucket) -> str { "${hour_key(b.hour)}/${word(b.direction)}/${b.key}" }
+
+pub fn add(mut to: UsageSums, x: UsageSums) {
+    to.calls += x.calls
+    to.allowed += x.allowed
+    to.denied += x.denied
+    to.errors += x.errors
+    to.bytes_in += x.bytes_in
+    to.bytes_out += x.bytes_out
+    to.latency_sum_ms += x.latency_sum_ms
+    to.latency_max_ms = std.num.max(to.latency_max_ms, x.latency_max_ms)
+}
+
+priv fn is_denied(status: u16) -> bool { status == 401 || status == 403 }
+
+priv fn sums_of(c: Call) -> UsageSums {
+    let n: u64 = if c.counts { 1 } else { 0 }
+    let no = is_denied(c.status)
+    UsageSums { calls: n, allowed: if no { 0 } else { n }, denied: if no { n } else { 0 }, errors: if c.status == 0 || c.status >= 500 { n } else { 0 }, bytes_in: c.bytes_in, bytes_out: c.bytes_out, latency_sum_ms: c.ms, latency_max_ms: c.ms }
+}
+
+pub fn counters(s: UsageSums) -> UsageCounters {
+    UsageCounters { calls: s.calls, allowed: s.allowed, denied: s.denied, errors: s.errors, bytes_in: s.bytes_in, bytes_out: s.bytes_out, latency_avg_ms: if s.calls == 0 { 0 } else { s.latency_sum_ms / s.calls }, latency_max_ms: s.latency_max_ms }
+}
+
+priv fn count(mut n: Counts, c: Call, at: i64) {
+    let hour = hour_of(at)
+    let key = c.key.lower()
+    let fresh = Bucket { hour, direction: c.direction, key: key.clone() }
+    if n.buckets.get_view(name_of(fresh)) is .None {
+        let there: u64 = 0
+        for (_, b) in n.buckets.entries() { if b.hour == hour && b.direction == c.direction { there += 1 } }
+        if there >= KEYS_PER_HOUR { key = OTHERS.clone(); fresh.key = key.clone() }
+    }
+    let name = name_of(fresh)
+    let b = n.buckets.remove(name) ?? fresh
+    let sums = b.targets.remove(c.target) ?? UsageSums {}
+    add(mut sums, sums_of(c))
+    let _ = b.targets.insert(c.target.clone(), sums)
+    b.changed = true
+    if c.counts { if b.first == 0 { b.first = at }; b.last = at }
+    let _ = n.buckets.insert(name, b)
+    if !c.counts { return () }
+    if n.events.len() >= MOST_EVENTS { n.events = n.events[MOST_EVENTS / 2..n.events.len()].to_vec() }
+    n.events.push(UsageEvent { at: rpcbin.Time { secs: at }, direction: c.direction, pubkey: key, target: c.target.clone(), status: c.status.to_u32(), latency_ms: c.ms, bytes_in: c.bytes_in, bytes_out: c.bytes_out, reason: c.reason.clone() })
+}
+
+/// The service and domain of a target, and its method.
+priv fn split_target(t: str) -> (str, str) { let p = t.split("/"); if p.len() < 3 { (t.clone(), "") } else { ("${p[0]}/${p[1]}", std.text.join(p[2..p.len()].to_vec(), "/")) } }
+
+priv fn meet(mut n: Counts, c: Call, at: i64) {
+    let v = n.visitors.remove(c.key) ?? Visitor { ip: c.ip.clone(), first: at }
+    add(mut v.sums, sums_of(c))
+    v.last = at
+    let (target, method) = split_target(c.target)
+    let before = v.targets.get(target) ?? 0
+    if before > 0 || v.targets.len() < CALLER_TARGETS { let _ = v.targets.insert(target.clone(), before + 1) }
+    if v.calls.len() >= CALLER_EVENTS * 2 { v.calls = v.calls[CALLER_EVENTS..v.calls.len()].to_vec() }
+    v.calls.push(CallerEvent { at: rpcbin.Time { secs: at }, target, method, status: c.status.to_u32(), latency_ms: c.ms, bytes_in: c.bytes_in, bytes_out: c.bytes_out, allowed: !is_denied(c.status) })
+    let _ = n.visitors.insert(c.key.clone(), v)
+    if n.visitors.len() <= MOST_CALLERS { return () }
+    let oldest = ""
+    let when = at + 1
+    for (k, x) in n.visitors.entries() { if x.last < when { when = x.last; oldest = k.clone() } }
+    let _ = n.visitors.remove(oldest)
+}
+
+priv fn copy_of(b: Bucket) -> Bucket { let all: Map<str, UsageSums> = Map.new(); for (k, s) in b.targets.entries() { let _ = all.insert(k.clone(), s.clone()) }; Bucket { hour: b.hour, direction: b.direction, key: b.key.clone(), targets: all, first: b.first, last: b.last } }
+priv fn copy_of_visitor(v: Visitor) -> Visitor { let all: Map<str, u64> = Map.new(); for (k, s) in v.targets.entries() { let _ = all.insert(k.clone(), s) }; Visitor { sums: v.sums.clone(), ip: v.ip.clone(), first: v.first, last: v.last, targets: all, calls: v.calls.clone() } }
+
+pub layer Tally.Kept(all: std.sync.Mutex<Counts>): Tally {
+    fn note(c: Call, at: i64) { all.with { mut n => count(mut n, c, at); if c.direction == .In && c.counts { meet(mut n, c, at) } } }
+    fn buckets(from: i64) -> Vec<Bucket> { all.with { mut n => [copy_of(b) for (_, b) in n.buckets.entries() if b.hour >= from] } }
+    fn events() -> Vec<UsageEvent> { let x = all.with { mut n => n.events.clone() }; x.reverse(); x }
+    fn visitors(from: i64) -> Vec<(str, Visitor)> { all.with { mut n => [(k.clone(), copy_of_visitor(v)) for (k, v) in n.visitors.entries() if v.last >= from] } }
+    fn put(b: Bucket) { all.with { mut n => let _ = n.buckets.insert(name_of(b), copy_of(b)) } }
+    fn to_keep(from: i64) -> Vec<Bucket> {
+        all.with { mut n =>
+            for k in [k.clone() for (k, b) in n.buckets.entries() if b.hour < from] { let _ = n.buckets.remove(k) }
+            let out: Vec<Bucket> = []
+            for k in [k.clone() for (k, b) in n.buckets.entries() if b.changed] { if n.buckets.remove(k) is .Some(b) { let same = copy_of(b); out.push(copy_of(b)); let _ = n.buckets.insert(k.clone(), same) } }
+            out
+        }
+    }
+    fn clear_counts() { all.with { mut n => n.buckets.clear(); n.events = [] } }
+    fn clear_visitors() { all.with { mut n => n.visitors.clear() } }
+}
+
+@derive(std.Json) priv struct KeptBucket { priv hour: i64, priv direction: UsageDirection, priv key: str, priv first: i64 = 0, priv last: i64 = 0, priv targets: Map<str, UsageSums> }
+
+/// Brings what is new to the database, and takes away what is too old.
+pub fn keep() needs { Tally, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let from = window_start(router.now())
+    for b in Tally.to_keep(from) { let name = name_of(b); router.keep_as(TABLE, name, std.json.encode(KeptBucket { hour: b.hour, direction: b.direction, key: b.key.clone(), first: b.first, last: b.last, targets: copy_of(b).targets }))? }
+    let first = hour_key(from)
+    for r in router.all_kept(TABLE)? { if std.text.cmp(r.key, first) == .Less { router.drop_kept(TABLE, r.key)? } }
+}
+
+pub fn restore() needs { Tally, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let from = window_start(router.now())
+    for r in router.all_kept(TABLE)? {
+        let b = std.json.decode<KeptBucket>(r.value) catch { _ => { router.drop_kept(TABLE, r.key)?; continue } }
+        if b.hour >= from { Tally.put(Bucket { hour: b.hour, direction: b.direction, key: b.key.clone(), first: b.first, last: b.last, targets: copy_of(Bucket { hour: 0, direction: .In, key: "", targets: b.targets }).targets }) }
+    }
+}
+
+pub fn forget() needs { Tally, sql.Db } fails { rpcbin.Fault } { Tally.clear_counts(); for r in router.all_kept(TABLE)? { router.drop_kept(TABLE, r.key)? } }
+
+/// Once a minute, and once more at the end.
+pub fn watch() needs { Tally, sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(60000000000) { keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("usage: $text") } }
+    }
+}
+
+pub fn caller_start(now: i64) -> i64 { now - CALLER_SECS }
+pub fn latest(v: Visitor) -> Vec<CallerEvent> { let x = v.calls.clone(); x.reverse(); if x.len() > CALLER_EVENTS { x[0..CALLER_EVENTS].to_vec() } else { x } }
+
+priv fn tally_test(all: std.sync.Mutex<Counts>) -> bool {
+    provide { Tally.Kept(all) } {
+        let c = Call { direction: .In, key: "AB", target: "hero_db/kvs/kv_get", status: 200, ms: 4, bytes_in: 10 }
+        Tally.note(c, 7200)
+        Tally.note(Call { status: 403, ms: 8, ..c.clone() }, 7300)
+        Tally.note(Call { counts: false, bytes_in: 5, ..c.clone() }, 7300)
+        let b = Tally.buckets(7200)
+        let s = b[0].targets.get("hero_db/kvs/kv_get") ?? UsageSums {}
+        let v = Tally.visitors(0)
+        b.len() == 1 && b[0].key == "ab" && s.calls == 2 && s.denied == 1 && s.bytes_in == 25 && counters(s).latency_max_ms == 8 && Tally.events().len() == 2
+            && v.len() == 1 && v[0].1.calls.len() == 2 && v[0].1.calls[1].method == "kv_get" && !v[0].1.calls[1].allowed && Tally.to_keep(0).len() == 1 && Tally.to_keep(0).is_empty() && Tally.buckets(7201).is_empty()
+    }
+}
+
+test "calls are counted by hour, direction, key and target" {
+    let all: std.sync.Mutex<Counts> = std.sync.Mutex.new(Counts {})
+    let good = tally_test(all)
+    let _ = std.sync.Mutex.into_inner(move all)
+    assert good
+}

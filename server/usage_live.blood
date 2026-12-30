@@ -1,20 +1,127 @@
 /// What the domain `usage` does: which other Hero called what in the last 48 hours, and what this one called there. Calls
-/// of this Hero itself are not counted, as in Rust. No other Hero is reachable here yet, so there are none.
+/// of this Hero itself are not counted, as in Rust.
 namespace router.usage
 
 priv fn nobody(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }
+priv fn fits(target: str, name: Option<str>) -> bool { let n = std.text.trim(name ?? "").clone(); n.is_empty() || target.split("/")[0] == n }
+priv fn is_same(a: Option<UsageDirection>, b: UsageDirection) -> bool { match a { .Some(x) => x == b, .None => true } }
+priv fn same_key(a: Option<str>, b: str) -> bool { match a { .Some(x) => x.lower() == b, .None => true } }
 
-pub layer UsageApi.Live: UsageApi {
-    fn usage_keys(q: UsageQuery) -> std.Vec<UsageKey> fails { rpcbin.Fault } { [] }
-    fn usage_detail(q: UsageDetailQuery) -> UsageDetail fails { rpcbin.Fault } {
-        let key = q.pubkey.lower()
-        fail nobody("${if key.len() > 8 { key[0..8].clone() } else { key }} made no calls in that direction in the last 48 h")
+/// The names of the other Heroes, by their keys.
+priv fn names() -> Map<str, str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let out: Map<str, str> = Map.new()
+    for r in store.all<router.remoting.RemoteRouter>()? { let shown = std.text.trim(r.label ?? "").clone(); let _ = out.insert(r.pubkey.clone(), if shown.is_empty() { r.name.clone() } else { shown }) }
+    out
+}
+
+priv fn keys(q: UsageQuery) -> Vec<UsageKey> needs { Tally, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let known: Map<str, str> = Map.new()
+    for r in store.all<router.remoting.RemoteRouter>()? { let _ = known.insert(r.pubkey.clone(), r.name.clone()) }
+    let sums: Map<str, UsageSums> = Map.new()
+    let found: Map<str, UsageKey> = Map.new()
+    for b in Tally.buckets(window_start(router.now())) {
+        if !is_same(q.direction, b.direction) || !same_key(q.pubkey, b.key) { continue }
+        let id = "${b.direction}/${b.key}"
+        let s = sums.remove(id) ?? UsageSums {}
+        for (t, x) in b.targets.entries() { if fits(t, q.r#service) { add(mut s, x) } }
+        let _ = sums.insert(id.clone(), s)
+        let first = if b.first > 0 { b.first } else { b.hour }
+        let last = std.num.max(b.last, b.hour)
+        let k = found.remove(id) ?? UsageKey { pubkey: b.key.clone(), name: known.lookup(b.key), direction: b.direction, first_seen: rpcbin.Time { secs: first }, last_seen: rpcbin.Time { secs: last }, total: UsageCounters {} }
+        if first < k.first_seen.secs { k.first_seen = rpcbin.Time { secs: first } }
+        if last > k.last_seen.secs { k.last_seen = rpcbin.Time { secs: last } }
+        let _ = found.insert(id, k)
     }
-    fn usage_by_service(q: UsageQuery) -> std.Vec<UsageTarget> fails { rpcbin.Fault } { [] }
-    fn usage_events(q: UsageQuery) -> std.Vec<UsageEvent> fails { rpcbin.Fault } { [] }
-    fn usage_clear() fails { rpcbin.Fault } {}
-    fn caller_list() -> std.Vec<CallerSummary> fails { rpcbin.Fault } { [] }
-    fn caller_get(id: str) -> CallerSummary fails { rpcbin.Fault } { fail nobody("no caller $id") }
-    fn caller_event_list(id: str) -> std.Vec<CallerEvent> fails { rpcbin.Fault } { [] }
-    fn caller_clear() fails { rpcbin.Fault } {}
+    let out: Vec<UsageKey> = []
+    for (id, k) in found.entries() {
+        let s = sums.get(id) ?? UsageSums {}
+        if s.calls == 0 || (q.denied_only ?? false) && s.denied == 0 { continue }
+        out.push(UsageKey { total: counters(s), ..k.clone() })
+    }
+    out.sort_by() { a, b => if a.last_seen.secs != b.last_seen.secs { b.last_seen.secs.cmp(a.last_seen.secs) } else { std.text.cmp("${a.direction}/${a.pubkey}", "${b.direction}/${b.pubkey}") } }
+    out
+}
+
+/// The targets, those with the most calls first.
+priv fn by_target(q: UsageQuery) -> Vec<UsageTarget> needs { Tally, std.sys.Clock } {
+    let sums: Map<str, UsageSums> = Map.new()
+    let who: Map<str, Vec<str>> = Map.new()
+    for b in Tally.buckets(window_start(router.now())) {
+        if !is_same(q.direction, b.direction) || !same_key(q.pubkey, b.key) { continue }
+        for (t, x) in b.targets.entries() {
+            if !fits(t, q.r#service) { continue }
+            let s = sums.remove(t) ?? UsageSums {}
+            add(mut s, x)
+            let _ = sums.insert(t.clone(), s)
+            let ks = who.remove(t) ?? []
+            if x.calls > 0 && !ks.contains(b.key) { ks.push(b.key.clone()) }
+            let _ = who.insert(t.clone(), ks)
+        }
+    }
+    let out: Vec<UsageTarget> = []
+    for (t, s) in sums.entries() {
+        if s.calls == 0 || (q.denied_only ?? false) && s.denied == 0 { continue }
+        let n: u64 = match who.get_view(t) { .Some(ks) => ks.len(), .None => 0 }
+        out.push(UsageTarget { target: t.clone(), keys: n.to_u32(), counters: counters(s) })
+    }
+    out.sort_by() { a, b => if a.counters.calls != b.counters.calls { b.counters.calls.cmp(a.counters.calls) } else { std.text.cmp(a.target, b.target) } }
+    out
+}
+
+priv fn summary(key: str, v: Visitor, label: str) -> CallerSummary {
+    let all = [(k.clone(), n) for (k, n) in v.targets.entries()]
+    all.sort_by() { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { std.text.cmp(a.0, b.0) } }
+    CallerSummary {
+        id: key.clone(), surface: "bus", ip: v.ip.clone(), pubkey: key.clone(), label: label.clone(), first_seen: rpcbin.Time { secs: v.first }, last_seen: rpcbin.Time { secs: v.last },
+        requests: v.sums.calls, allowed: v.sums.allowed, denied: v.sums.denied, errors: v.sums.errors, bytes_in: v.sums.bytes_in, bytes_out: v.sums.bytes_out,
+        top_targets: [all[i].0.clone() for i in 0..std.num.min(all.len(), 5)],
+    }
+}
+
+pub layer UsageApi.Live: UsageApi needs { rpcbin.Caller, Tally, sql.Db, store.Place, std.sys.Clock } {
+    fn usage_keys(q: UsageQuery) -> std.Vec<UsageKey> fails { rpcbin.Fault } { keys(q)? }
+    fn usage_detail(q: UsageDetailQuery) -> UsageDetail fails { rpcbin.Fault } {
+        let key = std.text.trim(q.pubkey).lower()
+        let one = UsageQuery { direction: .Some(q.direction), pubkey: .Some(key.clone()) }
+        let all = keys(one)?
+        if all.is_empty() { fail nobody("${if key.len() > 8 { key[0..8].clone() } else { key }} made no calls in that direction in the last 48 h") }
+        let start = window_start(router.now())
+        let hours: Vec<UsageSums> = [UsageSums {} for _ in 0..HOURS]
+        for b in Tally.buckets(start) {
+            if b.direction != q.direction || b.key != key { continue }
+            let i = ((b.hour - start) / 3600).to_u64()
+            for (_, x) in b.targets.entries() { if i < hours.len() { add(mut hours[i], x) } }
+        }
+        UsageDetail { key: all[0].clone(), targets: by_target(one), hours: [UsageHour { hour: rpcbin.Time { secs: start + i.to_i64() * 3600 }, counters: counters(hours[i]) } for i in 0..hours.len()] }
+    }
+    fn usage_by_service(q: UsageQuery) -> std.Vec<UsageTarget> fails { rpcbin.Fault } { by_target(q) }
+    fn usage_events(q: UsageQuery) -> std.Vec<UsageEvent> fails { rpcbin.Fault } {
+        let most = std.num.max(std.num.min((q.limit ?? 200).to_u64(), 500), 1)
+        let from = router.now() - HOURS * 3600
+        let out: Vec<UsageEvent> = []
+        for e in Tally.events() {
+            if out.len() >= most { break }
+            if e.at.secs < from || !is_same(q.direction, e.direction) || !same_key(q.pubkey, e.pubkey) || !fits(e.target, q.r#service) || (q.denied_only ?? false) && e.status != 401 && e.status != 403 { continue }
+            out.push(e.clone())
+        }
+        out
+    }
+    fn usage_clear() fails { rpcbin.Fault } { forget()? }
+    fn caller_list() -> std.Vec<CallerSummary> fails { rpcbin.Fault } {
+        let known = names()?
+        let out = [summary(k, v, known.get(k) ?? "") for (k, v) in Tally.visitors(caller_start(router.now()))]
+        out.sort_by() { a, b => if a.last_seen.secs != b.last_seen.secs { b.last_seen.secs.cmp(a.last_seen.secs) } else { std.text.cmp(a.id, b.id) } }
+        out
+    }
+    fn caller_get(id: str) -> CallerSummary fails { rpcbin.Fault } {
+        for (k, v) in Tally.visitors(caller_start(router.now())) { if k == id { return summary(k, v, names()?.get(k) ?? "") } }
+        fail nobody("no caller $id")
+    }
+    fn caller_event_list(id: str) -> std.Vec<CallerEvent> fails { rpcbin.Fault } {
+        for (k, v) in Tally.visitors(caller_start(router.now())) { if k == id { return latest(v) } }
+        []
+    }
+    fn caller_clear() fails { rpcbin.Fault } {
+        if rpcbin.Caller.who().router_key is .Some(_) { fail rpcbin.Fault { status: 4, code: -32001, text: "not over the bus" } }
+        Tally.clear_visitors() }
 }

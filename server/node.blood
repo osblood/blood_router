@@ -1,0 +1,123 @@
+/// The node of this Hero in the network between Heroes. The node itself is a program beside this one, `mycelium_server`,
+/// with the same engine that hero_router has inside: it carries messages, and this asks it over its socket.
+namespace router
+
+priv const NODE: str = "mycelium"
+/// The topic of calls between routers.
+pub const CALLS: str = "hero.rpc"
+/// What is known of the node is asked again after so long.
+priv const KNOWN_SECS: i64 = 10
+/// So long a caller waits for the answer of another Hero, when it does not say how long.
+pub const ANSWER_SECS: u64 = 30
+priv const MOST_SECS: u64 = 300
+pub const NODE_OFF: str = "the mycelium transport is disabled on this router — enable it with `mycelium.node_enable` before calling a remote"
+
+pub struct NodeFacts { pub key: str = "", pub ip: str = "", pub subnet: str = "", pub at: i64 = 0 }
+
+/// How the network is used here: whether at all, and the limits.
+@derive(std.Json) pub struct NodeRules { pub on: bool = false, pub location: str = "local", pub answer_secs: u64 = 600, pub push_secs: u64 = 60, pub most_bytes: u64 = 2097152 }
+pub struct NodeMemory { pub rules: NodeRules = NodeRules {}, pub facts: NodeFacts = NodeFacts {}, pub heroes: Vec<FarHero> = [], pub heroes_at: i64 = 0 }
+
+pub shareable service Node {
+    fn rules() -> NodeRules
+    fn set_rules(r: NodeRules)
+    /// What was last heard of the node.
+    fn facts() -> NodeFacts
+    fn keep(f: NodeFacts)
+    /// The other Heroes with a name here, unless they were asked for before `from`.
+    fn heroes(from: i64) -> Option<Vec<FarHero>>
+    fn know(heroes: Vec<FarHero>, at: i64)
+}
+
+pub layer Node.Kept(all: std.sync.Mutex<NodeMemory>): Node {
+    fn rules() -> NodeRules { all.with { mut m => m.rules.clone() } }
+    fn set_rules(r: NodeRules) { all.with { mut m => m.rules = r.clone() } }
+    fn facts() -> NodeFacts { all.with { mut m => m.facts.clone() } }
+    fn keep(f: NodeFacts) { all.with { mut m => m.facts = f.clone() } }
+    fn heroes(from: i64) -> Option<Vec<FarHero>> { all.with { mut m => if m.heroes_at < from { let none: Option<Vec<FarHero>> = .None; none } else { .Some(m.heroes.clone()) } } }
+    fn know(heroes: Vec<FarHero>, at: i64) { all.with { mut m => m.heroes = heroes.clone(); m.heroes_at = at } }
+}
+
+/// A message that did not get there, or got no answer: what HTTP says of it, and why.
+pub struct Lost { pub http: u16, pub text: str }
+
+/// The socket of the node. `HROUTER_NODE` names another location than `local`: with it two routers of one account have each
+/// a node of its own, as for a test.
+pub fn node_socket() -> str needs { Node, Box } { "${Box.sockets()}/${Node.rules().location}/$NODE/rpc.sock" }
+
+/// One call to the program of the node. It takes JSON, with one connection for each call.
+pub fn node_call(domain: str, method: str, params: str, wait_ms: i64) -> std.json.Value needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_text(method)},\"params\":$params}"
+    let got = with_timeout(std.time.millis(wait_ms)) { post(node_socket(), "/api/$domain/rpc", body) } catch { std.tasks.Timeout { .. } => fail Lost { http: 504, text: "the node did not answer in time" } }
+    let .Some(bytes) = got else { fail Lost { http: 503, text: "the program of the node, mycelium_server, does not run" } }
+    let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") catch { _ => fail Lost { http: 502, text: "the node gave an answer that cannot be read" } }
+    if v.get_view("error") is .Some(e) { fail Lost { http: 502, text: raw_text(e.to_owned(), "message") } }
+    sub(v, "result")
+}
+
+/// Who this Hero is in the network, when its node runs and is used.
+pub fn node_here() -> Option<NodeFacts> needs { Node, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if !Node.rules().on { return .None }
+    let known = Node.facts()
+    let at = now()
+    if at < known.at + KNOWN_SECS && !known.key.is_empty() { return .Some(known) }
+    let v = node_call("node", "info_get", "{}", 5000) catch { Lost { .. } => { Node.keep(NodeFacts {}); return .None } }
+    let .Some(key) = hex_key(raw_text(v, "node_pubkey"), 64) else { return .None }
+    let f = NodeFacts { key, ip: raw_text(v, "node_ip"), subnet: raw_text(v, "node_subnet"), at }
+    Node.keep(f)
+    .Some(f)
+}
+
+priv fn b64(x: str) -> str { base64(std.bytes.of_str(x)) }
+
+/// Where a message goes: a key, or an address of the network.
+priv fn to_json(to: str) -> str { if to.contains(":") { "{\"ip\":${json_text(to)},\"pk\":\"\"}" } else { "{\"ip\":\"\",\"pk\":${json_text(to)}}" } }
+
+/// Sends a message on a topic and waits for its answer.
+pub fn send_far(to: str, topic: str, payload: [u8], wait_secs: u64) -> Vec<u8> needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let params = "{\"req\":{\"message\":{\"dst\":${to_json(to)},\"topic\":\"${b64(topic)}\",\"payload\":\"${base64(payload)}\"},\"reply_timeout\":$wait_secs}}"
+    let v = node_call("message", "message_push", params, (wait_secs + 5).to_i64() * 1000)?
+    let .Some(r) = v.get_view("reply") else { fail Lost { http: 504, text: "no reply received over mycelium within the reply timeout" } }
+    if !(r is .Object { .. }) { fail Lost { http: 504, text: "no reply received over mycelium within the reply timeout" } }
+    if from_base64(raw_text(r.to_owned(), "payload")) is .Some(bytes) { bytes } else { fail Lost { http: 502, text: "invalid reply envelope from remote" } }
+}
+
+/// Sends a message for which no answer is awaited. Gives its number.
+pub fn send_only(to: str, topic: str, payload: [u8]) -> str needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let v = node_call("message", "message_push", "{\"req\":{\"message\":{\"dst\":${to_json(to)},\"topic\":\"${b64(topic)}\",\"payload\":\"${base64(payload)}\"}}}", 10000)?
+    raw_text(v, "id")
+}
+
+/// So long another Hero may take for one step of a stream. It answers after 20 seconds when there is nothing new.
+pub const STEP_SECS: u64 = 30
+
+/// The request to the node for a step of a stream of another Hero.
+pub fn step_request(f: Far, op: str, wait_secs: Option<u64>) -> str {
+    let step = "{\"v\":1,\"kind\":\"stream\",\"op\":\"$op\",\"session\":${json_text(f.session)}}"
+    let wait = if wait_secs is .Some(n) { ",\"reply_timeout\":$n" } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"message_push\",\"params\":{\"req\":{\"message\":{\"dst\":${to_json(f.to)},\"topic\":\"${b64(CALLS)}\",\"payload\":\"${b64(step)}\"}$wait}}}"
+}
+
+/// A message from another Hero.
+pub struct Letter { pub id: str, pub from: str, pub ip: str, pub topic: str, pub payload: Vec<u8> }
+
+/// The next message on a topic, or `.None` when none came in that time.
+pub fn next_letter(topic: str, wait_secs: u64) -> Option<Letter> needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let v = node_call("message", "message_pop", "{\"filter\":{\"topic\":\"${b64(topic)}\",\"timeout\":$wait_secs}}", (wait_secs + 10).to_i64() * 1000) catch {
+        Lost { http, text } => { if text == "no message available" || text.contains("no message") { return .None }; fail Lost { http, text } }
+    }
+    let .Some(from) = hex_key(raw_text(v, "src_pk"), 64) else { return .None }
+    .Some(Letter { id: raw_text(v, "id"), from, ip: raw_text(v, "src_ip"), topic: topic.clone(), payload: from_base64(raw_text(v, "payload")) ?? [] })
+}
+
+/// Answers a message. That the other one gets it is not known here.
+pub fn answer_letter(id: str, ip: str, payload: [u8]) needs { Node, Box, std.sys.Net, std.tasks.Tasks } fails { Lost } {
+    let _ = node_call("message", "message_reply_push", "{\"req\":{\"id\":${json_text(id)},\"message\":{\"dst\":${to_json(ip)},\"topic\":\"\",\"payload\":\"${base64(payload)}\"}}}", 10000)?
+}
+
+/// How long the caller itself wants to wait, in `x-mesh-reply-timeout-secs`, else what is usual here.
+pub fn wait_of(lines: str) -> u64 needs { Node } {
+    let all = values_of(lines, "x-mesh-reply-timeout-secs")
+    if all.len() > 0 { let n = std.text.parse_u64(all[0]) ?? 0; if n > 0 { return std.num.min(n, MOST_SECS) } }
+    std.num.min(Node.rules().answer_secs, ANSWER_SECS)
+}

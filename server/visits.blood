@@ -109,7 +109,7 @@ priv fn shared_file(rel: str) -> http.Response needs { Box, std.sys.Fs } {
 priv fn is_known(name: str) -> bool needs { Box, std.sys.Fs } { is_name(name) && ((std.sys.Fs.exists("${Box.sockets()}/local/$name") ?? false) || has_page(www_of(Box.sockets()), name, "ui")) }
 
 /// The folder of the page of a service. This router also has the page of the one it takes the place of.
-priv fn page_root(name: str, kind: str) -> Option<str> needs { Box, std.sys.Fs } {
+pub fn page_root(name: str, kind: str) -> Option<str> needs { Box, std.sys.Fs } {
     let www = www_of(Box.sockets())
     if has_page(www, name, kind) { return .Some("$www/$name/$kind") }
     if name == Box.facts().name && has_page(www, CONTRACT, kind) { return .Some("$www/$CONTRACT/$kind") }
@@ -142,6 +142,10 @@ priv fn api_part(name: str, rest: Vec<str>, a: Asked, of: rpcbin.LocalSession, k
     } }
     if rest.is_empty() { return .Reply(text_reply(200, "application/json", api_index("local", name, Interfaces.about(name) ?? About { title: "" }))) }
     if rest.len() == 1 && rest[0] == "health.json" { return .Reply(health_of(path, name)) }
+    if rest.len() == 2 && rest[1] == "openrpc.json" {
+        let text = definitions(path, rest[0]) catch { rpcbin.Fault { status, code, text, data } => return .Reply(text_reply(404, "application/json", error_body("null", rpcbin.Fault { status, code, text, data }))) }
+        return .Reply(text_reply(200, "application/json", text))
+    }
     if rest[rest.len() - 1] == "rpc" { return .Reply(empty_reply(405).with_header("allow", "POST")) }
     let found = stream_at(path, name, "/api/${std.text.join(rest, "/")}", a, of, key)
     let .Some(stream) = found else { return .Reply(empty_reply(404)) }
