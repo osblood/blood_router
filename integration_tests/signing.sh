@@ -144,6 +144,84 @@ is "all of it is in the log" "$(s signing_audit_list '{"limit":400}')" "{'master
 is "which nobody changed" "$(s signing_audit_verify)" "a is True"
 is "nothing goes without a yes" "$(s signing_reset_all "$(req confirm @false)")" "'requires explicit confirmation' in a"
 
+# Keys for chains. The transaction is written here byte by byte, and openssl looks at what is signed.
+near() { python3 - "$@" <<'PY'
+import base64, hashlib, hmac, struct, subprocess, sys
+A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def un58(x):
+    n = 0
+    for c in x: n = n * 58 + A.index(c)
+    return b"\0" * (len(x) - len(x.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+def to58(b):
+    n, out = int.from_bytes(b, "big"), ""
+    while n: n, r = divmod(n, 58); out = A[r] + out
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + out
+def said(x): return struct.pack("<I", len(x)) + x.encode()
+def public(seed):
+    der = bytes.fromhex("302e020100300506032b657004220420") + seed
+    return subprocess.run(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=der, capture_output=True, check=True).stdout[-32:]
+what, *a = sys.argv[1:]
+if what == "tx":  # key, account, action
+    key = un58(a[0].split(":")[1])
+    acts = {"pay": b"\x03" + (5).to_bytes(16, "little"), "all": b"\x05\0" + b"\1" * 32 + bytes(8) + b"\1"}
+    print(base64.b64encode(said(a[1] or key.hex()) + b"\0" + key + struct.pack("<Q", 7) + said("token.near") + b"\3" * 32 + struct.pack("<I", 1) + acts[a[2]]).decode())
+if what == "holds":  # key, payload, signature, folder
+    import os
+    os.makedirs(a[3], exist_ok=True)
+    paths = [os.path.join(a[3], n) for n in ("near.key", "near.text", "near.sig")]
+    for p, b in zip(paths, [bytes.fromhex("302a300506032b6570032100") + un58(a[0].split(":")[1]), hashlib.sha256(base64.b64decode(a[1])).digest(), base64.b64decode(a[2])]): open(p, "wb").write(b)
+    r = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", paths[0], "-rawin", "-in", paths[1], "-sigfile", paths[2]], capture_output=True, text=True)
+    print("true" if r.returncode == 0 else "false")
+if what == "words":  # the key of a phrase: BIP39, then m/44'/397'/0'
+    i = hmac.new(b"ed25519 seed", hashlib.pbkdf2_hmac("sha512", a[0].encode(), b"mnemonic", 2048), hashlib.sha512).digest()
+    for n in (44, 397, 0): i = hmac.new(i[32:], b"\0" + i[:32] + struct.pack(">I", n | 1 << 31), hashlib.sha512).digest()
+    print("ed25519:" + to58(public(i[:32])))
+PY
+}
+# Both refuse, with the same words.
+refused() { is "$1" "$(s "$2" "$3")
+$(rust "$2" "$3")" "len(set(a.splitlines())) == 1 and '$4' in a"; }
+last8() { printf %s "${1: -8}"; }
+C="test_c_$MARK" D="test_d_$MARK"
+refused "both know no such key" chain_key_get '{"key":"test_none"}' "error -32002: not found: chain key test_none"
+refused "both see that it is no key" chain_key_find '{"public_key":"ed25519:xyz0"}' "is not valid base58"
+refused "both see that it is too short" chain_key_find '{"public_key":"ed25519:2NEpo7TZRRrLZSi2U"}' "is not a 32-byte ed25519 key"
+is "a name without a space" "$(s chain_key_create "$(req label "a b" chain near protection box)")$(s chain_key_create "$(req label test_x chain tfchain protection box)")" "'may not contain whitespace' in a and 'error -32004: not implemented yet' in a"
+R=$(s chain_key_create "$(req label "$C" chain near protection box)")
+PUB=$(get "['key']['public_key']" <<< "$R")
+is "a key for a chain" "$R" "a['key']['status'] == 'active' and a['key']['origin'] == 'generated' and a['mnemonic'] == ''"
+is "that has its name for itself" "$(s chain_key_create "$(req label "${C^^}" chain near protection box)")" "'already exists (active)' in a"
+TX=$(near tx "$PUB" "" pay)
+R=$(s chain_sign "$(req key "$C" kind near_transaction payload_b64 "$TX" reason test)")
+is "it signs, and says what" "$R" "a['summary'].endswith('Transfer deposit=5') and 'receiver=token.near nonce=7' in a['summary']"
+is "openssl accepts that" "$(near holds "$PUB" "$TX" "$(get "['signature_b64']" <<< "$R")" "$(dirname "$BIN")/test_folders/near")" "a is True"
+is "openssl refuses it for another text" "$(near holds "$PUB" "$(near tx "$PUB" "" all)" "$(get "['signature_b64']" <<< "$R")" "$(dirname "$BIN")/test_folders/near")" "a is False"
+is "not for another account" "$(s chain_sign "$(req key "$C" kind near_transaction payload_b64 "$(near tx "$PUB" alice.near pay)")")" "'signer is alice.near, but this key signs for' in a"
+is "not what it cannot read" "$(s chain_sign "$(req key "$C" kind near_transaction payload_b64 "$(b64 'hello world, this is not borsh')")")$(s chain_sign "$(req key "$C" kind near_message payload_b64 "$TX")")" "'not a NEAR transaction: Unexpected length of input' in a and 'is phase 2' in a"
+is "a key of the machine is not shown" "$(s chain_key_reveal "$(req key "$C" confirm "$(last8 "$PUB")")")" "'box service key without an owner' in a"
+is "it gets tags and an account" "$(s chain_key_tag "$(req key "$C" add '@["x","y"]' remove '@["y"]')")$(s chain_key_set_account "$(req key "$C" account_id "a..b")")" "'\"x\"' in a and '\"y\"' not in a and 'redundant separator' in a"
+R=$(s chain_key_create "$(req label "$D" chain near protection password password 'test pass 1' owner "$M" account_id test.near mnemonic @true)")
+DPUB=$(get "['key']['public_key']" <<< "$R")
+is "twelve words give the key that every wallet makes of them" "\"$(near words "$(get "['mnemonic']" <<< "$R")")\"" "a == '$DPUB'"
+is "a password must be given, and right" "$(s chain_sign "$(req key "$D" kind near_transaction payload_b64 "$(near tx "$DPUB" test.near pay)")")$(s chain_sign "$(req key "$D" kind near_transaction payload_b64 "$(near tx "$DPUB" test.near pay)" password 'test pass 2')")" "'give its password' in a and 'wrong password for chain key' in a"
+is "a key of a person does not give all away" "$(s chain_sign "$(req key "$D" kind near_transaction payload_b64 "$(near tx "$DPUB" test.near all)" password 'test pass 1')")" "'refuses AddKey(full access)' in a"
+is "another password" "$(s chain_key_password_change "$(req key "$D" password 'test pass 1' new_password 'test pass 3')")$(s chain_sign "$(req key "$D" kind near_transaction payload_b64 "$(near tx "$DPUB" test.near pay)" password 'test pass 3')")" "a.startswith('true') and 'signature_b64' in a"
+is "its owner may see it" "$(s chain_key_reveal "$(req key "$D" password 'test pass 3' confirm "$(last8 "$DPUB")")")" "a['secret'].startswith('ed25519:') and len(a['mnemonic'].split()) == 12"
+for _ in 1 2 3 4 5; do W=$(s chain_key_reveal "$(req key "$D" password wrongwrong confirm "$(last8 "$DPUB")")"); done
+is "five wrong ones, and it is closed" "$W$(s chain_key_reveal "$(req key "$D" password 'test pass 3' confirm "$(last8 "$DPUB")")")" "'it now refuses until' in a and 'refuses after too many wrong passwords' in a"
+is "it leaves only for one who names it" "$(s chain_key_export "$(req key "$C" secret 'test secret of a key' confirm x)")" "'repeat the last 8 characters' in a"
+ENV=$(s chain_key_export "$(req key "$C" secret 'test secret of a key' confirm "$(last8 "$PUB")")" | txt)
+is "it is not here twice" "$(s chain_key_import_envelope "$(req envelope "$ENV" secret 'test secret of a key')")" "'this key is already held' in a"
+is "an active key is not deleted" "$(s chain_key_delete "$(req key "$C" confirm "$(last8 "$PUB")")")" "'retire it first' in a"
+is "one at rest is, after a week" "$(s chain_key_retire "{\"key\":\"$C\"}" > /dev/null; s chain_key_delete "$(req key "$C" confirm "$(last8 "$PUB")")")" "a['status'] == 'pending_purge'"
+is "the envelope brings it back" "$(s chain_key_import_envelope "$(req envelope "$ENV" secret 'another secret')")$(s chain_key_import_envelope "$(req envelope "$ENV" secret 'test secret of a key')")" "'wrong password, or the sealed payload was altered' in a and '$PUB' in a and '\"x\"' in a"
+is "and it signs as before" "$(near holds "$PUB" "$TX" "$(s chain_sign "$(req key "$C" kind near_transaction payload_b64 "$TX")" | get "['signature_b64']")" "$(dirname "$BIN")/test_folders/near")" "a is True"
+is "the log is whole" "$(s signing_audit_verify)" "a is True"
+is "nothing begins again while there are such keys" "$(s signing_reset_all "$(req confirm @false)")" "'requires explicit confirmation' in a"
+# They go by themselves, a week from now.
+for k in "$C $PUB" "$D $DPUB"; do s chain_key_retire "{\"key\":\"${k% *}\"}" > /dev/null; s chain_key_delete "$(req key "${k% *}" confirm "$(last8 "$k")")" > /dev/null; done
+is "both are to go" "$(s chain_key_list '{"chain":"near"}')" "[k['status'] for k in a if '$MARK' in k['label']] == ['pending_purge'] * 2"
+
 for w in $(s working_list '{"master_id":""}' | python3 -c "import json,sys; print(*[w['id'] for w in json.load(sys.stdin) if '$MARK' in w['label']])"); do s working_revoke "$(req id "$w" reason retired)" > /dev/null; s working_delete "{\"id\":\"$w\"}" > /dev/null; done
 away "$M" > /dev/null; away "$NID" > /dev/null
 is "what this made is gone" "$(s remote_master_remove "{\"fingerprint\":\"$M\"}")$(s working_list '{"master_id":""}' | grep -c "$MARK" || true)$(s master_list | grep -c "$MARK" || true)" "a == 'true00'"

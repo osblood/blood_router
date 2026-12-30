@@ -200,7 +200,7 @@ priv fn machine_secret() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Rand
         return std.bytes.of_str(s)
     }
     // A key that was sealed with it says that there was one.
-    if there(path) || (for w in all_working() { if w.provider == "software_vault" { break true } } else { false }) { fail broke("store", "$path is missing, and the keys of this Hero open only with it: put it back from a backup") }
+    if there(path) || (for w in all_working() { if w.provider == "software_vault" { break true } } else { false }) || there("${root()}/chain/seal.json") { fail broke("store", "$path is missing, and the keys of this Hero open only with it: put it back from a backup") }
     let made = router.base64(router.random(48)?)
     keep_text(path, made)?
     std.bytes.of_str(made)
@@ -209,6 +209,12 @@ priv fn machine_secret() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Rand
 priv fn vault_key() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
     let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str(VAULT), machine_secret()?)
     std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("seal"), 32) catch { _ => fail broke("crypto", "vault key derivation failed") }
+}
+
+/// What seals the keys for chains that have no password. It comes from the same secret, and opens nothing else.
+pub fn chain_vault_key() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("hero-directory-chain-seal-v1"), machine_secret()?)
+    std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("hero-directory/chain-seal/v1"), 32) catch { _ => fail broke("crypto", "chain seal key derivation failed") }
 }
 
 priv fn bound_to(tag: str, point: Vec<u8>) -> Vec<u8> { std.bytes.of_str("$VAULT|$tag|${rpcbin.hex(point)}") }

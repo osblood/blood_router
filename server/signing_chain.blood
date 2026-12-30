@@ -1,5 +1,525 @@
-/// Keys for chains.
+/// Keys for chains: accounts on NEAR. They are of no person's certificate. A key is sealed under the secret of this
+/// machine, or under a password of its own; it leaves only as an envelope with a secret, or to the one who owns it.
 namespace router.signing
 
-/// One key of the vault belongs to no master: it seals the keys for chains.
+/// One key of the vault belongs to no master: it seals the keys for chains, on a machine with a chip.
 pub fn is_chain_seal(w: WorkingRow) -> bool { w.master_id.is_empty() && (for t in w.tags { if t == "chain_seal" { break true } } else { false }) }
+
+priv const PASSWORD_LETTERS: u64 = 8
+priv const WRONG_MOST: u64 = 5
+priv const WRONG_SECS: u64 = 600
+priv const LOCKED_SECS: u64 = 600
+/// Between deleting and being gone.
+priv const PURGE_SECS: u64 = 7 * 24 * 3600
+priv const ED: str = "ed25519:"
+priv const SOURCES: [str; 3] = ["secret", "herolib_vault", "hero_ledger_proc"]
+
+@derive(std.Json) pub struct ChainRow {
+    pub id: str = "", pub label: str = "", pub chain: str = "", pub public_key: str = "", pub account_id: str = "", pub protection: str = "", pub owner: str = "", pub status: str = "", pub origin: str = "",
+    pub tags: Vec<str> = [], pub created_at: str = "", pub last_used_at: str = "", pub has_mnemonic: bool = false,
+    /// Seconds. 0: it stays.
+    pub purge_after: u64 = 0,
+    pub failed_passwords: Vec<u64> = [], pub locked_until: u64 = 0,
+}
+@derive(std.Json) struct SealRow { pub mode: str, pub working_id: str, pub decided_at: str }
+
+/// The secret of a key: its seed, and the words it came from.
+pub struct Grain { pub seed: Vec<u8>, pub words: str = "" }
+
+fn not_yet(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32004, text: "not implemented yet: $why" } }
+
+// Files.
+
+priv fn chain_folder(id: str) -> str needs { router.Box } { "${root()}/chain/$id" }
+pub fn chain_seal_path() -> str needs { router.Box } { "${root()}/chain/seal.json" }
+
+/// Only an id that was made here is a name of a folder.
+priv fn is_chain_id(id: str) -> bool {
+    let rest = id.strip_prefix("ck-") ?? ""
+    !rest.is_empty() && (for c in rest.chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-') { break false } } else { true })
+}
+pub fn chain_keys() -> Vec<ChainRow> needs { router.Box, std.sys.Fs } {
+    let out: Vec<ChainRow> = []
+    for n in names_in("${root()}/chain") {
+        if !is_chain_id(n) { continue }
+        let Some(text) = text_at("${chain_folder(n)}/metadata.json") else { continue }
+        let r: Option<ChainRow> = try { .Some(std.json.decode<ChainRow>(text)?) } catch { std.json.Bad { .. } => .None }
+        if r is .Some(x) { out.push(x) }
+    }
+    out.sort_by() { a, b => std.text.cmp("${a.created_at} ${a.id}", "${b.created_at} ${b.id}") }
+    out
+}
+priv fn keep_chain(r: ChainRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${chain_folder(r.id)}/metadata.json", std.json.encode(r))? }
+/// The names, for hero_router: it looks there first.
+priv fn index_chain() needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let names = ["${std.json.encode(r.label)}:${std.json.encode(r.id)}" for r in chain_keys()]
+    names.sort()
+    keep_text("${root()}/chain/index.json", "{${std.text.join(names, ",")}}")?
+}
+
+/// A key by its id or its name.
+pub fn chain_named(key: str) -> ChainRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let name = std.text.trim(key).clone()
+    let all = chain_keys()
+    for r in all { if r.id == name || r.label == name { return r.clone() } }
+    for r in all { if r.label.lower() == name.lower() { return r.clone() } }
+    fail missing("chain key $name")
+}
+
+// The log.
+
+priv fn account_of(r: ChainRow) -> str { if !r.account_id.is_empty() { r.account_id.clone() } else { rpcbin.hex(from_base58(r.public_key.strip_prefix(ED) ?? "") ?? []) } }
+
+/// One line in the log about a key for a chain. Gives its id.
+priv fn say_chain(by: Asker, op: str, r: ChainRow, digest: str, decision: str, why: str, summary: str) -> str needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let e = Ring.write(log_path(), AuditEvent {
+        id: mint("ev")?, occurred_at: as_time(clock()), request_id: by.id.clone(), source_peer: by.peer.clone(), operation: op.clone(), payload_digest: digest.clone(), decision: decision.clone(), reason_code: why.clone(),
+        chain: r.chain.clone(), chain_key: r.public_key.clone(), chain_account: account_of(r), summary: summary.clone(),
+    })?
+    e.id.clone()
+}
+priv fn noted(by: Asker, op: str, r: ChainRow, why: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } { let _ = say_chain(by, op, r, "", "allow", why, "")? }
+/// Writes down that it is refused, and gives the refusal.
+priv fn no(by: Asker, op: str, r: ChainRow, digest: str, code: str, f: rpcbin.Fault) -> rpcbin.Fault needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let _ = say_chain(by, op, r, digest, "deny", code, "")?
+    f.clone()
+}
+
+// What a key is made of.
+
+priv fn near_key(seed: Vec<u8>) -> str needs { router.Sealer } fails { rpcbin.Fault } { "$ED${base58(router.sign_public(seed) catch { router.NotOpened {} => fail broke("crypto", "no key was made") })}" }
+
+priv fn from_phrase(x: str) -> Grain fails { rpcbin.Fault } {
+    let words = std.text.join([w.clone() for w in x.split_whitespace()], " ")
+    if !are_words(words) { fail wrong("not a valid BIP39 phrase (word list or checksum)") }
+    // m/44'/397'/0': the way every wallet of NEAR goes.
+    Grain { seed: derived(seed_of_words(words, "")?, [44, 397, 0]), words }
+}
+
+/// A secret as somebody has it. It is never said again, also not when it is wrong.
+priv fn read_grain(x: str) -> Grain needs { router.Sealer } fails { rpcbin.Fault } {
+    let s = std.text.trim(x).clone()
+    if [w.clone() for w in s.split_whitespace()].len() > 1 { return from_phrase(s)? }
+    let raw: Vec<u8> = if s.starts_with(ED) {
+        let Some(b) = from_base58(s[ED.len()..s.len()]) else { fail wrong("the ed25519: secret key is not valid base58") }
+        b
+    } else {
+        let hex: Option<Vec<u8>> = if s.len() == 64 || s.len() == 128 { router.from_hex(s) } else { .None }
+        let Some(b) = hex else { fail wrong("not a chain secret: expected ed25519:<base58>, a 64-hex seed, or a BIP39 phrase") }
+        b
+    }
+    if raw.len() != 32 && raw.len() != 64 { fail wrong("an Ed25519 secret is 32 or 64 bytes, got ${raw.len()}") }
+    let seed = raw[0..32].to_vec()
+    if raw.len() == 64 && near_key(seed)? != "$ED${base58(raw[32..64])}" { fail wrong("the secret key's public half does not belong to its seed") }
+    Grain { seed }
+}
+priv fn near_secret(g: Grain) -> str needs { router.Sealer } fails { rpcbin.Fault } {
+    let both = g.seed.clone()
+    both.append_move(router.sign_public(g.seed) catch { router.NotOpened {} => fail broke("crypto", "no key was made") })
+    let out = "$ED${base58(both)}"
+    router.wipe(mut both)
+    out
+}
+priv fn packed(g: Grain) -> Vec<u8> { let out = g.seed.clone(); out.append_move(std.bytes.of_str(g.words)); out }
+priv fn unpacked(b: Vec<u8>) -> Grain fails { rpcbin.Fault } {
+    if b.len() < 32 { fail broke("crypto", "a sealed chain secret is too short") }
+    Grain { seed: b[0..32].to_vec(), words: std.text.from_utf8(b[32..b.len()].to_vec()) catch { std.Malformed { .. } => fail broke("crypto", "a sealed chain secret is malformed") } }
+}
+
+// Sealing: `HDCK`, a version, how it is sealed, and then what that needs.
+
+priv const BY_CHIP: u8 = 1
+priv const BY_VAULT: u8 = 2
+priv const BY_PASSWORD: u8 = 3
+
+priv fn head_of(mode: u8) -> Vec<u8> { let out = std.bytes.of_str("HDCK"); out.push(1); out.push(mode); out }
+priv fn tied_to(r: ChainRow) -> Vec<u8> { std.bytes.of_str("hero-directory/chain/v1|${r.chain}|${r.public_key}|${r.id}") }
+priv fn mode_of(blob: Vec<u8>) -> u8 fails { rpcbin.Fault } {
+    if blob.len() < 6 || blob[0..4].to_vec() != std.bytes.of_str("HDCK") { fail broke("crypto", "not a chain-key blob") }
+    if blob[4] != 1 { fail broke("crypto", "chain-key blob version ${blob[4]} is not one this build reads") }
+    if blob[5] < BY_CHIP || blob[5] > BY_PASSWORD { fail broke("crypto", "unknown chain-key blob mode ${blob[5]}") }
+    blob[5]
+}
+
+/// Sealed under a password: the salt, the nonce and the text.
+struct Shut { pub salt: Vec<u8>, pub nonce: Vec<u8>, pub text: Vec<u8> }
+
+priv fn shut_with(words: str, about: Vec<u8>, plain: Vec<u8>, w: Work) -> Shut needs { router.Sealer, std.sys.Random } fails { rpcbin.Fault } {
+    let (salt, nonce) = (router.random(16)?, router.random(router.LONG_NONCE_BYTES)?)
+    let key = from_words(words, salt, w)?
+    let text = router.seal_long(key, nonce, about, plain) catch { router.NotOpened {} => fail broke("crypto", "sealing a chain key failed") }
+    router.wipe(mut key)
+    Shut { salt, nonce, text }
+}
+priv fn open_with(words: str, about: Vec<u8>, s: Shut, w: Work) -> Vec<u8> needs { router.Sealer } fails { rpcbin.Fault } {
+    if s.salt.len() != 16 || s.nonce.len() != router.LONG_NONCE_BYTES { fail broke("crypto", "malformed sealed payload") }
+    let key = from_words(words, s.salt, w)?
+    let out = router.unseal_long(key, s.nonce, about, s.text) catch { router.NotOpened {} => fail unproved("wrong password, or the sealed payload was altered") }
+    router.wipe(mut key)
+    out
+}
+
+/// How keys without a password are sealed here is decided with the first one, and stays so.
+priv fn vault_seals(by: Asker) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if text_at(chain_seal_path()) is .Some(t) {
+        let s = std.json.decode<SealRow>(t) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } }
+        match s.mode { "vault" => return (), "hardware" => fail broke("provider", no_provider("linux_tpm2")), _ => fail broke("store", "unknown chain seal mode ${std.json.encode(s.mode)}") }
+    }
+    let rules = Ring.rules()
+    if rules.production && !rules.vault {
+        fail no(by, "chain_seal", ChainRow {}, "", "software_vault_forbidden_in_production", barred("this host has no hardware and the software vault is not allowed under production (HERO_DIRECTORY_ALLOW_SOFTWARE_VAULT): box chain keys cannot be sealed"))?
+    }
+    let key = chain_vault_key()?
+    if key.len() != 32 { fail broke("crypto", "chain seal key derivation failed") }
+    keep_text(chain_seal_path(), std.json.encode(SealRow { mode: "vault", working_id: "", decided_at: as_time(clock()) }))?
+    noted(by, "chain_seal", ChainRow {}, "mode=vault no_hardware assurance=software")?
+}
+
+priv fn seal_grain(by: Asker, r: ChainRow, g: Grain, password: str) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let plain = packed(g)
+    let blob: Vec<u8> = []
+    if r.protection == "password" {
+        good_password(password)?
+        let w = Work {}
+        let s = shut_with(password, tied_to(r), plain, w)?
+        blob = head_of(BY_PASSWORD)
+        for n in [w.memory_kib, w.iterations, w.parallelism] { for i in 0..4 { blob.push(((n >> (8 * i).to_u32()) & 255).to_u8()) } }
+        for part in [s.salt.clone(), s.nonce.clone(), s.text.clone()] { blob.append_move(part.clone()) }
+    } else {
+        vault_seals(by)?
+        let key = chain_vault_key()?
+        let nonce = router.random(router.LONG_NONCE_BYTES)?
+        blob = head_of(BY_VAULT)
+        blob.append_move(nonce.clone())
+        blob.append_move(router.seal_long(key, nonce, tied_to(r), plain) catch { router.NotOpened {} => fail broke("crypto", "sealing a chain key failed") })
+        router.wipe(mut key)
+    }
+    router.wipe(mut plain)
+    keep_private("${chain_folder(r.id)}/sealed.bin", blob)?
+}
+
+priv fn blob_of(r: ChainRow) -> Vec<u8> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = "${chain_folder(r.id)}/sealed.bin"
+    if !there(path) { fail missing("the sealed seed of chain key ${r.id}") }
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") }
+}
+
+priv fn open_vaulted(r: ChainRow, blob: Vec<u8>) -> Grain needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    match mode_of(blob)? { 2 => (), 1 => fail broke("provider", no_provider("linux_tpm2")), _ => fail broke("crypto", "not a box blob") }
+    let at = 6 + router.LONG_NONCE_BYTES
+    if blob.len() <= at { fail broke("crypto", "truncated chain-key blob") }
+    let key = chain_vault_key()?
+    unpacked(router.unseal_long(key, blob[6..at], tied_to(r), blob[at..blob.len()]) catch { router.NotOpened {} => fail broke("crypto", "the sealed chain key does not open: it belongs to another key or another machine, or it was altered") })?
+}
+priv fn open_locked(r: ChainRow, blob: Vec<u8>, password: str) -> Grain needs { router.Sealer } fails { rpcbin.Fault } {
+    if mode_of(blob)? != BY_PASSWORD { fail broke("crypto", "this chain key is not password-sealed") }
+    let at = 34 + router.LONG_NONCE_BYTES
+    if blob.len() <= at { fail broke("crypto", "truncated chain-key blob") }
+    let of = [blob[6 + 4 * i].to_u64() | (blob[7 + 4 * i].to_u64() << 8) | (blob[8 + 4 * i].to_u64() << 16) | (blob[9 + 4 * i].to_u64() << 24) for i in 0..3]
+    unpacked(open_with(password, tied_to(r), Shut { salt: blob[18..34].to_vec(), nonce: blob[34..at].to_vec(), text: blob[at..blob.len()].to_vec() }, Work { memory_kib: of[0], iterations: of[1], parallelism: of[2] })?)?
+}
+
+/// The secret of a key. Whoever guesses its password has five tries in ten minutes.
+priv fn grain_of(by: Asker, op: str, mut r: ChainRow, password: str) -> Grain needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let blob = blob_of(r)?
+    let now = clock()
+    let locked = r.protection == "password"
+    if locked && password.is_empty() { fail no(by, op, r, "", "password_missing", unproved("chain key ${r.label} is password-protected; give its password"))? }
+    if locked && r.locked_until > now { fail no(by, op, r, "", "locked_out", barred("chain key ${r.label} refuses after too many wrong passwords, until ${as_time(r.locked_until)}"))? }
+    let g = try { if locked { open_locked(r, blob, password)? } else { open_vaulted(r, blob)? } } catch {
+        rpcbin.Fault { status, code, text, data } => {
+            if !locked || code != -32001 { fail no(by, op, r, "", "unseal_failed", rpcbin.Fault { status, code, text, data })? }
+            r.failed_passwords = [t for t in r.failed_passwords if now < t + WRONG_SECS]
+            r.failed_passwords.push(now)
+            let over = r.failed_passwords.len() >= WRONG_MOST
+            if over { r.locked_until = now + LOCKED_SECS; r.failed_passwords = [] }
+            keep_chain(r)?
+            fail no(by, op, r, "", if over { "wrong_password locked_out" } else { "wrong_password" }, unproved(if over { "wrong password for chain key ${r.label}; it now refuses until ${as_time(r.locked_until)}" } else { "wrong password for chain key ${r.label}" }))?
+        },
+    }
+    if locked && (!r.failed_passwords.is_empty() || r.locked_until != 0) { r.failed_passwords = []; r.locked_until = 0; keep_chain(r)? }
+    if near_key(g.seed)? != r.public_key { fail no(by, op, r, "", "seed_mismatch", broke("crypto", "the sealed seed is not this key's"))? }
+    g
+}
+
+// What may be asked for.
+
+priv fn good_password(x: str) fails { rpcbin.Fault } { if letters(x) < PASSWORD_LETTERS { fail wrong("a password key needs a password of at least $PASSWORD_LETTERS characters") } }
+
+/// Characters that nobody sees.
+pub fn has_control(x: str) -> bool {
+    let b = std.bytes.of_str(x)
+    for i in 0..b.len() { if b[i] < 32 || b[i] == 127 || (b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0) { return true } }
+    false
+}
+priv fn good_label(x: str) -> str fails { rpcbin.Fault } {
+    let l = std.text.trim(x).clone()
+    if l.is_empty() { fail wrong("a chain key needs a label") }
+    if letters(l) > 64 { fail wrong("a chain-key label is at most 64 characters") }
+    if has_control(l) || l.contains("/") || l.contains("\\") || [w.clone() for w in l.split_whitespace()].len() > 1 { fail wrong("chain-key label ${std.json.encode(l)} may not contain whitespace, control characters or slashes") }
+    l
+}
+priv fn good_owner(x: str) -> str fails { rpcbin.Fault } {
+    let o = std.text.trim(x).clone()
+    if o.is_empty() { return "" }
+    let Some(key) = router.hex_key(o, 40) else { fail wrong("owner must be a master fingerprint (40 hex characters), got ${std.json.encode(o)}") }
+    key.lower()
+}
+
+/// Whoever deletes a key or takes it away says which one it is.
+priv fn sure(r: ChainRow, confirm: str) -> bool { std.text.trim(confirm) == last_letters(r.public_key) }
+priv fn unsure(r: ChainRow, what: str) -> rpcbin.Fault { barred("$what needs confirmation: repeat the last 8 characters of the public key (${r.public_key})") }
+priv fn last_letters(key: str) -> str { if key.len() > 8 { key[key.len() - 8..key.len()].clone() } else { key.clone() } }
+
+/// What a new key is to be.
+pub struct Wish { pub op: str, pub label: str, pub chain: str = "near", pub protection: str, pub password: str = "", pub owner: str = "", pub account: str = "", pub origin: str, pub tags: Vec<str> = [] }
+
+priv fn keep_new(by: Asker, w: Wish, g: Grain) -> ChainRow needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    match w.chain { "near" => (), "tfchain" => fail not_yet("tfchain (Sr25519) chain keys are phase 2"), _ => fail wrong("unknown chain ${std.json.encode(w.chain)}") }
+    let label = good_label(w.label)?
+    let owner = good_owner(w.owner)?
+    let account = account_name(.Some(w.account.clone()))?
+    if w.protection == "password" { good_password(w.password)? }
+    let key = near_key(g.seed)?
+    for o in chain_keys() {
+        if o.label.lower() == label.lower() { fail wrong("a chain key labelled ${std.json.encode(o.label)} already exists (${o.status})") }
+        if o.public_key == key { fail held_already(o) }
+    }
+    let r = ChainRow { id: mint("ck")?, label, chain: w.chain.clone(), public_key: key, account_id: account, protection: w.protection.clone(), owner, status: "active", origin: w.origin.clone(), tags: w.tags.clone(), created_at: as_time(clock()), has_mnemonic: !g.words.is_empty() }
+    seal_grain(by, r, g, w.password)?
+    keep_chain(r)?
+    index_chain()?
+    noted(by, w.op, r, "label=${r.label} protection=${r.protection} origin=${r.origin} owner=${if r.owner.is_empty() { "machine" } else { r.owner.clone() }}")?
+    r
+}
+priv fn held_already(o: ChainRow) -> rpcbin.Fault { wrong("this key is already held, as ${std.json.encode(o.label)} (${o.status})") }
+
+pub struct NewChain { pub row: ChainRow, pub words: str }
+
+pub fn make_chain(by: Asker, req: ChainKeyCreateReq) -> NewChain needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let g = if req.mnemonic { from_phrase(new_words(16)?)? } else { Grain { seed: router.random(32)? } }
+    let w = Wish { op: "chain_key_create", label: req.label.clone(), chain: word(req.chain), protection: word(req.protection), password: (req.password ?? "").clone(), owner: (req.owner ?? "").clone(), account: (req.account_id ?? "").clone(), origin: if req.mnemonic { "mnemonic" } else { "generated" } }
+    NewChain { row: keep_new(by, w, g)?, words: g.words.clone() }
+}
+
+pub fn take_chain(by: Asker, req: ChainKeyImportReq) -> ChainRow needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let from = std.text.trim(req.source).clone()
+    if !(for s in SOURCES { if s == from { break true } } else { false }) { fail wrong("import source ${std.json.encode(from)} is not one of ${std.text.join([s.clone() for s in SOURCES], " | ")}") }
+    let g = read_grain(req.secret)?
+    keep_new(by, Wish { op: "chain_key_import", label: req.label.clone(), chain: word(req.chain), protection: word(req.protection), password: (req.password ?? "").clone(), owner: (req.owner ?? "").clone(), account: (req.account_id ?? "").clone(), origin: "imported:$from" }, g)?
+}
+
+pub fn chain_with(public_key: str) -> ChainRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let key = std.text.trim(public_key).clone()
+    if !key.starts_with(ED) { fail wrong("${std.json.encode(key)} is not an ed25519:<base58> public key") }
+    let Some(point) = from_base58(key[ED.len()..key.len()]) else { fail wrong("${std.json.encode(key)} is not valid base58") }
+    if point.len() != 32 { fail wrong("${std.json.encode(key)} is not a 32-byte ed25519 key") }
+    for r in chain_keys() { if r.public_key == key { return r.clone() } }
+    fail missing("chain key with public key $key")
+}
+
+pub fn set_account(by: Asker, req: ChainKeyAccountReq) -> ChainRow needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(req.key)?
+    r.account_id = account_name(req.account_id)?
+    keep_chain(r)?
+    noted(by, "chain_key_set_account", r, if r.account_id.is_empty() { "implicit" } else { "set" })?
+    r
+}
+
+pub fn tag_chain(by: Asker, req: ChainKeyTagReq) -> ChainRow needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(req.key)?
+    for raw in req.add { let t = std.text.trim(raw).clone(); if !t.is_empty() && !(for x in r.tags { if x == t { break true } } else { false }) { r.tags.push(t) } }
+    let left: Vec<str> = []
+    for t in r.tags { if !(for x in req.remove { if x == t { break true } } else { false }) { left.push(t.clone()) } }
+    r.tags = left
+    keep_chain(r)?
+    noted(by, "chain_key_tag", r, "tags_updated")?
+    r
+}
+
+pub fn retire_chain(by: Asker, key: str) -> ChainRow needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(key)?
+    if r.status == "pending_purge" { fail wrong("the key is pending purge; activate it first to keep it") }
+    r.status = "retired"
+    keep_chain(r)?
+    noted(by, "chain_key_retire", r, "retired")?
+    r
+}
+
+pub fn wake_chain(by: Asker, key: str) -> ChainRow needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(key)?
+    let was = r.status.clone()
+    r.status = "active"
+    r.purge_after = 0
+    keep_chain(r)?
+    noted(by, "chain_key_activate", r, "from=$was")?
+    r
+}
+
+pub fn delete_chain(by: Asker, key: str, confirm: str) -> ChainRow needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(key)?
+    let what = "deleting a chain key"
+    if !sure(r, confirm) { fail no(by, "chain_key_delete", r, "", "not_confirmed", unsure(r, what))? }
+    if r.status != "retired" { fail no(by, "chain_key_delete", r, "", "status=${r.status}", if r.status == "active" { barred("an active chain key cannot be deleted; retire it first") } else { wrong("the key is already pending purge") })? }
+    r.status = "pending_purge"
+    r.purge_after = clock() + PURGE_SECS
+    keep_chain(r)?
+    noted(by, "chain_key_delete", r, "pending_purge purge_after=${as_time(r.purge_after)}")?
+    r
+}
+
+/// The keys that were deleted a week ago go.
+pub fn sweep_chain(by: Asker) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let now = clock()
+    let gone = false
+    for r in chain_keys() { if is_due(r, now) { drop_tree(chain_folder(r.id))?; noted(by, "chain_key_purge", r, "purged_after_delay")?; gone = true } }
+    if gone { index_chain()? }
+}
+priv fn is_due(r: ChainRow, now: u64) -> bool { r.status == "pending_purge" && r.purge_after <= now }
+
+pub fn change_password(by: Asker, req: ChainKeyPasswordReq) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let r = chain_named(req.key)?
+    if r.protection != "password" { fail wrong("chain key ${r.label} is a box key; it has no password") }
+    good_password(req.new_password)?
+    let g = grain_of(by, "chain_key_password_change", mut r, req.password)?
+    seal_grain(by, r, g, req.new_password)?
+    noted(by, "chain_key_password_change", r, "changed")?
+}
+
+/// A key of a person gives its account to nobody, unless the policy says so.
+priv fn may_give_all(p: Policy, label: str) -> bool {
+    for name in ["chain_full_access:$label", "chain_full_access"] { for o in p.operations { if o.name == name { return o.allow } } }
+    false
+}
+
+pub fn sign_chain(by: Asker, req: ChainSignReq, payload: Vec<u8>) -> ChainSignature needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let op = "chain_sign"
+    let r = chain_named(req.key) catch { rpcbin.Fault { status, code, text, data } => fail no(by, op, ChainRow {}, "", "unknown_key", rpcbin.Fault { status, code, text, data })? }
+    let digest = std.crypto.sha256(payload)[..].to_vec()
+    let sum = rpcbin.hex(digest)
+    if r.status != "active" { fail no(by, op, r, sum, "key_${r.status}", barred("chain key ${r.label} is ${r.status} and does not sign"))? }
+    let kind = word(req.kind)
+    if kind != "near_transaction" { fail no(by, op, r, sum, "not_implemented", not_yet("chain_sign kind $kind is phase 2; phase 1 signs near_transaction only"))? }
+    if r.chain != "near" { fail no(by, op, r, sum, "wrong_chain", wrong("chain key ${r.label} is not a NEAR key"))? }
+    let p = policy_for("default")?
+    let v = p.decide(op, "default", by.peer, std.text.join(r.tags, ","))
+    if !v.allow { fail no(by, op, r, sum, "policy", broke_policy(v.why))? }
+    let t = read_tx(payload) catch { NotNear { why } => fail no(by, op, r, sum, "undecodable", wrong("not a NEAR transaction: $why"))? }
+    if t.key != r.public_key { fail no(by, op, r, sum, "not_this_key", barred("the transaction is for public key ${t.key}, not this key's"))? }
+    let account = account_of(r)
+    if t.signer != account { fail no(by, op, r, sum, "not_this_key", barred("the transaction's signer is ${t.signer}, but this key signs for $account"))? }
+    if !r.owner.is_empty() && !t.full.is_empty() && !may_give_all(p, r.label) {
+        fail no(by, op, r, sum, "full_access_refused", barred("chain key ${r.label} belongs to a person and refuses ${std.text.join(t.full, ", ")} unless policy allows chain_full_access"))?
+    }
+    let g = grain_of(by, op, mut r, req.password ?? "")?
+    let sig = router.sign_with(g.seed, digest) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
+    let id = say_chain(by, op, r, sum, "allow", "kind=$kind reason=${req.reason}", t.summary)?
+    r.last_used_at = as_time(clock())
+    keep_chain(r)?
+    ChainSignature { signature_b64: router.base64(sig), public_key: r.public_key.clone(), digest_hex: sum, summary: t.summary.clone(), audit_id: id }
+}
+
+// Away from here, and back.
+
+priv const ENVELOPE: str = "hero-directory-chain-envelope-v1"
+priv const BEGIN: str = "-----BEGIN HERO DIRECTORY CHAIN KEY-----"
+priv const END: str = "-----END HERO DIRECTORY CHAIN KEY-----"
+
+@derive(std.Json) struct Abroad {
+    pub id: str, pub label: str, pub chain: str, pub public_key: str, pub account_id: str, pub protection: str, pub owner: str, pub origin: str, pub tags: Vec<str>, pub created_at: str, pub has_mnemonic: bool,
+}
+@derive(std.Json) struct ChainEnvelope { pub format: str, pub record: str, pub kdf: Work, pub salt_b64: str, pub nonce_b64: str, pub ciphertext_b64: str }
+
+priv fn to_envelope(r: ChainRow, g: Grain, secret: str, w: Work) -> str needs { router.Sealer, std.sys.Random } fails { rpcbin.Fault } {
+    let record = std.json.encode(Abroad { id: r.id.clone(), label: r.label.clone(), chain: r.chain.clone(), public_key: r.public_key.clone(), account_id: r.account_id.clone(), protection: r.protection.clone(), owner: r.owner.clone(), origin: r.origin.clone(), tags: r.tags.clone(), created_at: r.created_at.clone(), has_mnemonic: r.has_mnemonic })
+    let plain = packed(g)
+    let s = shut_with(secret, std.bytes.of_str("$ENVELOPE|$record"), plain, w)?
+    router.wipe(mut plain)
+    let body = router.base64(std.bytes.of_str(std.json.encode(ChainEnvelope { format: ENVELOPE, record, kdf: w, salt_b64: router.base64(s.salt), nonce_b64: router.base64(s.nonce), ciphertext_b64: router.base64(s.text) })))
+    let out = "$BEGIN\n"
+    let at: u64 = 0
+    while at < body.len() { let to = std.num.min(at + 64, body.len()); out.push("${body[at..to]}\n"); at = to }
+    out.push("$END\n")
+    out
+}
+
+struct Come { pub record: Abroad, pub grain: Grain }
+
+priv fn from_envelope(text: str, secret: str) -> Come needs { router.Sealer } fails { rpcbin.Fault } {
+    let t = std.text.trim(text).clone()
+    if !t.starts_with(BEGIN) || !t.ends_with(END) || t.len() < BEGIN.len() + END.len() { fail wrong("not a hero_directory chain-key envelope") }
+    let body = std.text.join([w.clone() for w in t[BEGIN.len()..t.len() - END.len()].split_whitespace()], "")
+    let Some(raw) = router.from_base64(body) else { fail wrong("the envelope body is not base64") }
+    let e = std.json.decode<ChainEnvelope>(std.text.from_utf8(raw) ?? "") catch { _ => fail wrong("the envelope is malformed") }
+    if e.format != ENVELOPE { fail wrong("envelope format ${std.json.encode(e.format)} is not $ENVELOPE") }
+    let (Some(salt), Some(nonce), Some(sealed)) = (router.from_base64(e.salt_b64), router.from_base64(e.nonce_b64), router.from_base64(e.ciphertext_b64)) else { fail wrong("base64: Invalid symbol in the envelope") }
+    let grain = unpacked(open_with(secret, std.bytes.of_str("$ENVELOPE|${e.record}"), Shut { salt, nonce, text: sealed }, e.kdf)?)?
+    let record = std.json.decode<Abroad>(e.record) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } }
+    if near_key(grain.seed)? != record.public_key { fail broke("crypto", "the envelope's key is not the public key its record names") }
+    Come { record, grain }
+}
+
+pub fn export_chain(by: Asker, req: ChainKeyExportReq) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let op = "chain_key_export"
+    let r = chain_named(req.key)?
+    let what = "exporting a chain key"
+    if !sure(r, req.confirm) { fail no(by, op, r, "", "not_confirmed", unsure(r, what))? }
+    if letters(req.secret) < EXPORT_LETTERS { fail wrong("the envelope secret must be at least $EXPORT_LETTERS characters") }
+    let g = grain_of(by, op, mut r, req.password ?? "")?
+    let out = to_envelope(r, g, req.secret, HARD)?
+    let _ = say_chain(by, op, r, sum_of(std.bytes.of_str(out)), "allow", "envelope", "")?
+    out
+}
+
+pub fn import_chain(by: Asker, req: ChainKeyEnvelopeReq) -> ChainRow needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let op = "chain_key_import_envelope"
+    let c = from_envelope(req.envelope, req.secret) catch { rpcbin.Fault { status, code, text, data } => fail no(by, op, ChainRow {}, "", "envelope_refused", rpcbin.Fault { status, code, text, data })? }
+    let kind = if req.protection is .Some(p) { word(p) } else { c.record.protection.clone() }
+    if kind != "box" && kind != "password" { fail wrong("unknown chain-key protection ${std.json.encode(kind)} (box | password)") }
+    let label = std.text.trim(req.label ?? "").clone()
+    // The same key, deleted and not yet gone, makes room for itself.
+    for o in chain_keys() {
+        if o.public_key != c.record.public_key { continue }
+        if o.status != "pending_purge" { fail held_already(o) }
+        drop_tree(chain_folder(o.id))?
+        index_chain()?
+        noted(by, "chain_key_purge", o, "replaced_by_envelope_import")?
+    }
+    let e = c.record
+    keep_new(by, Wish { op, label: if label.is_empty() { e.label.clone() } else { label }, chain: e.chain.clone(), protection: kind, password: (req.password ?? "").clone(), owner: e.owner.clone(), account: e.account_id.clone(), origin: e.origin.clone(), tags: e.tags.clone() }, c.grain)?
+}
+
+/// The secret as it is. Only for the one who owns the key: a key of the machine never goes out so.
+pub fn reveal_chain(by: Asker, req: ChainKeyRevealReq) -> ChainKeySecret needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let op = "chain_key_reveal"
+    let r = chain_named(req.key)?
+    if r.protection != "password" && r.owner.is_empty() { fail no(by, op, r, "", "box_service_key", barred("chain key ${r.label} is a box service key without an owner; it leaves only as an envelope (chain_key_export)"))? }
+    let what = "revealing a chain key"
+    if !sure(r, req.confirm) { fail no(by, op, r, "", "not_confirmed", unsure(r, what))? }
+    let g = grain_of(by, op, mut r, req.password ?? "")?
+    noted(by, op, r, "plaintext_to_owner")?
+    ChainKeySecret { secret: near_secret(g)?, mnemonic: g.words.clone() }
+}
+
+test "a secret in every form is the same key" {
+    provide { router.Sealer, std.sys.Random.Live } {
+        let g = from_phrase("legal winner thank year wave sausage  worth useful legal winner thank yellow")?
+        let key = near_key(g.seed)?
+        assert read_grain(near_secret(g)?)?.seed == g.seed && read_grain(rpcbin.hex(g.seed))?.seed == g.seed
+        assert read_grain(g.words)?.seed == g.seed && !g.words.contains("  ")
+        let other = near_secret(Grain { seed: Vec.filled(32, 7u8) })?
+        let (a, b) = (from_base58(near_secret(g)?[8..].clone()) ?? [], from_base58(other[8..].clone()) ?? [])
+        let mixed = a[0..32].to_vec()
+        mixed.append_move(b[32..64].to_vec())
+        assert (try { let _ = read_grain("$ED${base58(mixed)}")?; "" } catch { rpcbin.Fault { text, .. } => text }).ends_with("does not belong to its seed")
+        assert !(try { let _ = read_grain("hunter2hunter2")?; "" } catch { rpcbin.Fault { text, .. } => text }).contains("hunter2")
+        let r = ChainRow { id: "ck-1", label: "x", chain: "near", public_key: key.clone(), protection: "password", tags: ["a"], has_mnemonic: true }
+        let light = Work { memory_kib: 64, iterations: 1, parallelism: 1 }
+        let e = to_envelope(r, g, "a long secret", light)?
+        let back = from_envelope(e, "a long secret")?
+        assert back.record.public_key == key && back.grain.words == g.words && back.record.tags.len() == 1
+        assert (try { let _ = from_envelope(e, "another secret")?; "" } catch { rpcbin.Fault { text, .. } => text }) == "authentication failed: wrong password, or the sealed payload was altered"
+        assert is_chain_id("ck-19a-f00d-1") && !is_chain_id("ck-") && !is_chain_id("ck-../x")
+        assert is_due(ChainRow { status: "pending_purge", purge_after: 5 }, 5) && !is_due(ChainRow { status: "pending_purge", purge_after: 6 }, 5) && !is_due(ChainRow { status: "active" }, 5)
+    }
+}

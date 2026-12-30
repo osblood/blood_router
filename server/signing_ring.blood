@@ -133,7 +133,7 @@ pub fn watch(turns: std.sync.Mutex<u64>) needs { Ring, router.Box, std.sys.Fs, s
         while !until.wait_timeout(60_000_000_000) {
             turns.with { mut n =>
                 n += 1
-                sweep_working(Asker {}) catch { rpcbin.Fault { text: why, .. } => std.sys.Stdio.eprintln("signing: $why") }
+                { sweep_working(Asker {})?; sweep_chain(Asker {})? } catch { rpcbin.Fault { text: why, .. } => std.sys.Stdio.eprintln("signing: $why") }
             }
         }
     }

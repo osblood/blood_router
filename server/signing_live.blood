@@ -19,8 +19,13 @@ priv fn as_request(q: RequestRow) -> SigningRequest {
         signed_by: q.signed_by.clone(), signature_armored: q.signature_armored.clone(), fulfilled_at: q.fulfilled_at.clone() }
 }
 
+priv fn shown_chain(r: ChainRow) -> ChainKey {
+    ChainKey { id: r.id.clone(), label: r.label.clone(), chain: choice<Chain>(r.chain, .Near), public_key: r.public_key.clone(), account_id: r.account_id.clone(), protection: choice<ChainProtection>(r.protection, .Box), owner: r.owner.clone(),
+        status: choice<ChainKeyStatus>(r.status, .Active), origin: r.origin.clone(), tags: r.tags.clone(), created_at: r.created_at.clone(), last_used_at: r.last_used_at.clone() }
+}
+
 /// Whether a call waits for the one before it. Two that write the same key at once would lose one of the two.
-pub fn takes_turn(method: str, reads: bool) -> bool { !reads || method == "working_list" }
+pub fn takes_turn(method: str, reads: bool) -> bool { !reads || method == "working_list" || method == "chain_key_list" }
 
 pub layer SigningApi.Live: SigningApi needs { Ring, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { [MasterSummary { id: m.id.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), label: m.label.clone(), unlocked: is_open(m.id) } for m in masters()] }
@@ -126,21 +131,21 @@ pub layer SigningApi.Live: SigningApi needs { Ring, rpcbin.Caller, router.vault.
     fn bond_cancel(bond_id: str) -> BondView fails { rpcbin.Fault } { rpcbin.not_made("bond_cancel")? }
     fn bond_list() -> std.Vec<BondView> fails { rpcbin.Fault } { rpcbin.not_made("bond_list")? }
     fn bond_wire(req: BondWireReq) -> BondWireReply fails { rpcbin.Fault } { rpcbin.not_made("bond_wire")? }
-    fn chain_key_create(req: ChainKeyCreateReq) -> ChainKeyCreated fails { rpcbin.Fault } { rpcbin.not_made("chain_key_create")? }
-    fn chain_key_import(req: ChainKeyImportReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_import")? }
-    fn chain_key_list(chain: str) -> std.Vec<ChainKey> fails { rpcbin.Fault } { rpcbin.not_made("chain_key_list")? }
-    fn chain_key_get(key: str) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_get")? }
-    fn chain_key_find(public_key: str) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_find")? }
-    fn chain_key_set_account(req: ChainKeyAccountReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_set_account")? }
-    fn chain_key_tag(req: ChainKeyTagReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_tag")? }
-    fn chain_key_retire(key: str) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_retire")? }
-    fn chain_key_activate(key: str) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_activate")? }
-    fn chain_key_delete(req: ChainKeyDeleteReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_delete")? }
-    fn chain_key_password_change(req: ChainKeyPasswordReq) -> bool fails { rpcbin.Fault } { rpcbin.not_made("chain_key_password_change")? }
-    fn chain_sign(req: ChainSignReq) -> ChainSignature fails { rpcbin.Fault } { rpcbin.not_made("chain_sign")? }
-    fn chain_key_export(req: ChainKeyExportReq) -> str fails { rpcbin.Fault } { rpcbin.not_made("chain_key_export")? }
-    fn chain_key_import_envelope(req: ChainKeyEnvelopeReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_import_envelope")? }
-    fn chain_key_reveal(req: ChainKeyRevealReq) -> ChainKeySecret fails { rpcbin.Fault } { rpcbin.not_made("chain_key_reveal")? }
+    fn chain_key_create(req: ChainKeyCreateReq) -> ChainKeyCreated fails { rpcbin.Fault } { let made = make_chain(asker()?, req)?; ChainKeyCreated { key: shown_chain(made.row), mnemonic: made.words.clone() } }
+    fn chain_key_import(req: ChainKeyImportReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(take_chain(asker()?, req)?) }
+    fn chain_key_list(chain: str) -> std.Vec<ChainKey> fails { rpcbin.Fault } { sweep_chain(asker()?)?; let only = std.text.trim(chain); [shown_chain(r) for r in chain_keys() if only.is_empty() || r.chain == only] }
+    fn chain_key_get(key: str) -> ChainKey fails { rpcbin.Fault } { shown_chain(chain_named(key)?) }
+    fn chain_key_find(public_key: str) -> ChainKey fails { rpcbin.Fault } { shown_chain(chain_with(public_key)?) }
+    fn chain_key_set_account(req: ChainKeyAccountReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(set_account(asker()?, req)?) }
+    fn chain_key_tag(req: ChainKeyTagReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(tag_chain(asker()?, req)?) }
+    fn chain_key_retire(key: str) -> ChainKey fails { rpcbin.Fault } { shown_chain(retire_chain(asker()?, key)?) }
+    fn chain_key_activate(key: str) -> ChainKey fails { rpcbin.Fault } { shown_chain(wake_chain(asker()?, key)?) }
+    fn chain_key_delete(req: ChainKeyDeleteReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(delete_chain(asker()?, req.key, req.confirm)?) }
+    fn chain_key_password_change(req: ChainKeyPasswordReq) -> bool fails { rpcbin.Fault } { change_password(asker()?, req)?; true }
+    fn chain_sign(req: ChainSignReq) -> ChainSignature fails { rpcbin.Fault } { let Some(bytes) = router.from_base64(std.text.trim(req.payload_b64)) else { fail store.refused("payload_b64 is not base64: Invalid symbol") }; sign_chain(asker()?, req, bytes)? }
+    fn chain_key_export(req: ChainKeyExportReq) -> str fails { rpcbin.Fault } { export_chain(asker()?, req)? }
+    fn chain_key_import_envelope(req: ChainKeyEnvelopeReq) -> ChainKey fails { rpcbin.Fault } { shown_chain(import_chain(asker()?, req)?) }
+    fn chain_key_reveal(req: ChainKeyRevealReq) -> ChainKeySecret fails { rpcbin.Fault } { reveal_chain(asker()?, req)? }
     fn signing_status() -> SigningStatus fails { rpcbin.Fault } {
         let (all, keys) = (masters(), all_working())
         SigningStatus { ok: true, production: Ring.rules().production, master_count: all.len().to_u32(), working_count: keys.len().to_u32(), active_count: [w.id.clone() for w in keys if w.status == "active"].len().to_u32(), store_root: root() }

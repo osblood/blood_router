@@ -52,7 +52,7 @@ pub fn sign(by: Asker, profile: str, print: str, purpose: str, text: Vec<u8>, re
     made
 }
 
-priv fn broke_policy(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "policy violation: $why" } }
+pub fn broke_policy(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "policy violation: $why" } }
 
 priv fn not_for_guests(f: router.pgp.Facts, purpose: str) -> str {
     if !f.guest { return "" }
@@ -216,12 +216,13 @@ pub fn decrypt(by: Asker, req: DecryptParams) -> Vec<u8> needs { Ring, router.Bo
 pub fn begin_again(by: Asker, sure: bool) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
     let live = [m.clone() for m in masters() if m.status != "retired"]
     let (code, why) = if !sure { ("not_confirmed", "reset_all requires explicit confirmation (confirm: true)") }
-        else if !names_in("${root()}/chain").is_empty() { ("chain_keys_present", "reset_all is refused while chain keys exist; retire and delete them first") }
+        else if !chain_keys().is_empty() { ("chain_keys_present", "reset_all is refused while chain keys exist; retire and delete them first") }
         else if !live.is_empty() && !(for m in live { if is_open(m.id) { break true } } else { false }) { ("no_unlock_window", "reset_all requires an unlocked master; unlock one first") } else { ("", "") }
     if !code.is_empty() { say(by, "", "", "reset_all", "", "deny", code)?; fail barred(why) }
     let many = masters().len()
     Ring.close_all()
     for f in ["masters", "working", "certificates", "policies", "trust", "requests"] { drop_tree("${root()}/$f")? }
+    drop_file(chain_seal_path())?
     open_folders()?
     let old = Ring.restart(log_path(), AuditEvent { id: mint("ev")?, occurred_at: as_time(clock()), request_id: by.id.clone(), operation: CUT, decision: "allow", reason_code: "masters=$many clean_slate" })?
     say(by, "", "", "reset_all", "", "allow", "clean_slate discarded_chain=$old")?

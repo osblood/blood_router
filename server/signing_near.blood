@@ -1,0 +1,272 @@
+/// What a key for NEAR signs: a transaction, read before it is signed. The bytes are borsh. What is not exactly a
+/// transaction is not signed, and what it does is written in the log.
+namespace router.signing
+
+/// Why the bytes are no transaction.
+pub struct NotNear { pub why: str }
+
+priv const SHORT: str = "Unexpected length of input"
+/// A delegate in a delegate in a delegate means nothing. It would only use up the stack.
+priv const DEEP_MOST: u64 = 16
+
+// Numbers in another base.
+
+/// The digits of a long number, the smallest first.
+priv fn digits_of(number: [u8], from: u32, to: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in number {
+        let more = b.to_u32()
+        for i in 0..out.len() { more += out[i].to_u32() * from; out[i] = (more % to).to_u8(); more = more / to }
+        while more > 0 { out.push((more % to).to_u8()); more = more / to }
+    }
+    out
+}
+
+priv const BASE58: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+pub fn base58(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { if b != 0 { break }; out.push("1") }
+    let digits = digits_of(bytes, 256, 58)
+    for i in 0..digits.len() { let d = digits[digits.len() - 1 - i].to_u64(); out.push(BASE58[d..d + 1]) }
+    out
+}
+
+pub fn from_base58(x: str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = []
+    for c in x.chars() { let one = ""; one.push_char(c); digits.push((BASE58.find(one) catch { std.NotFound {} => return .None }).to_u8()) }
+    let out: Vec<u8> = []
+    for d in digits { if d != 0 { break }; out.push(0) }
+    let rest = digits_of(digits, 58, 256)
+    for i in 0..rest.len() { out.push(rest[rest.len() - 1 - i]) }
+    .Some(out)
+}
+
+// Names of accounts.
+
+/// What is wrong with the name of an account. Empty: nothing.
+pub fn account_fault(x: str) -> str {
+    if x.len() < 2 { return "the Account ID is too short" }
+    if x.len() > 64 { return "the Account ID is too long" }
+    let (at, between, last): (u64, bool, str) = (0, true, "")
+    for c in x.chars() {
+        last = ""
+        last.push_char(c)
+        let mark = c == '-' || c == '_' || c == '.'
+        if !mark && !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return "the Account ID contains an invalid character '$last' at index $at" }
+        if mark && between { return "the Account ID has a redundant separator '$last' at index $at" }
+        between = mark
+        at += 1
+    }
+    if between { "the Account ID has a redundant separator '$last' at index ${at - 1}" } else { "" }
+}
+
+/// The account a key signs for. Empty: the one that has the name of the key itself.
+pub fn account_name(x: Option<str>) -> str fails { rpcbin.Fault } {
+    let name = std.text.trim(x ?? "").clone()
+    if name.is_empty() { return "" }
+    let why = account_fault(name)
+    if !why.is_empty() { fail wrong("${std.json.encode(name)} is not a NEAR account id: $why") }
+    name
+}
+
+// A transaction.
+
+pub struct Tx {
+    pub signer: str,
+    /// `ed25519:…`, as it is written.
+    pub key: str,
+    /// The actions that give the whole account away.
+    pub full: Vec<str>,
+    /// What it does, a line for each action.
+    pub summary: str,
+}
+
+struct Walker { pub from: Vec<u8>, pub at: u64, pub in_order: bool = true }
+
+fn Walker.take(mut w: Walker, n: u64) -> Vec<u8> fails { NotNear } {
+    if n > w.from.len() - w.at { fail NotNear { why: SHORT } }
+    w.at += n
+    w.from[w.at - n..w.at].to_vec()
+}
+fn Walker.number(mut w: Walker, bytes: u64) -> u64 fails { NotNear } {
+    let n: u64 = 0
+    let raw = w.take(bytes)?
+    for i in 0..bytes { n = (n << 8) | raw[bytes - 1 - i].to_u64() }
+    n
+}
+/// A number of 128 bits, in decimal: so many yoctoNEAR.
+fn Walker.amount(mut w: Walker) -> str fails { NotNear } {
+    let raw = w.take(16)?
+    let digits = digits_of([raw[15 - i] for i in 0..16], 256, 10)
+    if digits.is_empty() { "0" } else { std.text.join(["${digits[digits.len() - 1 - i]}" for i in 0..digits.len()], "") }
+}
+fn Walker.blob(mut w: Walker) -> Vec<u8> fails { NotNear } { let n = w.number(4)?; w.take(n)? }
+fn Walker.text(mut w: Walker) -> str fails { NotNear } {
+    let raw = w.blob()?
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail NotNear { why: "invalid utf-8 sequence" } }
+}
+fn Walker.account(mut w: Walker) -> str fails { NotNear } {
+    let name = w.text()?
+    let why = account_fault(name)
+    if !why.is_empty() { fail NotNear { why: "invalid value: \"$name\", $why" } }
+    name
+}
+fn Walker.key(mut w: Walker) -> str fails { NotNear } {
+    match w.number(1)? { 0 => "ed25519:${base58(w.take(32)?)}", 1 => "secp256k1:${base58(w.take(64)?)}", n => fail NotNear { why: "Invalid key type byte index: $n" } }
+}
+
+fn odd(tag: u64) -> NotNear { NotNear { why: "Unexpected variant tag: $tag" } }
+
+/// What somebody with a new key may do. `full` is everything.
+fn Walker.permission(mut w: Walker) -> str fails { NotNear } {
+    match w.number(1)? {
+        0 => {
+            let most = match w.number(1)? { 0 => "unlimited", 1 => w.amount()?, n => fail NotNear { why: "Invalid Option representation: $n. The first byte must be 0 or 1" } }
+            let receiver = w.text()?
+            let names: Vec<str> = []
+            for _ in 0..w.number(4)? { names.push(w.text()?) }
+            "function_call(receiver=$receiver, methods=[${std.text.join(names, ",")}], allowance=$most)"
+        },
+        1 => "full",
+        n => fail odd(n),
+    }
+}
+
+fn Walker.contract(mut w: Walker) -> str fails { NotNear } {
+    match w.number(1)? { 0 => "CodeHash(${base58(w.take(32)?)})", 1 => "AccountId(AccountId(${std.json.encode(w.account()?)}))", n => fail odd(n) }
+}
+
+struct Did { pub line: str, pub full: str = "" }
+
+fn Walker.action(mut w: Walker, deep: u64) -> Did fails { NotNear } {
+    match w.number(1)? {
+        0 => Did { line: "CreateAccount" },
+        1 => Did { line: "DeployContract code=${w.blob()?.len()} bytes", full: "DeployContract" },
+        2 => {
+            let (name, args, gas, sum) = (w.text()?, w.blob()?, w.number(8)?, w.amount()?)
+            Did { line: "FunctionCall method=$name deposit=$sum gas=$gas args=${args.len()} bytes" }
+        },
+        3 => Did { line: "Transfer deposit=${w.amount()?}" },
+        4 => { let (sum, key) = (w.amount()?, w.key()?); Did { line: "Stake stake=$sum public_key=$key" } },
+        5 => {
+            let (key, _, may) = (w.key()?, w.number(8)?, w.permission()?)
+            Did { line: "AddKey public_key=$key access=$may", full: if may == "full" { "AddKey(full access)" } else { "" } }
+        },
+        6 => Did { line: "DeleteKey public_key=${w.key()?}" },
+        7 => Did { line: "DeleteAccount beneficiary=${w.account()?}", full: "DeleteAccount" },
+        8 => {
+            if deep >= DEEP_MOST { fail NotNear { why: "a delegate within a delegate, more than $DEEP_MOST times" } }
+            let (sender, receiver, many) = (w.account()?, w.account()?, w.number(4)?)
+            for _ in 0..many { let _ = w.action(deep + 1)? }
+            let (_, until, _) = (w.number(8)?, w.number(8)?, w.key()?)
+            match w.number(1)? {
+                0 => { let sig = w.take(64)?; if sig[63] & 0xe0u8 != 0 { fail NotNear { why: "signature error" } } },
+                1 => { let _ = w.take(65)? },
+                n => fail NotNear { why: "Invalid key type byte index: $n" },
+            }
+            Did { line: "Delegate sender=$sender receiver=$receiver actions=$many max_block_height=$until" }
+        },
+        9 => { let code = w.blob()?.len(); let mode = match w.number(1)? { 0 => "CodeHash", 1 => "AccountId", n => fail odd(n) }; Did { line: "DeployGlobalContract code=$code bytes mode=$mode" } },
+        10 => Did { line: "UseGlobalContract contract=${w.contract()?}", full: "UseGlobalContract" },
+        11 => {
+            let tag = w.number(1)?
+            if tag != 0 { fail odd(tag) }
+            let _ = w.contract()?
+            let before: Option<Vec<u8>> = .None
+            for _ in 0..w.number(4)? {
+                let (key, _) = (w.blob()?, w.blob()?)
+                if before is .Some(b) { if !comes_before(b, key) { w.in_order = false } }
+                before = .Some(key)
+            }
+            Did { line: "DeterministicStateInit deposit=${w.amount()?}" }
+        },
+        12 => {
+            let (key, many, may) = (w.key()?, w.number(4)?, w.permission()?)
+            Did { line: "AddGasKey public_key=$key nonces=$many access=$may", full: if may == "full" { "AddGasKey(full access)" } else { "" } }
+        },
+        13 => Did { line: "DeleteGasKey public_key=${w.key()?}" },
+        14 => { let (key, sum) = (w.key()?, w.amount()?); Did { line: "TransferToGasKey public_key=$key deposit=$sum" } },
+        n => fail odd(n),
+    }
+}
+
+fn comes_before(a: Vec<u8>, b: Vec<u8>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// Reads a transaction. The bytes must be the only ones that say the same: the hash that is signed is that of the bytes.
+pub fn read_tx(bytes: Vec<u8>) -> Tx fails { NotNear } {
+    if bytes.len() < 2 { fail NotNear { why: "too short" } }
+    let newer = bytes[0] == 1 && bytes[1] != 0
+    let w = Walker { from: bytes.clone(), at: if newer { 1 } else { 0 } }
+    let (signer, key, nonce, receiver, block) = (w.account()?, w.key()?, w.number(8)?, w.account()?, base58(w.take(32)?))
+    let lines: Vec<str> = []
+    let full: Vec<str> = []
+    for _ in 0..w.number(4)? {
+        let a = w.action(0)?
+        if !a.full.is_empty() { full.push(a.full.clone()) }
+        lines.push(a.line.clone())
+    }
+    let fee = if newer { " priority_fee=${w.number(8)?}" } else { "" }
+    if w.at != bytes.len() { fail NotNear { why: "Not all bytes read" } }
+    if !w.in_order { fail NotNear { why: "the bytes are not the canonical encoding" } }
+    let head = "near_transaction signer=$signer receiver=$receiver nonce=$nonce block_hash=$block$fee"
+    Tx { signer, key, full, summary: if lines.is_empty() { head } else { "$head\n${std.text.join(lines, "\n")}" } }
+}
+
+priv fn le(n: u64, bytes: u64) -> Vec<u8> { [((n >> (8 * i).to_u32()) & 255).to_u8() for i in 0..bytes] }
+priv fn said(x: str) -> Vec<u8> { let out = le(x.len(), 4); out.append_move(std.bytes.of_str(x)); out }
+priv fn glued(parts: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for p in parts { out.append_move(p.clone()) }; out }
+priv fn tx_of(actions: Vec<Vec<u8>>) -> Vec<u8> {
+    glued([said("alice.near"), [0u8], Vec.filled(32, 9u8), le(7, 8), said("token.near"), Vec.filled(32, 3u8), le(actions.len(), 4), glued(actions)])
+}
+priv fn pay() -> Vec<u8> { glued([[3u8], le(5, 8), le(0, 8)]) }
+priv fn why_not(bytes: Vec<u8>) -> str { try { let _ = read_tx(bytes)?; "" } catch { NotNear { why } => why } }
+
+test "base58 goes both ways" {
+    assert base58(std.bytes.of_str("Hello World!")) == "2NEpo7TZRRrLZSi2U"
+    assert base58([0u8, 0, 40, 127, 180, 205]) == "11233QC4"
+    assert base58([]) == "" && base58([0u8]) == "1"
+    assert rpcbin.hex(from_base58("11233QC4") ?? []) == "0000287fb4cd"
+    assert from_base58("0OIl") is .None && from_base58("é") is .None
+}
+
+test "names of accounts" {
+    assert account_fault("alice.near") == "" && account_fault("a-b_c.d0") == ""
+    assert account_fault("a") == "the Account ID is too short"
+    assert account_fault("Alice.near") == "the Account ID contains an invalid character 'A' at index 0"
+    assert account_fault("a..b") == "the Account ID has a redundant separator '.' at index 2"
+    assert account_fault("ab-") == "the Account ID has a redundant separator '-' at index 2"
+}
+
+test "a transaction says what it does" {
+    let call = glued([[2u8], said("ft_transfer"), said("{}"), le(30, 8), le(0, 8), le(1, 8)])
+    let t = read_tx(tx_of([pay(), call]))?
+    assert t.signer == "alice.near" && t.full.is_empty() && t.key == "ed25519:${base58(Vec.filled(32, 9u8))}"
+    assert t.summary == "near_transaction signer=alice.near receiver=token.near nonce=7 block_hash=${base58(Vec.filled(32, 3u8))}\nTransfer deposit=5\nFunctionCall method=ft_transfer deposit=18446744073709551616 gas=30 args=2 bytes"
+    let newer = glued([[1u8], tx_of([pay()]), le(11, 8)])
+    assert read_tx(newer)?.summary.contains(" priority_fee=11\n")
+    let key = glued([[0u8], Vec.filled(32, 1u8)])
+    let all = read_tx(tx_of([pay(), glued([[5u8], key.clone(), le(0, 8), [1u8]]), glued([[7u8], said("bob.near")])]))?
+    assert std.text.join(all.full, ", ") == "AddKey(full access), DeleteAccount"
+    let some = read_tx(tx_of([glued([[5u8], key, le(0, 8), [0u8, 0], said("x.near"), le(2, 4), said("a"), said("b")])]))?
+    assert some.full.is_empty() && some.summary.ends_with("access=function_call(receiver=x.near, methods=[a,b], allowance=unlimited)")
+}
+
+priv fn state(a: str, b: str) -> Vec<u8> { glued([[11u8, 0, 0], Vec.filled(32, 1u8), le(2, 4), said(a), said("x"), said(b), said("y"), le(0, 8), le(0, 8)]) }
+
+test "what is no transaction is not one" {
+    assert why_not([]) == "too short"
+    assert why_not(std.bytes.of_str("hello world, this is not borsh")) == SHORT
+    assert why_not(Vec.filled(32, 0x40u8)) == SHORT
+    assert why_not(glued([tx_of([pay()]), [0u8]])) == "Not all bytes read"
+    assert why_not(tx_of([[15u8]])) == "Unexpected variant tag: 15"
+    // The same names in another order would be another hash for the same thing.
+    assert why_not(tx_of([state("a", "b")])) == "" && why_not(tx_of([state("b", "a")])) == "the bytes are not the canonical encoding" && why_not(tx_of([state("a", "a")])) == "the bytes are not the canonical encoding"
+    // Delegates in each other, as deep as one likes.
+    let inner = pay()
+    for _ in 0..40 { inner = glued([[8u8], said("al.near"), said("bo.near"), le(1, 4), inner, le(1, 8), le(2, 8), [0u8], Vec.filled(32, 1u8), [0u8], Vec.filled(64, 0u8)]) }
+    assert why_not(tx_of([inner])).starts_with("a delegate within a delegate")
+}
