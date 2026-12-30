@@ -2,7 +2,7 @@
 namespace router.intent
 
 /// `/api/intent.json` of a service: what the service as a whole is for. Many have none.
-priv fn module_file(path: str) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } {
+pub fn module_file(path: str) -> Vec<u8> needs { std.sys.Net, std.tasks.Tasks } {
     let got = with_timeout(std.time.millis(2000)) { router.fetch(path.replace("/rpc_bin.sock", "/rpc.sock"), "/api/intent.json") } catch { std.tasks.Timeout { .. } => .None }
     got ?? []
 }

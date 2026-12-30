@@ -1,0 +1,147 @@
+/// Where the catalog is kept: a database of its own, beside that of the router. An admin may ask it anything in SQL
+/// (`catalog_query`), so nothing else may be in it. It can be thrown away: all but what was declared is read again.
+///
+/// Every method and type is there once, also when many services or versions have it. The names of the tables and their
+/// columns are those of hero_router, since people write questions for them.
+namespace router.catalog
+
+/// Another number makes the file anew.
+priv const LAYOUT: i64 = 1
+
+priv const TABLES: str = "
+CREATE TABLE hero (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT    NOT NULL UNIQUE,
+    generation  INTEGER NOT NULL,
+    scanned_at  TEXT    NOT NULL,
+    heard_at    INTEGER NOT NULL,
+    scan_ms     INTEGER NOT NULL,
+    hash        TEXT    NOT NULL,
+    source_hash TEXT    NOT NULL,
+    skipped     TEXT    NOT NULL
+);
+CREATE TABLE run (
+    hero       INTEGER NOT NULL,
+    service    TEXT    NOT NULL,
+    version    INTEGER NOT NULL,
+    commit_sha TEXT    NOT NULL,
+    release    TEXT    NOT NULL,
+    title      TEXT    NOT NULL,
+    note       TEXT    NOT NULL,
+    live       INTEGER NOT NULL,
+    spec_hash  TEXT    NOT NULL,
+    PRIMARY KEY (hero, service)
+) WITHOUT ROWID;
+CREATE INDEX run_version ON run (version);
+CREATE TABLE version (id INTEGER PRIMARY KEY, service TEXT NOT NULL, hash TEXT NOT NULL, UNIQUE (service, hash));
+CREATE TABLE version_domain (version INTEGER NOT NULL, domain INTEGER NOT NULL, PRIMARY KEY (version, domain)) WITHOUT ROWID;
+CREATE INDEX version_domain_domain ON version_domain (domain);
+CREATE TABLE domain (
+    id      INTEGER PRIMARY KEY,
+    service TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    hash    TEXT NOT NULL,
+    line    TEXT NOT NULL,
+    body    TEXT NOT NULL,
+    UNIQUE (service, name, hash)
+);
+CREATE TABLE source (spec_hash TEXT NOT NULL, domain INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (spec_hash, domain)) WITHOUT ROWID;
+CREATE TABLE run_source (hero INTEGER NOT NULL, domain INTEGER NOT NULL, spec_hash TEXT NOT NULL, PRIMARY KEY (hero, domain)) WITHOUT ROWID;
+CREATE TABLE method (
+    id         INTEGER PRIMARY KEY,
+    hash       TEXT    NOT NULL UNIQUE,
+    name       TEXT    NOT NULL,
+    line       TEXT    NOT NULL,
+    deprecated INTEGER NOT NULL,
+    body       TEXT    NOT NULL
+);
+CREATE INDEX method_name ON method (name);
+CREATE TABLE domain_method (domain INTEGER NOT NULL, place INTEGER NOT NULL, method INTEGER NOT NULL, wire_id BLOB, PRIMARY KEY (domain, place)) WITHOUT ROWID;
+CREATE INDEX domain_method_method ON domain_method (method, domain);
+CREATE INDEX domain_method_wire ON domain_method (wire_id);
+CREATE TABLE type (id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX type_name ON type (name);
+CREATE TABLE domain_type (domain INTEGER NOT NULL, type INTEGER NOT NULL, PRIMARY KEY (domain, type)) WITHOUT ROWID;
+CREATE INDEX domain_type_type ON domain_type (type, domain);
+CREATE TABLE method_ref (method INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (method, name)) WITHOUT ROWID;
+CREATE INDEX method_ref_name ON method_ref (name, method);
+CREATE TABLE type_ref (type INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (type, name)) WITHOUT ROWID;
+CREATE INDEX type_ref_name ON type_ref (name, type);
+CREATE TABLE field (type INTEGER NOT NULL, place INTEGER NOT NULL, type_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, required INTEGER NOT NULL, note TEXT NOT NULL, PRIMARY KEY (type, place)) WITHOUT ROWID;
+CREATE TABLE param (method INTEGER NOT NULL, place INTEGER NOT NULL, method_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, required INTEGER NOT NULL, note TEXT NOT NULL, PRIMARY KEY (method, place)) WITHOUT ROWID;
+CREATE TABLE result (method INTEGER PRIMARY KEY, method_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
+CREATE TABLE type_info (type INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL, values_json TEXT NOT NULL);
+CREATE TABLE seen (service TEXT PRIMARY KEY, stamp TEXT NOT NULL, skipped TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE declared (service TEXT PRIMARY KEY, version TEXT NOT NULL, docs TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE said (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE VIEW field_name AS SELECT DISTINCT name, type FROM field;
+CREATE VIEW offer AS
+SELECT h.name AS hero, r.service AS service, r.commit_sha AS commit_sha, r.release AS release, r.live AS live, d.name AS domain, m.name AS method, m.line AS line,
+       lower(hex(dm.wire_id)) AS wire_id, h.id AS hero_id, r.version AS version_id, d.id AS domain_id, m.id AS method_id
+FROM hero h
+JOIN run r             ON r.hero = h.id
+JOIN version_domain vd ON vd.version = r.version
+JOIN domain d          ON d.id = vd.domain
+JOIN domain_method dm  ON dm.domain = d.id
+JOIN method m          ON m.id = dm.method;
+"
+
+pub const LOCAL: str = "local"
+
+pub struct Memory {
+    /// When the services were last looked at, in ms. 0: never.
+    pub looked_at: u64 = 0,
+    pub problem: str = "",
+}
+
+/// The database of the catalog, for code that has that of the router at hand too: see `OnShelf`.
+pub service Shelf {
+    /// Brings the catalog up to date with what runs here. `all`: reads also what did not change.
+    fn look(all: bool) fails { rpcbin.Fault }
+    fn problem() -> str
+    fn file() -> str
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error }
+    fn exec_script(s: str) fails { sql.Error }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
+    fn commit(tx_id: u64) fails { sql.Error }
+    fn rollback(tx_id: u64) fails { sql.Error }
+}
+
+pub layer Shelf.Kept(memory: std.sync.Mutex<Memory>, path: str): Shelf needs { sql.Db, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // One look at a time: who comes in between waits, and has the answer of the other.
+    fn look(all: bool) fails { rpcbin.Fault } { memory.with { mut m => look_in(mut m, all) catch { e => fail store.broken(e) } } }
+    fn problem() -> str { memory.with { mut m => m.problem.clone() } }
+    fn file() -> str { path.clone() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+/// SQL goes to the catalog.
+pub layer OnShelf: sql.Db needs { Shelf } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Shelf.run(tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { Shelf.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Shelf.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { Shelf.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { Shelf.rollback(tx_id)? }
+}
+
+/// Whether the file has the tables of this program: one of another build is made again.
+pub fn is_ours() -> bool needs { sql.Db } fails { sql.Error } {
+    let there = sql"SELECT count(*) FROM sqlite_schema".scalar<i64>()?
+    let made = sql"PRAGMA user_version".scalar<i64>()?
+    if there == 0 {
+        sql.exec_script(TABLES)?
+        sql.exec_script("PRAGMA user_version = $LAYOUT;")?
+        return true
+    }
+    made == LAYOUT
+}
+
+pub fn said(key: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT value FROM said WHERE key = $key".scalar_opt<str>()? ?? "" }
+pub fn say(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO said (key, value) VALUES ($key, $value) ON CONFLICT (key) DO UPDATE SET value = excluded.value".exec()?
+}

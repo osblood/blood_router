@@ -159,4 +159,27 @@ is "the door takes a vault by name" "$(door "/local/hero_proc/api/system/rpc?vid
 is "and refuses one that is not there" "$(door /local/hero_proc/api/system/rpc -H 'X-VID: 999' -d "$P")$(door '/local/hero_proc/api/system/rpc?vid=nope' -d "$P")" "a.count('-32005') == 2"
 is "and two that differ" "$(door "/local/hero_proc/api/system/rpc?vid=$V" -H 'X-VID: 0' -d "$P")" "a['error']['code'] == -32600"
 is "a vault is taken away" "$(vault vault_remove '{"vid":1}')$(vault vault_get '{"key":"1"}')" "a.startswith('true') and '-32005' in a"
+
+# The catalog: what was declared stands beside what runs, and a question in SQL can do no harm.
+cat_() { call catalog "$@"; }
+L='{"loc":{"location":"local"}}'
+SPEC='{\"info\":{\"title\":\"T\",\"version\":\"3\"},\"methods\":[{\"name\":\"test_only_here\",\"description\":\"For a test\",\"params\":[]}]}'
+is "a service is declared" "$(cat_ catalog_service_declare "{\"req\":{\"service\":\"test_declared\",\"domains\":[{\"domain\":\"d\",\"openrpc\":\"$SPEC\"}]}}")" "a['repos_read_at'] and a['declared'] >= 1"
+is "it is there, and does not run" "$(cat_ catalog_service_get '{"svc":{"location":"local","service":"test_declared"}}')" "a['version'] == '3' and not a['live'] and a['methods'] == 1"
+is "it is not among those that run" "$(cat_ catalog_service_list "$L")" "'hero_proc' in [s['service'] for s in a] and 'test_declared' not in [s['service'] for s in a]"
+is "its method is found" "$(cat_ catalog_find '{"req":{"words":"test_only_here"}}')" "a['total'] == 1 and not a['hits'][0]['live']"
+is "what runs wins from what is declared" "$(cat_ catalog_service_declare "{\"req\":{\"service\":\"hero_proc\",\"domains\":[{\"domain\":\"d\",\"openrpc\":\"$SPEC\"}]}}" >/dev/null; cat_ catalog_service_get '{"svc":{"location":"local","service":"hero_proc"}}')" "a['live'] and a['methods'] > 100"
+is "no JSON is not declared" "$(cat_ catalog_service_declare '{"req":{"service":"test_declared","domains":[{"domain":"d","openrpc":"{"}]}}')" "'the spec is not JSON' in a"
+is "what was declared is forgotten" "$(cat_ location_repos_drop "$L")$(cat_ catalog_service_get '{"svc":{"location":"local","service":"test_declared"}}')" "a.startswith('true') and '-32002' in a"
+is "and hero_proc is still there" "$(cat_ catalog_service_get '{"svc":{"location":"local","service":"hero_proc"}}')" "a['live'] and a['methods'] > 100"
+is "a service that runs is not waited for" "$(cat_ catalog_service_wait '{"req":{"location":"local","service":"hero_proc","timeout_ms":5000}}')" "a['service'] == 'hero_proc'"
+is "a whole new look" "$(cat_ location_get "$L" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])') $(cat_ location_rescan "$L" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')" "int(a.split()[1]) == int(a.split()[0]) + 1"
+is "and nothing is old" "$(cat_ location_check '{"req":{"locations":[]}}')" "not a[0]['stale'] and a[0]['hash'] == a[0]['live_hash'] and len(a[0]['hash']) == 32"
+sql() { cat_ catalog_query "{\"req\":{\"sql\":\"$1\",\"max\":${2:-0}}}"; }
+is "a question in SQL" "$(sql "SELECT count(*) FROM run WHERE live = 1")" "a['columns'] and int(json.loads(a['rows'][0])[0]) >= 3"
+is "only as many rows as asked" "$(sql "SELECT name FROM method" 3)" "len(a['rows']) == 3 and a['more']"
+is "it sees only the catalog" "$(sql "SELECT name FROM sqlite_schema" 1000)" "not [r for r in a['rows'] if 'secret' in r or 'osis' in r or 'user' in r]"
+is "it changes nothing" "$(sql "DELETE FROM run")$(sql "DROP TABLE run")$(sql "SELECT count(*) FROM run")" "a.count('-32602') == 2 and 'columns' in a"
+is "one without end is stopped" "$(sql "SELECT count(*) FROM method a, method b WHERE instr(a.body || b.body, 'nothing has this') > 0")" "'interrupted' in a"
+is "and leaves no process behind" "$(pgrep -fc -- '--catalog-ask' || true)" "a == 0"
 echo "$good steps are good"

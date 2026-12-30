@@ -1,0 +1,436 @@
+/// Answers from the tables of the catalog.
+namespace router.catalog
+
+pub const EVERY: str = "*"
+priv const USUAL: u64 = 50
+priv const MOST: u64 = 200
+/// How many Heroes a hit names.
+priv const NAMED: u64 = 10
+
+@derive(sql.Row) priv struct RunRow {
+    priv r#service: str, priv title: str, priv release: str, priv commit_sha: str, priv note: str, priv live: i64, priv spec_hash: str, priv version: i64
+}
+@derive(sql.Row) priv struct Count { priv version: i64, priv name: str, priv methods: i64 }
+@derive(sql.Row) priv struct DomainOf { priv id: i64, priv name: str, priv line: str, priv body: str, priv spec_hash: str, priv live: i64 }
+@derive(sql.Row) priv struct Brief { priv id: i64, priv name: str, priv line: str, priv deprecated: i64 }
+@derive(sql.Row) priv struct Whole { priv id: i64, priv line: str, priv body: str, priv wire_id: Option<Vec<u8>> }
+@derive(sql.Row) priv struct TypeOf { priv id: i64, priv name: str, priv body: str }
+@derive(sql.Row) priv struct FieldRow { priv name: str, priv kind: str, priv required: i64, priv note: str }
+@derive(sql.Row) priv struct InfoRow { priv name: str, priv kind: str, priv note: str, priv values_json: str }
+@derive(sql.Row) priv struct Found {
+    priv r#service: str, priv domain: str, priv method: str, priv line: str, priv hash: str, priv wire_id: Option<Vec<u8>>, priv place: i64, priv live: i64, priv hero: str, priv domain_id: i64, priv method_id: i64
+}
+@derive(sql.Row) priv struct Pair { priv domain: i64, priv name: str }
+@derive(sql.Row, Copy) priv struct Both { priv domain: i64, priv method: i64 }
+@derive(sql.Row) priv struct VersionRow { priv version: i64, priv hero: i64, priv commit_sha: str }
+@derive(sql.Row) priv struct VersionOf { priv hash: str, priv domains: i64, priv methods: i64 }
+@derive(sql.Row) priv struct Runs { priv name: str, priv commit_sha: str, priv release: str, priv live: i64 }
+@derive(sql.Row) priv struct Form { priv name: str, priv form: str }
+@derive(sql.Row) pub struct HeroRow {
+    pub id: i64, pub name: str, pub generation: i64, pub scanned_at: str, pub scan_ms: i64, pub hash: str, pub source_hash: str, pub skipped: str
+}
+@derive(sql.Row, Copy) pub struct Totals { pub services: i64, pub domains: i64, pub methods: i64 }
+
+pub fn route(location: str, service_name: str, domain: str) -> str { "/$location/$service_name/api/$domain/rpc" }
+
+pub fn hero(name: str) -> Option<HeroRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, generation, scanned_at, scan_ms, hash, source_hash, skipped FROM hero WHERE name = $name".query_opt<HeroRow>()?
+}
+
+pub fn totals(id: i64) -> Totals needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(DISTINCT r.service) AS services, count(DISTINCT vd.domain) AS domains, count(dm.method) AS methods FROM run r
+        JOIN version_domain vd ON vd.version = r.version LEFT JOIN domain_method dm ON dm.domain = vd.domain WHERE r.hero = $id AND r.live = 1".query_as<Totals>()?[0]
+}
+
+/// The services of a Hero by name, or the one with this name.
+pub fn services(h: HeroRow, name: Option<str>) -> Vec<CatalogService> needs { sql.Db } fails { sql.Error } {
+    let id = h.id
+    let only = if name is .Some(n) { sql" AND service = $n" } else { sql"" }
+    let rows = sql"SELECT service, title, release, commit_sha, note, live, spec_hash, version FROM run WHERE hero = $id$only ORDER BY service".query_as<RunRow>()?
+    let of = if rows.len() == 1 { let v = rows[0].version; sql"WHERE vd.version = $v" } else { sql"" }
+    let domains = sql"SELECT vd.version AS version, d.name AS name, count(dm.method) AS methods FROM version_domain vd JOIN domain d ON d.id = vd.domain
+        LEFT JOIN domain_method dm ON dm.domain = d.id $of GROUP BY vd.version, d.id, d.name ORDER BY d.name".query_as<Count>()?
+    let out: Vec<CatalogService> = []
+    for r in rows {
+        let names: Vec<str> = []
+        let methods: i64 = 0
+        for d in domains { if d.version == r.version { names.push(d.name.clone()); methods += d.methods } }
+        out.push(CatalogService {
+            location: h.name.clone(), r#service: r.r#service.clone(), title: if r.title.is_empty() { r.r#service.clone() } else { r.title.clone() }, version: r.release.clone(), commit: r.commit_sha.clone(),
+            description: r.note.clone(), domains: names, methods: methods.to_u32(), spec_hash: r.spec_hash.clone(), live: r.live != 0,
+        })
+    }
+    out
+}
+
+priv fn domains_of(h: HeroRow, service_name: str, domain: Option<str>) -> Vec<DomainOf> needs { sql.Db } fails { sql.Error } {
+    let id = h.id
+    let only = if domain is .Some(d) { sql" AND d.name = $d" } else { sql"" }
+    sql"SELECT d.id AS id, d.name AS name, d.line AS line, d.body AS body, s.spec_hash AS spec_hash, r.live AS live FROM run r JOIN version_domain vd ON vd.version = r.version
+        JOIN domain d ON d.id = vd.domain JOIN run_source s ON s.hero = r.hero AND s.domain = d.id WHERE r.hero = $id AND r.service = $service_name$only ORDER BY d.name".query_as<DomainOf>()?
+}
+
+priv fn briefs_in(domain: i64) -> Vec<Brief> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id AS id, m.name AS name, m.line AS line, m.deprecated AS deprecated FROM domain_method dm JOIN method m ON m.id = dm.method WHERE dm.domain = $domain AND m.name <> '' ORDER BY dm.place".query_as<Brief>()?
+}
+
+pub fn domains(h: HeroRow, service_name: str, domain: Option<str>) -> Vec<CatalogDomain> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<CatalogDomain> = []
+    for d in domains_of(h, service_name, domain)? {
+        let info = router.sub(std.json.Value.parse(d.body) ?? std.json.Value.Null, "info")
+        out.push(CatalogDomain {
+            location: h.name.clone(), r#service: service_name.clone(), domain: d.name.clone(), title: router.raw_text(info, "title"), version: router.raw_text(info, "version"),
+            description: router.clean_text(info, "description"), summary: d.line.clone(), methods: [m.name.clone() for m in briefs_in(d.id)?], spec_hash: d.spec_hash.clone(),
+            route: route(h.name, service_name, d.name), live: d.live != 0,
+        })
+    }
+    out
+}
+
+pub fn briefs(h: HeroRow, service_name: str, domain: str) -> Option<Vec<CatalogMethodBrief>> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, service_name, .Some(domain.clone()))? {
+        return .Some([CatalogMethodBrief { method: m.name.clone(), summary: m.line.clone(), deprecated: m.deprecated != 0 } for m in briefs_in(d.id)?])
+    }
+    .None
+}
+
+/// The members of an object, by name.
+priv fn object_text(parts: Vec<(str, str)>) -> str {
+    let all = parts.clone()
+    all.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+    "{${std.text.join(["${router.json_text(name)}:$text" for (name, text) in all], ",")}}"
+}
+
+/// An object with its intent in it again.
+priv fn with_intent(v: std.json.Value, intent: std.json.Value) -> str {
+    if !v.is_object() || intent is .Null { return router.canonical(v) }
+    let parts = [(m.key.clone(), router.canonical(m.node)) for m in router.members(v)]
+    parts.push((INTENT, router.canonical(intent)))
+    object_text(parts)
+}
+
+/// The document of a domain exactly as the service gave it.
+pub fn document(h: HeroRow, service_name: str, domain: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, service_name, .Some(domain.clone()))? {
+        let (id, mark) = (d.id, d.spec_hash.clone())
+        let intent = router.elements(std.json.Value.parse(sql"SELECT intent FROM source WHERE spec_hash = $mark AND domain = $id".scalar<str>()?) ?? std.json.Value.Null)
+        let of_methods = if intent.len() == 3 { router.elements(intent[2]) } else { [] }
+        let bodies = sql.column<str>(sql"SELECT m.body FROM domain_method dm JOIN method m ON m.id = dm.method WHERE dm.domain = $id ORDER BY dm.place")?
+        let types = sql"SELECT t.id AS id, t.name AS name, t.body AS body FROM domain_type dt JOIN type t ON t.id = dt.type WHERE dt.domain = $id".query_as<TypeOf>()?
+        let parts: Vec<(str, str)> = []
+        for m in router.members(std.json.Value.parse(d.body) ?? std.json.Value.Null) {
+            let text = match m.key {
+                "info" => if intent.len() == 3 { with_intent(m.node, intent[1]) } else { router.canonical(m.node) },
+                "methods" => {
+                    let each: Vec<str> = []
+                    for i in 0..bodies.len() {
+                        if i < of_methods.len() && !(of_methods[i] is .Null) { each.push(with_intent(std.json.Value.parse(bodies[i]) ?? std.json.Value.Null, of_methods[i])) } else { each.push(bodies[i].clone()) }
+                    }
+                    "[${std.text.join(each, ",")}]"
+                },
+                "components" => object_text([(c.key.clone(), if c.key == "schemas" { object_text([(t.name.clone(), t.body.clone()) for t in types]) } else { router.canonical(c.node) }) for c in router.members(m.node)]),
+                _ => router.canonical(m.node),
+            }
+            parts.push((m.key.clone(), text))
+        }
+        if intent.len() == 3 && !(intent[0] is .Null) { parts.push((INTENT, router.canonical(intent[0]))) }
+        return .Some(object_text(parts))
+    }
+    .None
+}
+
+priv fn method_in(domain: i64, name: str) -> Option<Whole> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id AS id, m.line AS line, m.body AS body, dm.wire_id AS wire_id FROM domain_method dm JOIN method m ON m.id = dm.method WHERE dm.domain = $domain AND m.name = $name LIMIT 1".query_opt<Whole>()?
+}
+
+/// The types a definition needs, through others too, by name.
+priv fn needed(domain: i64, of: std.json.Value) -> Vec<TypeOf> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<TypeOf> = []
+    let met: Map<str, bool> = Map.new()
+    let due = names_in(of)
+    while due.try_pop() is .Some(name) {
+        if met.contains(name) { continue }
+        let _ = met.insert(name.clone(), true)
+        let .Some(t) = sql"SELECT t.id AS id, t.name AS name, t.body AS body FROM type t JOIN domain_type dt ON dt.type = t.id AND dt.domain = $domain WHERE t.name = $name LIMIT 1".query_opt<TypeOf>()? else { continue }
+        let ty = t.id
+        for next in sql.column<str>(sql"SELECT name FROM type_ref WHERE type = $ty")? { due.push(next.clone()) }
+        out.push(t.clone())
+    }
+    out.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+pub fn method(h: HeroRow, r: MethodRef) -> Option<CatalogMethod> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, r.r#service, .Some(r.domain.clone()))? {
+        let .Some(w) = method_in(d.id, r.method)? else { return .None }
+        let m: std.json.Value = std.json.Value.parse(w.body) ?? std.json.Value.Null
+        let types = object_text([(t.name.clone(), t.body.clone()) for t in needed(d.id, m)?])
+        let all: std.json.Value = std.json.Value.parse("{\"components\":{\"schemas\":$types}}") ?? std.json.Value.Null
+        let (input, each) = router.input_of(m, all)
+        let params: Vec<CatalogParam> = []
+        for p in router.elements(router.sub(m, "params")) {
+            if !(router.sub(p, "name") is .Str { .. }) { continue }
+            let name = router.raw_text(p, "name")
+            params.push(CatalogParam { name: name.clone(), description: router.clean_text(p, "description"), required: router.is_yes(p, "required"), schema: each.get(name) ?? "null" })
+        }
+        return .Some(CatalogMethod {
+            location: h.name.clone(), r#service: r.r#service.clone(), domain: r.domain.clone(), method: r.method.clone(), summary: w.line.clone(), description: router.clean_text(m, "description"), params,
+            result_name: router.clean_text(router.sub(m, "result"), "name"), input_schema: input, output_schema: router.output_of(m, all), deprecated: router.is_yes(m, "deprecated"),
+            crud_kind: router.clean_text(m, "x-crud-kind"), route: route(h.name, r.r#service, r.domain),
+        })
+    }
+    .None
+}
+
+priv fn fields_from(rows: Vec<FieldRow>) -> Vec<CatalogField> { [CatalogField { name: f.name.clone(), kind: f.kind.clone(), required: f.required != 0, note: f.note.clone() } for f in rows] }
+
+priv fn type_of(id: i64) -> CatalogType needs { sql.Db } fails { sql.Error } {
+    let t = sql"SELECT name, kind, note, values_json FROM type_info WHERE type = $id".query_as<InfoRow>()?[0].clone()
+    let fields = sql"SELECT name, kind, required, note FROM field WHERE type = $id ORDER BY place".query_as<FieldRow>()?
+    let all = router.elements(std.json.Value.parse(t.values_json) ?? std.json.Value.Null)
+    let words = router.texts(std.json.Value.parse(t.values_json) ?? std.json.Value.Null)
+    // Values that are no words are not shown, as in hero_router.
+    CatalogType { name: t.name.clone(), kind: t.kind.clone(), note: t.note.clone(), fields: fields_from(fields), values: if words.len() == all.len() { words } else { [] } }
+}
+
+pub fn shape(h: HeroRow, r: MethodRef) -> Option<CatalogShape> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, r.r#service, .Some(r.domain.clone()))? {
+        let .Some(w) = method_in(d.id, r.method)? else { return .None }
+        let id = w.id
+        let params = sql"SELECT name, kind, required, note FROM param WHERE method = $id ORDER BY place".query_as<FieldRow>()?
+        let types: Vec<CatalogType> = []
+        for t in needed(d.id, std.json.Value.parse(w.body) ?? std.json.Value.Null)? { types.push(type_of(t.id)?) }
+        return .Some(CatalogShape {
+            location: h.name.clone(), r#service: r.r#service.clone(), domain: r.domain.clone(), method: r.method.clone(), line: w.line.clone(), id: rpcbin.Bin { bytes: w.wire_id.clone() ?? [] },
+            route: route(h.name, r.r#service, r.domain), params: fields_from(params), result: sql"SELECT kind FROM result WHERE method = $id".scalar<str>()?, types,
+        })
+    }
+    .None
+}
+
+pub fn types(h: HeroRow, ask: CatalogTypeFind) -> Option<Vec<CatalogType>> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, ask.r#service, .Some(ask.domain.clone()))? {
+        let (id, name) = (d.id, ask.name.clone())
+        let only = if name.is_empty() { sql"" } else { sql" AND t.name = $name" }
+        let out: Vec<CatalogType> = []
+        for t in sql.column<i64>(sql"SELECT t.id FROM domain_type dt JOIN type t ON t.id = dt.type WHERE dt.domain = $id$only ORDER BY t.name")? { out.push(type_of(t)?) }
+        return .Some(out)
+    }
+    .None
+}
+
+/// `<domain>/<method>` by number, of every method that takes or gives this type, through others too.
+priv fn users_of(name: str) -> Map<str, bool> needs { sql.Db } fails { sql.Error } {
+    let up: Map<str, bool> = Map.new()
+    let due: Vec<Pair> = sql"SELECT dt.domain AS domain, t.name AS name FROM type t JOIN domain_type dt ON dt.type = t.id WHERE t.name = $name".query_as<Pair>()?
+    let asked: Map<str, Vec<Pair>> = Map.new()
+    let names: Vec<str> = []
+    while due.try_pop() is .Some(p) {
+        let key = "${p.domain}/${p.name}"
+        if up.contains(key) { continue }
+        let _ = up.insert(key, true)
+        let of = p.name.clone()
+        if !asked.contains(of) {
+            names.push(of.clone())
+            let _ = asked.insert(of.clone(), sql"SELECT dt.domain AS domain, t.name AS name FROM type_ref r JOIN type t ON t.id = r.type JOIN domain_type dt ON dt.type = t.id WHERE r.name = $of".query_as<Pair>()?)
+        }
+        for next in asked.get(of) ?? [] { if next.domain == p.domain { due.push(next.clone()) } }
+    }
+    let out: Map<str, bool> = Map.new()
+    for n in names {
+        let of = n.clone()
+        for b in sql"SELECT dm.domain AS domain, dm.method AS method FROM method_ref r JOIN domain_method dm ON dm.method = r.method WHERE r.name = $of".query_as<Both>()? {
+            if up.contains("${b.domain}/$of") { let _ = out.insert("${b.domain}/${b.method}", true) }
+        }
+    }
+    out
+}
+
+/// A hit while it is put together from its rows.
+priv struct Hit { priv score: u64, priv place: i64, priv rows: Vec<Found> }
+
+priv fn first_of(a: Found, b: Found) -> std.Ordering {
+    if a.live != b.live { return b.live.cmp(a.live) }
+    let (x, y) = (a.hero == LOCAL, b.hero == LOCAL)
+    if x != y { if x { .Less } else { .Greater } } else { std.text.cmp(a.hero, b.hero) }
+}
+
+pub fn find(ask: CatalogFind) -> CatalogHits needs { sql.Db } fails { sql.Error } {
+    let words = [w.clone() for w in router.one_line(ask.words).lower().split(" ") if !w.is_empty()]
+    let must: Vec<sql.Query> = [sql"m.name <> ''"]
+    for w in words { must.push(sql"(instr(lower(m.name), $w) > 0 OR instr(lower(m.line), $w) > 0 OR instr(lower(coalesce(m.body ->> '$$.description', '')), $w) > 0)") }
+    if ask.location != EVERY { let at = if ask.location.is_empty() { LOCAL } else { ask.location.clone() }; must.push(sql"h.name = $at") }
+    if !ask.r#service.is_empty() { let s = ask.r#service.clone(); must.push(sql"d.service = $s") }
+    if !ask.domain.is_empty() { let d = ask.domain.clone(); must.push(sql"d.name = $d") }
+    let all = sql.and_all(must)
+    let rows = sql"SELECT d.service AS service, d.name AS domain, m.name AS method, m.line AS line, m.hash AS hash, dm.wire_id AS wire_id, dm.place AS place, r.live AS live, h.name AS hero, d.id AS domain_id, m.id AS method_id
+        FROM hero h JOIN run r ON r.hero = h.id JOIN version_domain vd ON vd.version = r.version JOIN domain d ON d.id = vd.domain JOIN domain_method dm ON dm.domain = d.id JOIN method m ON m.id = dm.method WHERE $all".query_as<Found>()?
+    let users = if ask.uses_type.is_empty() { Map.new() } else { users_of(ask.uses_type)? }
+    let at: Map<str, u64> = Map.new()
+    let hits: Vec<Hit> = []
+    for r in rows {
+        if !ask.uses_type.is_empty() && !users.contains("${r.domain_id}/${r.method_id}") { continue }
+        let score: u64 = 0
+        let (name, line) = (r.method.lower(), r.line.lower())
+        for w in words { score += if name.contains(w) { 4 } else if line.contains(w) { 2 } else { 1 } }
+        let key = "${r.r#service}\n${r.domain}\n${r.method}\n${if r.wire_id is .Some(id) { rpcbin.hex(id) } else { r.hash.clone() }}"
+        let i = at.get(key) ?? hits.len()
+        if i < hits.len() {
+            hits[i].score = std.num.max(hits[i].score, score)
+            hits[i].place = std.num.min(hits[i].place, r.place)
+            hits[i].rows.push(r.clone())
+        } else { let _ = at.insert(key, hits.len()); hits.push(Hit { score, place: r.place, rows: [r.clone()] }) }
+    }
+    hits.sort_by() { a, b =>
+        let (x, y): (view Found, view Found) = (a.rows[0], b.rows[0])
+        if a.score != b.score { b.score.cmp(a.score) } else if x.r#service != y.r#service { std.text.cmp(x.r#service, y.r#service) } else if x.domain != y.domain { std.text.cmp(x.domain, y.domain) }
+        else if a.place != b.place { a.place.cmp(b.place) } else { std.text.cmp(x.method, y.method) }
+    }
+    let max = if ask.max == 0 { USUAL } else { std.num.min(ask.max.to_u64(), MOST) }
+    let out: Vec<CatalogHit> = []
+    for i in 0..std.num.min(max, hits.len()) {
+        let each = hits[i].rows.clone()
+        each.sort_by() { a, b => first_of(a, b) }
+        let lines = [r.line.clone() for r in each]
+        lines.sort()
+        out.push(CatalogHit {
+            r#service: each[0].r#service.clone(), domain: each[0].domain.clone(), method: each[0].method.clone(), line: lines[0].clone(), id: rpcbin.Bin { bytes: each[0].wire_id.clone() ?? [] },
+            live: each[0].live != 0, locations: [each[n].hero.clone() for n in 0..std.num.min(NAMED, each.len())], heroes: each.len().to_u32(),
+        })
+    }
+    CatalogHits { hits: out, total: hits.len().to_u32() }
+}
+
+/// Where the method with this id is: the Hero, and its names there.
+pub fn by_id(location: str, id: Vec<u8>) -> Option<MethodRef> needs { sql.Db } fails { sql.Error } {
+    let only = if location.is_empty() || location == EVERY { sql"" } else { sql" AND h.name = $location" }
+    let rows = sql"SELECT d.service AS service, d.name AS domain, m.name AS method, m.line AS line, m.hash AS hash, dm.wire_id AS wire_id, dm.place AS place, r.live AS live, h.name AS hero, d.id AS domain_id, m.id AS method_id
+        FROM domain_method dm JOIN method m ON m.id = dm.method JOIN domain d ON d.id = dm.domain JOIN version_domain vd ON vd.domain = d.id JOIN run r ON r.version = vd.version JOIN hero h ON h.id = r.hero
+        WHERE dm.wire_id = $id$only".query_as<Found>()?
+    rows.sort_by() { a, b => first_of(a, b) }
+    if rows.is_empty() { return .None }
+    .Some(MethodRef { location: rows[0].hero.clone(), r#service: rows[0].r#service.clone(), domain: rows[0].domain.clone(), method: rows[0].method.clone() })
+}
+
+pub fn versions(service_name: str, commit: str) -> Vec<CatalogVersion> needs { sql.Db } fails { sql.Error } {
+    let want = commit.lower()
+    // Of each version: how many run it, and the first Hero that does.
+    let all: Vec<(i64, u64, i64, bool)> = []
+    for r in sql"SELECT version, hero, commit_sha FROM run WHERE service = $service_name ORDER BY hero".query_as<VersionRow>()? {
+        let fits = r.commit_sha.starts_with(want)
+        let known = false
+        for i in 0..all.len() { if all[i].0 == r.version { all[i].1 += 1; if fits { all[i].3 = true }; known = true } }
+        if !known { all.push((r.version, 1, r.hero, fits)) }
+    }
+    all.sort_by() { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<CatalogVersion> = []
+    for (id, _, _, fits) in all {
+        if !fits { continue }
+        let v = sql"SELECT v.hash AS hash, count(DISTINCT vd.domain) AS domains, count(dm.method) AS methods FROM version v JOIN version_domain vd ON vd.version = v.id
+            LEFT JOIN domain_method dm ON dm.domain = vd.domain WHERE v.id = $id GROUP BY v.hash".query_as<VersionOf>()?[0].clone()
+        let runs = sql"SELECT h.name AS name, r.commit_sha AS commit_sha, r.release AS release, r.live AS live FROM run r JOIN hero h ON h.id = r.hero WHERE r.version = $id ORDER BY h.name <> $LOCAL, h.name".query_as<Runs>()?
+        out.push(CatalogVersion {
+            r#service: service_name.clone(), hash: v.hash.clone(), domains: v.domains.to_u32(), methods: v.methods.to_u32(),
+            runs: [CatalogVersionRun { location: r.name.clone(), commit: r.commit_sha.clone(), version: r.release.clone(), live: r.live != 0 } for r in runs],
+        })
+    }
+    out
+}
+
+/// The number of the version with this start of its commit or its mark: one that runs first.
+priv fn version_at(service_name: str, start: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if start.is_empty() { return .None }
+    let want = start.lower()
+    sql"SELECT v.id FROM version v JOIN run r ON r.version = v.id WHERE v.service = $service_name
+        AND (substr(r.commit_sha, 1, length($want)) = $want OR substr(v.hash, 1, length($want)) = $want) ORDER BY r.live DESC LIMIT 1".scalar_opt<i64>()?
+}
+
+priv fn forms(version: i64) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for f in sql"SELECT d.name || '.' || m.name AS name, coalesce(hex(dm.wire_id), m.hash) AS form FROM version_domain vd JOIN domain d ON d.id = vd.domain
+        JOIN domain_method dm ON dm.domain = d.id JOIN method m ON m.id = dm.method WHERE vd.version = $version".query_as<Form>()? { let _ = out.insert(f.name.clone(), f.form.clone()) }
+    out
+}
+
+/// What is in `b` and not in `a`.
+priv fn more_in(a: Map<str, str>, b: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = [k.clone() for (k, _) in b.entries() if !a.contains(k)]
+    out.sort()
+    out
+}
+
+pub fn compare(ask: CatalogCompare) -> Option<CatalogChanges> needs { sql.Db } fails { sql.Error } {
+    let .Some(from) = version_at(ask.r#service, ask.from)? else { return .None }
+    let .Some(to) = version_at(ask.r#service, ask.to)? else { return .None }
+    let (old, new) = (forms(from)?, forms(to)?)
+    let changed: Vec<str> = [k.clone() for (k, form) in new.entries() if (old.get(k) ?? form.clone()) != form]
+    changed.sort()
+    .Some(CatalogChanges { added: more_in(old, new), removed: more_in(new, old), changed })
+}
+
+/// What an intent says, or nothing when there is none.
+priv struct Says { priv has: bool = false, priv summary: str = "", priv description: str = "", priv purposes: Vec<str> = [], priv not_for: Vec<NotForRef> = [], priv keywords: Vec<str> = [], priv stale: bool = false }
+
+priv fn says_of(v: std.json.Value) -> Says {
+    if !v.is_object() { return Says {} }
+    Says {
+        has: true, summary: router.raw_text(v, "summary"), description: router.raw_text(v, "description"), purposes: router.texts(router.sub(v, "purposes")), keywords: router.texts(router.sub(v, "keywords")),
+        not_for: [NotForRef { text: router.raw_text(n, "text"), see: router.raw_text(n, "see") } for n in router.elements(router.sub(v, "not_for"))], stale: router.is_yes(v, "stale"),
+    }
+}
+
+priv fn full(x: str, other: str) -> str { if std.text.trim(x).is_empty() { other.clone() } else { x.clone() } }
+
+/// The parts of a stored intent: of `info`, and of each method.
+priv fn intent_parts(d: DomainOf) -> (std.json.Value, Vec<std.json.Value>) needs { sql.Db } fails { sql.Error } {
+    let (id, mark) = (d.id, d.spec_hash.clone())
+    let all = router.elements(std.json.Value.parse(sql"SELECT intent FROM source WHERE spec_hash = $mark AND domain = $id".scalar<str>()?) ?? std.json.Value.Null)
+    if all.len() == 3 { (all[1].clone(), router.elements(all[2])) } else { (.Null, []) }
+}
+
+priv fn said_line(d: DomainOf) -> str { router.clean_text(router.sub(std.json.Value.parse(d.body) ?? std.json.Value.Null, "info"), "description") }
+
+/// What a service is for.
+pub fn module(h: HeroRow, s: CatalogService) -> ModuleIntentInfo needs { sql.Db } fails { sql.Error } {
+    let it = says_of(router.sub(std.json.Value.parse(said("intent ${s.r#service}")?) ?? std.json.Value.Null, "module"))
+    let domains: Vec<DomainIntentBrief> = []
+    for d in domains_of(h, s.r#service, .None)? {
+        let (info, methods) = intent_parts(d)?
+        let own = says_of(info)
+        let with: u64 = 0
+        for m in methods { if m.is_object() { with += 1 } }
+        domains.push(DomainIntentBrief { domain: d.name.clone(), summary: full(own.summary, said_line(d)), methods: briefs_in(d.id)?.len().to_u32(), with_intent: with.to_u32(), stale: own.stale })
+    }
+    ModuleIntentInfo {
+        module: s.r#service.clone(), summary: full(it.summary, full(s.description, s.title)), description: it.description.clone(), purposes: it.purposes.clone(), not_for: it.not_for.clone(), keywords: it.keywords.clone(),
+        domains, has_intent: it.has, stale: it.stale,
+    }
+}
+
+/// What a domain and each of its methods are for.
+pub fn module_domain(h: HeroRow, service_name: str, domain: str) -> Option<DomainIntentInfo> needs { sql.Db } fails { sql.Error } {
+    for d in domains_of(h, service_name, .Some(domain.clone()))? {
+        let (info, of_methods) = intent_parts(d)?
+        let own = says_of(info)
+        let id = d.id
+        let bodies = sql.column<str>(sql"SELECT m.body FROM domain_method dm JOIN method m ON m.id = dm.method WHERE dm.domain = $id ORDER BY dm.place")?
+        let methods: Vec<MethodIntentInfo> = []
+        for i in 0..bodies.len() {
+            let m: std.json.Value = std.json.Value.parse(bodies[i]) ?? std.json.Value.Null
+            let name = router.raw_text(m, "name")
+            if name.is_empty() { continue }
+            let says = if i < of_methods.len() { says_of(of_methods[i]) } else { Says {} }
+            // A summary that is only the name says nothing.
+            let short = router.raw_text(m, "summary")
+            let line = full(router.clean_text(m, "description"), if short == name { "" } else { short })
+            methods.push(MethodIntentInfo {
+                module: service_name.clone(), domain: domain.clone(), method: name, summary: full(says.summary, line), purposes: says.purposes.clone(), not_for: says.not_for.clone(), stale: says.stale,
+                route: route(LOCAL, service_name, domain),
+            })
+        }
+        return .Some(DomainIntentInfo {
+            module: service_name.clone(), domain: domain.clone(), summary: full(own.summary, said_line(d)), purposes: own.purposes.clone(), not_for: own.not_for.clone(), keywords: own.keywords.clone(), methods, stale: own.stale,
+        })
+    }
+    .None
+}

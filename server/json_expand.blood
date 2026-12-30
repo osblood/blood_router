@@ -1,0 +1,109 @@
+/// The schema of a method in one piece: every type in the place where it is named. For who cannot follow `$ref`.
+namespace router
+
+priv const DEEPEST: u64 = 32
+/// What stands where a type cannot be written out: it holds itself, or is not there.
+priv const ANYTHING: str = "{\"additionalProperties\":true,\"type\":\"object\"}"
+
+/// A part that is written out. An object is kept by its members, since more can come beside them.
+priv struct Part { priv text: str = "", priv members: Vec<(str, str)> = [], priv is_object: bool = false }
+
+priv fn Part.shown(p: Part) -> str {
+    if !p.is_object { return p.text.clone() }
+    let all = [i for i in 0..p.members.len()]
+    all.sort_by() { a, b => std.text.cmp(p.members[a].0, p.members[b].0) }
+    "{${std.text.join(["${json_text(p.members[i].0)}:${p.members[i].1}" for i in all], ",")}}"
+}
+
+/// `#/a/b` in the document.
+priv fn pointed_at(at: str, all: std.json.Value) -> Option<std.json.Value> {
+    if !at.starts_with("#/") { return .None }
+    let node = all.clone()
+    for step in at.replace("#/", "").split("/") {
+        let .Some(next) = node.get_view(step.replace("~1", "/").replace("~0", "~")) else { return .None }
+        node = next.to_owned()
+    }
+    .Some(node)
+}
+
+priv fn part(node: std.json.Value, all: std.json.Value, mut within: Vec<str>, depth: u64) -> Part {
+    if depth > DEEPEST { return Part { text: ANYTHING } }
+    if node.is_array() {
+        return Part { text: "[${std.text.join([part(x, all, mut within, depth + 1).shown() for x in elements(node)], ",")}]" }
+    }
+    if !(node is .Object { .. }) { return Part { text: canonical(node) } }
+    let at = raw_text(node, "$$ref")
+    if at.is_empty() {
+        let out = Part { is_object: true }
+        for m in members(node) {
+            if m.key == "definitions" || m.key == "$$defs" || m.key == "components" { continue }
+            out.members.push((m.key.clone(), part(m.node, all, mut within, depth + 1).shown()))
+        }
+        return out
+    }
+    if within.contains(at) { return Part { text: ANYTHING } }
+    let .Some(found) = pointed_at(at, all) else { return Part { text: ANYTHING } }
+    within.push(at)
+    let out = part(found, all, mut within, depth + 1)
+    let _ = within.try_pop()
+    if out.is_object {
+        for m in members(node) {
+            if m.key == "$$ref" { continue }
+            let there = false
+            for (name, _) in out.members { if name == m.key { there = true } }
+            if !there { out.members.push((m.key.clone(), canonical(m.node))) }
+        }
+    }
+    out
+}
+
+/// One schema of the document `all`, written out.
+pub fn expanded(node: std.json.Value, all: std.json.Value) -> str { let within: Vec<str> = []; part(node, all, mut within, 0).shown() }
+
+/// The params of a method as one object. Gives the schema of each param too, by its name.
+pub fn input_of(m: std.json.Value, all: std.json.Value) -> (str, Map<str, str>) {
+    let each: Map<str, str> = Map.new()
+    let must: Vec<str> = []
+    for p in elements(sub(m, "params")) {
+        let name = raw_text(p, "name")
+        if name.is_empty() { continue }
+        let _ = each.insert(name.clone(), if p.get_view("schema") is .Some(s) { expanded(s, all) } else { "{\"type\":\"string\"}" })
+        if is_yes(p, "required") { must.push(json_text(name)) }
+    }
+    let names = [n.clone() for (n, _) in each.entries()]
+    names.sort()
+    let fields = ["${json_text(n)}:${each.get(n) ?? "null"}" for n in names]
+    let needs = if must.is_empty() { "" } else { "\"required\":[${std.text.join(must, ",")}]," }
+    ("{\"properties\":{${std.text.join(fields, ",")}},$needs\"type\":\"object\"}", each)
+}
+
+/// The result of a method, or "" when it gives nothing.
+pub fn output_of(m: std.json.Value, all: std.json.Value) -> str {
+    let schema = sub(sub(m, "result"), "schema")
+    if schema is .Null { "" } else { expanded(schema, all) }
+}
+
+/// A whole document without `$ref`, and so without its list of types.
+pub fn expanded_document(all: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for m in members(all) {
+        let text = match m.key {
+            "methods" => if m.node.is_array() { "[${std.text.join([expanded(x, all) for x in elements(m.node)], ",")}]" } else { canonical(m.node) },
+            "components" => if m.node is .Object { .. } { "{${std.text.join(["${json_text(c.key)}:${expanded(c.node, all)}" for c in members(m.node) if c.key != "schemas"], ",")}}" } else { canonical(m.node) },
+            _ => canonical(m.node),
+        }
+        out.push("${json_text(m.key)}:$text")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+test "types are written out where they are named" {
+    let all = std.json.Value.parse("{\"components\":{\"schemas\":{\"A\":{\"type\":\"object\",\"properties\":{\"b\":{\"$$ref\":\"#/components/schemas/B\",\"description\":\"d\"},\"me\":{\"$$ref\":\"#/components/schemas/A\"}}},\"B\":{\"type\":\"string\",\"description\":\"own\"}}},\"methods\":[{\"name\":\"m\",\"params\":[{\"name\":\"a\",\"required\":true,\"schema\":{\"$$ref\":\"#/components/schemas/A\"}},{\"name\":\"n\"}],\"result\":{\"schema\":{\"$$ref\":\"#/nope\"}}}]}")?
+    let m = elements(sub(all, "methods"))[0].clone()
+    let a = "{\"properties\":{\"b\":{\"description\":\"own\",\"type\":\"string\"},\"me\":$ANYTHING},\"type\":\"object\"}"
+    let (input, each) = input_of(m, all)
+    assert input == "{\"properties\":{\"a\":$a,\"n\":{\"type\":\"string\"}},\"required\":[\"a\"],\"type\":\"object\"}"
+    assert (each.get("a") ?? "") == a
+    assert output_of(m, all) == ANYTHING
+    assert expanded_document(all).starts_with("{\"components\":{},\"methods\":[{\"name\":\"m\",\"params\":[{\"name\":\"a\",")
+}

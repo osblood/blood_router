@@ -26,6 +26,8 @@ pub struct About {
     pub methods: u64 = 0,
     /// The domains with a live stream.
     pub streams: Vec<str> = [],
+    /// The commit in its `/heroservice.json`, for a service that does not say it in INFO.
+    pub commit: str = "",
 }
 
 priv fn unknown(domain: str, method: str) -> rpcbin.Fault { rpcbin.Fault { status: 14, code: -32601, text: "unknown method $domain.$method" } }
@@ -132,13 +134,21 @@ priv fn about_of(path: str, name: str, x: json_wire.Interface) -> About needs { 
     out
 }
 
+/// Some services have their commit only in what their HTTP door says.
+priv fn commit_at_door(path: str) -> str needs { std.sys.Net } {
+    let told = std.json.Value.parse(std.text.from_utf8(fetch(path.replace("/rpc_bin.sock", "/rpc.sock"), "/heroservice.json") ?? []) ?? "") ?? std.json.Value.Null
+    hex_key(raw_text(told, "commit"), 40) ?? ""
+}
+
 /// Reads what a service says of itself, when this build of it is new here. Gives its version.
 pub fn learn(path: str, name: str) -> rpcbin.ServiceInfo needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
     let info = rpcbin.info(path)?
     if Interfaces.has(name, info.methods.bytes) { return info }
     // The name it says is the one in its method ids, also when its socket has another.
     let x = read_interface(path, info.name)?
-    Interfaces.keep(name, info.methods.bytes, x, about_of(path, name, x))
+    let about = about_of(path, name, x)
+    if info.commit.bytes.is_empty() { about.commit = commit_at_door(path) }
+    Interfaces.keep(name, info.methods.bytes, x, about)
     info
 }
 

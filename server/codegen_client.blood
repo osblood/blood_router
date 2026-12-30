@@ -8,55 +8,11 @@ pub struct DomainText { pub name: str, pub text: str }
 
 priv const SCHEMAS: str = "#/components/schemas/"
 
-/// What an object has under a key. `Null` when it is not there.
-priv fn sub(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
-
-priv fn raw_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
-priv fn clean_text(v: std.json.Value, key: str) -> str { std.text.trim(raw_text(v, key)).clone() }
-priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    for i in 0..if v.is_array() { v.len() } else { 0 } { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
-    out
-}
-priv fn texts(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; for x in elements(v) { if x.as_str() is .Some(s) { out.push(s) } }; out }
-
-/// A member of an object: its name and its value.
-priv struct Named { priv key: str, priv node: std.json.Value }
-
-/// The members of an object by their names, as hero_router has them.
-priv fn members(v: std.json.Value) -> Vec<Named> {
-    let out: Vec<Named> = []
-    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(), values.len()) { out.push(Named { key: keys[i].clone(), node: values[i].clone() }) } }
-    out.sort_by() { a, b => std.text.cmp(a.key, b.key) }
-    out
-}
-
-/// The text of a domain or a method: what its author wrote, else what its intent says.
-priv fn said_of(v: std.json.Value) -> str {
-    let own = clean_text(v, "description")
-    if own.is_empty() { clean_text(sub(v, "x-hero-intent"), "summary") } else { own }
-}
-
-priv fn method_text(m: std.json.Value) -> str {
-    let out = said_of(m)
-    if !out.is_empty() { return out }
-    let short = clean_text(m, "summary")
-    if short == raw_text(m, "name") { "" } else { short }
-}
-
-priv fn lines_of(x: str) -> Vec<str> {
-    let out: Vec<str> = [if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() } for l in x.split("\n")]
-    if out.len() > 0 && out[out.len() - 1].is_empty() { let _ = out.try_pop() }
-    out
-}
-
-pub fn one_line(x: str) -> str { std.text.join([w.clone() for w in x.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()], " ") }
-
 /// For a remark between three quotes, where each next line is as far in as the first.
 priv fn py_remark(x: str, indent: str) -> str {
     let out = ""
     let first = true
-    for line in lines_of(x.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")) {
+    for line in router.lines_of(x.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")) {
         if first { out.push(line) } else { out.push("\n"); if !std.text.trim(line).is_empty() { out.push(indent); out.push(line) } }
         first = false
     }
@@ -64,7 +20,7 @@ priv fn py_remark(x: str, indent: str) -> str {
 }
 
 priv fn ref_name(s: std.json.Value) -> Option<str> {
-    let r = raw_text(s, "$$ref")
+    let r = router.raw_text(s, "$$ref")
     if r.starts_with(SCHEMAS) { .Some(r[SCHEMAS.len()..r.len()].clone()) } else { .None }
 }
 
@@ -72,7 +28,7 @@ priv fn ref_name(s: std.json.Value) -> Option<str> {
 priv fn type_in(s: std.json.Value, t: Tongue) -> str {
     if ref_name(s) is .Some(name) { return name }
     let py = t == .Python
-    match raw_text(s, "type") {
+    match router.raw_text(s, "type") {
         "string" => if py { "str" } else { "string" },
         "integer" => if py { "int" } else { "number" },
         "number" => if py { "float" } else { "number" },
@@ -91,9 +47,9 @@ priv fn type_in(s: std.json.Value, t: Tongue) -> str {
 priv fn answer_in(s: std.json.Value, t: Tongue) -> str {
     let js = t == .Js
     if js && ref_name(s) is .Some(name) { return name }
-    match raw_text(s, "type") {
+    match router.raw_text(s, "type") {
         "object" => {
-            let fields = members(sub(s, "properties"))
+            let fields = router.members(router.sub(s, "properties"))
             if fields.is_empty() { if js { "object" } else { "dict" } } else { "{${std.text.join([f.key.clone() for f in fields], ", ")}}" }
         },
         "array" if !js => "list",
@@ -154,10 +110,10 @@ priv struct Param { priv name: str, priv own: str, priv kind: str, priv text: st
 
 priv fn params_of(m: std.json.Value, t: Tongue) -> Vec<Param> {
     let out: Vec<Param> = []
-    for p in elements(sub(m, "params")) {
+    for p in router.elements(router.sub(m, "params")) {
         let name = if p.get_view("name") is .Some(n) { n.as_str() ?? "arg" } else { "arg" }
         let must = if p.get_view("required") is .Some(r) { r.as_bool() ?? false } else { false }
-        out.push(Param { own: name_in(name, t), name, kind: type_in(sub(p, "schema"), t), text: raw_text(p, "description"), default: if must { .None } else { .Some(default_in(sub(p, "schema"), t)) } })
+        out.push(Param { own: name_in(name, t), name, kind: type_in(router.sub(p, "schema"), t), text: router.raw_text(p, "description"), default: if must { .None } else { .Some(default_in(router.sub(p, "schema"), t)) } })
     }
     out
 }
@@ -181,42 +137,42 @@ priv fn parts_of(all: Vec<DomainText>) -> Vec<Part> fails { rpcbin.Fault } {
 }
 
 /// The types of all domains by their names. Of two with the same name the first counts.
-priv fn types_of(parts: Vec<Part>) -> Vec<Named> {
-    let out: Vec<Named> = []
-    for p in parts { let had = out.len(); for m in members(sub(sub(p.doc, "components"), "schemas")) { let there = false; for i in 0..had { if out[i].key == m.key { there = true } }; if !there { out.push(m.clone()) } } }
+priv fn types_of(parts: Vec<Part>) -> Vec<router.Named> {
+    let out: Vec<router.Named> = []
+    for p in parts { let had = out.len(); for m in router.members(router.sub(router.sub(p.doc, "components"), "schemas")) { let there = false; for i in 0..had { if out[i].key == m.key { there = true } }; if !there { out.push(m.clone()) } } }
     out.sort_by() { a, b => std.text.cmp(a.key, b.key) }
     out
 }
 
-priv fn is_class(s: std.json.Value) -> bool { raw_text(s, "type") == "object" && !members(sub(s, "properties")).is_empty() }
+priv fn is_class(s: std.json.Value) -> bool { router.raw_text(s, "type") == "object" && !router.members(router.sub(s, "properties")).is_empty() }
 
 /// The types of a Python client: names for fixed texts, and a class for each object.
-priv fn put_classes(mut out: std.bytes.Bytes, types: Vec<Named>) -> Vec<str> {
+priv fn put_classes(mut out: std.bytes.Bytes, types: Vec<router.Named>) -> Vec<str> {
     let classes: Vec<str> = [t.key.clone() for t in types if is_class(t.node)]
-    let fixed: Vec<Named> = [t.clone() for t in types if !is_class(t.node) && raw_text(t.node, "type") == "string" && !elements(sub(t.node, "enum")).is_empty()]
+    let fixed: Vec<router.Named> = [t.clone() for t in types if !is_class(t.node) && router.raw_text(t.node, "type") == "string" && !router.elements(router.sub(t.node, "enum")).is_empty()]
     if classes.is_empty() && fixed.is_empty() { return classes }
     if !classes.is_empty() { put(mut out, "from dataclasses import dataclass, field") }
     put(mut out, "from typing import ${if fixed.is_empty() { "" } else { "Literal, " }}Optional\n")
     put(mut out, "# Type definitions generated from components.schemas.\n# Each dataclass mirrors the OSIS struct shape; methods\n# whose result.schema $$refs one of these return a typed\n# instance instead of a raw dict.\n")
     for f in fixed {
-        let about = raw_text(f.node, "description")
+        let about = router.raw_text(f.node, "description")
         if !about.is_empty() { put(mut out, "# ${about.split(". ")[0]}") }
-        put(mut out, "${f.key} = Literal[${std.text.join(["\"$v\"" for v in texts(sub(f.node, "enum"))], ", ")}]\n")
+        put(mut out, "${f.key} = Literal[${std.text.join(["\"$v\"" for v in router.texts(router.sub(f.node, "enum"))], ", ")}]\n")
     }
     for t in types {
         if !is_class(t.node) { continue }
         put(mut out, "@dataclass\nclass ${t.key}:")
-        let about = raw_text(t.node, "description")
+        let about = router.raw_text(t.node, "description")
         // A quote at the end would be one with those that end the remark, and then Python cannot read the file.
         if about.ends_with("\"") { about = "${about[0..about.len() - 1]}\\\"" }
         if !about.is_empty() { put(mut out, "    \"\"\"$about\"\"\"") }
-        let must: Vec<str> = texts(sub(t.node, "required"))
-        let fields = members(sub(t.node, "properties"))
+        let must: Vec<str> = router.texts(router.sub(t.node, "required"))
+        let fields = router.members(router.sub(t.node, "properties"))
         for f in fields { if must.contains(f.key) { let kind = type_in(f.node, .Python); put(mut out, "    ${safe(f.key, .Python)}: ${if ref_name(f.node) is .Some(_) { "Optional[\"$kind\"]" } else { kind }}") } }
         for f in fields {
             if must.contains(f.key) { continue }
             let kind = type_in(f.node, .Python)
-            let of = raw_text(f.node, "type")
+            let of = router.raw_text(f.node, "type")
             let written = if ref_name(f.node) is .Some(_) { "Optional[\"$kind\"]" } else if of == "array" { kind } else { "Optional[$kind]" }
             let default = match of { "array" => "field(default_factory=list)", "object" => "field(default_factory=dict)", "string" => "\"\"", "integer" | "number" => "0", "boolean" => "False", _ => "None" }
             put(mut out, "    ${safe(f.key, .Python)}: $written = $default")
@@ -228,14 +184,14 @@ priv fn put_classes(mut out: std.bytes.Bytes, types: Vec<Named>) -> Vec<str> {
 }
 
 priv fn put_py_method(mut out: std.bytes.Bytes, domain: str, m: std.json.Value, classes: Vec<str>) {
-    let name = raw_text(m, "name")
+    let name = router.raw_text(m, "name")
     if name.is_empty() { return () }
     let params = must_first(params_of(m, .Python))
-    let answer = sub(sub(m, "result"), "schema")
+    let answer = router.sub(router.sub(m, "result"), "schema")
     let head = "self"
     for p in params { head.push(", ${p.own}: ${p.kind}"); if p.default is .Some(d) { head.push(" = $d") } }
     put(mut out, "    def ${method_name(name, .Python)}($head) -> ${type_in(answer, .Python)}:")
-    let about = method_text(m)
+    let about = router.method_text(m)
     let told: Vec<str> = ["            ${p.own}: ${p.text}${if p.default is .Some(d) { " (default: $d)" } else { "" }}" for p in params if !p.text.is_empty()]
     if !about.is_empty() || !told.is_empty() {
         put(mut out, "        \"\"\"${py_remark(about, "        ")}")
@@ -245,7 +201,7 @@ priv fn put_py_method(mut out: std.bytes.Bytes, domain: str, m: std.json.Value, 
     let sent = std.text.join(["\"${p.name}\": ${p.own}" for p in params], ", ")
     let call = "self._client._call(\"$domain\", \"$name\"${if sent.is_empty() { "" } else { ", {$sent}" }})"
     let one = ref_name(answer) ?? ""
-    let many = if raw_text(answer, "type") == "array" { ref_name(sub(answer, "items")) ?? "" } else { "" }
+    let many = if router.raw_text(answer, "type") == "array" { ref_name(router.sub(answer, "items")) ?? "" } else { "" }
     if classes.contains(one) { put(mut out, "        _raw = $call\n        return $one(**_raw) if isinstance(_raw, dict) else _raw") }
     else if classes.contains(many) { put(mut out, "        _raw = $call\n        return [$many(**x) if isinstance(x, dict) else x for x in (_raw or [])]") }
     else { put(mut out, "        return $call") }
@@ -253,14 +209,14 @@ priv fn put_py_method(mut out: std.bytes.Bytes, domain: str, m: std.json.Value, 
 }
 
 priv fn put_js_method(mut out: std.bytes.Bytes, domain: str, m: std.json.Value) {
-    let name = raw_text(m, "name")
+    let name = router.raw_text(m, "name")
     if name.is_empty() { return () }
     let params = must_first(params_of(m, .Js))
     put(mut out, "    /**")
-    let about = method_text(m)
-    if !about.is_empty() { for l in lines_of(about.replace("*/", "*\\/")) { put(mut out, "     * $l") } }
+    let about = router.method_text(m)
+    if !about.is_empty() { for l in router.lines_of(about.replace("*/", "*\\/")) { put(mut out, "     * $l") } }
     for p in params { put(mut out, "     * @param {${p.kind}} ${if p.default is .None { p.own.clone() } else { "[${p.own}]" }}${if p.text.is_empty() { "" } else { " ${p.text}" }}") }
-    put(mut out, "     * @returns {Promise<${type_in(sub(sub(m, "result"), "schema"), .Js)}>}\n     */")
+    put(mut out, "     * @returns {Promise<${type_in(router.sub(router.sub(m, "result"), "schema"), .Js)}>}\n     */")
     put(mut out, "    async ${method_name(name, .Js)}(${std.text.join(["${p.own}${if p.default is .Some(d) { " = $d" } else { "" }}" for p in params], ", ")}) {")
     let sent = std.text.join(["\"${p.name}\": ${p.own}" for p in params], ", ")
     put(mut out, "        return this._client._call(\"$domain\", \"$name\"${if sent.is_empty() { "" } else { ", { $sent }" }});\n    }\n")
@@ -286,10 +242,10 @@ pub fn client_of(service_name: str, all: Vec<DomainText>, t: Tongue) -> str fail
         put_all(mut out, PY_CLASS_CALL, fill)
         for p in parts {
             put(mut out, "class _$class${class_name(p.name)}Domain:")
-            let about = said_of(sub(p.doc, "info"))
+            let about = router.said_of(router.sub(p.doc, "info"))
             put(mut out, if about.is_empty() { "    \"\"\"Domain '${p.name}' — posts to /api/${p.name}/rpc.\"\"\"" } else { "    \"\"\"${py_remark(about, "    ")}\n\n    Domain '${p.name}' — posts to /api/${p.name}/rpc.\n    \"\"\"" })
             put(mut out, "\n    def __init__(self, client):\n        self._client = client\n")
-            for m in elements(sub(p.doc, "methods")) { put_py_method(mut out, p.name, m, classes) }
+            for m in router.elements(router.sub(p.doc, "methods")) { put_py_method(mut out, p.name, m, classes) }
             put(mut out, "")
         }
         put(mut out, "if __name__ == \"__main__\":\n    client = ${class}Client()\n    print(f\"Connected to $service_name at {client.socket_path}\")")
@@ -301,10 +257,10 @@ pub fn client_of(service_name: str, all: Vec<DomainText>, t: Tongue) -> str fail
     put_all(mut out, JS_CLASS_CALL, fill)
     for p in parts {
         put(mut out, "/**")
-        let about = said_of(sub(p.doc, "info"))
-        if !about.is_empty() { for l in lines_of(about.replace("*/", "*\\/")) { put(mut out, " * $l") }; put(mut out, " *") }
+        let about = router.said_of(router.sub(p.doc, "info"))
+        if !about.is_empty() { for l in router.lines_of(about.replace("*/", "*\\/")) { put(mut out, " * $l") }; put(mut out, " *") }
         put(mut out, " * Domain '${p.name}' — posts to `$${baseUrl}/${p.name}/rpc`.\n */\nclass $class${class_name(p.name)}Domain {\n    constructor(client) {\n        this._client = client;\n    }\n")
-        for m in elements(sub(p.doc, "methods")) { put_js_method(mut out, p.name, m) }
+        for m in router.elements(router.sub(p.doc, "methods")) { put_js_method(mut out, p.name, m) }
         put(mut out, "}\n")
     }
     put(mut out, "export default ${class}Client;")
@@ -320,21 +276,21 @@ pub fn interface_of(service_name: str, all: Vec<DomainText>, t: Tongue) -> str f
     let out = std.bytes.Bytes.new()
     if t == .Python {
         let n: u64 = 0
-        for p in parts { n += elements(sub(p.doc, "methods")).len() }
+        for p in parts { n += router.elements(router.sub(p.doc, "methods")).len() }
         put(mut out, "# $service_name interface (multi-domain) -- $n methods across ${parts.len()} domains\n# Domains: ${std.text.join([p.name.clone() for p in parts], ", ")}\n# Generated from OpenRPC specs (hash: ${mark_of(all)})\n#\n# Usage: from ${file}_client import ${class}Client\n#        client.<domain>.<method>(...)\n#")
     } else {
         put(mut out, "// $service_name interface -- ${parts.len()} domain(s)\n// Usage: import { ${class}Client } from \"./${file}_client.js\";\n// const client = new ${class}Client({ baseUrl: \"/local/$service_name/api\" });\n// Then call: client.<domain>.<method>(...)\n//")
     }
     for p in parts {
         put(mut out, if t == .Python { "#\n# === ${p.name} (client.${p.name}.*  ->  /api/${p.name}/rpc) ===" } else { "// -- ${p.name} (client.${p.name}.*  ->  <baseUrl>/${p.name}/rpc) --" })
-        let about = one_line(said_of(sub(p.doc, "info")))
+        let about = router.one_line(router.said_of(router.sub(p.doc, "info")))
         if !about.is_empty() { put(mut out, "$sign $about") }
-        for m in elements(sub(p.doc, "methods")) {
-            let name = raw_text(m, "name")
+        for m in router.elements(router.sub(p.doc, "methods")) {
+            let name = router.raw_text(m, "name")
             if name.is_empty() { continue }
             let params = std.text.join(["${x.own}: ${x.kind}${if x.default is .Some(d) { " = $d" } else { "" }}" for x in params_of(m, t)], ", ")
-            let text = one_line(method_text(m))
-            put(mut out, "$sign ${method_name(name, t)}($params) -> ${answer_in(sub(sub(m, "result"), "schema"), t)}${if text.is_empty() { "" } else { "  -- $text" }}")
+            let text = router.one_line(router.method_text(m))
+            put(mut out, "$sign ${method_name(name, t)}($params) -> ${answer_in(router.sub(router.sub(m, "result"), "schema"), t)}${if text.is_empty() { "" } else { "  -- $text" }}")
         }
         if t == .Js { put(mut out, "//") }
     }
@@ -342,11 +298,11 @@ pub fn interface_of(service_name: str, all: Vec<DomainText>, t: Tongue) -> str f
     if t == .Js && !types.is_empty() {
         put(mut out, "// === Data Structures ===")
         for x in types {
-            let about = raw_text(x.node, "description")
+            let about = router.raw_text(x.node, "description")
             put(mut out, "// ${x.key}:${if about.is_empty() { "" } else { " $about" }}")
-            let must: Vec<str> = texts(sub(x.node, "required"))
-            for f in members(sub(x.node, "properties")) {
-                let more = raw_text(f.node, "description")
+            let must: Vec<str> = router.texts(router.sub(x.node, "required"))
+            for f in router.members(router.sub(x.node, "properties")) {
+                let more = router.raw_text(f.node, "description")
                 put(mut out, "//   ${f.key}: ${type_in(f.node, t)}${if must.contains(f.key) { " (required)" } else { "" }}${if more.is_empty() { "" } else { " -- $more" }}")
             }
         }
@@ -356,6 +312,6 @@ pub fn interface_of(service_name: str, all: Vec<DomainText>, t: Tongue) -> str f
 
 test "names in a client" {
     assert class_name("hero_db-x") == "HeroDbX" && camel("a_b-c.d") == "aBCD" && method_name("Logic.play_start", .Js) == "playStart" && method_name("book.list", .Python) == "book_list"
-    assert method_name("import", .Python) == "import_" && name_in("default", .Js) == "default_" && one_line(" a\n  b ") == "a b"
+    assert method_name("import", .Python) == "import_" && name_in("default", .Js) == "default_" && router.one_line(" a\n  b ") == "a b"
     assert mark_of([]) == "cbf29ce484222325" && mark_of([DomainText { name: "a", text: "a" }]) == "af63dc4c8601ec8c"
 }

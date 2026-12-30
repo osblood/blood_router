@@ -132,6 +132,45 @@ for q in [{}, {'query': 'router'}, {'tag': 'core'}, {'deployment': 'core'}, {'lo
 both('no job', 'servicedir', 'job_get', {'job_id': 'test_nope'}); both('no jobs', 'servicedir', 'action_run', {'request': {'names': [], 'action': 'stop'}})
 both('no bulk of the core', 'servicedir', 'action_run', {'request': {'names': ['test_nope', 'hero_db'], 'action': 'stop'}})
 both('no such action', 'servicedir', 'action_run', {'request': {'names': ['test_nope'], 'action': 'refresh'}})
+# The catalog. Only services of which both read the same build: the commit and the mark of what they say are the same. Not
+# their title and line, as above.
+at = lambda s, d=None, m=None: {k: v for k, v in (('location', 'local'), ('service', s), ('domain', d), ('method', m)) if v is not None}
+no_title = lambda x: {k: v for k, v in x.items() if k not in ('title', 'description')}
+a, b = ({x['service']: x for x in ask(s, 'catalog', 'catalog_service_list', {'loc': {'location': 'local'}})} for s in ('hero_router', ours))
+known = [s for s in a if s in b and s in both_have + ['hero_router']]
+assert len(known) >= 3, known
+# hero_router keeps the texts it has as long as the ids of the methods are the same, so it can have those of an older build.
+older = [s for s in known if a[s]['spec_hash'] != b[s]['spec_hash']]
+for s in older: compare(f'domains of {s}', (a[s]['domains'], a[s]['methods']), (b[s]['domains'], b[s]['methods']))
+print(f'hero_router has older texts of {older}: not compared'); assert len(older) < len(known) / 3
+known = [s for s in known if s not in older]
+for s in known: compare(f'catalog {s}', no_title(a[s]), no_title(b[s])); both(f'domains of {s}', 'catalog', 'catalog_domain_list', {'svc': at(s)})
+# Of every domain the whole document, and of some methods all there is, those in the middle too.
+for s in known:
+    for n, d in enumerate(a[s]['domains']):
+        both(f'document {s}/{d}', 'catalog', 'catalog_domain_openrpc', {'dom': at(s, d)})
+        if n % 6 == 0:
+            both(f'methods {s}/{d}', 'catalog', 'catalog_method_list', {'dom': at(s, d)}); both(f'expanded {s}/{d}', 'catalog', 'catalog_domain_openrpc_expanded', {'dom': at(s, d)})
+            both(f'types {s}/{d}', 'catalog', 'catalog_type_list', {'req': {**at(s, d), 'name': ''}}); both(f'intent of {s}/{d}', 'catalog', 'catalog_module_domain', {'args': {'module': s, 'domain': d}})
+            names = [m['method'] for m in ask('hero_router', 'catalog', 'catalog_method_list', {'dom': at(s, d)})]
+            for m in {names[0], names[len(names) // 2], names[-1]}:
+                for q in ['method_get', 'method_shape', 'method_description']: both(f'{q} {s}/{d}/{m}', 'catalog', f'catalog_{q}', {'m': at(s, d, m)})
+    # The line of a service without intent is what it carries here, and what a checkout says there.
+    both(f'intent of {s}', 'catalog', 'catalog_module', {'module': s}, lambda x: x if x.get('has_intent') else {k: v for k, v in x.items() if k != 'summary'})
+hit = lambda s: lambda x: x if isinstance(x, str) else (x['total'], [{k: v for k, v in h.items()} for h in x['hits']])
+for s in ['hero_proc', 'hero_db', 'hero_router']:
+    if s not in known: continue
+    for q in [{}, {'words': 'list'}, {'words': 'Job log'}, {'words': 'delete one'}, {'words': 'nothing_has_this'}, {'uses_type': 'Job'}, {'uses_type': 'Nope'}, {'words': 'get', 'max': 3}, {'max': 500}]: both(f'find {s} {q}', 'catalog', 'catalog_find', {'req': {'service': s, **q}}, hit(s))
+    both(f'versions of {s}', 'catalog', 'catalog_version_list', {'req': {'service': s, 'commit': ''}}, lambda x: [{**v, 'runs': [r for r in v['runs'] if r['location'] == 'local']} for v in x if any(r['location'] == 'local' for r in v['runs'])])
+ids = [h['id'] for h in ask('hero_router', 'catalog', 'catalog_find', {'req': {'service': 'hero_proc', 'max': 3}})['hits']]
+for i in ids + [[0] * 8, [1]]: both(f'method by id {i}', 'catalog', 'catalog_method_by_id', {'req': {'location': 'local', 'id': i}})
+for m, p in [('catalog_service_get', {'svc': at('test_nope')}), ('catalog_domain_list', {'svc': at('test_nope')}), ('catalog_domain_get', {'dom': at('hero_proc', 'nope')}), ('catalog_domain_openrpc', {'dom': at('hero_proc', 'nope')}), ('catalog_method_get', {'m': at('hero_proc', 'jobs', 'nope')}),
+             ('catalog_method_shape', {'m': at('hero_proc', 'jobs', 'nope')}), ('catalog_type_list', {'req': {**at('hero_proc', 'jobs'), 'name': 'Nope'}}), ('catalog_module', {'module': 'test_nope'}), ('catalog_module_domain', {'args': {'module': 'hero_proc', 'domain': 'nope'}}),
+             ('catalog_version_list', {'req': {'service': '', 'commit': ''}}), ('catalog_version_compare', {'req': {'service': 'hero_proc', 'from': 'zz', 'to': 'zz'}}), ('catalog_service_list', {'loc': {'location': 'test_nope'}}), ('catalog_service_list', {'loc': {'location': '-x'}}),
+             ('catalog_find', {'req': {'location': 'test_nope'}}), ('location_get', {'loc': {'location': 'test_nope'}}), ('catalog_service_wait', {'req': {**at('test_nope'), 'timeout_ms': 300}}), ('catalog_query', {'req': {'sql': "SELECT 1 AS a, 'x' AS b, NULL AS c, x'0aff' AS d, 1.5 AS e", 'max': 0}}),
+             ('catalog_query', {'req': {'sql': "SELECT m.name, m.line, m.deprecated FROM offer o JOIN method m ON m.id = o.method_id WHERE o.hero = 'local' AND o.service = 'hero_proc' ORDER BY o.domain, m.name, m.line", 'max': 0}}),
+             ('catalog_query', {'req': {'sql': "SELECT f.type_name, f.name, f.kind, f.required FROM field f JOIN domain_type dt ON dt.type = f.type JOIN domain d ON d.id = dt.domain WHERE d.service = 'hero_db' ORDER BY d.name, f.type_name, f.name", 'max': 1000}})]:
+    both(f'{m} {p}', 'catalog', m, p)
 for what, pick, a, b in asked: compare(what, pick(a.result()), pick(b.result()))
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

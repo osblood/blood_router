@@ -1,37 +1,281 @@
 /// What the domain `catalog` does. This file is yours: `oschema` made it once, and never writes it again.
+///
+/// There is no network to other Heroes in this program yet, so the one place is `local`. Each question looks first at what
+/// runs here, at most once a second.
 namespace router.catalog
 
-pub layer CatalogApi.Live: CatalogApi {
-    fn location_list() -> std.Vec<CatalogLocation> fails { rpcbin.Fault } { rpcbin.not_made("location_list")? }
-    fn location_get(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_get")? }
-    fn location_rescan(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_rescan")? }
-    fn location_check(req: LocationCheckArgs) -> std.Vec<CatalogCheck> fails { rpcbin.Fault } { rpcbin.not_made("location_check")? }
-    fn location_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } { rpcbin.not_made("location_drop")? }
-    fn location_rescan_repos(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_rescan_repos")? }
-    fn catalog_service_declare(req: ServiceDeclare) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_declare")? }
-    fn catalog_purge_remotes() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("catalog_purge_remotes")? }
-    fn location_repos_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } { rpcbin.not_made("location_repos_drop")? }
-    fn catalog_service_list(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_list")? }
-    fn catalog_service_list_all(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_list_all")? }
-    fn catalog_service_get(svc: ServiceRef) -> CatalogService fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_get")? }
-    fn catalog_service_wait(req: ServiceWaitArgs) -> CatalogService fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_wait")? }
-    fn catalog_domain_list(svc: ServiceRef) -> std.Vec<CatalogDomain> fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_list")? }
-    fn catalog_domain_get(dom: DomainRef) -> CatalogDomain fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_get")? }
-    fn catalog_domain_openrpc(dom: DomainRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_openrpc")? }
-    fn catalog_domain_openrpc_expanded(dom: DomainRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_openrpc_expanded")? }
-    fn catalog_find(req: CatalogFind) -> CatalogHits fails { rpcbin.Fault } { rpcbin.not_made("catalog_find")? }
-    fn catalog_method_by_id(req: MethodIdRef) -> CatalogMethod fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_by_id")? }
-    fn catalog_version_list(req: CatalogVersionFind) -> std.Vec<CatalogVersion> fails { rpcbin.Fault } { rpcbin.not_made("catalog_version_list")? }
-    fn catalog_version_compare(req: CatalogCompare) -> CatalogChanges fails { rpcbin.Fault } { rpcbin.not_made("catalog_version_compare")? }
-    fn catalog_method_shape(m: MethodRef) -> CatalogShape fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_shape")? }
-    fn catalog_type_list(req: CatalogTypeFind) -> std.Vec<CatalogType> fails { rpcbin.Fault } { rpcbin.not_made("catalog_type_list")? }
-    fn catalog_query(req: CatalogSql) -> CatalogRows fails { rpcbin.Fault } { rpcbin.not_made("catalog_query")? }
-    fn catalog_method_list(dom: DomainRef) -> std.Vec<CatalogMethodBrief> fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_list")? }
-    fn catalog_method_get(m: MethodRef) -> CatalogMethod fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_get")? }
-    fn catalog_method_input_schema(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_input_schema")? }
-    fn catalog_method_output_schema(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_output_schema")? }
-    fn catalog_method_description(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_description")? }
-    fn catalog_modules() -> std.Vec<ModuleIntentInfo> fails { rpcbin.Fault } { rpcbin.not_made("catalog_modules")? }
-    fn catalog_module(module: str) -> ModuleIntentInfo fails { rpcbin.Fault } { rpcbin.not_made("catalog_module")? }
-    fn catalog_module_domain(args: IntentDomainArgs) -> DomainIntentInfo fails { rpcbin.Fault } { rpcbin.not_made("catalog_module_domain")? }
+/// The name of another Hero, or why it can be none.
+priv fn place(location: str) fails { rpcbin.Fault } {
+    if location == LOCAL { return () }
+    let name = std.text.trim(location).lower()
+    let why = if name.is_empty() { "remote router name is empty" } else if name == LOCAL { "`local` is reserved for this router and cannot name a remote" } else if !is_letter(std.bytes.of_str(name)[0]) { "remote router name must start with a letter or digit: $name" } else if !router.is_name(name) { "remote router name may only contain letters, digits, `_`, `-` and a single `.`: $name" } else if name.split(".").len() > 2 || name.ends_with(".") { "remote router name may hold one `.` only, between two name characters: $name" } else { "" }
+    if !why.is_empty() { fail missing("location `$location`: $why") }
 }
+
+priv fn is_letter(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 97 && b <= 122) }
+priv fn missing(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }
+
+/// Only this Hero has checkouts to read.
+priv fn local_only(location: str) fails { rpcbin.Fault } {
+    place(location)?
+    if location != LOCAL { fail store.refused("`$location`: the repo read is local only — it reads this router's own $$PATH_CODE") }
+}
+
+/// The Hero with this name, after a look at what runs here.
+priv fn at(location: str) -> HeroRow needs { Shelf } fails { rpcbin.Fault } {
+    place(location)?
+    if location == LOCAL { Shelf.look(false)? }
+    provide { OnShelf } { let found = hero(location) catch { e => fail store.broken(e) }; if found is .Some(h) { return h.clone() } }
+    fail missing("location `$location` has no catalog yet — run location_rescan")
+}
+
+/// What is known of a Hero, without a look.
+priv fn shown(location: str) -> CatalogLocation needs { Shelf, std.sys.Fs } fails { rpcbin.Fault } {
+    let out = CatalogLocation { location: location.clone(), kind: if location == LOCAL { .Local } else { .Remote }, state: .Empty }
+    provide { OnShelf } {
+        try {
+            if location == LOCAL { out.repos_read_at = said("repos_read_at")? }
+            if hero(location)? is .Some(h) {
+                let (t, id) = (totals(h.id)?, h.id)
+                out.state = .Ready
+                out.generation = h.generation.to_u64()
+                out.scanned_at = h.scanned_at.clone()
+                out.scan_ms = h.scan_ms.to_u64()
+                out.services = t.services.to_u32()
+                out.domains = t.domains.to_u32()
+                out.methods = t.methods.to_u32()
+                out.declared = sql"SELECT count(*) FROM run WHERE hero = $id AND live = 0".scalar<i64>()?.to_u32()
+                out.db_bytes = size(Shelf.file()) + size("${Shelf.file()}-wal")
+                out.skipped = router.texts(std.json.Value.parse(h.skipped) ?? std.json.Value.Null)
+                out.hash = h.hash.clone()
+                out.error = Shelf.problem()
+            }
+        } catch { e => fail store.broken(e) }
+    }
+    out
+}
+
+priv fn size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+priv fn no_domain(location: str, service_name: str, domain: str) -> rpcbin.Fault { missing("$location: no domain $service_name/$domain") }
+
+/// The document of a domain.
+priv fn document_of(d: DomainRef) -> str needs { Shelf } fails { rpcbin.Fault } {
+    let h = at(d.location)?
+    provide { OnShelf } { (document(h, d.r#service, d.domain) catch { e => fail store.broken(e) }) ?? { fail no_domain(d.location, d.r#service, d.domain) } }
+}
+
+priv fn method_of(m: MethodRef) -> CatalogMethod needs { Shelf } fails { rpcbin.Fault } {
+    let h = at(m.location)?
+    provide { OnShelf } { (method(h, m) catch { e => fail store.broken(e) }) ?? { fail no_method(m) } }
+}
+
+priv fn no_method(m: MethodRef) -> rpcbin.Fault { missing("${m.location}: no method ${m.r#service}/${m.domain}/${m.method}") }
+
+pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    fn location_list() -> std.Vec<CatalogLocation> fails { rpcbin.Fault } {
+        Shelf.look(false)?
+        let names = provide { OnShelf } { sql.column<str>(sql"SELECT name FROM hero") catch { e => fail store.broken(e) } }
+        if !names.contains(LOCAL) { names.push(LOCAL.clone()) }
+        names.sort()
+        [shown(n)? for n in names]
+    }
+    fn location_get(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } {
+        place(loc.location)?
+        if loc.location == LOCAL { Shelf.look(false)? }
+        shown(loc.location)?
+    }
+    fn location_rescan(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        if loc.location != LOCAL { place(loc.location)?; fail missing("this router knows no Hero `${loc.location}`") }
+        Shelf.look(true)?
+        shown(LOCAL)?
+    }
+    fn location_check(req: LocationCheckArgs) -> std.Vec<CatalogCheck> fails { rpcbin.Fault } {
+        let names: Vec<str> = if req.locations.is_empty() { [LOCAL.clone()] } else { req.locations.clone() }
+        let out: Vec<CatalogCheck> = []
+        for n in names {
+            let from = std.sys.Clock.now()
+            let c = CatalogCheck { location: n.clone() }
+            try {
+                place(n)?
+                if n != LOCAL { fail missing("this router knows no Hero `$n`") }
+                provide { OnShelf } {
+                    try {
+                        if hero(n)? is .Some(h) { c.hash = h.source_hash.clone() }
+                        c.live_hash = live_hash()?
+                    } catch { e => fail store.broken(e) }
+                }
+                c.stale = c.hash != c.live_hash
+            } catch { rpcbin.Fault { text, .. } => { c.error = text } }
+            c.check_ms = (std.sys.Clock.now() - from) / 1000000
+            out.push(c)
+        }
+        out
+    }
+    fn location_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        place(loc.location)?
+        provide { OnShelf } { drop_hero(loc.location) catch { e => fail store.broken(e) } }
+    }
+    // Makes definitions from the `.oschema` files of the checkouts, for which this program has no compiler.
+    fn location_rescan_repos(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        local_only(loc.location)?
+        rpcbin.not_made("location_rescan_repos")?
+    }
+    fn catalog_service_declare(req: ServiceDeclare) -> CatalogLocation fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        let name = std.text.trim(req.r#service).clone()
+        if name.is_empty() || req.domains.is_empty() { fail store.refused("service_declare needs a service and at least one domain") }
+        let docs: Vec<(str, str)> = []
+        let version = req.version.clone() ?? ""
+        for d in req.domains {
+            let doc = std.json.Value.parse(d.openrpc) catch { std.json.Bad { .. } => fail store.refused("$name/${d.domain}: the spec is not JSON") }
+            if version.is_empty() && docs.is_empty() { version = router.raw_text(router.sub(doc, "info"), "version") }
+            docs.push((d.domain.clone(), router.canonical(doc)))
+        }
+        let text = object_text(docs)
+        let at = rfc_now()
+        provide { OnShelf } {
+            try {
+                let _ = sql"INSERT INTO declared (service, version, docs) VALUES ($name, $version, $text) ON CONFLICT (service) DO UPDATE SET version = excluded.version, docs = excluded.docs".exec()?
+                say("repos_read_at", at)?
+            } catch { e => fail store.broken(e) }
+        }
+        Shelf.look(true)?
+        shown(LOCAL)?
+    }
+    fn catalog_purge_remotes() -> std.Vec<str> fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        provide { OnShelf } {
+            try {
+                let names = sql.column<str>(sql"SELECT name FROM hero WHERE name <> $LOCAL ORDER BY name")?
+                for n in names { let _ = drop_hero(n)? }
+                names
+            } catch { e => fail store.broken(e) }
+        }
+    }
+    fn location_repos_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        local_only(loc.location)?
+        let had = provide { OnShelf } {
+            try {
+                let had = !said("repos_read_at")?.is_empty()
+                let _ = sql"DELETE FROM declared".exec()?
+                let _ = sql"DELETE FROM said WHERE key = 'repos_read_at'".exec()?
+                had
+            } catch { e => fail store.broken(e) }
+        }
+        Shelf.look(true)?
+        had
+    }
+    fn catalog_service_list(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } {
+        let h = at(loc.location)?
+        provide { OnShelf } { [s.clone() for s in services(h, .None) catch { e => fail store.broken(e) } if s.live] }
+    }
+    fn catalog_service_list_all(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } {
+        let h = at(loc.location)?
+        provide { OnShelf } { services(h, .None) catch { e => fail store.broken(e) } }
+    }
+    fn catalog_service_get(svc: ServiceRef) -> CatalogService fails { rpcbin.Fault } {
+        let h = at(svc.location)?
+        let all = provide { OnShelf } { services(h, .Some(svc.r#service.clone())) catch { e => fail store.broken(e) } }
+        if all.is_empty() { fail missing("${svc.location}: no service ${svc.r#service}") }
+        all[0].clone()
+    }
+    fn catalog_service_wait(req: ServiceWaitArgs) -> CatalogService fails { rpcbin.Fault } {
+        place(req.location)?
+        let ms = if req.timeout_ms == 0 { 60000 } else { std.num.min(req.timeout_ms.to_u64(), 600000) }
+        let until = std.sys.Clock.now() / 1000000 + ms
+        loop {
+            if req.location == LOCAL {
+                // It is live when it answers now, not when it did a moment ago.
+                let answers = router.is_name(req.r#service) && router.look(router.Box.sockets(), req.r#service).info is .Some(_)
+                if answers {
+                    let h = at(LOCAL)?
+                    let all = provide { OnShelf } { services(h, .Some(req.r#service.clone())) catch { e => fail store.broken(e) } }
+                    if !all.is_empty() && all[0].live { return all[0].clone() }
+                }
+            }
+            if std.sys.Clock.now() / 1000000 + 250 > until { break }
+            std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled { .. } => break }
+        }
+        fail missing("${req.location}: service ${req.r#service} is not live after $ms ms")
+    }
+    fn catalog_domain_list(svc: ServiceRef) -> std.Vec<CatalogDomain> fails { rpcbin.Fault } {
+        let h = at(svc.location)?
+        let all = provide { OnShelf } { domains(h, svc.r#service, .None) catch { e => fail store.broken(e) } }
+        if all.is_empty() { fail missing("${svc.location}: no service ${svc.r#service}") }
+        all
+    }
+    fn catalog_domain_get(dom: DomainRef) -> CatalogDomain fails { rpcbin.Fault } {
+        let h = at(dom.location)?
+        let all = provide { OnShelf } { domains(h, dom.r#service, .Some(dom.domain.clone())) catch { e => fail store.broken(e) } }
+        if all.is_empty() { fail no_domain(dom.location, dom.r#service, dom.domain) }
+        all[0].clone()
+    }
+    fn catalog_domain_openrpc(dom: DomainRef) -> str fails { rpcbin.Fault } { document_of(dom)? }
+    fn catalog_domain_openrpc_expanded(dom: DomainRef) -> str fails { rpcbin.Fault } { router.expanded_document(std.json.Value.parse(document_of(dom)?) ?? std.json.Value.Null) }
+    fn catalog_find(req: CatalogFind) -> CatalogHits fails { rpcbin.Fault } {
+        let _ = at(if req.location.is_empty() || req.location == EVERY { LOCAL } else { req.location })?
+        provide { OnShelf } { find(req) catch { e => fail store.broken(e) } }
+    }
+    fn catalog_method_by_id(req: MethodIdRef) -> CatalogMethod fails { rpcbin.Fault } {
+        if req.id.bytes.len() != 8 { fail store.refused("a method id is 8 bytes") }
+        Shelf.look(false)?
+        let found = provide { OnShelf } { by_id(req.location, req.id.bytes) catch { e => fail store.broken(e) } }
+        method_of(found ?? { fail missing("no method with this id") })?
+    }
+    fn catalog_version_list(req: CatalogVersionFind) -> std.Vec<CatalogVersion> fails { rpcbin.Fault } {
+        if req.r#service.is_empty() { fail store.refused("name a service") }
+        Shelf.look(false)?
+        provide { OnShelf } { versions(req.r#service, req.commit) catch { e => fail store.broken(e) } }
+    }
+    fn catalog_version_compare(req: CatalogCompare) -> CatalogChanges fails { rpcbin.Fault } {
+        Shelf.look(false)?
+        provide { OnShelf } { (compare(req) catch { e => fail store.broken(e) }) ?? { fail missing("no two versions ${req.from} and ${req.to} of ${req.r#service}") } }
+    }
+    fn catalog_method_shape(m: MethodRef) -> CatalogShape fails { rpcbin.Fault } {
+        let h = at(m.location)?
+        provide { OnShelf } { (shape(h, m) catch { e => fail store.broken(e) }) ?? { fail no_method(m) } }
+    }
+    fn catalog_type_list(req: CatalogTypeFind) -> std.Vec<CatalogType> fails { rpcbin.Fault } {
+        let h = at(req.location)?
+        provide { OnShelf } { (types(h, req) catch { e => fail store.broken(e) }) ?? { fail no_domain(req.location, req.r#service, req.domain) } }
+    }
+    fn catalog_query(req: CatalogSql) -> CatalogRows fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        Shelf.look(false)?
+        ask(router.Box.facts().program, Shelf.file(), req)?
+    }
+    fn catalog_method_list(dom: DomainRef) -> std.Vec<CatalogMethodBrief> fails { rpcbin.Fault } {
+        let h = at(dom.location)?
+        provide { OnShelf } { (briefs(h, dom.r#service, dom.domain) catch { e => fail store.broken(e) }) ?? { fail no_domain(dom.location, dom.r#service, dom.domain) } }
+    }
+    fn catalog_method_get(m: MethodRef) -> CatalogMethod fails { rpcbin.Fault } { method_of(m)? }
+    fn catalog_method_input_schema(m: MethodRef) -> str fails { rpcbin.Fault } { method_of(m)?.input_schema }
+    fn catalog_method_output_schema(m: MethodRef) -> str fails { rpcbin.Fault } { method_of(m)?.output_schema }
+    fn catalog_method_description(m: MethodRef) -> str fails { rpcbin.Fault } { let it = method_of(m)?; if it.description.is_empty() { it.summary } else { it.description } }
+    fn catalog_modules() -> std.Vec<ModuleIntentInfo> fails { rpcbin.Fault } {
+        let h = at(LOCAL)?
+        provide { OnShelf } { try { [module(h, s)? for s in services(h, .None)? if s.live] } catch { e => fail store.broken(e) } }
+    }
+    fn catalog_module(module: str) -> ModuleIntentInfo fails { rpcbin.Fault } {
+        let h = at(LOCAL)?
+        provide { OnShelf } { try { for s in services(h, .Some(module.clone()))? { if s.live { return router.catalog.module(h, s)? } } } catch { e => fail store.broken(e) } }
+        fail unknown_module(module)
+    }
+    fn catalog_module_domain(args: IntentDomainArgs) -> DomainIntentInfo fails { rpcbin.Fault } {
+        let h = at(LOCAL)?
+        provide { OnShelf } {
+            try {
+                let all = services(h, .Some(args.module.clone()))?
+                if all.is_empty() || !all[0].live { fail unknown_module(args.module) }
+                module_domain(h, args.module, args.domain)? ?? { fail missing("module '${args.module}' has no domain '${args.domain}'") }
+            } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+        }
+    }
+}
+
+priv fn unknown_module(name: str) -> rpcbin.Fault { missing("no module '$name' with an OpenRPC surface") }

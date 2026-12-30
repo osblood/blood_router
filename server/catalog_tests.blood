@@ -1,0 +1,59 @@
+/// The tables of the catalog, without a service.
+namespace router.catalog
+
+priv const DOC: str = "{\"info\":{\"title\":\"T\",\"version\":\"1\",\"description\":\" What it does.\\nMore\",\"x-hero-intent\":{\"summary\":\"for tests\",\"purposes\":[\"test it\"]}},\"openrpc\":\"1.3.2\",\"components\":{\"schemas\":{\"Job\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"format\":\"uint32\"},\"state\":{\"$$ref\":\"#/components/schemas/State\"},\"note\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}}},\"State\":{\"type\":\"string\",\"enum\":[\"on\",\"off\"]},\"Other\":{\"type\":\"string\"}}},\"methods\":[{\"name\":\"job_get\",\"summary\":\"job_get\",\"description\":\"Gives a job\",\"params\":[{\"name\":\"id\",\"required\":true,\"schema\":{\"type\":\"integer\",\"format\":\"uint32\"}}],\"result\":{\"name\":\"job\",\"schema\":{\"$$ref\":\"#/components/schemas/Job\"}},\"x-hero-intent\":{\"summary\":\"one job\"}},{\"name\":\"job_list\",\"params\":[],\"result\":{\"name\":\"all\",\"schema\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/Job\"}}}},{\"name\":\"ping\",\"params\":[]}]}"
+
+priv fn api_of(domain: str, doc: str) -> Vec<u8> { std.bytes.of_str("{${router.json_text(domain)}:$doc}") }
+
+priv fn kind_in(s: str) -> str { kind_of(std.json.Value.parse(s) ?? std.json.Value.Null) }
+
+test "a kind is what a caller has to give" {
+    assert kind_in("{\"$$ref\":\"#/components/schemas/Job\"}") == "Job"
+    assert kind_in("{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"format\":\"uint32\"}}") == "[uint32]"
+    assert kind_in("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}") == "string"
+    assert kind_in("{\"oneOf\":[{\"$$ref\":\"#/components/schemas/A\"},{\"$$ref\":\"#/components/schemas/B\"}]}") == "A | B"
+    assert kind_in("{\"type\":[\"string\",\"null\"]}") == "string"
+    assert kind_in("{}") == "any" && kind_in("{\"type\":\"array\"}") == "[any]"
+}
+
+test "a service goes in, is found and given back whole, and leaves nothing behind" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert is_ours()? && is_ours()?
+        let id = hero_id(LOCAL)?
+        let doc = std.json.Value.parse(DOC)?
+        write_service(id, Head { name: "a", version: "1", commit: "abcd" }, true, "1", api_of("jobs", DOC))?
+        // Another service with the same types: they are there once.
+        write_service(id, Head { name: "b", version: "1", commit: "ef01" }, false, "1", api_of("jobs", DOC))?
+        assert sql"SELECT count(*) FROM method".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM type".scalar<i64>()? == 3
+        let .Some(h) = hero(LOCAL)? else { assert false; return () }
+        assert (document(h, "a", "jobs")? ?? "") == router.canonical(doc)
+        assert domains(h, "a", .None)?[0].spec_hash == router.mark(router.canonical(doc))
+        assert domains(h, "a", .None)?[0].summary == "What it does."
+        assert [s.live for s in services(h, .None)?] == [true, false]
+        let r = MethodRef { location: LOCAL, r#service: "a", domain: "jobs", method: "job_list" }
+        let .Some(s) = shape(h, r)? else { assert false; return () }
+        assert s.result == "[Job]" && [t.name.clone() for t in s.types] == ["Job", "State"]
+        assert s.types[1].kind == "enum" && s.types[1].values == ["on", "off"]
+        assert [f.kind.clone() for f in s.types[0].fields] == ["uint32", "string", "State"]
+        // By words, by type, and through another type.
+        let hits = find(CatalogFind { words: "job GIVES" })?
+        assert hits.total == 2 && hits.hits[0].method == "job_get" && hits.hits[0].r#service == "a" && hits.hits[0].live
+        assert find(CatalogFind { uses_type: "State" })?.total == 4
+        assert find(CatalogFind { uses_type: "Other" })?.total == 0
+        assert find(CatalogFind { location: EVERY, max: 1 })?.total == 6
+        let .Some(back) = by_id("", hits.hits[0].id.bytes)? else { assert false; return () }
+        assert back.r#service == "a" && back.method == "job_get"
+        let .Some(d) = module_domain(h, "a", "jobs")? else { assert false; return () }
+        assert d.summary == "for tests" && d.methods[0].summary == "one job" && d.methods[2].summary == ""
+        // A new version of b, without `ping`.
+        write_service(id, Head { name: "b", version: "2", commit: "ef02" }, true, "2", api_of("jobs", DOC.replace(",{\"name\":\"ping\",\"params\":[]}", "")))?
+        assert versions("b", "")?.len() == 1 && versions("b", "ef01")?.is_empty() && versions("b", "EF02")?.len() == 1
+        assert compare(CatalogCompare { r#service: "b", from: "zz", to: "ef02" })? is .None
+        assert drop_hero(LOCAL)? && !drop_hero(LOCAL)?
+        for table in ["run", "version", "version_domain", "domain", "source", "run_source", "method", "domain_method", "type", "domain_type", "method_ref", "type_ref", "field", "param", "result", "type_info", "seen"] {
+            let n = sql"SELECT count(*) FROM ${sql.unsafe_raw(table)}".scalar<i64>()?
+            assert n == 0
+        }
+    }
+}

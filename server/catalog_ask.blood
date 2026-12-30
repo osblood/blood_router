@@ -1,0 +1,49 @@
+/// A question in SQL to the catalog, in a process of its own: SQL can run without end or take all memory, and here
+/// nothing stops it from inside. The other process has only the file of the catalog, open for reading.
+namespace router.catalog
+
+pub const ASK: str = "--catalog-ask"
+priv const PATIENCE_NS: u64 = 2000000000
+priv const ASK_ROWS: u64 = 1000
+priv const ASK_BYTES: u64 = 1048576
+priv const ASK_LENGTH: u64 = 20000
+
+priv fn cell(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "null",
+        .Int(n) => "$n",
+        .Real(x) => std.json.encode(x),
+        .Text(t) => router.json_text(std.text.from_utf8_lossy(t)),
+        .Blob(b) => router.json_text(rpcbin.hex(b)),
+    }
+}
+
+/// The other process: the answer as JSON on its output, or why there is none on its error output.
+pub fn answer_once(file: str, max: u64, question: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open(file)?
+        defer bsqlite.Database.close(move db)
+        let got = db.query(question)?
+        let out = CatalogRows { columns: [c.name.clone() for c in got.columns] }
+        let bytes: u64 = 0
+        for r in got.rows {
+            if out.rows.len() == max || bytes > ASK_BYTES { out.more = true; break }
+            let line = "[${std.text.join([cell(v) for v in r.vals], ",")}]"
+            bytes += line.len()
+            out.rows.push(line)
+        }
+        command_line.say(std.json.encode(out))
+        0
+    } catch { e => { std.sys.Stdio.eprintln(bsqlite.error_text(e)); 1 } }
+}
+
+pub fn ask(program: str, file: str, q: CatalogSql) -> CatalogRows needs { std.sys.Process } fails { rpcbin.Fault } {
+    if q.sql.len() > ASK_LENGTH { fail store.refused("a question is at most $ASK_LENGTH bytes") }
+    let max = if q.max == 0 { 100 } else { std.num.min(q.max.to_u64(), ASK_ROWS) }
+    let out = std.sys.Process.run_status(std.sys.Command { args: [ASK, file.clone(), "$max", q.sql.clone()], timeout_ns: PATIENCE_NS, ..std.sys.command(program) }) catch {
+        std.sys.IoError { kind, .. } => fail store.refused(if kind is .TimedOut { "interrupted: a question may take 2 seconds" } else { "the question could not be asked: $kind" }),
+    }
+    if out.status is .Code(0) { return std.json.decode<CatalogRows>(out.stdout) catch { std.json.Bad { .. } => fail store.refused("an answer that cannot be read") } }
+    let why = std.text.trim(out.stderr)
+    fail store.refused(if why.is_empty() { "the question asks too much" } else { why.clone() })
+}

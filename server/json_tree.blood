@@ -1,0 +1,122 @@
+/// JSON of which the form is not known: definitions of services. What they hold, and the same text for the same value.
+namespace router
+
+/// What an object has under a key. `Null` when it is not there.
+pub fn sub(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+pub fn raw_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+pub fn clean_text(v: std.json.Value, key: str) -> str { std.text.trim(raw_text(v, key)).clone() }
+pub fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..if v.is_array() { v.len() } else { 0 } { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+pub fn texts(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; for x in elements(v) { if x.as_str() is .Some(s) { out.push(s) } }; out }
+
+/// A member of an object: its name and its value.
+pub struct Named { pub key: str, pub node: std.json.Value }
+
+/// The members of an object by their names, as hero_router has them.
+pub fn members(v: std.json.Value) -> Vec<Named> {
+    let out: Vec<Named> = []
+    if v is .Object { keys, values } { for i in 0..std.num.min(keys.len(), values.len()) { out.push(Named { key: keys[i].clone(), node: values[i].clone() }) } }
+    out.sort_by() { a, b => std.text.cmp(a.key, b.key) }
+    out
+}
+
+/// The text of a domain or a method: what its author wrote, else what its intent says.
+pub fn said_of(v: std.json.Value) -> str {
+    let own = clean_text(v, "description")
+    if own.is_empty() { clean_text(sub(v, "x-hero-intent"), "summary") } else { own }
+}
+
+pub fn method_text(m: std.json.Value) -> str {
+    let out = said_of(m)
+    if !out.is_empty() { return out }
+    let short = clean_text(m, "summary")
+    if short == raw_text(m, "name") { "" } else { short }
+}
+
+pub fn lines_of(x: str) -> Vec<str> {
+    let out: Vec<str> = [if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() } for l in x.split("\n")]
+    if out.len() > 0 && out[out.len() - 1].is_empty() { let _ = out.try_pop() }
+    out
+}
+
+pub fn one_line(x: str) -> str { std.text.join([w.clone() for w in x.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()], " ") }
+
+pub fn is_yes(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+/// What the first line says, in one line.
+pub fn first_line(x: str) -> str { let all = lines_of(x); if all.is_empty() { "" } else { one_line(all[0]) } }
+
+priv const HEX: str = "0123456789abcdef"
+
+/// A text in JSON as serde_json writes it: only what must be escaped is.
+priv fn put_quoted(x: str, mut out: std.bytes.Bytes) {
+    out.push_str("\"")
+    let bytes = std.bytes.of_str(x)
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b != 34 && b != 92 { continue }
+        out.push_bytes(bytes[from..i])
+        from = i + 1
+        match b {
+            34 => out.push_str("\\\""), 92 => out.push_str("\\\\"), 10 => out.push_str("\\n"), 13 => out.push_str("\\r"), 9 => out.push_str("\\t"), 8 => out.push_str("\\b"), 12 => out.push_str("\\f"),
+            _ => { let h = (b >> 4).to_u64(); let l = (b & 15).to_u64(); out.push_str("\\u00"); out.push_str(HEX[h..h + 1]); out.push_str(HEX[l..l + 1]) },
+        }
+    }
+    out.push_bytes(bytes[from..bytes.len()])
+    out.push_str("\"")
+}
+
+priv fn put_value(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => put_quoted(value, mut out),
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() { if i > 0 { out.push_str(",") }; put_value(items.get(i), mut out) }
+            out.push_str("]")
+        },
+        .Object { keys, values } => {
+            let order = [i for i in 0..std.num.min(keys.len(), values.len())]
+            order.sort_by() { a, b => std.text.cmp(keys.get(a), keys.get(b)) }
+            out.push_str("{")
+            for n in 0..order.len() {
+                if n > 0 { out.push_str(",") }
+                put_quoted(keys.get(order[n]), mut out)
+                out.push_str(":")
+                put_value(values.get(order[n]), mut out)
+            }
+            out.push_str("}")
+        },
+    }
+}
+
+/// The text of a value with its names in order and no spaces: equal values have equal texts, here and in hero_router.
+pub fn canonical(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    put_value(v, mut out)
+    std.text.from_utf8(out.view_of().to_vec()) ?? ""
+}
+
+/// A text as JSON.
+pub fn json_text(x: str) -> str {
+    let out = std.bytes.Bytes.new()
+    put_quoted(x, mut out)
+    std.text.from_utf8(out.view_of().to_vec()) ?? ""
+}
+
+/// The mark of a text: 32 hex digits.
+pub fn mark(text: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str(text))[0..16]) }
+
+test "equal values have equal texts" {
+    let v = std.json.Value.parse(" { \"b\" : [1, 2.50, null], \"a\": \"x\\u000a\\u0001\\u00e9/\\\"\", \"c\": {} } ")?
+    assert canonical(v) == "{\"a\":\"x\\n\\u0001é/\\\"\",\"b\":[1,2.50,null],\"c\":{}}"
+    assert mark("") == "e3b0c44298fc1c149afbf4c8996fb924"
+    assert first_line("a  b\nc") == "a b" && first_line("") == ""
+}

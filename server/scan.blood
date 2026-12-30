@@ -27,3 +27,9 @@ pub fn look(folder: str, name: str) -> Seen needs { Interfaces, std.sys.Net, std
 }
 
 pub fn scan(folder: str) -> Vec<Seen> needs { Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } { [look(folder, name) for name in socket_names(folder)] }
+
+/// The commit it was built from, or "" when it does not say.
+pub fn Seen.commit(x: Seen) -> str {
+    let own = if x.info is .Some(i) { rpcbin.hex(i.commit.bytes) } else { "" }
+    if own.is_empty() { x.about.commit.clone() } else { own }
+}
