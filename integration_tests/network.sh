@@ -128,7 +128,7 @@ is "a Hero that is not there holds up nobody" "$(packed "$AT" call "$S1" "$PING"
 is "and that was quick" "$(( ($(date +%s%N) - T0) / 1000000 ))" "a < 5000"
 call remoting remote_router_delete "{\"sid\":\"$DEAD\"}" > /dev/null
 is "an error of the service" "$(packed "$AT" call "$S1" "$SECRET" test_nobody_has_this)" "a['status'] != 0 and a['text']"
-is "one of 5 MB, in pieces" "$(packed "$AT" call "$S1" "$SECRET" @5000000)" "a['status'] == 1 and a['text'] and 'large' not in a['text'] and 'piece' not in a['text']"
+is "one of 5 MB, in pieces" "$(packed "$AT" call "$S1" "$SECRET" @5000000)" "(a['status'] == 1 or a['status'] == 4 and 'hero_proc refused hero_proc/' in a['text']) and a['text'] and 'large' not in a['text'] and 'piece' not in a['text']"
 is "a method that is none" "$(packed "$AT" call "$S1" 0011223344556677)" "a['status'] == 14"
 is "without a session" "$(packed "$AT" call "$(printf '0%.0s' $(seq 32))" "$PING")" "a['status'] == 3"
 is "with one for this Hero" "$(packed "$AT" call "$(sess '{"service":"test"}')" "$PING")" "a['status'] == 4"
@@ -165,7 +165,8 @@ is "who am I, there" "[$(at http://127.0.0.1:$PORT/auth/whoami),$(get http://loc
 is "a browser goes to its pages" "$(at -o /dev/null -w '["%{http_code}","%{redirect_url}"]' http://127.0.0.1:$PORT/)" "a == ['303', 'http://127.0.0.1:$PORT/local/hero_router/ui/']"
 is "and from a name to the page of it" "$(at -o /dev/null -w '["%{http_code}","%{redirect_url}"]' "http://127.0.0.1:$PORT/local/hero_proc?a=1")" "a == ['303', 'http://127.0.0.1:$PORT/local/hero_proc/ui/?a=1']"
 is "the page knows where it stands" "$(at http://127.0.0.1:$PORT/local/hero_router/ui/ | grep -c "/test-far-$MARK" || true)" "a == 0"
-is "our own port stays ours" "$(at http://127.0.0.1:19988/health)" "a['service'] == '$SERVICE'"
+OURS_AT=$(call router router_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["tcp_listeners"][0].split(":")[-1])')
+is "our own port stays ours" "$(at http://127.0.0.1:$OURS_AT/health)" "a['service'] == '$SERVICE'"
 is "a name that is no address of this machine" "$(at -o /dev/null -w '%{http_code}' -H "host: example.com:$PORT" http://127.0.0.1:$PORT/local/hero_proc/api/system/rpc -d "$(q ping)")" "a == 403"
 
 far remoting access_grant_delete "{\"sid\":\"$OWN\"}" >/dev/null

@@ -7,6 +7,11 @@ DATA := $(HOME)/hero/var/$(SERVICE)
 SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
 # Its TCP port: the first free one from here.
 PORT := 19988
+# Of suites that run beside each other each has its own: who starts at the same moment finds the same port free.
+PORT_steps := 19900
+PORT_signing := 19910
+PORT_network := 19920
+PORT_drops := 19930
 # More of the environment, such as HROUTER_STANDS_IN=1: it answers what is asked of hero_router at its own door.
 EXTRA :=
 HNAV := $(abspath ../../blood_navigator/target)/hnav
@@ -14,7 +19,7 @@ NR := $(shell date +%Y%m%d_%H%M%S)
 # A folder for each start: the drops and pools of a router are beside its store, and those of a run before would come along.
 FILE := $(DATA)/$(NR)/integration.sqlite
 
-.PHONY: doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: alone all_at_once doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -33,6 +38,14 @@ start: ## put the server under hero_proc and wait until it answers
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
 	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
 
+alone: ## one suite with servers of its own, so that several can run at the same time: make alone SUITE=network
+	@trap '$(MAKE) -s stop SERVICE=test_router_$(SUITE)' EXIT; $(MAKE) -s start SERVICE=test_router_$(SUITE) PORT=$(PORT_$(SUITE)) > ../target/start_$(SUITE).log; sleep 1; $(MAKE) -s $(SUITE) SERVICE=test_router_$(SUITE)
+
+all_at_once: ## these four beside each other. The others measure how fast something is, and want the machine for themselves
+	@$(MAKE) -s -k -j4 one_steps one_signing one_network one_drops
+one_%:
+	@$(MAKE) -s alone SUITE=$* > ../target/suite_$*.log 2>&1 && echo "$*: good" || { echo "$* IS NOT GOOD, see target/suite_$*.log"; exit 1; }
+
 steps: ## every step, against the server that `start` started
 	@./steps.sh $(BIN) $(SERVICE)
 
@@ -43,8 +56,8 @@ signing: ## the signing keys: made, approved, used, checked by hero_router and b
 	@./signing.sh $(BIN) $(SERVICE)
 
 network: ## calls, pages and streams between this one, itself and hero_router in Rust
-	@./nodes.sh start $(BIN)
-	@trap './nodes.sh stop' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
+	@./nodes.sh start $(BIN) $(SERVICE)
+	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 doorway: ## 60 and 200 calls at the door that wait, while pages and short calls must come through
 	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s stop; $(MAKE) -s start; sleep 1; for n in 60 200; do python3 doorway.py $(SERVICE) $$n 3000 || exit 1; done
@@ -65,8 +78,8 @@ pages: ## every page of the happs router and vaults in the Blood Navigator, with
 	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s start EXTRA=HROUTER_STANDS_IN=1; HERO_ROUTER=$(SERVICE) python3 ../../blood_navigator/examples/test/tour_test.py --hnav $(abspath ../target/hnav_test) $(abspath ../services/hero_router/happs2/router) $(abspath ../services/hero_router/happs2/vaults)
 
 drops: ## drops and pools: here, and together with a second router over the network
-	@./nodes.sh start $(BIN)
-	@trap './nodes.sh stop' EXIT; ./drops.sh $(BIN) $(SERVICE) $(SERVICE)_far
+	@./nodes.sh start $(BIN) $(SERVICE)
+	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./drops.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@$(MAKE) -s -j4 compare_answers compare_mcp compare_flows compare_pages

@@ -2,7 +2,8 @@
 # The network between Heroes for network.sh and drops.sh: a second router, and the nodes inside both. The node of the first
 # is linked to the one inside hero_router, and that of the second to the first, over loopback and to nobody else.
 set -euo pipefail
-BIN=${2:-} NEAR=test_hero_router_blood FAR=test_hero_router_blood_far
+BIN=${2:-} NEAR=${3:-test_hero_router_blood}
+FAR=${NEAR}_far
 if [ "$1" = stop ]; then hero_proc -q service stop $FAR || true; exit 0; fi
 port() { "$BIN" call "$1" mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["listen_port"])'; }
 join() { # SERVICE PORT

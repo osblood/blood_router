@@ -29,7 +29,8 @@ pub struct Spread {
 pub struct Back { pub id: str, pub ip: str }
 
 /// A drop that this Hero wrote to a pool, kept until the pool has it.
-pub struct Hold { pub pool: str, pub wire: str, pub hash: str, pub until: u64, pub next: u64 }
+/// A drop that was written to a pool stays here until the pool has its copies, or until somebody deletes it there after `since`.
+pub struct Hold { pub pool: str, pub wire: str, pub hash: str, pub until: u64, pub next: u64, pub since: u64 }
 
 pub enum Job {
     Begin, Pull { pool: str, peer: str }, Recover { pool: str, peer: str }, Push { pool: str, ops: Vec<Op> }, Repair { pool: str }, Sweep, Look { hold: Hold }, Probe { spread: u64, pool: str, node: str },

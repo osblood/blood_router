@@ -305,7 +305,7 @@ priv fn begin() needs { std.sys.Random, Depot, router.Node, router.Box, sql.Db, 
     ask_all(held() { mut s => s.pools.keys() }, now)
     held() { mut s =>
         s.started = true
-        for d in s.local.values() { for p in d.pins { if p.starts_with("write:") { let pool = p[6..p.len()].clone(); s.holds.push(Hold { pool: pool.clone(), wire: pool, hash: d.hash.clone(), until: now + WRITE_SECS * 1000, next: now }) } } }
+        for d in s.local.values() { for p in d.pins { if p.starts_with("write:") { let pool = p[6..p.len()].clone(); s.holds.push(Hold { pool: pool.clone(), wire: pool, hash: d.hash.clone(), until: now + WRITE_SECS * 1000, next: now, since: std.num.max(d.arrived.secs, 0).to_u64() * 1000 }) } } }
         for j in std.mem.take(mut s.early_letters) { s.add_job(j) }
     }
     Depot.ring()
@@ -400,7 +400,9 @@ priv fn look_after(h: Hold) needs { std.sys.Random, Depot, router.Node, router.B
     let there = try { let d = locate(h.pool, h.hash)?; d.holders.len() >= std.num.max(d.copies.to_u64(), 1) } catch { rpcbin.Fault { .. } => false }
     let now = clock()
     let r = held() { mut s => try {
-        if there || now >= h.until {
+        // Nobody makes copies of what was deleted: without this it stayed here for an hour.
+        let gone = if s.ours(h.pool) is .Some(t) { (t.deleted.lookup(h.hash) ?? 0) >= h.since && t.deleted.contains(h.hash) } else { false }
+        if there || gone || now >= h.until {
             s.holds = [x.clone() for x in s.holds if x.hash != h.hash || x.wire != h.wire]
             let _ = s.unpin(h.hash, write_pin(h.wire))?
         } else { for i in 0..s.holds.len() { if s.holds[i].hash == h.hash && s.holds[i].wire == h.wire { s.holds[i].next = now + 5000 } } }

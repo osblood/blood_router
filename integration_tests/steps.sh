@@ -190,8 +190,8 @@ is "the network is off, and says so" "$(call mycelium node_status)$(call message
 is "nobody called from elsewhere" "$(call usage caller_list)$(call uicache ui_cache_list)" "a == '[][]'"
 is "the login keys belong to the router with the real name" "$(call sshkeys sshkey_list)" "a.startswith('error -32001')"
 # Who may sleep, from the manifests. This router has another name than hero_router, so it stops and starts nothing.
-is "who sleeps and who does not" "$(call lazy lazy_list)" "[(s['policy'], s['state']) for s in a['services'] if s['service'] == 'hero_db'] == [('never', 'running')] and len(a['never_sleep']) == 7"
-is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_planner"}')" "[m['role'] for m in a['members']][-1] == 'target' and a['members'][0]['service'] == 'hero_foundry'"
+is "who sleeps and who does not" "$(call lazy lazy_list)" "[(s['policy'], s['state']) for s in a['services'] if s['service'] == 'hero_router'] == [('never', 'running')] and len(a['never_sleep']) == 7"
+is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_communicator"}')" "[m['role'] for m in a['members']][-1] == 'target' and a['members'][0]['service'] == 'hero_foundry'"
 is "no manifest, no plan" "$(call lazy wake_plan '{"service":"test_nope"}')" "a == \"error -32602: no manifest routes a service named 'test_nope'\""
 is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"test_nope"}')$(call lazy lazy_wake '{"service":"test_nope"}')" "a.count('error -32001') == 2"
 is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
@@ -213,8 +213,8 @@ is "a job that fails says why" "$(ID=$(dir action_run '{"request":{"names":["tes
 is "the jobs, the last one first" "$(dir job_list)" "[j['action'] for j in a[:4]] == ['restart', 'stop', 'restart', 'start']"
 is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[1]["job_id"]))'),\"since\":1}}")" "a == ['stop ok']"
 is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test_nope","hero_db"],"action":"stop"}}')" "'core service' in a"
-is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
-is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
+is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_router"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
+is "everything of one service" "$(dir detail_get '{"name":"hero_router"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
 # The deployer. With a pool, a claim or an arrival it would make real containers: none is asked for here.
 dep() { call deployer "$@"; }
 call secrets secret_set '{"data":{"key":"PERSON_HERO_WARM","value":"off"}}' >/dev/null
@@ -263,7 +263,9 @@ is "no JSON is not declared" "$(cat_ catalog_service_declare '{"req":{"service":
 is "what was declared is forgotten" "$(cat_ location_repos_drop "$L")$(cat_ catalog_service_get '{"svc":{"location":"local","service":"test_declared"}}')" "a.startswith('true') and '-32002' in a"
 is "the checkouts are read" "$(cat_ location_rescan_repos "$L")" "a['declared'] > 20 and a['repos_read_at'] != ''"
 is "one that does not run has its methods" "$(cat_ catalog_service_list_all "$L")" "any(not x['live'] and x['methods'] > 0 and x['description'] for x in a)"
-is "and they are forgotten" "$(cat_ location_repos_drop "$L")$(cat_ catalog_service_list_all "$L")" "a.startswith('true') and '\"live\":false' not in a"
+is "and they are forgotten" "$(cat_ location_repos_drop "$L")" "a is True"
+# One that ran and was stopped meanwhile, by another suite or somebody else, stays in the list and is no matter of this step.
+is "none is left of them" "$(cat_ catalog_service_list_all "$L" | python3 -c 'import json,sys; print(json.dumps([x["service"] for x in json.load(sys.stdin) if not x["live"] and not x["service"].startswith("test_")]))')" "a == []"
 is "and hero_proc is still there" "$(cat_ catalog_service_get '{"svc":{"location":"local","service":"hero_proc"}}')" "a['live'] and a['methods'] > 100"
 is "a service that runs is not waited for" "$(cat_ catalog_service_wait '{"req":{"location":"local","service":"hero_proc","timeout_ms":5000}}')" "a['service'] == 'hero_proc'"
 is "a whole new look" "$(cat_ location_get "$L" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])') $(cat_ location_rescan "$L" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')" "int(a.split()[1]) == int(a.split()[0]) + 1"

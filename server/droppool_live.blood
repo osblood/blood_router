@@ -145,7 +145,7 @@ pub layer DroppoolApi.Live: DroppoolApi needs { std.sys.Random, Depot, router.No
         // Others pull it from here: it must stay until the pool has it.
         (held() { mut s => try { let _ = s.pin(req.hash, write_pin(wire))? } })?
         let now = clock()
-        let keep = Hold { pool: req.pool.clone(), wire: wire.clone(), hash: req.hash.clone(), until: now + WRITE_SECS * 1000, next: now }
+        let keep = Hold { pool: req.pool.clone(), wire: wire.clone(), hash: req.hash.clone(), until: now + WRITE_SECS * 1000, next: now, since: now }
         try {
             // Our own answer to one that waits cannot come as a letter: we look at the work ourselves.
             let own = held() { mut s => s.ours(wire) is .Some(_) && wire == req.pool }
