@@ -49,6 +49,44 @@ is "a user that is over has no rights, at once" "$(may hero_db kvs kv_get)" "a i
 is "a session is closed once" "$(call sessions session_close "{\"rpc_session\":$ID}")$(call sessions session_close "{\"rpc_session\":$ID}")" "a == 'truefalse'"
 is "and then unknown" "$(call sessions session_get "{\"rpc_session\":$ID}")" "a == 'error -32053: no such session'"
 
+# Other Heroes. The keys are made up, and nothing of it leaves this machine.
+rem() { call remoting "$@"; }
+PEER=7e57$(printf "%060x" "$(date +%s%N)"); DEVICE=${PEER/7e57/7e58}; NAME=test-peer-$(date +%s)
+is "this router has no key, and says so" "$(rem info_get)" "a.get('pubkey', '') == '' and 'profile' in a"
+is "its name is kept, without spaces around it" "$(rem info_set '{"profile":{"name":" test router ","description":" "}}')$(rem info_get)" "a.count('\"name\":\"test router\"'.replace(':', ': ')) + a.count('\"name\":\"test router\"') == 2"
+is "only by that method" "$(rem router_profile_set '{"data":{"name":"x"}}')" "a == 'error -32602: router_profile is written by the router only; set it with info_set'"
+is "a stranger is let in nowhere" "$(rem access_check "{\"req\":{\"pubkey\":\"$PEER\",\"service\":\"hero_db\",\"domain\":\"kvs\",\"method\":\"kv_get\"}}")" "not a['allowed'] and 'hero_db/kvs/kv_get' in a['reason']"
+ROW=$(rem remote_router_set "{\"data\":{\"pubkey\":\"$PEER\",\"name\":\"$NAME\",\"ui_source_local\":true}}" | tr -d '"')
+is "another Hero has a row, and a role" "$(rem remote_view_get "{\"pubkey\":\"$PEER\"}")" "a['remote']['sid'] == '$ROW' and not a['admin'] and a.get('grant') is None"
+is "one row for a key" "$(rem remote_router_set "{\"data\":{\"pubkey\":\"$PEER\",\"name\":\"test-other\",\"ui_source_local\":true}}")" "a.startswith('error -32602: this key already has a row')"
+is "a key is no name" "$(rem remote_router_set "{\"data\":{\"pubkey\":\"$DEVICE\",\"name\":\"${DEVICE:0:20}\",\"ui_source_local\":true}}")" "a.startswith('error -32602: a key is no name')"
+is "asking it needs the network" "$(rem access_refresh "{\"pubkey\":\"$PEER\"}")" "not a['reachable'] and 'mycelium' in a['error'] and a['checked_at'] == a['unreachable_since']"
+GRANT=$(rem access_grant_set "{\"data\":{\"subject\":\"$PEER\",\"granted_by\":\"me\",\"access\":[{\"service\":\"hero_proc\",\"domain\":\"jobs\",\"method\":\"*_get\"}]}}" | tr -d '"')
+is "a grant says who gave it" "$(rem access_grant_get "{\"sid\":\"$GRANT\"}")" "a['granted_by'] == 'box' and a['subject'] == '$PEER'"
+is "one grant for a key" "$(rem access_grant_set "{\"data\":{\"subject\":\"$PEER\"}}")" "'has a grant already' in a"
+is "the grant of every key is no admin's" "$(rem access_grant_set '{"data":{"subject":"*","admin":true}}')" "a.startswith('error -32602: the grant of every key')"
+PEER_ID=$(id_ <<< "$(open_ ",\"router_key\":\"$PEER\"")")
+peer_may() { call sessions session_may "{\"req\":{\"rpc_session\":$PEER_ID,\"service\":\"$1\",\"domain\":\"$2\",\"method\":\"$3\"}}"; }
+is "a session of that Hero may what its grant says" "$(peer_may hero_proc jobs job_get)$(peer_may hero_proc jobs job_delete)$(peer_may hero_router users user_list)$(peer_may hero_router router whoami)" "a == 'truefalsefalsetrue'"
+is "an admin's grant opens the rest, at once" "$(rem access_grant_set "{\"data\":{\"sid\":\"$GRANT\",\"subject\":\"$PEER\",\"admin\":true}}")$(peer_may hero_router users user_list)$(peer_may hero_router secrets secret_list)" "a.endswith('truefalse')"
+is "and is in the lists" "$(rem access_list)$(rem info_get)" "a.count('$PEER') == 2"
+is "a grant that is over lets nobody in" "$(rem access_grant_set "{\"data\":{\"sid\":\"$GRANT\",\"subject\":\"$PEER\",\"admin\":true,\"expires_at\":1}}")$(peer_may hero_router users user_list)" "a.endswith('false')"
+is "and makes room for a new one" "$(rem access_grant_set "{\"data\":{\"subject\":\"$PEER\"}}")" "len(a) == 4 or isinstance(a, str) and not a.startswith('error')"
+is "with its row it all goes" "$(rem remote_router_delete "{\"sid\":\"$ROW\"}")$(rem remote_view_get "{\"pubkey\":\"$PEER\"}")" "a.startswith('true') and 'has no row here, no grant' in a"
+is "who we are to ourselves" "$(rem access_mine)" "a['role'] == 'box' and all(d['methods'] == ['*'] for s in a['services'] for d in s['domains']) and 'hero_proc' in [s['service'] for s in a['services']]"
+is "an invite needs our key" "$(rem admin_invite_new '{"req":{"name":"test-invite","ttl_secs":60}}')" "a == 'error -32602: this router has no node key'"
+is "and good words" "$(rem admin_invite_new '{"req":{"name":"Test","ttl_secs":60}}')" "a.startswith('error -32602: an invite name is')"
+is "pairing is refused" "$(rem pairing_code_new)$(rem pairing_code_show)$(rem pairing_history)" "a == 'error -32602: this router has no node key{}[]'"
+# Who is behind a call.
+FLOW=$(tr -dc a-z0-9 < /dev/urandom | head -c 6 || true)
+take() { call users user_caller_take "{\"req\":{\"flow\":\"$FLOW\",\"service\":\"test_x\"}}"; }
+is "a service says who called" "$(call users user_caller_set "{\"req\":{\"flow\":\"$FLOW\",\"service\":\"test_x\",\"router_key\":\"$PEER\",\"user_key\":\"$PERSON\"}}")" "a is False"
+is "another asks it" "$(take)" "a['known'] and not a['admin'] and a['router_key'] == '$PEER' and a['user_key'] == '$PERSON'"
+is "once" "$(take)" "a == {'known': False, 'admin': False}"
+is "a guest gets a pass" "$(call users user_guest_pass "{\"user_key\":\"$PERSON\"}")" "a['node'] == 'p_7e570000' and a['cookie'] == 'hero_guest' and a['token'].split('.')[0] == '$PERSON'.upper() and len(a['token'].split('.')[2]) == 64"
+is "a key that is no device" "$(call users user_of "{\"router_key\":\"$PEER\"}")" "a == {'router_key': '$PEER', 'connected': False}"
+is "and cannot be removed as one" "$(call users user_device_remove "{\"req\":{\"user_key\":\"$PERSON\",\"router_key\":\"$PEER\"}}")" "a is False"
+
 # Vaults. No step makes or takes away anything in hero_foundry: only categories that are never made are asked for.
 V=test_vault
 vault() { call vault "$@"; }

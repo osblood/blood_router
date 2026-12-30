@@ -82,21 +82,24 @@ priv fn found(id: rpcbin.Bin) -> Open needs { Table, std.sys.Clock } fails { rpc
     if Table.get(id.bytes, clock()) is .Some(s) { s } else { fail rpcbin.Fault { status: 3, code: -32053, text: "no such session" } }
 }
 
-/// The rights of a session, as the rows say now. Those of another machine are in `remoting`, which is not written yet:
-/// until then such a session has none.
-priv fn info(id: rpcbin.Bin, of: LocalSession, ends_at: i64) -> SessionInfo needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+/// The rights of a session, as the rows say now. Those of another Hero are the rights of its key, whoever it acts for.
+priv fn info(id: rpcbin.Bin, of: LocalSession, ends_at: i64) -> SessionInfo needs { sql.Db, store.Place, router.remoting.Known, std.sys.Clock } fails { rpcbin.Fault } {
     let box = is_box(of)
     let admin = box
-    if !box && of.router_key is .None && of.user_key is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin }
+    let user = of.user_key.clone()
+    if of.router_key is .Some(key) {
+        admin = router.remoting.is_admin(key)?
+        if user is .None { user = router.users.user_of_key(key, router.now())? }
+    } else if user is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin }
     SessionInfo {
-        rpc_session: id.clone(), box, admin, router_key: of.router_key.clone(), user_key: of.user_key.clone(), anonymous: of.anonymous,
+        rpc_session: id.clone(), box, admin, router_key: of.router_key.clone(), user_key: user, anonymous: of.anonymous,
         vid: of.vid, flow: of.flow.clone(), lang: of.lang.clone(), ends_at: rpcbin.Time { secs: ends_at },
     }
 }
 
-pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs { sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Clock } fails { rpcbin.Fault } {
     if is_box(of) { return true }
-    if of.router_key is .Some(_) { return false }
+    if of.router_key is .Some(key) { return router.remoting.check(key, name, domain, .Some(method.clone()))?.allowed }
     let .Some(k) = of.user_key else { return false }
     let .Some(u) = router.users.live_user(k, router.now())? else { return false }
     if u.admin { return true }
@@ -104,15 +107,15 @@ pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs 
     false
 }
 
-pub layer SessionsApi.Live: SessionsApi needs { Table, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
+pub layer SessionsApi.Live: SessionsApi needs { Table, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
     fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } {
         let s = found(rpc_session)?
         info(rpc_session, s.of, s.ends_at)?
     }
     fn session_in_group(req: GroupQuestion) -> bool fails { rpcbin.Fault } {
-        let s = found(req.rpc_session)?
-        // Groups are of the access keys, which are not written yet.
-        if s.of.user_key is .None { false } else { rpcbin.not_made("session_in_group")? }
+        // hero_router has groups in memory, and nothing there puts anybody in one: every answer is no, there and here.
+        let _ = found(req.rpc_session)?
+        false
     }
     fn session_may(req: MayQuestion) -> bool fails { rpcbin.Fault } { may(found(req.rpc_session)?.of, req.r#service, req.domain, req.method)? }
     fn session_open_local(req: LocalSession) -> SessionInfo fails { rpcbin.Fault } {

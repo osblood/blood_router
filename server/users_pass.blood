@@ -1,0 +1,31 @@
+/// The pass of a guest: with it in a cookie, a browser may use what this Hero serves for one person, for an hour.
+namespace router.users
+
+priv const PASS_SECS: i64 = 3600
+
+/// `PERSON.<until>.<seal>`: who holds the key of this router can see that it made it.
+priv fn sealed(key: [u8; 32], person: str, until: i64) -> str { "${person.upper()}.$until.${rpcbin.hex(std.hash.blake3_keyed(key, std.bytes.of_str("hero_router guest pass v1\n$person\n$until")).to_vec())}" }
+
+priv fn digit(b: u8) -> u8 { if b >= 97 { b - 87 } else { b - 48 } }
+
+/// The key is made once and kept.
+priv fn pass_key() -> [u8; 32] needs { sql.Db, std.sys.Random } fails { rpcbin.Fault } {
+    let text = match router.kept("guest_pass_key", "key")? {
+        .Some(t) => t.clone(),
+        .None => {
+            let made = rpcbin.hex(std.sys.Random.bytes(32) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } })
+            router.keep_as("guest_pass_key", "key", made)?
+            made
+        },
+    }
+    let .Some(good) = router.hex_key(text, 64) else { fail rpcbin.Fault { status: 1, code: -32603, text: "the stored key is not 64 hex characters" } }
+    let raw = std.bytes.of_str(good)
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = digit(raw[2 * i]) * 16 + digit(raw[2 * i + 1]) }
+    key
+}
+
+pub fn pass_for(person: str) -> GuestPass needs { sql.Db, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let until = router.now() + PASS_SECS
+    GuestPass { person: person.upper(), node: "p_${person[0..8]}", cookie: "hero_guest", token: sealed(pass_key()?, person, until), expires_at: rpcbin.Time { secs: until } }
+}

@@ -1,0 +1,117 @@
+/// The devices of a user: other Heroes that act for this person. A device has a grant in `remoting` with the rights of its
+/// user, which goes when the device does.
+namespace router.users
+
+/// Who wrote such a grant.
+priv const GRANTED_BY: str = "users"
+
+pub fn device_live(d: UserDevice, now: i64) -> bool { if d.until is .Some(t) { t.secs <= 0 || t.secs > now } else { true } }
+
+/// The user and the device with this key, when it still counts.
+pub fn device_of(key: str, now: i64) -> Option<(User, UserDevice)> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for u in store.all<User>()? { for d in u.devices { if d.router_key == key && device_live(d, now) { return .Some((u.clone(), d.clone())) } } }
+    .None
+}
+
+/// Whom this key acts for. A guest's key never stands for an admin.
+pub fn user_of_key(key: str, now: i64) -> Option<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let .Some((u, d)) = device_of(key, now)? else { return .None }
+    if !is_live(u, now) || (d.guest && u.admin) { .None } else { .Some(u.user_key.clone()) }
+}
+
+priv fn is_ours(g: router.remoting.AccessGrant) -> bool { g.granted_by == std.Option.Some(GRANTED_BY) }
+
+/// Takes away the grant of a device, when this domain wrote it.
+priv fn drop_grant_of(key: str) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    if router.remoting.stored_grant(key)? is .Some(g) { if is_ours(g) { let _ = store.delete<router.remoting.AccessGrant>(g.sid ?? "")? } }
+}
+
+/// The key is no device of anybody any more.
+pub fn drop_device(key: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    for u in store.all<User>()? {
+        let left = [d.clone() for d in u.devices if d.router_key != key]
+        if left.len() != u.devices.len() { let _ = store.set<User>(User { devices: left, ..u.clone() })? }
+    }
+    drop_grant_of(key)?
+}
+
+/// The first of two times. None and 0 are never.
+priv fn sooner(a: Option<rpcbin.Time>, b: Option<rpcbin.Time>) -> Option<rpcbin.Time> {
+    let x = if a is .Some(t) { std.num.max(t.secs, 0) } else { 0 }
+    let y = if b is .Some(t) { std.num.max(t.secs, 0) } else { 0 }
+    let first = if x == 0 { y } else if y == 0 { x } else { std.num.min(x, y) }
+    if first == 0 { .None } else { .Some(rpcbin.Time { secs: first }) }
+}
+
+pub fn grant_for(u: User, d: UserDevice, sid: Option<str>) -> router.remoting.AccessGrant {
+    let name = u.name ?? ""
+    router.remoting.AccessGrant {
+        sid: sid.clone(), subject: d.router_key.clone(), admin: u.admin && !d.guest, access: u.access.clone(), granted_by: .Some(GRANTED_BY), expires_at: sooner(d.until, u.expires_at),
+        note: .Some("a device of user ${if std.text.trim(name).is_empty() { u.user_key } else { name }}"),
+    }
+}
+
+/// After a user is written: devices that no longer count go, and the grants of the others say what the user may do now.
+pub fn settle(sid: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(u) = store.find<User>(sid)? else { return () }
+    let now = router.now()
+    let keep = [d.clone() for d in u.devices if is_live(u, now) && device_live(d, now) && (!d.guest || u.guests)]
+    for d in u.devices {
+        let stays = false
+        for k in keep { if k.router_key == d.router_key { stays = true } }
+        if stays {
+            let old: Option<str> = if router.remoting.stored_grant(d.router_key)? is .Some(g) { g.sid.clone() } else { .None }
+            let _ = router.remoting.put_grant(grant_for(u, d, old))?
+        } else { drop_grant_of(d.router_key)? }
+    }
+    if keep.len() != u.devices.len() { let _ = store.set<User>(User { devices: keep, ..u.clone() })? }
+}
+
+/// Takes the device off its user, and remembers it: it comes back only when it is paired again.
+pub fn remove(user_key: str, router_key: str) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    for u in store.having<User>([store.word_cell("user_key", user_key)])? {
+        for d in u.devices {
+            if d.router_key != router_key { continue }
+            // The key it signs with is shut out too, unless another device of this person signs with it.
+            let shared = false
+            for o in u.devices { if o.router_key != router_key && o.working_key.lower() == d.working_key.lower() { shared = true } }
+            let gone = DeviceRevocation { user_key: user_key.clone(), router_key: router_key.clone(), working_key: if shared { .None } else { .Some(d.working_key.lower()) }, revoked_at: router.now() }
+            router.keep_as("device_revocation", "$user_key/$router_key", std.json.encode(gone))?
+            drop_device(router_key)?
+            return true
+        }
+    }
+    false
+}
+
+/// The rights of the devices follow their user.
+pub layer UsersRows.Settled: UsersRows needs { UsersRows, sql.Db, store.Place, std.sys.Clock } {
+    fn user_set(data: User) -> str fails { rpcbin.Fault } { let sid = UsersRows.user_set(data)?; settle(sid)?; sid }
+    fn user_delete(sid: str) -> bool fails { rpcbin.Fault } {
+        if store.find<User>(sid)? is .Some(u) { for d in u.devices { drop_grant_of(d.router_key)? } }
+        UsersRows.user_delete(sid)?
+    }
+    // The rest as it is stored.
+    fn user_get(sid: str) -> User fails { rpcbin.Fault } { UsersRows.user_get(sid)? }
+    fn user_list() -> std.Vec<str> fails { rpcbin.Fault } { UsersRows.user_list()? }
+    fn user_list_full() -> std.Vec<User> fails { rpcbin.Fault } { UsersRows.user_list_full()? }
+    fn user_exists(sid: str) -> bool fails { rpcbin.Fault } { UsersRows.user_exists(sid)? }
+    fn user_find(params: std.Option<UserFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { UsersRows.user_find(params)? }
+    fn user_page(req: std.Option<UserPageReq>) -> SidPage fails { rpcbin.Fault } { UsersRows.user_page(req)? }
+    fn user_page_full(req: std.Option<UserPageReq>) -> UserPageResult fails { rpcbin.Fault } { UsersRows.user_page_full(req)? }
+    fn export(dir: str) -> i64 fails { rpcbin.Fault } { UsersRows.export(dir)? }
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } { UsersRows.seed(dir)? }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { UsersRows.apply(dir)? }
+    fn plan(dir: str) -> i64 fails { rpcbin.Fault } { UsersRows.plan(dir)? }
+}
+
+priv fn t(n: i64) -> Option<rpcbin.Time> { .Some(rpcbin.Time { secs: n }) }
+
+test "a device has the rights of its user, for as long as both count" {
+    let u = User { user_key: "ab".repeat(20), admin: true, expires_at: t(500), access: [router.remoting.AccessRule { r#service: "x" }] }
+    let d = UserDevice { router_key: "cd".repeat(32), working_key: "w", until: t(400) }
+    let g = grant_for(u, d, .None)
+    assert g.admin && g.expires_at == t(400) && g.access.len() == 1 && g.note == Option.Some("a device of user ${u.user_key}")
+    assert !grant_for(u, UserDevice { guest: true, ..d.clone() }, .None).admin && grant_for(u, UserDevice { until: t(0), ..d.clone() }, .None).expires_at == t(500)
+    assert device_live(d, 399) && !device_live(d, 400)
+}

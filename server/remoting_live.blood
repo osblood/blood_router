@@ -1,24 +1,193 @@
-/// What the domain `remoting` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `remoting` does: which other Heroes this one knows, and what each may do here. There is no node of the
+/// network Mycelium in Blood yet. So this router has no key of its own, no other Hero can reach it, and pairing is refused
+/// as hero_router refuses it without a key. What is stored and decided here does not need the network.
 namespace router.remoting
 
-pub layer RemotingApi.Live: RemotingApi {
-    fn info_get() -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("info_get")? }
-    fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("info_set")? }
-    fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { rpcbin.not_made("pairing_begin")? }
-    fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } { rpcbin.not_made("pairing_finish")? }
-    fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } { rpcbin.not_made("pairing_connect")? }
-    fn pairing_code_new() -> PairingCode fails { rpcbin.Fault } { rpcbin.not_made("pairing_code_new")? }
-    fn pairing_code_show() -> PairingCode fails { rpcbin.Fault } { rpcbin.not_made("pairing_code_show")? }
-    fn pairing_last() -> PairingLast fails { rpcbin.Fault } { rpcbin.not_made("pairing_last")? }
-    fn pairing_history() -> std.Vec<PairingUse> fails { rpcbin.Fault } { rpcbin.not_made("pairing_history")? }
-    fn admin_invite_new(req: AdminInviteNew) -> AdminInviteMade fails { rpcbin.Fault } { rpcbin.not_made("admin_invite_new")? }
-    fn admin_invite_revoke(sid: str) -> AdminInvite fails { rpcbin.Fault } { rpcbin.not_made("admin_invite_revoke")? }
-    fn access_list() -> std.Vec<AccessGrant> fails { rpcbin.Fault } { rpcbin.not_made("access_list")? }
-    fn remote_view_list() -> std.Vec<RemoteView> fails { rpcbin.Fault } { rpcbin.not_made("remote_view_list")? }
-    fn remote_view_get(pubkey: str) -> RemoteView fails { rpcbin.Fault } { rpcbin.not_made("remote_view_get")? }
-    fn connection_open(name: str) -> Connection fails { rpcbin.Fault } { rpcbin.not_made("connection_open")? }
-    fn connection_list() -> std.Vec<Connection> fails { rpcbin.Fault } { rpcbin.not_made("connection_list")? }
-    fn access_check(req: AccessCheck) -> AccessVerdict fails { rpcbin.Fault } { rpcbin.not_made("access_check")? }
-    fn access_mine() -> AccessMine fails { rpcbin.Fault } { rpcbin.not_made("access_mine")? }
-    fn access_refresh(pubkey: str) -> RemoteState fails { rpcbin.Fault } { rpcbin.not_made("access_refresh")? }
+priv const NO_KEY: str = "this router has no node key"
+priv const NO_NETWORK: str = "the mycelium transport is disabled on this router"
+
+/// So many pairing passwords are in the history.
+priv const PAIRINGS: u64 = 20
+
+priv fn missing(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }
+priv fn no_pairing() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: "pairing refused" } }
+
+priv fn profile() -> RouterProfile needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for p in store.all<RouterProfile>()? { return p.clone() }
+    RouterProfile {}
+}
+
+priv fn text_of(x: Option<str>) -> Option<str> { if x is .Some(t) { let s = std.text.trim(t).clone(); if s.is_empty() { .None } else { .Some(s) } } else { .None } }
+
+/// The keys of `ADMINS` first, then those with an admin's grant.
+priv fn info() -> RouterInfo needs { sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
+    let admins = Known.admins()
+    let more = [g.subject.clone() for g in grants(router.now())? if g.admin]
+    more.sort()
+    for k in more { if !admins.contains(k) { admins.push(k.clone()) } }
+    RouterInfo { pubkey: "", profile: profile()?, admins }
+}
+
+/// The pairing passwords, the newest first.
+priv fn pairings() -> Vec<AdminInvite> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let all = [i.clone() for i in store.all<AdminInvite>()? if i.kind == .Pairing]
+    all.sort_by() { a, b => (b.expires_at.secs - b.ttl_secs.to_i64()).cmp(a.expires_at.secs - a.ttl_secs.to_i64()) }
+    [all[i].clone() for i in 0..std.num.min(all.len(), PAIRINGS)]
+}
+
+priv fn view_of(row: RemoteRouter) -> RemoteView needs { sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
+    let grant = grant_of(row.pubkey, router.now())?
+    let from_env = Known.admins().contains(row.pubkey)
+    let admin = from_env || (if grant is .Some(g) { g.admin } else { false })
+    RemoteView { remote: row.clone(), grant, state: state_kept(row.pubkey)?, admin, from_env }
+}
+
+/// Admins first, then by name and key.
+priv fn before_in_list(a: RemoteView, b: RemoteView) -> std.Ordering {
+    if a.admin != b.admin { return if a.admin { .Less } else { .Greater } }
+    let names = std.text.cmp(a.remote.name, b.remote.name)
+    if names != .Equal { names } else { std.text.cmp(a.remote.pubkey, b.remote.pubkey) }
+}
+
+/// The rules for the name and the life of an invite, before one is made.
+priv fn check_invite(r: AdminInviteNew, all: Vec<AdminInvite>, now: i64) fails { rpcbin.Fault } {
+    let name = std.text.trim(r.name).clone()
+    let raw = std.bytes.of_str(name)
+    let good = !raw.is_empty() && raw.len() <= 64 && raw[0] != 95 && raw[0] != 45
+    for b in raw { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 95 || b == 45) { good = false } }
+    if !good { fail store.refused("an invite name is 1 to 64 lowercase letters, digits, `_` and `-`, starting with a letter or digit: `$name`") }
+    if r.ttl_secs < 60 || r.ttl_secs > 2592000 { fail store.refused("ttl_secs is between 60 and 2592000 (30 days): ${r.ttl_secs}") }
+    if r.max_uses == std.Option.Some(0) { fail store.refused("max_uses is at least 1; leave it out for any number") }
+    if r.grant_ttl_secs is .Some(t) { if t < 60 { fail store.refused("grant_ttl_secs is at least 60; leave it out for access that never expires") } }
+    if r.secret is .Some(s) {
+        if std.text.trim(s) != s { fail store.refused("a secret has no spaces at either end") }
+        let long: u64 = 0
+        for _ in s.chars() { long += 1 }
+        if long < 16 { fail store.refused("a secret is at least 16 characters; leave it out and the router makes one") }
+    }
+    let open: u64 = 0
+    for i in all {
+        if i.name == name { fail store.refused("an invite named `$name` exists; delete it first or choose another name") }
+        if i.kind == .Invite && state_of(i, now) == .Open { open += 1 }
+    }
+    if open >= 16 { fail store.refused("16 invites are open already; revoke or delete one first") }
+}
+
+pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } {
+    fn info_get() -> RouterInfo fails { rpcbin.Fault } { info()? }
+    fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } {
+        let sid = router.remoting.profile()?.sid
+        let _ = store.set<RouterProfile>(RouterProfile { name: text_of(profile.name), description: text_of(profile.description), location: text_of(profile.location), sid })?
+        info()?
+    }
+    fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { fail no_pairing() }
+    fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } { fail no_pairing() }
+    fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } { fail store.refused(NO_KEY) }
+    fn pairing_code_new() -> PairingCode fails { rpcbin.Fault } { fail store.refused(NO_KEY) }
+    fn pairing_code_show() -> PairingCode fails { rpcbin.Fault } { PairingCode {} }
+    fn pairing_last() -> PairingLast fails { rpcbin.Fault } {
+        let last = PairingLast {}
+        for i in pairings()? {
+            let .Some(at) = i.last_used_at else { continue }
+            if last.at is .Some(t) { if t.secs >= at.secs { continue } }
+            last = PairingLast { at: .Some(at), device: i.last_device.clone(), key: if i.last_key is .Some(k) { .Some(short_key(k)) } else { .None } }
+        }
+        last
+    }
+    fn pairing_history() -> std.Vec<PairingUse> fails { rpcbin.Fault } {
+        let now = router.now()
+        [PairingUse {
+            made_at: rpcbin.Time { secs: std.num.max(i.expires_at.secs - i.ttl_secs.to_i64(), 0) }, made_by: i.made_by.clone(), expires_at: i.expires_at, used_at: i.last_used_at,
+            key: if i.last_key is .Some(k) { .Some(short_key(k)) } else { .None }, device: i.last_device.clone(),
+            outcome: match state_of(i, now) { .UsedUp => .Used, .Open => .Waiting, .Expired => .Expired, _ => .Replaced },
+        } for i in pairings()?]
+    }
+    fn admin_invite_new(req: AdminInviteNew) -> AdminInviteMade fails { rpcbin.Fault } {
+        check_invite(req, store.all<AdminInvite>()?, router.now())?
+        // The secret of an invite is bound to the key of this router.
+        fail store.refused(NO_KEY)
+    }
+    fn admin_invite_revoke(sid: str) -> AdminInvite fails { rpcbin.Fault } {
+        let id = std.text.trim(sid).clone()
+        let .Some(i) = store.find<AdminInvite>(id)? else { fail missing("no invite has sid $id") }
+        let now = router.now()
+        let closed = i.clone()
+        if i.revoked_at is .None { closed.revoked_at = .Some(rpcbin.Time { secs: now }) }
+        closed.state = state_of(closed, now)
+        store.put<AdminInvite>(closed)?
+    }
+    fn access_list() -> std.Vec<AccessGrant> fails { rpcbin.Fault } {
+        let all = grants(router.now())?
+        for key in Known.admins() {
+            let there = false
+            for g in all { if g.admin && g.subject == key { there = true } }
+            if !there { all.push(AccessGrant { subject: key.clone(), admin: true, note: .Some("in ADMINS for this run") }) }
+        }
+        all.sort_by() { a, b => if a.admin != b.admin { if a.admin { .Less } else { .Greater } } else { std.text.cmp(a.subject, b.subject) } }
+        all
+    }
+    fn remote_view_list() -> std.Vec<RemoteView> fails { rpcbin.Fault } {
+        let out = [view_of(r)? for r in store.all<RemoteRouter>()?]
+        let seen = [v.remote.pubkey.clone() for v in out]
+        let bare = [g.subject.clone() for g in grants(router.now())?]
+        for k in Known.admins() { bare.push(k.clone()) }
+        for key in bare {
+            if seen.contains(key) { continue }
+            seen.push(key.clone())
+            out.push(view_of(RemoteRouter { pubkey: key.clone() })?)
+        }
+        out.sort_by() { a, b => before_in_list(a, b) }
+        out
+    }
+    fn remote_view_get(pubkey: str) -> RemoteView fails { rpcbin.Fault } {
+        let .Some(key) = router.hex_key(pubkey, 64) else { fail store.refused("remote_view_get takes a 64-hex router key; a user (40 hex) is the users domain's (user_view_get): $pubkey") }
+        if row_of(key)? is .Some(row) { return view_of(row)? }
+        if !Known.admins().contains(key) && grant_of(key, router.now())? is .None { fail missing("$pubkey has no row here, no grant, and is not in ADMINS") }
+        view_of(RemoteRouter { pubkey: key })?
+    }
+    fn connection_open(name: str) -> Connection fails { rpcbin.Fault } {
+        let wanted = std.text.trim(name).clone()
+        if store.having<RemoteRouter>([store.word_cell("name", wanted)])?.is_empty() { fail store.refused("`$wanted` is not a remote router here: add it with a name first") }
+        fail store.refused(NO_NETWORK)
+    }
+    fn connection_list() -> std.Vec<Connection> fails { rpcbin.Fault } { [] }
+    fn access_check(req: AccessCheck) -> AccessVerdict fails { rpcbin.Fault } { check(router.router_key(req.pubkey)?, req.r#service, req.domain, req.method)? }
+    fn access_mine() -> AccessMine fails { rpcbin.Fault } {
+        let who = rpcbin.Caller.who()
+        if who.box { return AccessMine { role: .Box, services: reach(.None)? } }
+        let .Some(key) = who.router_key else {
+            // A person of this Hero, or a visitor.
+            if who.admin { return AccessMine { role: .Admin, services: reach(.None)? } }
+            let .Some(u) = router.users.live_user(who.user_key ?? "", router.now())? else { return AccessMine { role: .Stranger } }
+            return AccessMine { role: .Peer, rules: u.access.clone(), services: reach(.Some(u.access))? }
+        }
+        if is_admin(key)? { return AccessMine { pubkey: .Some(key), role: .Admin, services: reach(.None)? } }
+        let now = router.now()
+        let grant = grant_of(key, now)?
+        let rules: Vec<AccessRule> = if grant is .Some(g) { g.access.clone() } else { [] }
+        let all = rules.clone()
+        for r in stranger_rules() { all.push(r.clone()) }
+        if grant_of(EVERYONE, now)? is .Some(g) { for r in g.access { all.push(r.clone()) } }
+        AccessMine { pubkey: .Some(key.clone()), role: if grant is .None && row_of(key)? is .None { .Stranger } else { .Peer }, rules, services: reach(.Some(all))? }
+    }
+    fn access_refresh(pubkey: str) -> RemoteState fails { rpcbin.Fault } {
+        let key = router.router_key(pubkey)?
+        if row_of(key)? is .None { fail missing("${short_key(key)} has no row here: add it with a name first") }
+        let now = rpcbin.Time { secs: router.now() }
+        let was = state_kept(key)? ?? RemoteState { pubkey: key.clone() }
+        let state = RemoteState {
+            pubkey: key.clone(), checked_at: .Some(now), reachable: false, error: .Some(NO_NETWORK), granted: was.granted.clone(), port: was.port,
+            unreachable_since: if was.checked_at is .None || was.reachable { .Some(now) } else if was.unreachable_since is .Some(t) { .Some(t) } else { was.checked_at },
+        }
+        router.keep_as("remote_state", key, std.json.encode(state))?
+        state
+    }
+}
+
+priv fn ok(r: AdminInviteNew) -> bool { (try check_invite(r, [AdminInvite { name: "old", kind: .Invite, expires_at: rpcbin.Time { secs: 9 }, state: .Open }], 1)) is .Ok(_) }
+
+test "what an invite must say" {
+    let good = AdminInviteNew { name: "new-1", ttl_secs: 60 }
+    assert ok(good) && !ok(AdminInviteNew { name: "old", ..good.clone() }) && !ok(AdminInviteNew { name: "-x", ..good.clone() }) && !ok(AdminInviteNew { ttl_secs: 59, ..good.clone() })
+    assert !ok(AdminInviteNew { max_uses: .Some(0), ..good.clone() }) && !ok(AdminInviteNew { grant_ttl_secs: .Some(1), ..good.clone() }) && !ok(AdminInviteNew { secret: .Some("short"), ..good.clone() }) && ok(AdminInviteNew { secret: .Some("long enough, this one"), ..good.clone() })
 }

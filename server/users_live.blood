@@ -17,28 +17,79 @@ priv fn before_in_list(a: User, b: User) -> std.Ordering {
     if names != .Equal { names } else { std.text.cmp(a.user_key, b.user_key) }
 }
 
-pub layer UsersApi.Live: UsersApi needs { sql.Db, store.Place, rpcbin.Caller } {
+priv fn forbidden(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: text.clone() } }
+
+/// Only a service of this Hero asks who calls, or says it.
+priv fn services_only() needs { rpcbin.Caller } fails { rpcbin.Fault } { if !rpcbin.Caller.who().box { fail forbidden("this is for the services of this box") } }
+
+/// `<call>` or `<call>:<step>`, as hero_reflex numbers them.
+priv fn is_call_id(x: str) -> bool {
+    let at = x.find(":") ?? x.len()
+    if at < 4 || at > 6 { return false }
+    let raw = std.bytes.of_str(x)
+    for i in 0..at { if !((raw[i] >= 48 && raw[i] <= 57) || (raw[i] >= 97 && raw[i] <= 122)) { return false } }
+    if at == raw.len() { return true }
+    if raw.len() == at + 1 || raw.len() > at + 129 { return false }
+    for i in at + 1..raw.len() { let b = raw[i]; if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46 || b == 58) { return false } }
+    true
+}
+
+priv fn mine(key: str) -> UserMine needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let user = user_of_key(key, router.now())?
+    UserMine { router_key: .Some(key.clone()), connected: user is .Some(_), user_key: user }
+}
+
+priv fn view_of(u: User, now: i64) -> UserView { UserView { user: User { devices: [d.clone() for d in u.devices if device_live(d, now)], ..u.clone() } } }
+
+pub layer UsersApi.Live: UsersApi needs { sql.Db, store.Place, rpcbin.Caller, router.remoting.Known, std.sys.Clock, std.sys.Random } {
     fn user_connect(req: UserConnect) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect")? }
     fn user_connect_out(name: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_out")? }
     fn user_connect_to(router_key: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_to")? }
-    fn user_device_remove(req: UserDeviceRemove) -> bool fails { rpcbin.Fault } { rpcbin.not_made("user_device_remove")? }
-    fn user_mine() -> UserMine fails { rpcbin.Fault } {
-        // No device connects here yet, so nobody is connected.
+    fn user_device_remove(req: UserDeviceRemove) -> bool fails { rpcbin.Fault } {
+        let user = router.user_key(req.user_key)?
+        let device = router.router_key(req.router_key)?
         let who = rpcbin.Caller.who()
-        UserMine { router_key: who.router_key.clone(), user_key: who.user_key.clone() }
+        let may = who.box || who.admin
+        if !may && who.router_key is .Some(k) { if device_of(k, router.now())? is .Some((u, d)) { may = u.user_key == user && !d.guest && is_live(u, router.now()) } }
+        if !may { fail forbidden("only an admin or a connected device of this user may remove its devices") }
+        remove(user, device)?
     }
-    fn user_of(router_key: str) -> UserMine fails { rpcbin.Fault } { rpcbin.not_made("user_of")? }
-    fn user_caller_take(req: CallerAsk) -> CallerInfo fails { rpcbin.Fault } { rpcbin.not_made("user_caller_take")? }
-    fn user_caller_set(req: CallerSet) -> bool fails { rpcbin.Fault } { rpcbin.not_made("user_caller_set")? }
-    fn user_guest_pass(user_key: str) -> GuestPass fails { rpcbin.Fault } { rpcbin.not_made("user_guest_pass")? }
+    fn user_mine() -> UserMine fails { rpcbin.Fault } {
+        let who = rpcbin.Caller.who()
+        if who.router_key is .Some(k) { mine(k)? } else { UserMine { user_key: who.user_key.clone() } }
+    }
+    fn user_of(router_key: str) -> UserMine fails { rpcbin.Fault } { mine(router.router_key(router_key)?)? }
+    fn user_caller_take(req: CallerAsk) -> CallerInfo fails { rpcbin.Fault } {
+        services_only()?
+        let .Some(x) = router.remoting.Known.take("${std.text.trim(req.flow)} ${std.text.trim(req.r#service)}", router.now()) else { return CallerInfo {} }
+        let .Some(key) = x.router_key else { return CallerInfo { known: true, admin: true, user_key: x.user_key.clone() } }
+        CallerInfo { known: true, admin: router.remoting.is_admin(key)?, router_key: .Some(key.clone()), user_key: if x.user_key is .Some(u) { .Some(u.clone()) } else { user_of_key(key, router.now())? } }
+    }
+    fn user_caller_set(req: CallerSet) -> bool fails { rpcbin.Fault } {
+        services_only()?
+        let flow = std.text.trim(req.flow).clone()
+        if !is_call_id(flow) { fail store.refused("flow is not a call id") }
+        let user: Option<str> = if std.text.trim(req.user_key ?? "").is_empty() { .None } else { .Some(router.user_key(req.user_key ?? "")?) }
+        let key = router.router_key(req.router_key)?
+        let admin = router.remoting.is_admin(key)?
+        router.remoting.Known.tell("$flow ${std.text.trim(req.r#service)}", router.remoting.Told { at: router.now(), router_key: .Some(key), user_key: user })
+        admin
+    }
+    fn user_guest_pass(user_key: str) -> GuestPass fails { rpcbin.Fault } { pass_for(router.user_key(user_key)?)? }
     fn user_view_list() -> std.Vec<UserView> fails { rpcbin.Fault } {
         let all = store.all<User>()?
         all.sort_by() { a, b => before_in_list(a, b) }
-        [UserView { user: u.clone() } for u in all]
+        let now = router.now()
+        [view_of(u, now) for u in all]
     }
     fn user_view_get(user_key: str) -> UserView fails { rpcbin.Fault } {
         let key = router.user_key(user_key)?
-        for u in store.having<User>([store.word_cell("user_key", key)])? { return UserView { user: u.clone() } }
+        for u in store.having<User>([store.word_cell("user_key", key)])? { return view_of(u, router.now()) }
         fail rpcbin.Fault { status: 1, code: -32002, text: "$key is no user here" }
     }
+}
+
+test "the id of a call" {
+    for good in ["ab12", "abc123", "ab12:step_1.x"] { assert is_call_id(good) }
+    for bad in ["", "abc", "abc1234", "ABCD", "ab12:", "ab12:a b"] { assert !is_call_id(bad) }
 }

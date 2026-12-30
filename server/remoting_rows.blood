@@ -1,0 +1,192 @@
+/// What `remoting` checks and does around the rows that `oschema` makes: only a name that works becomes a remote Hero,
+/// and a grant that goes takes with it what hangs on it.
+namespace router.remoting
+
+priv const RESERVED: [str; 14] = ["api", "docs", "js", "python", "mcp", "ui", "web", "admin", "admin0", "ui0", "health", "drops", "static", "mcp-logs"]
+
+priv fn is_letter(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 97 && b <= 122) }
+
+/// The name of another Hero, which is the first part of its addresses here.
+pub fn remote_name(given: str) -> str fails { rpcbin.Fault } {
+    let name = std.text.trim(given).lower()
+    let raw = std.bytes.of_str(name)
+    if raw.is_empty() { fail store.refused("remote router name is empty") }
+    if name == "local" { fail store.refused("`local` is reserved for this router and cannot name a remote") }
+    if !is_letter(raw[0]) { fail store.refused("remote router name must start with a letter or digit: $name") }
+    let dots: u64 = 0
+    for c in name.chars() {
+        if c == 46 { dots += 1 } else if c > 127 || !(is_letter(c.to_u8()) || c == 95 || c == 45) {
+            let bad = ""
+            bad.push_char(std.text.Char.check(c) ?? '?')
+            fail store.refused("remote router name may only contain letters, digits, `_`, `-` and a single `.` — found '$bad' in $name")
+        }
+    }
+    if dots > 1 || name.ends_with(".") { fail store.refused("remote router name may hold one `.` only, between two name characters: $name") }
+    for r in RESERVED { if name == r { fail store.refused("`$name` is a reserved router surface and cannot name a remote") } }
+    name
+}
+
+/// A run of 16 hex digits: a key, or a piece of one.
+priv fn looks_like_key(s: str) -> bool {
+    let run: u64 = 0
+    for b in std.bytes.of_str(s) {
+        run = if (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) { run + 1 } else { 0 }
+        if run >= 16 { return true }
+    }
+    false
+}
+
+priv fn check_services(names: Vec<str>) fails { rpcbin.Fault } {
+    for given in names {
+        let raw = std.bytes.of_str(std.text.trim(given).lower())
+        let good = !raw.is_empty() && is_letter(raw[0])
+        for b in raw { if !(is_letter(b) || b == 95 || b == 45) { good = false } }
+        if !good { fail store.refused("not a service name: ${std.json.encode(given)}") }
+    }
+}
+
+/// Whether the row may be written, beside those that are there.
+pub fn check_row(row: RemoteRouter, all: Vec<RemoteRouter>) fails { rpcbin.Fault } {
+    let key = router.router_key(row.pubkey)?
+    if key != row.pubkey { fail store.refused("a router key is written in lowercase hex, 64 characters: ${row.pubkey}") }
+    if std.text.trim(row.name).is_empty() { fail store.refused("every remote router needs a name") }
+    if remote_name(row.name)? != row.name { fail store.refused("a name is written in lowercase, without spaces: `${row.name}`") }
+    if row.services is .Some(names) { check_services(names)? }
+    let sid = row.sid ?? ""
+    let stored = false
+    for old in all {
+        if sid.is_empty() || (old.sid ?? "") != sid { continue }
+        stored = true
+        if old.name != row.name { fail store.refused("the name of a remote router is fixed (`${old.name}`); to use another, remove the row and add it again") }
+        if old.pubkey != row.pubkey { fail store.refused("the key of a row is fixed (${short_key(old.pubkey)}); add the new key as a row of its own") }
+    }
+    if !stored && looks_like_key(row.name) { fail store.refused("a key is no name: name ${short_key(row.pubkey)} by what it is (a person's, a place's or a box's name)") }
+    for other in all {
+        if !sid.is_empty() && (other.sid ?? "") == sid { continue }
+        if other.pubkey == row.pubkey { fail store.refused("this key already has a row, named `${other.name}`; change that row instead") }
+        if other.name == row.name { fail store.refused("the name `${row.name}` is taken by ${short_key(other.pubkey)}") }
+    }
+}
+
+pub fn row_of(key: str) -> Option<RemoteRouter> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for r in store.having<RemoteRouter>([store.word_cell("pubkey", key)])? { return .Some(r.clone()) }
+    .None
+}
+
+/// How far an invite is. A pairing password that ran out before the next one took its place is over, not replaced.
+pub fn state_of(i: AdminInvite, now: i64) -> InviteState {
+    if i.max_uses is .Some(m) { if i.uses >= m { return .UsedUp } }
+    if i.revoked_at is .Some(at) { return if i.kind == .Invite { .Revoked } else if i.expires_at.secs <= at.secs { .Expired } else { .Replaced } }
+    if i.expires_at.secs <= now { .Expired } else { .Open }
+}
+
+priv fn as_of(i: AdminInvite, now: i64) -> AdminInvite { AdminInvite { state: state_of(i, now), ..i.clone() } }
+
+/// Who writes: the key of another Hero, or this one.
+pub fn writer() -> str needs { rpcbin.Caller } { rpcbin.Caller.who().router_key ?? "box" }
+
+/// What was seen of another Hero.
+pub fn state_kept(key: str) -> Option<RemoteState> needs { sql.Db } fails { rpcbin.Fault } {
+    let .Some(text) = router.kept("remote_state", key)? else { return .None }
+    .Some(std.json.decode<RemoteState>(text) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "the state of ${short_key(key)} is unreadable" } })
+}
+
+/// The grant goes, and its key is no device of a user any more.
+priv fn drop_grant(g: AccessGrant) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let _ = store.delete<AccessGrant>(g.sid ?? "")?
+    router.users.drop_device(g.subject)?
+}
+
+priv fn by_router(what: str, how: str) -> rpcbin.Fault { store.refused("$what is written by the router only$how") }
+
+pub layer RemotingRows.Checked: RemotingRows needs { RemotingRows, rpcbin.Caller, Known, sql.Db, store.Place, std.sys.Clock } {
+    fn access_grant_set(data: AccessGrant) -> str fails { rpcbin.Fault } {
+        sweep()?
+        // An owner's word: whoever wrote it is noted, whatever the row says.
+        put_grant(AccessGrant { granted_by: .Some(writer()), ..data.clone() })?
+    }
+    fn access_grant_delete(sid: str) -> bool fails { rpcbin.Fault } {
+        if store.find<AccessGrant>(sid)? is .Some(g) { drop_grant(g)?; true } else { RemotingRows.access_grant_delete(sid)? }
+    }
+    fn remote_router_set(data: RemoteRouter) -> str fails { rpcbin.Fault } {
+        check_row(data, store.all<RemoteRouter>()?)?
+        RemotingRows.remote_router_set(data)?
+    }
+    fn remote_router_delete(sid: str) -> bool fails { rpcbin.Fault } {
+        if store.find<RemoteRouter>(sid)? is .Some(row) {
+            if Known.admins().contains(row.pubkey) { fail store.refused("${short_key(row.pubkey)} is set by ADMINS at start; remove it from ADMINS and restart the router") }
+            router.drop_kept("remote_state", row.pubkey)?
+            if stored_grant(row.pubkey)? is .Some(g) { drop_grant(g)? }
+        }
+        RemotingRows.remote_router_delete(sid)?
+    }
+    fn router_profile_set(data: RouterProfile) -> str fails { rpcbin.Fault } { fail by_router("router_profile", "; set it with info_set") }
+    fn router_profile_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_router("router_profile", "; set it with info_set") }
+    fn admin_invite_set(data: AdminInvite) -> str fails { rpcbin.Fault } { fail by_router("admin_invite", "; make one with admin_invite_new, close one with admin_invite_revoke") }
+    fn admin_invite_get(sid: str) -> AdminInvite fails { rpcbin.Fault } { as_of(RemotingRows.admin_invite_get(sid)?, router.now()) }
+    fn admin_invite_list_full() -> std.Vec<AdminInvite> fails { rpcbin.Fault } { let now = router.now(); [as_of(i, now) for i in RemotingRows.admin_invite_list_full()?] }
+    fn admin_invite_page_full(req: std.Option<AdminInvitePageReq>) -> AdminInvitePageResult fails { rpcbin.Fault } {
+        let now = router.now()
+        let r = RemotingRows.admin_invite_page_full(req)?
+        AdminInvitePageResult { items: [as_of(i, now) for i in r.items], ..r }
+    }
+    // The rest as it is stored.
+    fn access_grant_get(sid: str) -> AccessGrant fails { rpcbin.Fault } { RemotingRows.access_grant_get(sid)? }
+    fn access_grant_list() -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.access_grant_list()? }
+    fn access_grant_list_full() -> std.Vec<AccessGrant> fails { rpcbin.Fault } { RemotingRows.access_grant_list_full()? }
+    fn access_grant_exists(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.access_grant_exists(sid)? }
+    fn access_grant_find(params: std.Option<AccessGrantFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.access_grant_find(params)? }
+    fn access_grant_page(req: std.Option<AccessGrantPageReq>) -> SidPage fails { rpcbin.Fault } { RemotingRows.access_grant_page(req)? }
+    fn access_grant_page_full(req: std.Option<AccessGrantPageReq>) -> AccessGrantPageResult fails { rpcbin.Fault } { RemotingRows.access_grant_page_full(req)? }
+    fn admin_invite_delete(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.admin_invite_delete(sid)? }
+    fn admin_invite_list() -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.admin_invite_list()? }
+    fn admin_invite_exists(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.admin_invite_exists(sid)? }
+    fn admin_invite_find(params: std.Option<AdminInviteFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.admin_invite_find(params)? }
+    fn admin_invite_page(req: std.Option<AdminInvitePageReq>) -> SidPage fails { rpcbin.Fault } { RemotingRows.admin_invite_page(req)? }
+    fn remote_router_get(sid: str) -> RemoteRouter fails { rpcbin.Fault } { RemotingRows.remote_router_get(sid)? }
+    fn remote_router_list() -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.remote_router_list()? }
+    fn remote_router_list_full() -> std.Vec<RemoteRouter> fails { rpcbin.Fault } { RemotingRows.remote_router_list_full()? }
+    fn remote_router_exists(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.remote_router_exists(sid)? }
+    fn remote_router_find(params: std.Option<RemoteRouterFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.remote_router_find(params)? }
+    fn remote_router_page(req: std.Option<RemoteRouterPageReq>) -> SidPage fails { rpcbin.Fault } { RemotingRows.remote_router_page(req)? }
+    fn remote_router_page_full(req: std.Option<RemoteRouterPageReq>) -> RemoteRouterPageResult fails { rpcbin.Fault } { RemotingRows.remote_router_page_full(req)? }
+    fn router_profile_get(sid: str) -> RouterProfile fails { rpcbin.Fault } { RemotingRows.router_profile_get(sid)? }
+    fn router_profile_list() -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.router_profile_list()? }
+    fn router_profile_list_full() -> std.Vec<RouterProfile> fails { rpcbin.Fault } { RemotingRows.router_profile_list_full()? }
+    fn router_profile_exists(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.router_profile_exists(sid)? }
+    fn router_profile_find(params: std.Option<RouterProfileFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.router_profile_find(params)? }
+    fn router_profile_page(req: std.Option<RouterProfilePageReq>) -> SidPage fails { rpcbin.Fault } { RemotingRows.router_profile_page(req)? }
+    fn router_profile_page_full(req: std.Option<RouterProfilePageReq>) -> RouterProfilePageResult fails { rpcbin.Fault } { RemotingRows.router_profile_page_full(req)? }
+    fn export(dir: str) -> i64 fails { rpcbin.Fault } { RemotingRows.export(dir)? }
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } { RemotingRows.seed(dir)? }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { RemotingRows.apply(dir)? }
+    fn plan(dir: str) -> i64 fails { rpcbin.Fault } { RemotingRows.plan(dir)? }
+}
+
+test "the name of another Hero" {
+    assert remote_name(" Office.One ")? == "office.one"
+    for bad in ["", "local", "-x", ".x", "a/b", "a.b.c", "a.", "mcp", "ä"] { assert (try remote_name(bad)) is .Err(_) }
+    assert looks_like_key("x0123456789abcdef") && !looks_like_key("0123456789abcdeg")
+}
+
+priv fn fits(r: RemoteRouter) -> bool { (try check_row(r, [RemoteRouter { pubkey: "ab".repeat(32), name: "one", sid: .Some("s1") }])) is .Ok(_) }
+
+test "one row for a key and for a name, and both stay" {
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32))
+    let old = RemoteRouter { pubkey: a.clone(), name: "one", sid: .Some("s1") }
+    assert fits(old) && fits(RemoteRouter { pubkey: b.clone(), name: "two", services: .Some(["hero_db"]) })
+    assert !fits(RemoteRouter { sid: .None, ..old.clone() }) && !fits(RemoteRouter { name: "two", ..old.clone() }) && !fits(RemoteRouter { pubkey: b.clone(), ..old.clone() })
+    assert !fits(RemoteRouter { pubkey: b.clone(), name: "one" }) && !fits(RemoteRouter { pubkey: b.upper(), name: "two" }) && !fits(RemoteRouter { pubkey: b.clone(), name: b[0..20].clone() })
+    assert !fits(RemoteRouter { pubkey: b, name: "two", services: .Some(["a/b"]) })
+}
+
+test "how far an invite is" {
+    let i = AdminInvite { kind: .Pairing, expires_at: rpcbin.Time { secs: 100 }, state: .Open, max_uses: .Some(1) }
+    assert state_of(i, 99) == .Open && state_of(i, 100) == .Expired
+    i.revoked_at = .Some(rpcbin.Time { secs: 90 })
+    assert state_of(i, 100) == .Replaced && state_of(AdminInvite { kind: .Invite, ..i.clone() }, 100) == .Revoked
+    i.revoked_at = .Some(rpcbin.Time { secs: 110 })
+    assert state_of(i, 120) == .Expired
+    i.uses = 1
+    assert state_of(i, 120) == .UsedUp
+}

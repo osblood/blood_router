@@ -44,26 +44,39 @@ pub fn matches(expr: str, text: str) -> bool {
     found || !wanted
 }
 
-/// A service that got another name, and the one that rules may still give it.
-priv const NOW: str = "hero_build_orchestration"
-priv const FORMER: str = "hero_build_master"
+/// Services that got another name: the name now, and the one that rules may still give it.
+priv const RENAMED: [(str, str); 2] = [("hero_build_master", "hero_build_orchestration"), ("hero_builder", "hero_rust_builder")]
+
+/// The name under which a service runs: who asks for one by its former name gets the one it has now, when only that runs.
+pub fn running_name(folder: str, name: str) -> str needs { std.sys.Fs } {
+    for (new, old) in RENAMED {
+        if name == old && (std.sys.Fs.exists(socket_at(folder, new)) ?? false) && !(std.sys.Fs.exists(socket_at(folder, old)) ?? false) { return new.clone() }
+    }
+    name.clone()
+}
 
 /// A rule that keeps a service out under one name keeps it out under both.
 priv fn service_matches(expr: str, name: str) -> bool {
-    if name != NOW && name != FORMER { return matches(expr, name) }
-    for part in expr.split(",") {
-        let g = std.text.trim(part)
-        if g.starts_with("!") {
-            let glob_of = std.text.trim(g[1..g.len()])
-            if glob(glob_of, NOW) || glob(glob_of, FORMER) { return false }
+    for (new, old) in RENAMED {
+        if name != new && name != old { continue }
+        for part in expr.split(",") {
+            let g = std.text.trim(part)
+            if g.starts_with("!") {
+                let glob_of = std.text.trim(g[1..g.len()])
+                if glob(glob_of, new) || glob(glob_of, old) { return false }
+            }
         }
+        return matches(expr, name) || matches(expr, old)
     }
-    matches(expr, name) || matches(expr, FORMER)
+    matches(expr, name)
 }
 
 pub fn rule_matches(rule: router.remoting.AccessRule, name: str, domain: str, method: str) -> bool {
     service_matches(rule.r#service, name) && matches(rule.domain, domain) && matches(rule.method, method)
 }
+
+/// The same without a method: a page, a stream, or whether the rule opens anything there.
+pub fn rule_reaches(rule: router.remoting.AccessRule, name: str, domain: str) -> bool { service_matches(rule.r#service, name) && matches(rule.domain, domain) }
 
 test "globs, as in Rust" {
     assert glob("*", "hero_proc") && glob("hero_*", "hero_proc") && glob("HERO_?ROC", "hero_proc") && glob("a*b*c", "axxbyyc") && glob("*", "")
@@ -83,8 +96,9 @@ test "a rule needs all three, and knows a former name" {
     assert rule_matches(rule, "hero_proc", "jobs", "job_get")
     assert !rule_matches(rule, "hero_proc", "jobs", "job_delete")
     assert !rule_matches(rule, "other", "jobs", "job_get")
-    for (line, admits) in [(NOW, true), (FORMER, true), ("hero_build*", true), ("!$NOW", false), ("*,!$FORMER", false), ("hero_db", false)] {
-        assert rule_matches(router.remoting.AccessRule { r#service: line.clone(), domain: "build", method: "*" }, NOW, "build", "build_status") == admits
+    let (now, former) = ("hero_build_master", "hero_build_orchestration")
+    for (line, admits) in [(now.clone(), true), (former.clone(), true), ("hero_build*", true), ("!$now", false), ("*,!$former", false), ("hero_db", false)] {
+        assert rule_matches(router.remoting.AccessRule { r#service: line.clone(), domain: "build", method: "*" }, now, "build", "build_status") == admits
     }
-    assert !rule_matches(router.remoting.AccessRule { r#service: NOW }, FORMER, "build", "x")
+    assert !rule_matches(router.remoting.AccessRule { r#service: now.clone() }, former, "build", "x")
 }

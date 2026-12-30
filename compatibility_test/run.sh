@@ -50,6 +50,28 @@ for q in [{}, {'anonymous': True}, {'user_key': '7e57' + '0' * 36}, {'user_key':
     compare(f'session {q}', pick(a), pick(b))
     for s, x in (('hero_router', a), (ours, b)):
         if isinstance(x, dict): ask(s, 'sessions', 'session_close', {'rpc_session': x['rpc_session']})
+# Whether a made-up key is let in, and what is refused. Nothing is written.
+K = '7e57' + '0' * 60
+calls = ['hero_db/kvs/kv_get', 'hero_db/kvs', 'hero_router/router/whoami', 'hero_router/router/router_info', 'hero_router/users/user_list', 'hero_router/secrets/secret_list', 'hero_router/secrets/setting_get', 'hero_router/services/service_list',
+         'hero_provider_mail_provider/mailbox/signin', 'hero_provider_mail_provider/outbound/x', 'hero_build_master/build/build_status', 'hero_build_master/build', 'hero_build_master/jobs', 'hero_build_master/build/job_delete',
+         'hero_router/messages/foundry.websync', 'hero_router/messages/x', 'hero_ledger/dns/dns_resolve', 'hero_ledger/dns/zone_set', 'hero_payment/checkout/payment_list_for', 'hero_proc/jobs/rpc.discover', 'hero_build_master/build/rpc.discover']
+for c in calls:
+    s, d, *m = c.split('/')
+    both(f'access_check {c}', 'remoting', 'access_check', {'req': {'pubkey': K, 'service': s, 'domain': d, **({'method': m[0]} if m else {})}},
+         # hero_router of before the build master had its name again gives the old one.
+         lambda x: x if isinstance(x, str) else (x['allowed'], x['reason'].replace('hero_build_orchestration', 'hero_build_master')))
+both('access_check of no key', 'remoting', 'access_check', {'req': {'pubkey': 'x', 'service': 'a', 'domain': 'b'}})
+both('access_mine', 'remoting', 'access_mine', pick=lambda x: (x['role'], x.get('rules'), [s for s in x['services'] if s['service'] in both_have and s['service'] != 'hero_indexer' and s['service'] != 'blood_buildmaster']))
+for m, p in [('remote_view_get', {'pubkey': 'x'}), ('remote_view_get', {'pubkey': K}), ('access_refresh', {'pubkey': 'x'}), ('access_refresh', {'pubkey': K}), ('connection_open', {'name': 'test-nope'}), ('admin_invite_revoke', {'sid': 'nope'}),
+             ('admin_invite_new', {'req': {'name': 'Bad Name', 'ttl_secs': 60}}), ('admin_invite_new', {'req': {'name': 'test-x', 'ttl_secs': 1}}), ('admin_invite_new', {'req': {'name': 'test-x', 'ttl_secs': 60, 'secret': 'short'}}), ('admin_invite_new', {'req': {'name': 'test-x', 'ttl_secs': 60, 'max_uses': 0}}),
+             ('router_profile_set', {'data': {'name': 'x'}}), ('remote_router_set', {'data': {'pubkey': 'x', 'name': 'test-x', 'ui_source_local': True}}), ('remote_router_set', {'data': {'pubkey': K, 'name': 'local', 'ui_source_local': True}}),
+             ('remote_router_set', {'data': {'pubkey': K, 'name': 'a/b', 'ui_source_local': True}}), ('remote_router_set', {'data': {'pubkey': K, 'name': 'mcp', 'ui_source_local': True}}), ('remote_router_set', {'data': {'pubkey': K, 'name': K[:20], 'ui_source_local': True}}),
+             ('access_grant_set', {'data': {'subject': 'x'}}), ('access_grant_set', {'data': {'subject': '*', 'admin': True}}), ('access_grant_set', {'data': {'subject': '*', 'access': [{'service': 'hero_*', 'domain': 'a', 'method': 'b'}]}}),
+             ('access_grant_set', {'data': {'subject': '*', 'access': [{'service': 'hero_router', 'domain': 'a', 'method': 'b'}]}}), ('access_grant_set', {'data': {'subject': K, 'access': [{'service': 'a/b', 'domain': 'a', 'method': 'b'}]}})]:
+    both(f'{m} {p}', 'remoting', m, p)
+for m, p in [('user_of', {'router_key': K}), ('user_of', {'router_key': 'x'}), ('user_caller_take', {'req': {'flow': 'test0', 'service': 'test_x'}}), ('user_caller_set', {'req': {'flow': 'no', 'service': 'test_x', 'router_key': K}}),
+             ('user_caller_set', {'req': {'flow': 'test0', 'service': 'test_x', 'router_key': 'x'}}), ('user_guest_pass', {'user_key': 'x'}), ('user_device_remove', {'req': {'user_key': '7e57' + '0' * 36, 'router_key': 'x'}})]:
+    both(f'{m} {p}', 'users', m, p)
 for m, p in [('vault_list', None), ('vault_get', {'key': '0'}), ('vault_get', {'key': 'test_nope'}), ('vault_get', {'key': '70000'}), ('vault_foundry_repos', None), ('vault_contents', {'vid': 0}),
              ('vault_contents', {'vid': 9999}), ('vault_preview', {'repos': [{'foundry': {'name': 'default'}}, {'git': {'url': 'u'}}, {'foundry': {'name': 'test_not_here'}}]}), ('vault_preview', {'repos': [{}]}),
              ('vault_osis', {'req': {'vid': 9999, 'category': 'x'}}), ('vault_osis', {'req': {'vid': 0, 'category': 'A b'}}), ('vault_reset', {'confirm': 'no'}), ('vault_archive', {'vid': 0}), ('vault_remove', {'vid': 0}),

@@ -177,7 +177,7 @@ priv fn header_lines(req: http.Request) -> str {
 
 pub layer Door: http.WorkerHandler needs { Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let name = req.param(1) ?? ""
+        let name = running_name(Box.sockets(), req.param(1) ?? "")
         let domain = req.param(2) ?? ""
         if meta.route_id >= MCP_LEAVE { for s in values_of(header_lines(req), SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
         if meta.route_id == MCP { return mcp_reply(mut req, "", "") }

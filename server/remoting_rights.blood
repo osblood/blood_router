@@ -1,0 +1,347 @@
+/// What another Hero may do here. Its key has a grant, or is one of `ADMINS`; without either it is a stranger, who may do
+/// a few things that are open to every key.
+namespace router.remoting
+
+pub const EVERYONE: str = "*"
+pub const ADMINS_ONLY: str = "this is for the router's admins only"
+
+/// Domains of this router that a rule never opens: only an admin comes in.
+priv const ADMIN_DOMAINS: [str; 11] = ["remoting", "sshkeys", "mycelium", "deployer", "lazy", "users", "usage", "uicache", "vault", "sessions", "secrets"]
+
+/// Of the secrets, an admin of another Hero may ask these and nothing else.
+priv const SECRETS_FROM_AFAR: [str; 4] = ["secret_key_list", "secret_give", "secret_take_back", "setting_get"]
+
+/// Open to every key, whatever its grant says.
+priv const OPEN_CALLS: [str; 31] = [
+    "hero_router/remoting/access_mine", "hero_router/remoting/pairing_begin", "hero_router/remoting/pairing_finish", "hero_router/router/whoami",
+    "hero_router/users/user_connect", "hero_router/users/user_mine", "hero_router/users/user_device_remove",
+    "hero_ledger/dns/dns_is_available", "hero_ledger/dns/dns_register_signed", "hero_cloud_marketplace/names/name_register_signed",
+    "hero_router/services/service_list", "hero_router/catalog/catalog_service_list", "hero_router/catalog/catalog_domain_openrpc",
+    "hero_router/services/metadata_list", "hero_router/services/metadata_get", "hero_router/services/happ_list", "hero_router/services/metadata_openrpc",
+    "hero_router/services/metadata_pack", "hero_router/services/metadata_file_list", "hero_router/services/metadata_file",
+    "hero_router/signing/person_certificate", "hero_router/signing/bond_wire",
+    "hero_ledger/identity/identity_person", "hero_ledger/dns/dns_resolve", "hero_ledger/identity/identity_key_copy_set", "hero_ledger/identity/identity_key_copy_get",
+    "hero_ledger/identity/identity_key_copy_state", "hero_payment/checkout/payment_list_for", "hero_ledger/credit/balance_for_person",
+    "hero_ledger/credit/history_for_person", "hero_ledger/contracts/contract_for_person"
+]
+
+/// What a stranger may call, as rules.
+priv const STRANGER_LINES: [str; 6] = [
+    "hero_provider_mail_provider/mailbox/signin", "hero_provider_mail_provider/mailbox/*", "hero_provider_mail_provider/outbound/*", "hero_provider_mail_provider/sync/*",
+    "hero_build_master/*/*_get,*_list,*_list_full,*_page,*_page_full,*_find,*_exists,build_lookup,build_status,build_search,build_prompt,build_log_read,repo_tags_list,repo_tags_known,repo_status,farm_settings_get,repo_levels,forge_repos,lock_status,lock_sync_status,backport_list,backport_get,builders_status,builders_rollout_status,builders_rollout_plan,stats_summary,stats_live,promotion_setup,whoami,websync_heads,websync_list,websync_files,websync_directory,websync_service_list,websync_service_history,websync_service_versions,websync_service_files,collections_farm,collection_lookup,collection_search,collection_builds,collection_latest,collection_artifacts,collection_log_read,collection_artifact_access_check,registry_version,registry_export,registry_repo_list,registry_repo_get,service_find,service_get,binary_resolve,registry_scan_status",
+    "hero_router/messages/foundry.websync"
+]
+
+/// Where a stranger may ask without the name of a method: a page or a stream.
+priv const STRANGER_SURFACES: [str; 7] = ["build", "builders", "stats", "promotion", "websync", "registry", "collections"]
+
+/// What the router remembers of calls that came from elsewhere, and who `ADMINS` named when it started.
+pub struct Told { pub at: i64, pub router_key: Option<str> = .None, pub user_key: Option<str> = .None }
+pub struct Notes { pub admins: Vec<str> = [], pub told: Map<str, Vec<Told>>, pub count: u64 = 0 }
+
+/// So long a service has to ask who is behind a call, and so many calls are remembered.
+priv const KEEP_SECS: i64 = 600
+priv const MOST_TOLD: u64 = 50000
+
+pub shareable service Known {
+    fn admins() -> Vec<str>
+    fn set_admins(keys: Vec<str>)
+    fn tell(call: str, x: Told)
+    /// Who is behind this call, once.
+    fn take(call: str, now: i64) -> Option<Told>
+}
+
+/// What is too old goes, and when that is not enough then the older half.
+priv fn make_room(mut n: Notes, now: i64) {
+    let from = now - KEEP_SECS
+    for round in 0..2u64 {
+        let all: Map<str, Vec<Told>> = Map.new()
+        n.count = 0
+        for (call, xs) in n.told.entries() {
+            let keep = [x.clone() for x in xs if x.at > from]
+            n.count += keep.len()
+            if !keep.is_empty() { let _ = all.insert(call.clone(), keep) }
+        }
+        n.told = all
+        if n.count < MOST_TOLD || round == 1 { return () }
+        let times: Vec<i64> = []
+        for (_, xs) in n.told.entries() { for x in xs { times.push(x.at) } }
+        times.sort()
+        from = times[times.len() / 2]
+    }
+}
+
+pub layer Known.Kept(notes: std.sync.Mutex<Notes>): Known {
+    fn admins() -> Vec<str> { notes.with { mut n => n.admins.clone() } }
+    fn set_admins(keys: Vec<str>) { notes.with { mut n => n.admins = keys.clone() } }
+    fn tell(call: str, x: Told) {
+        notes.with { mut n =>
+            if n.count >= MOST_TOLD { make_room(mut n, x.at) }
+            let all = n.told.get(call) ?? []
+            all.push(x.clone())
+            n.count += 1
+            let _ = n.told.insert(call.clone(), all)
+        }
+    }
+    fn take(call: str, now: i64) -> Option<Told> {
+        notes.with { mut n =>
+            let all = n.told.get(call) ?? []
+            let live = [x.clone() for x in all if x.at > now - KEEP_SECS]
+            let _ = n.told.remove(call)
+            n.count -= all.len()
+            if live.len() > 1 { n.count += live.len() - 1; let _ = n.told.insert(call.clone(), live[1..].to_vec()) }
+            if live.is_empty() { Option.None } else { Option.Some(live[0].clone()) }
+        }
+    }
+}
+
+/// The keys in a list with commas, each once. What is no key is left out.
+pub fn admins_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") { if router.hex_key(part, 64) is .Some(k) { if !out.contains(k) { out.push(k) } } }
+    out
+}
+
+/// `58d7aa…7960`.
+pub fn short_key(key: str) -> str { if key.len() > 12 && key.is_ascii() { "${key[0..6]}…${key[key.len() - 4..key.len()]}" } else { key.clone() } }
+
+pub fn is_live(g: AccessGrant, now: i64) -> bool { if g.expires_at is .Some(t) { t.secs > now } else { true } }
+
+pub fn stored_grant(subject: str) -> Option<AccessGrant> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for g in store.having<AccessGrant>([store.word_cell("subject", std.text.trim(subject).lower())])? { return .Some(g.clone()) }
+    .None
+}
+
+pub fn grant_of(subject: str, now: i64) -> Option<AccessGrant> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    if stored_grant(subject)? is .Some(g) { if is_live(g, now) { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn grants(now: i64) -> Vec<AccessGrant> needs { sql.Db, store.Place } fails { rpcbin.Fault } { [g.clone() for g in store.all<AccessGrant>()? if is_live(g, now)] }
+
+pub fn is_admin(key: str) -> bool needs { sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(k) = router.hex_key(key, 64) else { return false }
+    if Known.admins().contains(k) { return true }
+    if grant_of(k, router.now())? is .Some(g) { g.admin } else { false }
+}
+
+pub fn rule_of_line(line: str) -> AccessRule {
+    let parts = [std.text.trim(p).clone() for p in line.split("/")]
+    let part = [if parts.len() > i { parts[i].clone() } else { "*" } for i in 0..3u64]
+    AccessRule { r#service: part[0].clone(), domain: part[1].clone(), method: part[2].clone() }
+}
+
+priv fn shown(x: str) -> str { let t = std.text.trim(x); if t.is_empty() { "*" } else { t.clone() } }
+priv fn line_of(r: AccessRule) -> str { "${shown(r.r#service)}/${shown(r.domain)}/${shown(r.method)}" }
+
+pub fn stranger_rules() -> Vec<AccessRule> { [rule_of_line(l) for l in STRANGER_LINES] }
+
+priv fn has(all: [str], x: str) -> bool { for a in all { if a == x { return true } }; false }
+
+pub fn is_admin_domain(name: str, domain: str) -> bool { name == router.CONTRACT && has(ADMIN_DOMAINS, domain) }
+
+/// The first rule that lets the call in. A call for the description of a domain is let in by each rule that opens a
+/// method of it, when `methods` knows them.
+priv fn first_rule(rules: Vec<AccessRule>, name: str, domain: str, method: Option<str>, methods: Vec<str>) -> Option<AccessRule> {
+    for r in rules {
+        let good = match method {
+            .None => router.rule_reaches(r, name, domain),
+            .Some(m) => {
+                if m != "rpc.discover" && !m.starts_with("system.") { router.rule_matches(r, name, domain, m) } else if methods.is_empty() { router.rule_reaches(r, name, domain) } else {
+                    let found = false
+                    for x in methods { if router.rule_matches(r, name, domain, x) { found = true } }
+                    found
+                }
+            },
+        }
+        if good { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn yes(reason: str) -> AccessVerdict { AccessVerdict { allowed: true, reason: reason.clone() } }
+priv fn no(reason: str) -> AccessVerdict { AccessVerdict { reason: reason.clone() } }
+
+/// Why the call is let in, or why not. `grant` and `everyone` are live grants, `methods` those of the domain.
+pub fn judge(from_start: bool, grant: Option<AccessGrant>, everyone: Vec<AccessRule>, name: str, domain: str, method: Option<str>, methods: Vec<str>) -> AccessVerdict {
+    if domain.lower() == "secrets" && !has(SECRETS_FROM_AFAR, method ?? "") { return no(ADMINS_ONLY) }
+    if from_start { return yes("env admin") }
+    if grant is .Some(g) { if g.admin { return yes("admin") } }
+    if method is .Some(m) { if has(OPEN_CALLS, "$name/$domain/$m") { return yes("open to every caller") } }
+    if is_admin_domain(name, domain) { return no(ADMINS_ONLY) }
+    if grant is .Some(g) { if first_rule(g.access, name, domain, method, methods) is .Some(r) { return yes("rule ${line_of(r)}") } }
+    if method is .Some(m) {
+        for r in stranger_rules() { if router.rule_matches(r, name, domain, m) { return yes("rule ${line_of(r)}") } }
+        if first_rule(everyone, name, domain, method, methods) is .Some(r) { return yes("open to every key: rule ${line_of(r)}") }
+    } else {
+        for s in STRANGER_SURFACES {
+            let r = rule_of_line("hero_build_master/$s/*")
+            if router.rule_reaches(r, name, domain) { return yes("rule ${line_of(r)}") }
+        }
+    }
+    no("your key has no access to $name/$domain/${method ?? "*"} on this router")
+}
+
+/// What the catalog knows of this domain, for a call that asks its description.
+priv fn methods_in(name: str, domain: str) -> Vec<str> needs { router.catalog.Shelf } fails { rpcbin.Fault } {
+    provide { router.catalog.OnShelf } {
+        try {
+            let .Some(h) = router.catalog.hero("local")? else { return [] }
+            [m.method.clone() for m in router.catalog.briefs(h, name, domain)? ?? []]
+        } catch { e => fail store.broken(e) }
+    }
+}
+
+/// Whether the key may make this call.
+pub fn check(key: str, name: str, domain: str, method: Option<str>) -> AccessVerdict needs { sql.Db, store.Place, Known, router.catalog.Shelf, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    let everyone: Vec<AccessRule> = if grant_of(EVERYONE, now)? is .Some(g) { g.access.clone() } else { [] }
+    let m = method ?? ""
+    let methods: Vec<str> = if m == "rpc.discover" || m.starts_with("system.") { methods_in(name, domain)? } else { [] }
+    judge(Known.admins().contains(key), grant_of(key, now)?, everyone, name, domain, method, methods)
+}
+
+/// What these rules open of everything that runs here. A domain that is open as a whole has the one method `*`.
+/// `.None` is for who may do everything.
+pub fn reach(rules: Option<Vec<AccessRule>>) -> Vec<ServiceAccess> needs { router.catalog.Shelf } fails { rpcbin.Fault } {
+    router.catalog.Shelf.look(false)?
+    let out: Vec<ServiceAccess> = []
+    provide { router.catalog.OnShelf } {
+        try {
+            let .Some(h) = router.catalog.hero("local")? else { return [] }
+            for s in router.catalog.services(h, .None)? {
+                let domains: Vec<DomainAccess> = []
+                for d in s.domains {
+                    let .Some(rs) = rules else { domains.push(DomainAccess { domain: d.clone(), methods: ["*"] }); continue }
+                    if is_admin_domain(s.r#service, d) { continue }
+                    let some = [r.clone() for r in rs if router.rule_reaches(r, s.r#service, d)]
+                    if some.is_empty() { continue }
+                    let all = router.catalog.briefs(h, s.r#service, d)? ?? []
+                    let open: Vec<str> = []
+                    for m in all { for r in some { if router.rule_matches(r, s.r#service, d, m.method) { open.push(m.method.clone()); break } } }
+                    if !open.is_empty() { domains.push(DomainAccess { domain: d.clone(), methods: if open.len() == all.len() { ["*"] } else { open } }) }
+                }
+                if rules is .None || !domains.is_empty() { out.push(ServiceAccess { r#service: s.r#service.clone(), domains }) }
+            }
+        } catch { e => fail store.broken(e) }
+    }
+    out
+}
+
+/// A list of plain names: no glob, and nothing left empty.
+priv fn is_plain(list: str) -> bool {
+    for part in list.split(",") {
+        let name = std.text.trim(part)
+        if name.is_empty() { return false }
+        for b in std.bytes.of_str(name) { if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46) { return false } }
+    }
+    true
+}
+
+/// The grant that every key has is no admin's, and says each name in full.
+priv fn check_everyone(g: AccessGrant) fails { rpcbin.Fault } {
+    if g.admin { fail store.refused("the grant of every key (`*`) can never be an admin grant") }
+    for rule in g.access {
+        for (what, expr) in [("service", rule.r#service.clone()), ("domain", rule.domain.clone()), ("method", rule.method.clone())] {
+            if !is_plain(expr) { fail store.refused("a rule of the grant of every key (`*`) names each $what by its plain name, in a comma list: no `*`, `?` or `!`, and no empty field: ${std.json.encode(expr)}") }
+        }
+        let own = router.CONTRACT
+        let pages = std.text.trim(rule.r#service).lower() == own && std.text.trim(rule.domain) == "router" && std.text.trim(rule.method) == "pages_mine"
+        for part in rule.r#service.split(",") {
+            if !pages && std.text.trim(part).lower() == own { fail store.refused("the grant of every key (`*`) never names this router's own service ($own), but for $own/router/pages_mine") }
+        }
+    }
+}
+
+/// Whether the grant may be written, beside those that are there.
+pub fn check_grant(g: AccessGrant) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    if g.subject == EVERYONE { check_everyone(g)? } else {
+        let .Some(key) = router.hex_key(g.subject, 64) else { fail store.refused("a grant's subject is a router key, 64 hex characters, or `*` for every key; a user (40 hex) is set in the users domain: ${g.subject}") }
+        if key != g.subject { fail store.refused("a router key is written in lowercase hex, 64 characters: ${g.subject}") }
+    }
+    for rule in g.access {
+        for (what, expr) in [("service", rule.r#service.clone()), ("domain", rule.domain.clone()), ("method", rule.method.clone())] {
+            for b in std.bytes.of_str(expr) { if b == 47 || b < 32 || b == 127 { fail store.refused("a rule's $what is a comma-separated list of globs without `/` or control characters: ${std.json.encode(expr)}") } }
+        }
+    }
+    let sid = g.sid ?? ""
+    if !sid.is_empty() {
+        if store.find<AccessGrant>(sid)? is .Some(old) { if old.subject != g.subject { fail store.refused("the subject of a grant is fixed (${short_key(old.subject)}); grant the new subject on its own") } }
+    }
+    if stored_grant(g.subject)? is .Some(other) {
+        if (other.sid ?? "") != sid { fail store.refused("${short_key(g.subject)} has a grant already; change that grant instead (access_grant_get, then access_grant_set with its sid)") }
+    }
+}
+
+priv fn said(x: Option<str>) -> Option<str> { if x is .Some(t) { if std.text.trim(t).is_empty() { .None } else { .Some(t.clone()) } } else { .None } }
+
+/// Writes a grant: a field that says nothing is left out.
+pub fn put_grant(g: AccessGrant) -> str needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    check_grant(g)?
+    let until: Option<rpcbin.Time> = if g.expires_at is .Some(t) { if t.secs > 0 { .Some(t) } else { .None } } else { .None }
+    store.set<AccessGrant>(AccessGrant { sid: said(g.sid), invite_sid: said(g.invite_sid), device: said(g.device), granted_by: said(g.granted_by), note: said(g.note), expires_at: until, ..g.clone() })?
+}
+
+/// Takes away the grants that ran out. They let nobody in any more, but would stand in the way of a new one.
+pub fn sweep() needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    for g in store.all<AccessGrant>()? { if !is_live(g, now) { let _ = store.delete<AccessGrant>(g.sid ?? "")? } }
+}
+
+priv fn ask(g: Option<AccessGrant>, line: str) -> AccessVerdict {
+    let r = rule_of_line(line)
+    judge(false, g, [], r.r#service, r.domain, if r.method == "*" { .None } else { .Some(r.method.clone()) }, ["kv_get", "kv_set"])
+}
+
+test "who is let in, as in Rust" {
+    let none: Vec<AccessRule> = []
+    let peer = AccessGrant { subject: "ab".repeat(32), access: [rule_of_line("hero_db/*/*_get"), rule_of_line("hero_router/*/*")] }
+    let some = Option.Some(peer.clone())
+    assert ask(some, "hero_db/kvs/kv_get").reason == "rule hero_db/*/*_get" && !ask(some, "hero_db/kvs/kv_set").allowed
+    assert ask(some, "hero_db/kvs/kv_set").reason == "your key has no access to hero_db/kvs/kv_set on this router"
+    assert ask(some, "hero_db/kvs/rpc.discover").allowed && ask(some, "hero_db/kvs").allowed && !ask(.None, "hero_db/kvs").allowed
+    // No rule opens what is the admins', and no key at all the secrets.
+    assert ask(some, "hero_router/users/user_set").reason == ADMINS_ONLY && ask(some, "hero_router/router/router_info").allowed
+    assert ask(.Some(AccessGrant { admin: true, ..peer.clone() }), "hero_router/users/user_set").reason == "admin"
+    assert !judge(true, .None, none, "hero_router", "secrets", .Some("secret_list"), []).allowed && judge(true, .None, none, "hero_router", "secrets", .Some("setting_get"), []).reason == "env admin"
+    // What is open to everybody.
+    assert ask(.None, "hero_router/router/whoami").reason == "open to every caller" && ask(.None, "hero_provider_mail_provider/mailbox/signin").allowed && ask(.None, "hero_build_master/build/build_status").allowed
+    assert ask(.None, "hero_build_master/websync").allowed && !ask(.None, "hero_build_master/jobs").allowed && !ask(.None, "hero_router/router/router_info").allowed
+    let all: Vec<AccessRule> = [rule_of_line("hero_ledger/dns/zone_read")]
+    assert judge(false, .None, all, "hero_ledger", "dns", .Some("zone_read"), []).reason == "open to every key: rule hero_ledger/dns/zone_read" && !judge(false, .None, all, "hero_ledger", "dns", .None, []).allowed
+}
+
+priv fn good(line: str) -> bool { (try check_everyone(AccessGrant { subject: "*", access: [rule_of_line(line)] })) is .Ok(_) }
+
+test "the grant of every key says plain names" {
+    assert good("hero_ledger/dns/dns_a, dns_b") && good("hero_router/router/pages_mine")
+    assert !good("hero_*/dns/x") && !good("hero_ledger/dns/!x") && !good("hero_ledger//x") && !good("hero_router/router/router_info")
+    assert (try check_everyone(AccessGrant { subject: "*", admin: true })) is .Err(_)
+}
+
+priv fn try_known(notes: std.sync.Mutex<Notes>) -> bool {
+    provide { Known.Kept(notes) } {
+        Known.tell("abcd x", Told { at: 100, router_key: .Some("a") })
+        Known.tell("abcd x", Told { at: 101, router_key: .Some("b") })
+        Known.tell("old x", Told { at: 100 })
+        let first = Known.take("abcd x", 110)
+        let second = Known.take("abcd x", 110)
+        let good = first is .Some(a) && a.router_key == Option.Some("a") && second is .Some(b) && b.router_key == Option.Some("b")
+        good && Known.take("abcd x", 110) is .None && Known.take("old x", 701) is .None
+    }
+}
+
+test "who is behind a call is said once, and not after ten minutes" {
+    let notes: std.sync.Mutex<Notes> = std.sync.Mutex.new(Notes { told: Map.new() })
+    assert try_known(notes)
+    let left = std.sync.Mutex.into_inner(move notes)
+    assert left.count == 0 && left.told.is_empty()
+    for i: u64 in 0..MOST_TOLD { let _ = left.told.insert("$i", [Told { at: 1000 + i.to_i64() / 1000 }]) }
+    make_room(mut left, 1100)
+    assert left.count < MOST_TOLD && left.count > MOST_TOLD / 3 && left.told.get_view("0") is .None
+}
+
+test "the admins given at the start, and a short key" {
+    let k = "ab".repeat(32)
+    assert admins_in(" ${k.upper()}, x,,$k") == [k.clone()] && short_key(k) == "ababab…abab" && short_key("abc") == "abc"
+}
