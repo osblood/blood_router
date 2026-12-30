@@ -73,7 +73,7 @@ priv fn kept_status(home: str, repo: str) -> KeptStatus needs { std.sys.Fs } {
         found = e.name.clone()
     }
     if found.is_empty() { return KeptStatus {} }
-    std.json.decode<KeptStatus>(router.toml_as_json(std.sys.Fs.read_text("$folder/$found") ?? "") ?? "{}") ?? KeptStatus {}
+    std.json.decode<KeptStatus>(store.toml_as_json(std.sys.Fs.read_text("$folder/$found") ?? "") ?? "{}") ?? KeptStatus {}
 }
 
 priv fn time_of(n: i64) -> Option<rpcbin.Time> { if n == 0 { .None } else { .Some(rpcbin.Time { secs: n }) } }

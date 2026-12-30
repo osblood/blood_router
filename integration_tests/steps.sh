@@ -140,6 +140,22 @@ is "it is taken away" "$(secret secret_revoke '{"request":{"key":"TEST_ONE","act
 is "a try writes nothing" "$(import_ "$W" '{"dry_run":true}')$(secret secret_exists '{"sid":"TEST_ONE"}')" "'\"created\":[\"TEST_ONE\"]' in a and a.endswith('false')"
 is "the copy brings it back, not shared, with a new number" "$(import_ "$W" '{}')$(secret secret_key_list '{"filter":{"key":"TEST_ONE"}}')" "'\"scope\":\"local\"' in a and '\"sid\":\"$S\"' not in a"
 is "what happened is written down" "$(secret secret_audit '{"filter":{"key":"TEST_ONE"}}')" "[x['action'] for x in a][:3] == ['import', 'import', 'revoke'] and a[2]['actor'] == 'local (says: steps)' and 'second' not in str(a)"
+# Rows as files, in the build output. This one has only what the test made.
+OUT=$(cd .. && pwd)/target/test_folders/$(date +%s)
+N=$(secret export "{\"dir\":\"$OUT/secrets\"}")
+FILE=$(grep -l '"TEST_ONE"' "$OUT"/secrets/Secret/*.otoml)
+is "secrets go to files that are ours only" "$(stat -c '%a' "$FILE") $(head -c 2 "$FILE") $(ls "$OUT/secrets/Secret" | wc -l)" "a.strip() == '600 O: $N' and $N > 5"
+sed -i 's/^value = .*/value = "third"/' "$FILE"
+is "and come back" "$(secret seed "{\"dir\":\"$OUT/secrets\"}")$(secret secret_get_by_key '{"key":"TEST_ONE"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')" "a.strip() == '${N}third'"
+is "a folder takes no secret away" "$(secret apply "{\"dir\":\"$OUT/secrets\"}")" "a.startswith('error -32603: apply: this domain')"
+N=$(call users export "{\"dir\":\"$OUT/users\"}")
+is "users go to files" "$(cat "$OUT/users/MANIFEST.toml")" "'hero_router/users' in a and 'snapshot' in a and $N > 0"
+is "nothing to change" "$(call users plan "{\"dir\":\"$OUT/users\"}") $(call users apply "{\"dir\":\"$OUT/users\"}")" "a.strip() == '0 0'"
+FILE=$(grep -l "$PERSON" "$OUT"/users/User/*.otoml | head -1)
+sed -i 's|^guests = false|guests = true|' "$FILE"
+is "one to change" "$(call users plan "{\"dir\":\"$OUT/users\"}") $(call users apply "{\"dir\":\"$OUT/users\"}") $(call users plan "{\"dir\":\"$OUT/users\"}")" "a.strip() == '1 1 0'"
+is "and it is changed" "$(call users user_view_get "{\"user_key\":\"$PERSON\"}")" "a['user']['guests'] is True"
+is "a folder must be there" "$(call remoting plan '{"dir":"/test_nope"}')" "a == 'error -32602: dir: no such directory \`/test_nope\`'"
 is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"TEST_ONE"}')$(secret setting_get '{"key":"TEST_X_UPDATE"}')" "a.startswith('error -32001') and a.endswith('\"\"')"
 is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
 is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and 'not written yet' in a"

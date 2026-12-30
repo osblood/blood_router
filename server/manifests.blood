@@ -96,7 +96,7 @@ priv fn checkouts(code: str, mut bad: Vec<str>) -> Vec<Manifest> needs { std.sys
         let file = "$code/${e.name}/hero_repo.toml"
         let text = std.sys.Fs.read_text(file) ?? ""
         if text.is_empty() { continue }
-        let json = toml_as_json(text) catch { BadToml { line, what } => { bad.push("$file: line $line: $what"); continue } }
+        let json = store.toml_as_json(text) catch { store.BadToml { line, what } => { bad.push("$file: line $line: $what"); continue } }
         let m = std.json.decode<Manifest>(json) catch { e => { bad.push("$file: $e"); continue } }
         let wrong = wrong_word(m)
         if !wrong.is_empty() { bad.push("$file: $wrong"); continue }

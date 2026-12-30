@@ -10,9 +10,9 @@ namespace router.services
 @derive(std.Json) priv struct TextFile { priv title: str = "", priv line: str = "" }
 
 /// The JSON of an OTOML file.
-priv fn as_json(data: Vec<u8>) -> str fails { router.BadToml } {
+priv fn as_json(data: Vec<u8>) -> str fails { store.BadToml } {
     let text = std.text.from_utf8(data) ?? ""
-    router.toml_as_json(if text.starts_with("O:") { text[2..text.len()].clone() } else { text.clone() })?
+    store.toml_as_json(if text.starts_with("O:") { text[2..text.len()].clone() } else { text.clone() })?
 }
 
 /// Puts what the files say of the service in `out`. A file that cannot be read is left out.
@@ -27,7 +27,7 @@ priv fn describe(files: Vec<rpcbin.MetaFile>, mut out: ServiceMetadata) {
             if !t.title.is_empty() { out.title = t.title.clone() }
             out.line = t.line.clone()
         } else if steps.len() == 5 && what == "happ.otoml" && (steps[2] == "happs" || steps[2] == "happs2") {
-            let read: Option<HappFile> = try { .Some(std.json.decode<HappFile>(as_json(f.data)?)?) } catch { router.BadToml { .. } => .None, std.json.Bad { .. } => .None }
+            let read: Option<HappFile> = try { .Some(std.json.decode<HappFile>(as_json(f.data)?)?) } catch { store.BadToml { .. } => .None, std.json.Bad { .. } => .None }
             let .Some(h) = read else { continue }
             let brief = HappBrief { name: h.name.clone(), id: h.id.clone(), title: h.title.clone(), line: h.line.clone(), icon: h.icon.clone(), group: h.group.clone(), stage: h.stage.clone(), entry: h.entry.clone(), core: h.core, flows: h.needs.flows.clone() }
             if steps[2] == "happs" { out.happs.push(brief) } else { out.happs2.push(brief) }

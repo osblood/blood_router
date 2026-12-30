@@ -135,7 +135,7 @@ priv fn for_owner(owner: str, repo: str) -> str { "$owner/$repo" }
 priv fn record_of(repo: str) -> Record needs { router.Box, std.sys.Fs } {
     let name = last_part(repo)
     if !router.is_name(name) { return Record {} }
-    std.json.decode<Record>(router.toml_as_json(std.sys.Fs.read_text("${router.Box.facts().home}/hero/var/install/records/$name.toml") ?? "") ?? "{}") ?? Record {}
+    std.json.decode<Record>(store.toml_as_json(std.sys.Fs.read_text("${router.Box.facts().home}/hero/var/install/records/$name.toml") ?? "") ?? "{}") ?? Record {}
 }
 
 /// Every program of the record is still the one that was placed. A file nothing touched since is not read.
