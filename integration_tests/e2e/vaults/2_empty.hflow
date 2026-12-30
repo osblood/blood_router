@@ -1,0 +1,5 @@
+# A vault without a repository gets one, and rows go there.
+flow blood_router_vaults_empty "A vault without a repository gets one, and rows go there"
+input box: string
+r = blood_router_e2e_sh(box=box, script='vaults.sh empty')
+output said = r.stdout

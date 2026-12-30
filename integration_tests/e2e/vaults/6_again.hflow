@@ -1,0 +1,5 @@
+# All is there after a new start of the router.
+flow blood_router_vaults_again "All is there after a new start of the router"
+input box: string
+r = blood_router_e2e_sh(box=box, script='vaults.sh again')
+output said = r.stdout

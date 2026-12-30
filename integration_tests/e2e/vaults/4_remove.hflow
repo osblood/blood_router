@@ -1,0 +1,5 @@
+# A vault that is gone, and vault 0 as it was.
+flow blood_router_vaults_remove "A vault that is gone, and vault 0 as it was"
+input box: string
+r = blood_router_e2e_sh(box=box, script='vaults.sh remove')
+output said = r.stdout

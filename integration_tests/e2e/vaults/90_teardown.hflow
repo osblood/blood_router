@@ -1,0 +1,6 @@
+# Take the box and its network away. The image stays.
+flow blood_router_vaults_teardown "Take the box away"
+input box: string
+input network: string
+gone = blood_router_e2e_down(boxes=[box], network=network)
+output removed = gone.removed

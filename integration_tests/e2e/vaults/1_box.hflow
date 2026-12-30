@@ -1,0 +1,20 @@
+# One Hero of its own: this router as hero_router, blood_foundry, and two apps that keep their rows in Foundry.
+flow blood_router_vaults_box "A Hero with apps on vaults"
+input image: string
+input tag: string
+input network: string
+input box: string
+input code: string
+input bin: string
+
+made = blood_router_e2e_image(repo=image, tag=tag)
+old = blood_router_e2e_down(boxes=[box], network=network)
+    after made
+net = hero_system_sal.container.network_create(req={name=network, internal=true, labels={'test': 'blood_router'}})
+    after old
+    no retry
+b = blood_router_e2e_box(box=box, image=image + ':' + tag, network=network, processors='0-15', cpus=4.0, programs=['hero_proc=' + bin + '/hero_proc', 'hfoundry=' + bin + '/hfoundry', 'hrouter=' + code + '/blood_router/target/hrouter', 'hbiz=' + code + '/blood_business/target/hbiz', 'hplanner=' + code + '/blood_planner/target/hplanner', 'vaults.sh=' + code + '/blood_router/integration_tests/e2e/vaults/vaults.sh'])
+    after net
+up = blood_router_e2e_sh(box=box, script='vaults.sh start')
+    after b
+output said = up.stdout

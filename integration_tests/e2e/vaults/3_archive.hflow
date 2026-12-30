@@ -1,0 +1,5 @@
+# An archived vault is read and not written.
+flow blood_router_vaults_archive "An archived vault is read and not written"
+input box: string
+r = blood_router_e2e_sh(box=box, script='vaults.sh archive')
+output said = r.stdout

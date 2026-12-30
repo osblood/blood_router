@@ -50,6 +50,9 @@ pub fn resolve(key: str) -> Vault needs { sql.Db } fails { rpcbin.Fault } {
 
 priv fn time() -> rpcbin.Time needs { std.sys.Clock } { rpcbin.Time { secs: router.now() } }
 
+/// The highest number a vault ever had here.
+priv const LAST: str = "vault_last"
+
 // Each `.._in` checks and writes in one transaction: nobody writes in between.
 
 /// The next version of a vault, over the row as it is now.
@@ -71,9 +74,10 @@ priv fn put_next(v: Vault) -> Vault needs { sql.Db, std.sys.Clock } fails { rpcb
 
 priv fn name_taken(name: str) -> rpcbin.Fault { taken("the name $name is taken by another vault on this Hero") }
 
-/// The number of a new vault: the one it asks for, or the next.
-pub fn number_for(asked: u16, name: str, all: Vec<Vault>) -> u16 fails { rpcbin.Fault } {
-    let last: u64 = 0
+/// The number of a new vault: the one it asks for, or the next after `given`, the highest there ever was. An app remembers a
+/// vault by its number for some seconds: one that got the number of a removed vault would show the rows of that one.
+pub fn number_for(asked: u16, name: str, all: Vec<Vault>, given: u64) -> u16 fails { rpcbin.Fault } {
+    let last = given
     for x in all {
         if x.name == name { fail name_taken(name) }
         if asked != 0 && x.vid == asked { fail taken("vid $asked is taken on this Hero") }
@@ -90,7 +94,9 @@ pub fn number_for(asked: u16, name: str, all: Vec<Vault>) -> u16 fails { rpcbin.
 
 priv fn new_in(v: Vault) -> Vault needs { sql.Db } fails { rpcbin.Fault } {
     let out = v.clone()
-    out.vid = number_for(v.vid, v.name, list()?)?
+    let given: u64 = if router.kept(LAST, "vid")? is .Some(t) { std.text.parse_u64(t) ?? 0 } else { 0 }
+    out.vid = number_for(v.vid, v.name, list()?, given)?
+    if out.vid.to_u64() > given { router.keep_as(LAST, "vid", "${out.vid}")? }
     put(out)?
     out
 }
@@ -358,12 +364,13 @@ test "the number of a new vault" {
     let a = v.clone()
     a.vid = 7
     a.name = "lumen"
-    assert number_for(0, "x", [v.clone()])? == 1 && number_for(0, "x", [v.clone(), a.clone()])? == 8 && number_for(3, "x", [v.clone(), a.clone()])? == 3
+    assert number_for(0, "x", [v.clone()], 0)? == 1 && number_for(0, "x", [v.clone(), a.clone()], 0)? == 8 && number_for(3, "x", [v.clone(), a.clone()], 0)? == 3
     let top = a.clone()
     top.vid = 65535
     top.name = "top"
     a.vid = 1
-    assert number_for(0, "x", [v.clone(), a.clone(), top])? == 2
-    assert (try { let _ = number_for(1, "x", [v.clone(), a.clone()])?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
-    assert (try { let _ = number_for(0, "lumen", [v.clone(), a])?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
+    assert number_for(0, "x", [v.clone(), a.clone(), top], 0)? == 2
+    assert number_for(0, "x", [v.clone()], 7)? == 8 && number_for(2, "x", [v.clone()], 7)? == 2
+    assert (try { let _ = number_for(1, "x", [v.clone(), a.clone()], 0)?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
+    assert (try { let _ = number_for(0, "lumen", [v.clone(), a], 0)?; false } catch { rpcbin.Fault { code, .. } => code == -32003 })
 }

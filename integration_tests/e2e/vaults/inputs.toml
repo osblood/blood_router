@@ -1,0 +1,7 @@
+image = "localhost/test_communicator_box"
+tag = "1"
+network = "test_router_vaults_net"
+box = "test_router_vaults"
+# hrouter, hbiz and hplanner are the release builds of these checkouts; hero_proc and hfoundry are those installed.
+code = "/home/builder/hero/code"
+bin = "/home/builder/hero/bin"
