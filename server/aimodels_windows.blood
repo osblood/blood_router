@@ -25,7 +25,22 @@ pub fn Sample.output_speed(s: Sample) -> u64 {
 pub struct LiveView { pub stats: AiModelLive, pub failing: u64 = 0, pub last_error: str = "" }
 
 priv struct Down { priv route: str, priv until: i64 }
-pub struct Recent { priv windows: Map<str, Vec<Sample>> = Map.new(), priv downs: Vec<Down> = [], priv calls: u64 = 0, priv turns: Map<str, u64> = Map.new() }
+pub struct Recent { priv windows: Map<str, Vec<Sample>> = Map.new(), priv downs: Vec<Down> = [], priv calls: u64 = 0, priv turns: Map<str, u64> = Map.new(), priv waiting: u64 = 0, priv talks: Map<str, Talk> = Map.new(), priv films: Map<str, Film> = Map.new(), priv lines: Map<str, Line> = Map.new() }
+
+/// Speech that comes in pieces, with what is needed to write it down. It is only in memory.
+pub struct Talk { pub name: str, pub caller: str, pub rate: u32, pub language: str, pub every: u64, pub pcm: Vec<u8> = [], pub until: u64 = 0, pub busy: bool = false, pub partials: u64 = 0, pub touched: i64 }
+/// A video that a provider makes, and where.
+pub struct Film { pub job: AiVideoJob, pub at: AiConnection, pub started: i64, pub told: str = "" }
+/// A realtime session that nobody has opened yet.
+pub struct Line { pub base: str, pub secret: str, pub ends: i64 }
+@derive(Copy) pub enum Pushed { Unknown, TooLong, Kept, Partial { n: u64 } }
+
+/// Callers that wait for a model at the same time.
+pub const WAITING_MOST: u64 = 32
+
+/// Two hours at 16 kHz.
+priv const TALK_MOST: u64 = 230400000
+priv const TALK_IDLE: i64 = 3600
 
 /// A call that was started and not waited for: what it is, and the request as JSON.
 pub struct Errand { pub kind: str, pub call_id: str, pub caller: str, pub asked: str }
@@ -45,6 +60,20 @@ pub shareable service Windows {
     /// Work for later, that somebody follows by the id of its call.
     fn hand_out(e: Errand)
     fn take_errand(ns: u64) -> Option<Errand>
+    /// One more caller waits for a model. False when there are too many.
+    fn come_in() -> bool
+    fn go_out()
+    /// False when there is one of that id.
+    fn open_talk(id: str, t: Talk) -> bool
+    fn push_talk(id: str, pcm: Vec<u8>, now: i64) -> Pushed
+    fn talk(id: str) -> Option<Talk>
+    fn free_talk(id: str)
+    fn end_talk(id: str) -> Option<Talk>
+    fn put_film(id: str, f: Film)
+    fn film(id: str) -> Option<Film>
+    fn films() -> Vec<(str, Film)>
+    fn put_line(id: str, l: Line, now: i64)
+    fn take_line(id: str) -> Option<Line>
 }
 
 pub layer Windows.Kept(all: std.sync.Mutex<Recent>, due: std.sync.Channel<Errand>): Windows {
@@ -68,6 +97,44 @@ pub layer Windows.Kept(all: std.sync.Mutex<Recent>, due: std.sync.Channel<Errand
     fn turn(key: str, n: u64) -> u64 { all.with { mut r => let t = r.turns.get(key) ?? 0; r.turns.insert(key.clone(), t + 1); t % std.num.max(n, 1) } }
     fn hand_out(e: Errand) { let _ = due.try_send(e.clone()) }
     fn take_errand(ns: u64) -> Option<Errand> { if due.recv_timeout(ns) is .Ok(e) { .Some(e) } else { .None } }
+    fn come_in() -> bool { all.with { mut r => if r.waiting >= WAITING_MOST { false } else { r.waiting += 1; true } } }
+    fn go_out() { all.with { mut r => r.waiting -= 1 } }
+    fn open_talk(id: str, t: Talk) -> bool {
+        all.with { mut r =>
+            for k in [k.clone() for (k, v) in r.talks.entries() if t.touched - v.touched >= TALK_IDLE] { let _ = r.talks.remove(k) }
+            if r.talks.contains(id) { false } else { r.talks.insert(id.clone(), t.clone()); true }
+        }
+    }
+    fn push_talk(id: str, pcm: Vec<u8>, now: i64) -> Pushed {
+        all.with { mut r =>
+            match r.talks.remove(id) {
+                .None => .Unknown,
+                .Some(t) => {
+                    let out: Pushed = .Kept
+                    if t.pcm.len() + pcm.len() > TALK_MOST { out = .TooLong } else {
+                        t.pcm.push_bytes(pcm)
+                        t.touched = now
+                        if !t.busy && t.pcm.len() - t.until >= t.every { t.busy = true; t.until = t.pcm.len(); t.partials += 1; out = .Partial { n: t.partials } }
+                    }
+                    r.talks.insert(id.clone(), move t)
+                    out
+                },
+            }
+        }
+    }
+    fn talk(id: str) -> Option<Talk> { all.with { mut r => if r.talks.get_view(id) is .Some(t) { .Some(t.to_owned()) } else { .None } } }
+    fn free_talk(id: str) { all.with { mut r => if r.talks.remove(id) is .Some(t) { t.busy = false; r.talks.insert(id.clone(), move t) } } }
+    fn end_talk(id: str) -> Option<Talk> { all.with { mut r => r.talks.remove(id) } }
+    fn put_film(id: str, f: Film) { all.with { mut r => r.films.insert(id.clone(), f.clone()) } }
+    fn film(id: str) -> Option<Film> { all.with { mut r => if r.films.get_view(id) is .Some(f) { .Some(f.to_owned()) } else { .None } } }
+    fn films() -> Vec<(str, Film)> { all.with { mut r => [(k.clone(), v.clone()) for (k, v) in r.films.entries()] } }
+    fn put_line(id: str, l: Line, now: i64) {
+        all.with { mut r =>
+            for k in [k.clone() for (k, v) in r.lines.entries() if v.ends > 0 && v.ends <= now] { let _ = r.lines.remove(k) }
+            r.lines.insert(id.clone(), l.clone())
+        }
+    }
+    fn take_line(id: str) -> Option<Line> { all.with { mut r => r.lines.remove(id) } }
 }
 
 /// The one in the middle, as Rust takes it.

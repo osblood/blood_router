@@ -1,0 +1,237 @@
+/// A chat as a provider wants it: the form of OpenAI, which most take, or that of Anthropic. A body is a list of keys with
+/// JSON for each, so that a key can be put over another or left out.
+namespace router.aimodels
+
+pub struct Pairs { pub all: Vec<(str, str)> = [] }
+pub fn Pairs.put(mut p: Pairs, key: str, json: str) {
+    for i in 0..p.all.len() { if p.all[i].0 == key { p.all[i] = (key.clone(), json.clone()); return } }
+    p.all.push((key.clone(), json.clone()))
+}
+pub fn Pairs.get(p: Pairs, key: str) -> str { for (k, v) in p.all { if k == key { return v.clone() } }; "" }
+pub fn Pairs.has(p: Pairs, key: str) -> bool { for (k, _) in p.all { if k == key { break true } } else { false } }
+pub fn Pairs.drop(mut p: Pairs, key: str) -> bool { let n = p.all.len(); p.all = [x.clone() for x in p.all if x.0 != key]; p.all.len() < n }
+pub fn Pairs.text(p: Pairs) -> str { "{${std.text.join(["${router.json_text(k)}:$v" for (k, v) in p.all], ",")}}" }
+
+pub fn q(x: str) -> str { router.json_text(x) }
+priv fn list_of(all: Vec<str>) -> str { "[${std.text.join(all, ",")}]" }
+/// The members of a JSON object; none when it is not one.
+pub fn pairs_of(json: str) -> Pairs { Pairs { all: [(m.key.clone(), std.json.encode(m.node)) for m in router.members(std.json.Value.parse(json) ?? std.json.Value.Null)] } }
+/// A JSON object as it was given, or another when it is empty or none.
+priv fn object_or(text: str, other: str) -> str { if (std.json.Value.parse(text) ?? std.json.Value.Null).is_object() { text.trim().clone() } else { other.clone() } }
+
+pub const MARK: str = "\"cache_control\":{\"type\":\"ephemeral\"}"
+/// The last of these objects with the mark that says: keep all until here in the cache.
+priv fn mark_last(all: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    if out.is_empty() { return out }
+    let i = out.len() - 1
+    out[i] = "${out[i][0..out[i].len() - 1]},$MARK}"
+    out
+}
+
+/// A text of its own goes before the parts; a message with nothing at all is an empty text.
+priv fn own_text(m: AiChatMessage) -> bool { !m.content.is_empty() || (m.parts.is_empty() && m.tool_calls.is_empty()) }
+
+priv fn file_name(p: AiContentPart) -> str {
+    let given = p.filename.clone() ?? ""
+    if !given.is_empty() { return given }
+    let half = p.mime_type.split("/")
+    let end = if half.len() > 1 { half[1].split("+")[0].split(";")[0].clone() } else { "" }
+    "document.${if end.is_empty() { "pdf" } else { end }}"
+}
+
+priv fn openai_part(p: AiContentPart) -> str {
+    let data = "data:${p.mime_type};base64,${p.data}"
+    let detail = if p.detail.is_empty() { "" } else { ",\"detail\":${q(p.detail)}" }
+    match p.kind {
+        "image_url" => "{\"type\":\"image_url\",\"image_url\":{\"url\":${q(p.url)}$detail}}",
+        "image_base64" => "{\"type\":\"image_url\",\"image_url\":{\"url\":${q(data)}$detail}}",
+        "file_url" => "{\"type\":\"file\",\"file\":{\"filename\":${q(file_name(p))},\"file_data\":${q(p.url)}}}",
+        "file_base64" => "{\"type\":\"file\",\"file\":{\"filename\":${q(file_name(p))},\"file_data\":${q(data)}}}",
+        "video_url" => "{\"type\":\"video_url\",\"video_url\":{\"url\":${q(p.url)}}}",
+        "video_base64" => "{\"type\":\"video_url\",\"video_url\":{\"url\":${q(data)}}}",
+        _ => "{\"type\":\"text\",\"text\":${q(p.text)}}",
+    }
+}
+
+/// `mark`: the cache is kept until this message. Not every provider takes a list where a text is enough.
+priv fn openai_message(m: AiChatMessage, mark: bool) -> str {
+    let only_text = for p in m.parts { if p.kind != "text" { break false } } else { true }
+    let content = if only_text {
+        let all: Vec<str> = []
+        if own_text(m) { all.push(m.content.clone()) }
+        for p in m.parts { all.push(p.text.clone()) }
+        let text = std.text.join(all, "\n")
+        if mark { "[{\"type\":\"text\",\"text\":${q(text)},$MARK}]" } else { q(text) }
+    } else {
+        let all: Vec<str> = []
+        if own_text(m) { all.push("{\"type\":\"text\",\"text\":${q(m.content)}}") }
+        for p in m.parts { all.push(openai_part(p)) }
+        list_of(if mark { mark_last(all) } else { all })
+    }
+    let answers = if m.tool_call_id.is_empty() { "" } else { ",\"tool_call_id\":${q(m.tool_call_id)}" }
+    let calls = if m.tool_calls.is_empty() { "" } else { ",\"tool_calls\":${list_of(["{\"id\":${q(c.id)},\"type\":\"function\",\"function\":{\"name\":${q(c.name)},\"arguments\":${q(object_or(c.arguments, "{}"))}}}" for c in m.tool_calls])}" }
+    "{\"role\":${q(m.role)},\"content\":$content$answers$calls}"
+}
+
+/// `{"name", "schema"}`; nothing when it is not that.
+pub fn schema_of(text: str) -> Option<(str, str)> {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let s = router.sub(v, "schema")
+    if !s.is_object() || v.get_view("name") is .None { return .None }
+    .Some((router.raw_text(v, "name"), std.json.encode(s)))
+}
+
+priv const NO_PARAMS: str = "{\"type\":\"object\",\"properties\":{}}"
+
+/// The last message of the system, and the last but one: all until there is the same in the next turn.
+priv fn cache_points(all: Vec<AiChatMessage>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() { if all[i].role == "system" { out = [i] } }
+    if all.len() >= 2 && !out.contains(all.len() - 2) { out.push(all.len() - 2) }
+    out
+}
+
+pub fn openai_body(model: str, r: AiChatArgs, marks: bool) -> Pairs {
+    let b = Pairs {}
+    let points: Vec<u64> = if marks { cache_points(r.messages) } else { [] }
+    b.put("model", q(model))
+    b.put("messages", list_of([openai_message(r.messages[i], points.contains(i)) for i in 0..r.messages.len()]))
+    b.put("stream", "true")
+    b.put("stream_options", "{\"include_usage\":true}")
+    if r.max_tokens > 0 { b.put("max_tokens", "${r.max_tokens}") }
+    b.put("temperature", "${r.temperature}")
+    if r.top_p > 0.0 { b.put("top_p", "${r.top_p}") }
+    if r.top_k is .Some(k) && k > 0 { b.put("top_k", "$k") }
+    let stop = r.stop.clone() ?? []
+    if !stop.is_empty() { b.put("stop", list_of([q(s) for s in stop])) }
+    if !r.tools.is_empty() {
+        b.put("tools", list_of(["{\"type\":\"function\",\"function\":{\"name\":${q(t.name)},\"description\":${q(t.description)},\"parameters\":${object_or(t.parameters, NO_PARAMS)}}}" for t in r.tools]))
+        match r.tool_choice { "" | "auto" => (), "none" | "required" => b.put("tool_choice", q(r.tool_choice)), name => b.put("tool_choice", "{\"type\":\"function\",\"function\":{\"name\":${q(name)}}}") }
+    }
+    if schema_of(r.schema) is .Some(s) { b.put("response_format", "{\"type\":\"json_schema\",\"json_schema\":{\"name\":${q(s.0)},\"strict\":false,\"schema\":${s.1}}}") }
+    else if r.json { b.put("response_format", "{\"type\":\"json_object\"}") }
+    b
+}
+
+priv fn anthropic_part(p: AiContentPart) -> str {
+    let data = "{\"type\":\"base64\",\"media_type\":${q(p.mime_type)},\"data\":${q(p.data)}}"
+    match p.kind {
+        "image_url" => "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":${q(p.url)}}}",
+        "image_base64" => "{\"type\":\"image\",\"source\":$data}",
+        "file_url" => "{\"type\":\"document\",\"source\":{\"type\":\"url\",\"url\":${q(p.url)}}}",
+        "file_base64" => "{\"type\":\"document\",\"source\":$data}",
+        _ => "{\"type\":\"text\",\"text\":${q(p.text)}}",
+    }
+}
+
+priv fn anthropic_blocks(m: AiChatMessage) -> Vec<str> {
+    let all: Vec<str> = []
+    if own_text(m) { all.push("{\"type\":\"text\",\"text\":${q(m.content)}}") }
+    for p in m.parts { all.push(anthropic_part(p)) }
+    for c in m.tool_calls { all.push("{\"type\":\"tool_use\",\"id\":${q(c.id)},\"name\":${q(c.name)},\"input\":${object_or(c.arguments, "{}")}}") }
+    all
+}
+
+pub fn anthropic_body(model: str, r: AiChatArgs) -> Pairs {
+    let b = Pairs {}
+    let system: Vec<str> = []
+    let rest: Vec<AiChatMessage> = []
+    for m in r.messages { if m.role == "system" { system.append_move(anthropic_blocks(m)) } else { rest.push(m.clone()) } }
+    b.put("model", q(model))
+    if !system.is_empty() { b.put("system", list_of(mark_last(system))) }
+    let said: Vec<str> = []
+    for i in 0..rest.len() {
+        let m = rest[i]
+        let blocks: Vec<str> = if m.role == "tool" { ["{\"type\":\"tool_result\",\"tool_use_id\":${q(m.tool_call_id)},\"content\":${q(m.content)}}"] } else { anthropic_blocks(m) }
+        said.push("{\"role\":\"${if m.role == "assistant" { "assistant" } else { "user" }}\",\"content\":${list_of(if i + 2 == rest.len() { mark_last(blocks) } else { blocks })}}")
+    }
+    b.put("messages", list_of(said))
+    b.put("max_tokens", "${if r.max_tokens > 0 { r.max_tokens } else { 1024 }}")
+    b.put("stream", "true")
+    b.put("temperature", "${r.temperature}")
+    if r.top_p > 0.0 { b.put("top_p", "${r.top_p}") }
+    if r.top_k is .Some(k) && k > 0 { b.put("top_k", "$k") }
+    let stop = r.stop.clone() ?? []
+    if !stop.is_empty() { b.put("stop_sequences", list_of([q(s) for s in stop])) }
+    if !r.tools.is_empty() {
+        b.put("tools", list_of(mark_last(["{\"name\":${q(t.name)},\"description\":${q(t.description)},\"input_schema\":${object_or(t.parameters, NO_PARAMS)}}" for t in r.tools])))
+        match r.tool_choice { "" | "auto" => (), "none" => b.put("tool_choice", "{\"type\":\"none\"}"), "required" => b.put("tool_choice", "{\"type\":\"any\"}"), name => b.put("tool_choice", "{\"type\":\"tool\",\"name\":${q(name)}}") }
+    }
+    if schema_of(r.schema) is .Some(s) { b.put("output_config", "{\"format\":{\"type\":\"json_schema\",\"schema\":${anthropic_schema(std.json.Value.parse(s.1) ?? std.json.Value.Null)}}}") }
+    b
+}
+
+/// What Anthropic refuses in a schema. It goes into the description, so that the model still reads it.
+priv const NOT_TAKEN: [str; 21] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "maxItems", "uniqueItems", "minProperties", "maxProperties",
+    "minContains", "maxContains", "propertyNames", "not", "if", "then", "else", "contains", "prefixItems", "patternProperties"]
+priv const FORMATS: [str; 10] = ["date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"]
+priv fn not_taken(k: str) -> bool { for n in NOT_TAKEN { if n == k { break true } } else { false } }
+priv fn is_format(k: str) -> bool { for n in FORMATS { if n == k { break true } } else { false } }
+priv fn is_type(v: std.json.Value, want: str) -> bool { let t = router.sub(v, "type"); (t.as_str() ?? "") == want || router.texts(t).contains(want) }
+
+pub fn anthropic_schema(v: std.json.Value) -> str {
+    if !v.is_object() { return std.json.encode(v) }
+    let (out, moved) = (Pairs {}, Pairs {})
+    for m in router.members(v) {
+        let k = m.key
+        if not_taken(k) || (k == "minItems" && (m.node.as_f64() ?? 0.0) > 1.0) || (k == "format" && !(is_type(v, "string") && is_format(m.node.as_str() ?? ""))) {
+            moved.put(k, std.json.encode(m.node))
+            continue
+        }
+        let kept = match k {
+            "properties" | "$$defs" | "definitions" => if m.node.is_object() { Pairs { all: [(x.key.clone(), anthropic_schema(x.node)) for x in router.members(m.node)] }.text() } else { std.json.encode(m.node) },
+            "items" | "anyOf" | "allOf" | "oneOf" => if m.node.is_array() { list_of([anthropic_schema(x) for x in router.elements(m.node)]) } else { anthropic_schema(m.node) },
+            _ => std.json.encode(m.node),
+        }
+        out.put(if k == "oneOf" { "anyOf" } else { k.clone() }, kept)
+    }
+    if is_type(v, "object") || out.has("properties") { out.put("additionalProperties", "false") }
+    if !moved.all.is_empty() {
+        let about = router.raw_text(v, "description")
+        out.put("description", q(if about.is_empty() { moved.text() } else { "$about\n\n${moved.text()}" }))
+    }
+    out.text()
+}
+
+/// How much the model thinks. A model that always reasons answers 400 to "off", so it is asked for little.
+pub fn put_thinking(mut b: Pairs, protocol: AiConnectionType, thinking: str, must: bool) {
+    let level = if must && thinking == "off" && protocol != AiConnectionType.Anthropic { "low" } else { thinking.clone() }
+    let off = level == "off"
+    if level.is_empty() { return }
+    match protocol {
+        .Anthropic => if off { b.put("thinking", "{\"type\":\"disabled\"}") } else { b.put("thinking", "{\"type\":\"adaptive\"}"); b.put("output_config", "{\"effort\":${q(level)}}") },
+        .Openrouter => b.put("reasoning", if off { "{\"enabled\":false}" } else { "{\"effort\":${q(level)}}" }),
+        _ => { b.put("chat_template_kwargs", "{\"enable_thinking\":${!off}}"); if !off { b.put("reasoning_effort", q(level)) } },
+    }
+}
+
+/// Puts the options over the body. For Anthropic an object is merged into the one that is there.
+pub fn put_over(mut b: Pairs, extra: Pairs, merge: bool) {
+    for (k, v) in extra.all {
+        let (old, new) = (pairs_of(b.get(k)), pairs_of(v))
+        if merge && !old.all.is_empty() && !new.all.is_empty() { for (ik, iv) in new.all { old.put(ik, iv) }; b.put(k, old.text()) } else { b.put(k, v) }
+    }
+}
+
+test "a chat in the form of OpenAI" {
+    let r = AiChatArgs { name: "x", messages: [AiChatMessage { role: "system", content: "be \"good\"", tool_call_id: "" }, AiChatMessage { role: "user", content: "hi", tool_call_id: "" }, AiChatMessage { role: "assistant", tool_calls: [AiToolCall { id: "c1", name: "f" }], tool_call_id: "" }, AiChatMessage { role: "tool", content: "7", tool_call_id: "c1" }],
+        tools: [AiTool { name: "f", description: "d" }], tool_choice: "f", max_tokens: 5, stop: .Some(["\n"]) }
+    let plain = openai_body("m", r, false)
+    assert plain.get("messages") == "[{\"role\":\"system\",\"content\":\"be \\\"good\\\"\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"content\":\"7\",\"tool_call_id\":\"c1\"}]"
+    assert plain.get("tool_choice") == "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}" && plain.get("stop") == "[\"\\n\"]"
+    assert std.json.Value.parse(plain.text())?.is_object()
+    assert openai_body("m", r, true).get("messages").starts_with("[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"be \\\"good\\\"\",$MARK}]}")
+}
+
+test "a chat in the form of Anthropic" {
+    let r = AiChatArgs { name: "x", messages: [AiChatMessage { role: "system", content: "s", tool_call_id: "" }, AiChatMessage { role: "assistant", tool_calls: [AiToolCall { id: "c1", name: "f", arguments: "{\"a\":1}" }], tool_call_id: "" }, AiChatMessage { role: "tool", content: "7", tool_call_id: "c1" }],
+        schema: "{\"name\":\"r\",\"schema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":1}}}}" }
+    let b = anthropic_body("m", r)
+    assert b.get("system") == "[{\"type\":\"text\",\"text\":\"s\",$MARK}]" && b.get("max_tokens") == "1024"
+    assert b.get("messages") == "[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"f\",\"input\":{\"a\":1},$MARK}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"7\"}]}]"
+    let extra = Pairs {}
+    put_thinking(mut extra, .Anthropic, "low", false)
+    put_over(mut b, extra, true)
+    assert b.get("output_config") == "{\"format\":{\"type\":\"json_schema\",\"schema\":{\"properties\":{\"n\":{\"type\":\"integer\",\"description\":\"{\\\"minimum\\\":1}\"}},\"type\":\"object\",\"additionalProperties\":false}},\"effort\":\"low\"}"
+}

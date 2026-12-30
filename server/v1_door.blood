@@ -1,0 +1,78 @@
+/// The addresses under `/v1`: the models of this Hero for a program that only knows OpenAI or Anthropic. Only for programs of
+/// this Hero itself, since a model costs money and these addresses ask for no name.
+namespace router
+
+priv fn v1_no(anthropic: bool, http_status: u16, kind: str, code: str, text: str) -> http.Outcome { json_reply(http_status, router.aimodels.v1_error(anthropic, kind, code, text)) }
+
+pub fn v1_refused(a: Asked, anthropic: bool) -> Option<http.Outcome> {
+    for h in RELAY { if a.has(h) { return .Some(v1_no(anthropic, 403, "permission_error", "forbidden", "local box only: /v1 compatibility endpoints refuse remote or relayed callers")) } }
+    .None
+}
+
+priv fn v1_fault(anthropic: bool, f: rpcbin.Fault) -> http.Outcome {
+    match f.code {
+        -32002 => v1_no(anthropic, 404, if anthropic { "not_found_error" } else { "invalid_request_error" }, "model_not_found", f.text),
+        -32602 => v1_no(anthropic, 400, "invalid_request_error", "invalid_request", f.text),
+        _ => if f.text.starts_with("ai_unavailable:") { v1_no(anthropic, 503, "api_error", "service_unavailable", f.text) } else { v1_no(anthropic, 502, "api_error", "upstream_error", f.text) },
+    }
+}
+
+priv fn v1_ask(method: str, params: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { ask_here(Box.facts().name, "aimodels", method, params)? }
+
+priv fn v1_card(id: str) -> str { "{\"created\":0,\"id\":${std.json.encode(id)},\"object\":\"model\",\"owned_by\":\"hero_router\"}" }
+
+/// The roles and models one can chat with; or one of them.
+pub fn v1_models(one: str) -> http.Outcome needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    try {
+        for text in [v1_ask("ai_role_list", "{}")?, v1_ask("ai_model_list_full", "{}")?] {
+            for x in elements(std.json.Value.parse(text) ?? std.json.Value.Null) {
+                let n = raw_text(x, "name")
+                if raw_text(x, "kind") == "completion" && !names.contains(n) { names.push(n) }
+            }
+        }
+    } catch { rpcbin.Fault { status, code, text, data } => return v1_fault(false, rpcbin.Fault { status, code, text, data }) }
+    names.sort()
+    if one.is_empty() { return json_reply(200, "{\"data\":[${std.text.join([v1_card(n) for n in names], ",")}],\"object\":\"list\"}") }
+    let id = percent_decoded(one)
+    if names.contains(id) { json_reply(200, v1_card(id)) } else { v1_no(false, 404, "invalid_request_error", "model_not_found", "no completion alias or model named `$id`") }
+}
+
+/// A chat, whole or as a stream.
+pub fn v1_chat(body: [u8], anthropic: bool, key: u64) -> http.Outcome needs { Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Random, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.text.from_utf8(body.to_vec()) ?? "") catch { std.json.Bad { .. } => return v1_no(anthropic, 400, "invalid_request_error", "invalid_json", "invalid JSON body: this is not JSON") }
+    if !v.is_object() { return v1_no(anthropic, 400, "invalid_request_error", "invalid_json", "invalid JSON body: not an object") }
+    let a = try { if anthropic { router.aimodels.ask_of_anthropic(v)? } else { router.aimodels.ask_of_openai(v)? } } catch { router.aimodels.NotTaken { why } => return v1_no(anthropic, 400, "invalid_request_error", "invalid_request", why) }
+    try {
+        router.aimodels.check_chat(a.args)?
+        let model = a.args.name.clone()
+        // Before the first byte: a stream that began cannot say 404.
+        let _ = v1_ask("ai_resolve", "{\"req\":{\"name\":${std.json.encode(model)}}}")?
+        if !a.stream {
+            let said: Vec<router.aimodels.AiChatResult> = std.json.decode<Vec<router.aimodels.AiChatResult>>("[${v1_ask("ai_chat", "{\"req\":${std.json.encode(a.args)}}")?}]") ?? []
+            if said.is_empty() { return v1_no(anthropic, 502, "api_error", "upstream_error", "the answer cannot be read") }
+            return json_reply(200, if anthropic { router.aimodels.anthropic_answer(model, said[0]) } else { router.aimodels.openai_answer(model, said[0]) })
+        }
+        let tail: Vec<u8> = std.sys.Random.bytes(16) ?? Vec.new()
+        if tail.is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } }
+        let args = router.aimodels.AiChatArgs { call_id: "chat_${rpcbin.hex(tail)}", ..a.args.clone() }
+        let raw = v1_follow(args.call_id)?
+        let form = router.aimodels.v1_stream(anthropic, args.call_id, model, now())
+        if !Taps.open(key, raw, Box.facts().name, now(), .Some(form)) { hang_up(raw); return v1_no(anthropic, 429, "api_error", "too_many_streams", "router: too many live streams") }
+        // It is followed before it starts, so no word is lost.
+        let _ = v1_ask("ai_chat_start", "{\"req\":${std.json.encode(args)}}") catch { rpcbin.Fault { status, code, text, data } => { Taps.leave(key); return v1_fault(anthropic, rpcbin.Fault { status, code, text, data }) } }
+        flowing(key)
+    } catch { rpcbin.Fault { status, code, text, data } => v1_fault(anthropic, rpcbin.Fault { status, code, text, data }) }
+}
+
+/// The connection on which our own service tells of a call.
+priv fn v1_follow(id: str) -> i32 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let name = Box.facts().name
+    let ways = Interfaces.streams_at(name, "/api/aimodels/events")
+    if ways.is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "there is no stream of a chat" } }
+    let of = rpcbin.LocalSession { r#service: NAME }
+    for again in [false, true] {
+        return start(socket_at(Box.sockets(), name), session_of(of, again)?, ways[0], "", "call_id=$id") catch { rpcbin.Fault { status, code, text, data } => { if status == 3 && !again { continue }; fail rpcbin.Fault { status, code, text, data } } }
+    }
+    fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
+}

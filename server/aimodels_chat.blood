@@ -1,0 +1,320 @@
+/// A chat. A call names a role, or a model; its routes are tried in the order of their verdicts, and one that fails gives way
+/// to the next at once. Every try is measured, so a model that turns slow falls behind on the next call. The text goes to who
+/// follows the call while it comes. What is kept is what was measured, never what was said.
+namespace router.aimodels
+
+priv const CALL_SECS: u64 = 600
+priv const CUT_EVERY: u64 = 200
+priv const MAX_STOP: u64 = 16
+
+/// Who asks, for the record of the call.
+pub fn asker() -> str needs { rpcbin.Caller } { let who = rpcbin.Caller.who(); if who.box { "local" } else { "bus:${who.user_key ?? (who.router_key ?? "")}" } }
+
+pub fn new_call_id(kind: str) -> str needs { Windows, std.sys.Clock, std.sys.Random } {
+    let tail: Vec<u8> = std.sys.Random.bytes(8) ?? Vec.new()
+    "${kind}_${std.text.fmt_hex_u64((std.sys.Clock.wall().ns / 1000).to_u64(), 0)}${std.text.fmt_hex_u64(Windows.next_call(), 0)}${rpcbin.hex(tail)}"
+}
+
+priv fn is_word(x: str, most: u64) -> bool {
+    if x.len() > most { return false }
+    for c in x.chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { break false } } else { true }
+}
+pub fn check_call_id(id: str) fails { rpcbin.Fault } { if !is_word(id, 64) { fail store.refused("call_id must be at most 64 of [A-Za-z0-9_-]") } }
+priv fn is_object(x: str) -> bool { (std.json.Value.parse(x) ?? std.json.Value.Null).is_object() }
+priv fn one_of(x: str, all: Vec<str>) -> bool { all.contains(x) }
+
+/// Refuses a call that no provider would take.
+pub fn check_chat(r: AiChatArgs) fails { rpcbin.Fault } {
+    if r.name.is_empty() { fail store.refused("name is empty: give an alias or a model profile") }
+    if r.messages.is_empty() { fail store.refused("messages is empty") }
+    for i in 0..r.messages.len() { check_message(i, r.messages[i])? }
+    check_tools(r)?
+    if !one_of(r.thinking, ["", "off", "low", "medium", "high"]) { fail store.refused("thinking `${r.thinking}` is not off, low, medium or high") }
+    if !r.schema.trim().is_empty() && schema_of(r.schema) is .None { fail store.refused("schema must be a JSON object {\"name\": \"...\", \"schema\": {...}}") }
+    if !r.body.trim().is_empty() && !is_object(r.body) { fail store.refused("body must be a JSON object") }
+    let stop = r.stop.clone() ?? []
+    if stop.len() > MAX_STOP { fail store.refused("stop has ${stop.len()} sequences; at most $MAX_STOP") }
+    if stop.contains("") { fail store.refused("stop has an empty sequence") }
+    check_call_id(r.call_id)?
+}
+
+priv fn check_message(i: u64, m: AiChatMessage) fails { rpcbin.Fault } {
+    if !one_of(m.role, ["system", "user", "assistant", "tool"]) { fail store.refused("message $i: role `${m.role}` is not system, user, assistant or tool") }
+    if !m.parts.is_empty() && m.role != "user" { fail store.refused("message $i: only a user message has parts") }
+    for j in 0..m.parts.len() {
+        let p = m.parts[j].clone()
+        let at = "message $i part $j"
+        match p.kind {
+            "text" => (),
+            "image_url" | "file_url" | "video_url" => if p.url.is_empty() { fail store.refused("$at: ${p.kind} without url") },
+            "image_base64" | "file_base64" | "video_base64" => if p.data.is_empty() || p.mime_type.is_empty() { fail store.refused("$at: ${p.kind} needs mime_type and data") },
+            k => fail store.refused("$at: kind `$k` is not text, image_url, image_base64, file_url, file_base64, video_url or video_base64"),
+        }
+        if !one_of(p.detail, ["", "auto", "low", "high"]) { fail store.refused("$at: detail `${p.detail}` is not auto, low or high") }
+    }
+    if !m.tool_calls.is_empty() && m.role != "assistant" { fail store.refused("message $i: only an assistant message has tool_calls") }
+    for c in m.tool_calls {
+        if c.id.is_empty() || c.name.is_empty() { fail store.refused("message $i: a tool call needs its id and name") }
+        if !c.arguments.trim().is_empty() && !is_object(c.arguments) { fail store.refused("message $i: arguments of tool call `${c.id}` are not a JSON object") }
+    }
+    if m.role == "tool" && m.tool_call_id.is_empty() { fail store.refused("message $i: a tool message needs the tool_call_id it answers") }
+    if m.role != "tool" && !m.tool_call_id.is_empty() { fail store.refused("message $i: only a tool message has tool_call_id") }
+}
+
+priv fn check_tools(r: AiChatArgs) fails { rpcbin.Fault } {
+    let seen: Vec<str> = []
+    for t in r.tools {
+        if t.name.is_empty() || !is_word(t.name, 64) { fail store.refused("tool name `${t.name}` must be 1 to 64 of [A-Za-z0-9_-]") }
+        if seen.contains(t.name) { fail store.refused("tool `${t.name}` is offered twice") }
+        seen.push(t.name.clone())
+        if !t.parameters.trim().is_empty() && !is_object(t.parameters) { fail store.refused("parameters of tool `${t.name}` are not a JSON schema object") }
+    }
+    if one_of(r.tool_choice, ["", "auto", "none"]) { return () }
+    if r.tools.is_empty() { fail store.refused("tool_choice `${r.tool_choice}` without tools") }
+    if r.tool_choice != "required" && !seen.contains(r.tool_choice) { fail store.refused("tool_choice `${r.tool_choice}` is not one of the tools") }
+}
+
+/// One route that is ready for a try.
+pub struct Path { pub key: str, pub model: AiModel, pub pinned: str, pub to: AiConnection, pub sticky: str = "", pub must: bool = false }
+
+/// The model and the connection of a route, when the model is of this kind.
+pub fn path_of(key: str, kind: AiModelType, all: AiConfig) -> Path needs { sql.Db, std.sys.Clock } fails { NoPath } {
+    let (name, pinned) = split_route(key)
+    let .Some(m) = named(all.models, name) else { fail NoPath { why: "model profile `$name` is gone" } }
+    let .Some(c) = named(all.connections, m.connection) else { fail NoPath { why: "connection `${m.connection}` is gone" } }
+    if m.kind != kind { fail NoPath { why: "`$name` is a ${word_of(m.kind)} model, not a ${word_of(kind)} model" } }
+    let sticky = if c.protocol == AiConnectionType.Openrouter && pinned.is_empty() { sticky_of(key) ?? "" } else { "" }
+    Path { key: key.clone(), must: must_reason(m.connection, m.model) ?? false, model: m, pinned, to: c, sticky }
+}
+pub struct NoPath { pub why: str }
+
+/// The body for one route: what the router needs, then how much the model thinks, then what the caller adds for keys that
+/// nobody has set yet.
+pub fn body_for(p: Path, r: AiChatArgs) -> Pairs {
+    let router_way = p.to.protocol == AiConnectionType.Openrouter
+    let anthropic = p.to.protocol == AiConnectionType.Anthropic
+    let extra = Pairs {}
+    if router_way {
+        extra.put("usage", "{\"include\":true}")
+        if !p.pinned.is_empty() { extra.put("provider", "{\"only\":[${q(p.pinned)}],\"allow_fallbacks\":false}") }
+        else if !p.sticky.is_empty() { extra.put("provider", "{\"order\":[${q(p.sticky)}],\"allow_fallbacks\":true}") }
+    }
+    put_thinking(mut extra, p.to.protocol, r.thinking, p.must)
+    for (k, v) in pairs_of(r.body).all { if !extra.has(k) { extra.put(k, v) } }
+    let b = if anthropic { anthropic_body(p.model.model, r) } else { openai_body(p.model.model, r, router_way) }
+    put_over(mut b, extra, anthropic)
+    b
+}
+
+priv fn has_video(r: AiChatArgs) -> bool { for m in r.messages { for p in m.parts { if p.kind.starts_with("video") { return true } } }; false }
+
+/// One route, asked so that the answer fits the limit of the caller. A model that thought all of it away is asked once more
+/// without thinking, when nobody said how much it should think. Both are paid.
+priv fn try_route(p: Path, r: AiChatArgs, to: Listener) -> Reply needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    if p.to.protocol == AiConnectionType.Anthropic && has_video(r) { fail Trouble { kind: .Decode, text: "an anthropic connection takes no video" } }
+    let secs = if r.timeout_s > 0 { r.timeout_s.to_u64() } else { CALL_SECS }
+    ask_model(p.to, p.model.model, body_for(p, r), r.max_tokens, secs, to) catch { t => {
+        if !(t.kind is .CutOff) || !r.thinking.is_empty() || t.text == OTHER_FIRST { fail move t }
+        let again = AiChatArgs { thinking: "off", ..r.clone() }
+        let a = ask_model(p.to, p.model.model, body_for(p, again), r.max_tokens, secs, to) catch { u => fail Trouble { cost: u.cost + t.cost, ..move u } }
+        a.usage.cost = .Some((a.usage.cost ?? 0.0) + t.cost)
+        a
+    } }
+}
+
+/// A call from its start to its end.
+priv struct Run {
+    pub call: AiCallRecord,
+    pub cost: f64 = 0.0,
+    pub estimated: bool = false,
+    priv waits: Vec<u64> = [],
+    priv no_key: u64 = 0,
+    priv refusal: str = "",
+    priv over: bool = false,
+}
+
+pub fn put_cost(mut c: AiCallRecord, usd: f64, estimated: bool) {
+    c.cost_usd = usd
+    c.cost_nano_usd = if usd > 0.0 { (usd * 1000000000.0).round().to_u64() } else { 0 }
+    c.cost_reported = usd > 0.0 && !estimated
+}
+
+priv fn won(mut run: Run, p: Path, a: Reply) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let s = Sample { at: router.now(), ok: true, input: a.usage.input ?? 0, output: a.usage.output ?? 0, ttft_ms: a.ttft_ms, total_ms: a.total_ms }
+    Windows.note(p.key, s)
+    Windows.is_up(p.key)
+    run.cost += a.usage.cost ?? 0.0
+    run.estimated = run.estimated || a.usage.estimated
+    let tries = run.call.attempts.clone()
+    tries.push(AiCallAttempt { model: p.model.name.clone(), provider: p.pinned.clone(), ttft_ms: small(a.ttft_ms), total_ms: small(a.total_ms) })
+    run.call = AiCallRecord { status: .Ok, model: p.model.name.clone(), provider: p.pinned.clone(), upstream: a.upstream.clone(), model_id: p.model.model.clone(), input_tokens: small(s.input), output_tokens: small(s.output), cached_tokens: small(a.usage.cached ?? 0),
+        ttft_ms: small(a.ttft_ms), total_ms: small(a.total_ms), throughput_prompt: small(s.prompt_speed()), throughput_output: small(s.output_speed()), finish_reason: a.finish.clone(), attempts: tries, ..run.call.clone() }
+    if p.to.protocol == AiConnectionType.Openrouter { learn(p.key, a.upstream)? }
+}
+
+/// Whether the next route may be tried. It may not when the caller has text already, which would be answered and paid twice,
+/// nor when the provider refused this one caller: another route would have somebody else pay.
+priv fn lost(mut run: Run, p: Path, t: Trouble) -> bool needs { Windows, std.sys.Clock } {
+    let why = if t.kind is .NoKey { "not available on this Hero: connection `${p.to.name}` has no key (${p.to.key_name} is not set)" } else { t.text.clone() }
+    let begun = t.ttft_ms > 0
+    // The limit of the caller, or their account, is not the health of a route.
+    if !(t.kind is .CutOff) && !(t.kind is .Refused) { Windows.note(p.key, Sample { at: router.now(), ttft_ms: t.ttft_ms, total_ms: t.total_ms, error: why.clone() }) }
+    run.cost += t.cost
+    if outage_of(t, begun) is .Some(secs) { Windows.mark_down(p.key, router.now() + secs.to_i64()); run.waits.push(secs) }
+    if t.kind is .NoKey { run.no_key += 1 }
+    if t.kind is .Refused && run.refusal.is_empty() { run.refusal = why.clone() }
+    run.call.attempts.push(AiCallAttempt { model: p.model.name.clone(), provider: p.pinned.clone(), error: why, ttft_ms: small(t.ttft_ms), total_ms: small(t.total_ms) })
+    (!begun || t.kind is .CutOff) && !(t.kind is .Refused)
+}
+
+/// Why no route answered. With `ai_unavailable:` in front when it is worth to try again.
+priv fn all_lost(name: str, run: Run) -> str {
+    if !run.refusal.is_empty() { return run.refusal.clone() }
+    if run.call.attempts.is_empty() { return "`$name` has no model to call" }
+    let least: u64 = 0
+    for w in run.waits { if least == 0 || w < least { least = w } }
+    let why = "no model of `$name` answered: ${std.text.join(["${route_of(a.model, a.provider)}: ${a.error}" for a in run.call.attempts], "; ")}"
+    let said = if least > 0 { "ai_unavailable: AI model temporarily unavailable, try again in $least s: $why" } else { why }
+    if run.no_key == run.call.attempts.len() { "not available on this Hero: $said" } else { said }
+}
+
+priv fn attempt_told(id: str, p: Path) needs { rpcbin.Live } { tell(id, "chat.attempt", "\"route\":${q(p.key)},\"model\":${q(p.model.name)},\"provider\":${q(p.pinned)},\"model_id\":${q(p.model.model)}") }
+
+priv enum Tried { Good { a: Reply }, Bad { t: Trouble } }
+
+/// One of two that run at the same time. The first that answers calls the other off.
+priv fn racer(p: Path, r: AiChatArgs, mine: str, other: str) -> Tried needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Tried = try { .Good { a: try_route(p, r, Listener { call_id: r.call_id.clone(), race: mine.clone() })? } } catch { t => .Bad { t: move t } }
+    if out is .Good { .. } && !Windows.is_down(mine, 0) { Windows.mark_down(other, 1) }
+    out
+}
+
+/// Two routes at once, for a role that wants to be fast and has no route of which that is known. Gives the answer, and
+/// which of the two it was.
+priv fn race(a: Path, b: Path, r: AiChatArgs, mut run: Run) -> Option<(Reply, bool)> needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let (one, two) = ("race:${r.call_id}:1", "race:${r.call_id}:2")
+    let (x, y) = scope {
+        let f = fork { racer(a, r, one, two) }
+        let g = fork { racer(b, r, two, one) }
+        (std.tasks.Task.join_ok(move f), std.tasks.Task.join_ok(move g))
+    }
+    Windows.is_up(one)
+    Windows.is_up(two)
+    let out: Option<(Reply, bool)> = .None
+    match move x { .Good { a: got } => out = .Some((got, true)), .Bad { t } => if t.text != OTHER_FIRST { let _ = lost(mut run, a, t) } }
+    match move y { .Good { a: got } => if out is .None { out = .Some((got, false)) }, .Bad { t } => if t.text != OTHER_FIRST { let _ = lost(mut run, b, t) } }
+    out
+}
+
+priv fn started(r: AiChatArgs, caller: str) -> AiCallRecord needs { std.sys.Clock } {
+    AiCallRecord { call_id: r.call_id.clone(), kind: .Completion, name: r.name.clone(), model_id: "", status: .Running, started_at: rpcbin.Time { secs: router.now() }, caller: caller.clone(), context_name: r.context_name.clone() ?? "", context_path: r.context_path.clone() ?? "" }
+}
+
+/// Tells who follows it that it is over, with all of it.
+priv fn told_done(out: AiChatResult) needs { rpcbin.Live } {
+    let rest = std.json.encode(out)
+    rpcbin.Live.finish(call_topic(out.call.call_id), "chat.done", "{\"event\":\"chat.done\",\"call_id\":${q(out.call.call_id)},${rest[1..rest.len()]}")
+}
+
+/// Runs one call to its end. That no route answered is no failure here: the record says it.
+pub fn run_chat(asked: AiChatArgs, caller: str) -> AiChatResult
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let r = asked.clone()
+    if r.call_id.is_empty() { r.call_id = new_call_id("chat") }
+    let all = setup()?
+    let role = named(all.aliases, r.name)
+    if r.thinking.is_empty() && role is .Some(a) { r.thinking = a.thinking.clone() ?? "" }
+    let run = Run { call: started(r, caller) }
+    // It is in the log from its first moment on.
+    keep_call(run.call)?
+    let res = resolve(AiResolveArgs { name: r.name.clone() }) catch { rpcbin.Fault { status, code, text, data } => {
+        keep_call(AiCallRecord { status: .Failed, error: text.clone(), ..run.call.clone() })?
+        fail rpcbin.Fault { status, code, text, data }
+    } }
+    let quick = if role is .Some(a) { a.latency_max > 0 || a.throughput_min_prompt > 0 || a.throughput_min_output > 0 } else { false }
+    let two = quick && res.chain.len() > 1 && res.candidates[0].verdict != AiCandidateVerdict.Pass
+    let out = AiChatResult { call: run.call.clone() }
+    let i: u64 = 0
+    while i < res.chain.len() {
+        let p = path_of(res.chain[i], .Completion, all) catch { NoPath { why } => {
+            let (m, pinned) = split_route(res.chain[i])
+            run.call.attempts.push(AiCallAttempt { model: m, provider: pinned, error: why })
+            i += 1
+            continue
+        } }
+        attempt_told(r.call_id, p)
+        let next: Option<Path> = if two && i + 1 < res.chain.len() { try { .Some(path_of(res.chain[i + 1], .Completion, all)?) } catch { NoPath { .. } => .None } } else { .None }
+        if next is .Some(n) {
+            attempt_told(r.call_id, n)
+            if race(p, n, r, mut run) is .Some(w) {
+                won(mut run, if w.1 { p } else { n }, w.0)?
+                if !w.0.text.is_empty() { tell(r.call_id, "chat.delta", "\"text\":${q(w.0.text)}") }
+                fill(mut out, w.0)
+                break
+            }
+            if !run.refusal.is_empty() { break }
+            i += 2
+            continue
+        }
+        i += 1
+        let got: Tried = try { .Good { a: try_route(p, r, Listener { call_id: r.call_id.clone(), tell: true })? } } catch { t => .Bad { t: move t } }
+        match move got {
+            .Good { a } => { won(mut run, p, a)?; fill(mut out, a); break },
+            .Bad { t } => {
+                let go_on = lost(mut run, p, t)
+                tell(r.call_id, "chat.failover", "\"route\":${q(p.key)},\"error\":${q(run.call.attempts[run.call.attempts.len() - 1].error)}")
+                if !go_on { break }
+            },
+        }
+    }
+    put_cost(mut run.call, run.cost, run.estimated)
+    if run.call.model.is_empty() { run.call.status = .Failed; run.call.error = all_lost(r.name, run) }
+    keep_call(run.call)?
+    if Windows.next_call() % CUT_EVERY == 0 { cut_log()? }
+    out.finish_reason = run.call.finish_reason.clone()
+    out.call = run.call.clone()
+    told_done(out)
+    out
+}
+
+priv fn fill(mut out: AiChatResult, a: Reply) {
+    out.text = a.text.clone()
+    out.tool_calls = a.tools.clone()
+    out.reasoning = a.reasoning.clone()
+    out.citations = a.cited.clone()
+}
+
+pub fn chat(r: AiChatArgs, caller: str) -> AiChatResult
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    check_chat(r)?
+    let out = run_chat(r, caller)?
+    if out.call.status == AiCallStatus.Failed { fail broke(out.call.error) }
+    out
+}
+
+/// Gives the id of a call that runs on.
+pub fn chat_later(r: AiChatArgs, caller: str) -> str needs { Windows, sql.Db, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    check_chat(r)?
+    let mine = r.clone()
+    if mine.call_id.is_empty() { mine.call_id = new_call_id("chat") }
+    keep_call(started(mine, caller))?
+    Windows.hand_out(Errand { kind: "chat", call_id: mine.call_id.clone(), caller: caller.clone(), asked: std.json.encode(mine) })
+    mine.call_id.clone()
+}
+
+priv fn chat_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = std.json.decode<AiChatArgs>(e.asked) ?? AiChatArgs {}
+    try { let _ = run_chat(r, e.caller)? } catch { rpcbin.Fault { text, .. } => told_done(AiChatResult { call: AiCallRecord { status: .Failed, error: text, ..started(r, "") } }) }
+}
+
+test "what a chat may be" {
+    let ok = AiChatArgs { name: "x", messages: [AiChatMessage { role: "user", content: "hi", tool_call_id: "" }] }
+    check_chat(ok)?
+    for (r, why) in [(AiChatArgs { name: "", ..ok.clone() }, "name is empty: give an alias or a model profile"), (AiChatArgs { tool_choice: "f", ..ok.clone() }, "tool_choice `f` without tools"), (AiChatArgs { thinking: "max", ..ok.clone() }, "thinking `max` is not off, low, medium or high"),
+        (AiChatArgs { call_id: "a b", ..ok.clone() }, "call_id must be at most 64 of [A-Za-z0-9_-]"), (AiChatArgs { messages: [AiChatMessage { role: "tool", tool_call_id: "" }], ..ok.clone() }, "message 0: a tool message needs the tool_call_id it answers")] {
+        let said = try { check_chat(r)?; "" } catch { rpcbin.Fault { text, .. } => text }
+        assert said == why
+    }
+}

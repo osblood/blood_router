@@ -305,10 +305,10 @@ pub fn providers_of(m: AiModel) -> Vec<str> { if m.providers.is_empty() { [""] }
 /// Where a connection is: an address of the web, or `unix://<socket>/<path>`. Another Hero is reached through hero_router, since
 /// this router has no network of its own.
 pub fn address_of(c: AiConnection) -> str needs { router.Box } {
-    if c.endpoint.is_empty() { return "unix://${router.Box.sockets()}/$BROKER/rest.sock/v1" }
+    if c.endpoint.is_empty() { return "unix://${router.Box.sockets()}/local/$BROKER/rest.sock/v1" }
     let (key, name, socket) = peer_of(c.endpoint) catch { rpcbin.Fault { .. } => ("", "", "") }
-    if !key.is_empty() { return "unix://${router.Box.sockets()}/hero_router/rpc.sock/$key/$name/$socket/v1" }
-    if service_of(c.endpoint) is .Some(s) { return "unix://${router.Box.sockets()}/${s.0}/${s.1}.sock/v1" }
+    if !key.is_empty() { return "unix://${router.Box.sockets()}/local/hero_router/rpc.sock/$key/$name/$socket/v1" }
+    if service_of(c.endpoint) is .Some(s) { return "unix://${router.Box.sockets()}/local/${s.0}/${s.1}.sock/v1" }
     let out = c.endpoint.clone()
     while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
     out

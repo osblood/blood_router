@@ -1,4 +1,169 @@
-/// The test of a model.
+/// The test of a model: how fast it begins, reads and writes, by real calls that cost money.
 namespace router.aimodels
 
-pub fn test_route(m: AiModel, pinned: str, req: AiModelTestArgs) -> AiModelBenchmark fails { rpcbin.Fault } { rpcbin.not_made("ai_model_test")? }
+priv const LINE: str = "the amber river turns north past seven quiet hills and old stone farms"
+priv const LINE_TOKENS: u32 = 18
+priv const DECISION_MOST: u32 = 24000
+priv const HEADROOM: u32 = 1024
+
+priv struct Shot { priv first_ms: u64 = 0, priv total_ms: u64 = 0, priv input: u64 = 0, priv output: u64 = 0, priv reasoning: u64 = 0, priv showed: bool = false, priv cost: f64 = 0.0, priv upstream: str = "" }
+priv fn Shot.timed(s: Shot) -> u64 { if s.showed { s.output } else if s.output > s.reasoning { s.output - s.reasoning } else { 0 } }
+
+priv fn per_second(n: u64, ms: u64) -> u64 { if ms == 0 { 0 } else { n * 1000 / ms } }
+/// So that no cache answers.
+priv fn fresh_mark() -> str needs { std.sys.Clock } { std.text.fmt_hex_u64(std.sys.Clock.wall().ns.to_u64(), 0) }
+
+/// A text of about so many tokens, and its number of lines.
+priv fn filler(tokens: u32) -> (str, u32) {
+    let lines = std.num.max(tokens / LINE_TOKENS, 1)
+    let s = ""
+    for i in 1..=lines {
+        let n = "$i"
+        s.push("Line ")
+        for _ in n.len()..5 { s.push("0") }
+        s.push("$n: $LINE.\n")
+    }
+    (s, lines)
+}
+
+/// One call of the test, by the kind of the model.
+priv fn shoot(p: Path, headroom: bool, text: str, most: u32) -> Shot needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let start = std.sys.Clock.wall().ns
+    match p.model.kind {
+        .Completion => {
+            let room = if p.must || headroom { most + HEADROOM } else { most }
+            let r = AiChatArgs { name: p.model.name.clone(), messages: [AiChatMessage { role: "user", content: text.clone(), tool_call_id: "" }], max_tokens: room, thinking: if p.to.protocol == AiConnectionType.Openrouter { "off" } else { "" } }
+            let a = ask_model(p.to, p.model.model, body_for(p, r), room, CALL_SECS, Listener {}) catch { t => fail NoGo { why: t.text.clone() } }
+            Shot { first_ms: a.ttft_ms, total_ms: a.total_ms, input: a.usage.input ?? 0, output: a.usage.output ?? 0, reasoning: a.usage.reasoning ?? 0, showed: !a.reasoning.is_empty(), cost: a.usage.cost ?? 0.0, upstream: a.upstream.clone() }
+        },
+        .Decision => {
+            // The questions are beside the version in the address, not under it.
+            let base = address_of(p.to)
+            let root = if base.ends_with("/v1") { base[0..base.len() - 3].clone() } else { base }
+            let there_at = Path { to: AiConnection { endpoint: root.clone(), ..p.to.clone() }, ..p.clone() }
+            let v = ask_json(there_at, if root.contains("typesafe") { "/v1/systemone" } else { "/alpha/decisions" }, "{\"model\":${q(p.model.model)},\"state\":{\"text\":${q(text)}},\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"The state mentions a river\"}}}", 120)?
+            let said = router.sub(router.sub(router.sub(v, "answers"), "q"), "noul").as_f64()
+            if said is .None { fail NoGo { why: "decode failed: no answer for 'q'" } }
+            let u = router.sub(v, "usage")
+            Shot { first_ms: since(start), total_ms: since(start), input: count(u, "input_tokens") ?? 0, cost: router.sub(u, "cost").as_f64() ?? 0.0, upstream: p.to.name.clone() }
+        },
+        _ => {
+            let parts: Vec<str> = []
+            let n: u64 = 0
+            for l in text.lines() { if n % 28 == 0 { parts.push("[${fresh_mark()}] ") } else { parts[parts.len() - 1].push("\n") }; parts[parts.len() - 1].push(l); n += 1 }
+            let (_, read) = embed_once(p, parts, 0)?
+            Shot { first_ms: since(start), total_ms: since(start), input: read }
+        },
+    }
+}
+
+/// What a second try needs, when the first said so: a model that must reason, or room for what it thinks.
+priv fn wants_more(p: Path, why: str) -> (bool, bool) {
+    let low = why.lower()
+    if p.must || p.model.kind != AiModelType.Completion { return (false, false) }
+    let must = p.to.protocol == AiConnectionType.Openrouter && (low.contains("reasoning is mandatory") || (low.contains("reasoning") && low.contains("cannot be disabled")))
+    (must, !must && low.contains("answer cut off"))
+}
+
+priv fn note_shot(mut b: AiModelBenchmark, s: Shot) { b.cost_usd += s.cost; if b.upstream.is_empty() { b.upstream = s.upstream.clone() } }
+
+priv fn shoot_all(route: Path, mut b: AiModelBenchmark, prompt: u32, output: u32) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let (p, room) = (route.clone(), false)
+    let chat = p.model.kind == AiModelType.Completion
+    let warm: std.Result<Shot, str> = try { .Ok(shoot(p, room, ping(chat), 4)?) } catch { NoGo { why } => .Err(why) }
+    match warm {
+        .Ok(s) => note_shot(mut b, s),
+        .Err(why) => {
+            let (must, more_room) = wants_more(p, why)
+            if !must && !more_room { fail NoGo { why: "warm-up probe: $why" } }
+            p.must = p.must || must
+            room = more_room
+            note_shot(mut b, shoot(p, room, ping(chat), 4) catch { NoGo { why: w } => fail NoGo { why: "warm-up probe: $w" } })
+        },
+    }
+    let quick: Vec<u64> = []
+    for _ in 0..b.samples {
+        let s = shoot(p, room, ping(chat), 4) catch { NoGo { why } => fail NoGo { why: "latency probe: $why" } }
+        note_shot(mut b, s)
+        quick.push(s.first_ms)
+        b.latency_worst_ms = std.num.max(b.latency_worst_ms, small(s.first_ms))
+    }
+    b.latency_ms = small(median(quick))
+    let want = if p.model.kind == AiModelType.Decision { std.num.min(prompt, DECISION_MOST) } else { prompt }
+    if want < prompt { b.notes.push("prompt: capped at $want tokens (decisions take 32k per question)") }
+    let (text, lines) = filler(want)
+    let big: Vec<Shot> = []
+    for _ in 0..b.samples {
+        let asked = if chat { "Session ${fresh_mark()}.\n\n$text\nWhat is the number of the last line above? Answer with the number only." } else { "$text${fresh_mark()}" }
+        let s = shoot(p, room, asked, 16) catch { NoGo { why } => fail NoGo { why: "prompt probe: $why" } }
+        note_shot(mut b, s)
+        big.push(s)
+    }
+    let guess = (lines * LINE_TOKENS).to_u64()
+    let read = median([s.input for s in big])
+    if read == 0 { b.notes.push("prompt: no token count reported; estimated $guess"); read = guess }
+    b.prompt_tokens = small(read)
+    b.throughput_prompt = small(median([per_second(if s.input > 0 { s.input } else { read }, s.first_ms) for s in big]))
+    if !chat { b.notes.push("output: not applicable to ${if p.model.kind == AiModelType.Decision { "a decision" } else { "an embedding" }} model"); return () }
+    let long: Vec<Shot> = []
+    for _ in 0..b.samples {
+        let s = shoot(p, room, "[${fresh_mark()}] Count upward from one, writing every number in English words, one per line. Do not stop and write nothing else.", output) catch { NoGo { why } => fail NoGo { why: "output probe: $why" } }
+        note_shot(mut b, s)
+        long.push(s)
+    }
+    b.output_tokens = small(median([s.output for s in long]))
+    let timed = median([s.timed() for s in long])
+    if timed < 16 { b.notes.push("output: only $timed tokens produced; throughput not measurable") }
+    else { b.throughput_output = small(median([per_second(s.timed(), if s.total_ms > s.first_ms { s.total_ms - s.first_ms } else { 0 }) for s in long])) }
+    if b.output_tokens + 32 < output { b.notes.push("output: stopped at ${b.output_tokens} of $output tokens") }
+}
+
+priv fn ping(chat: bool) -> str needs { std.sys.Clock } { if chat { "[${fresh_mark()}] Reply with the single word OK." } else { "[${fresh_mark()}] hello" } }
+priv fn or_else(n: u32, other: u32, most: u32) -> u32 { std.num.min(if n > 0 { n } else { other }, most) }
+
+/// Measures one route and keeps the result. That it failed is a result too.
+priv fn test_route(m: AiModel, pinned: str, req: AiModelTestArgs, all: AiConfig) -> AiModelBenchmark
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+{
+    if named(all.connections, m.connection) is .None { fail missing("connection", m.connection) }
+    let start = std.sys.Clock.wall().ns
+    let b = AiModelBenchmark { model: m.name.clone(), provider: pinned.clone(), model_id: m.model.clone(), connection: m.connection.clone(), kind: m.kind, tested_at: rpcbin.Time { secs: router.now() }, samples: or_else(req.samples, 3, 10) }
+    let can = m.kind == AiModelType.Completion || m.kind == AiModelType.Decision || m.kind == AiModelType.Embedding
+    if !can { b.error = "no performance test for ${word_of(m.kind)} models: real calls are measured in the live window" } else {
+        try {
+            let p = path_of(route_of(m.name, pinned), m.kind, all) catch { NoPath { why } => fail NoGo { why } }
+            shoot_all(Path { sticky: "", ..p }, mut b, or_else(req.prompt_tokens, 4000, 100000), or_else(req.output_tokens, 400, 8000))?
+        } catch { NoGo { why } => b = AiModelBenchmark { model: b.model.clone(), provider: b.provider.clone(), model_id: b.model_id.clone(), connection: b.connection.clone(), kind: b.kind, tested_at: b.tested_at, samples: b.samples, error: why } }
+    }
+    b.ok = b.error.is_empty()
+    b.duration_ms = small(since(start))
+    keep_benchmark(b)?
+    b
+}
+
+pub fn test_model(req: AiModelTestArgs) -> Vec<AiModelBenchmark>
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+{
+    let all = setup()?
+    let .Some(m) = named(all.models, req.model) else { fail missing("model", req.model) }
+    let routes = providers_of(m)
+    if !req.provider.is_empty() && !routes.contains(req.provider) { fail store.refused("model `${m.name}` does not pin provider `${req.provider}`") }
+    [test_route(m, p, req, all)? for p in routes if req.provider.is_empty() || req.provider == p]
+}
+
+/// Measures the routes of a name of which nothing fresh is known.
+pub fn test_unknown(req: AiResolveArgs) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let all = setup()?
+    let r = resolve(req)?
+    for c in r.candidates {
+        // One that is not in the chain is gone or switched off.
+        if c.verdict == AiCandidateVerdict.Pass || c.verdict == AiCandidateVerdict.Fail || !r.chain.contains(c.route) { continue }
+        if named(all.models, c.model) is .Some(m) { let _ = test_route(m, c.provider, AiModelTestArgs {}, all)? }
+    }
+}
+
+test "the text of a test" {
+    let (t, n) = filler(40)
+    assert n == 2 && t.starts_with("Line 00001: the amber") && t.ends_with("Line 00002: $LINE.\n")
+    assert Shot { output: 10, reasoning: 4 }.timed() == 6 && Shot { output: 10, reasoning: 4, showed: true }.timed() == 10
+}

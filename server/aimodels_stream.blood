@@ -1,0 +1,376 @@
+/// One request to one provider for a chat, and its answer as it comes. What a provider refuses in a body is left out and the
+/// request is sent again, at once; the next calls to that model go without it. As long as nothing has come, a failure that
+/// may pass is tried again, and a key that is used up gives way to the next one.
+namespace router.aimodels
+
+@derive(Copy) pub enum TroubleKind { NoKey, Rate, Quota, Refused, NotFound, Gone, Auth, Decode, CutOff }
+
+/// Why there is no answer.
+pub struct Trouble {
+    pub kind: TroubleKind,
+    pub text: str,
+    /// What the provider said, without who and what.
+    pub detail: str = "",
+    pub retry_ms: Option<u64> = .None,
+    pub cost: f64 = 0.0,
+    pub ttft_ms: u64 = 0,
+    pub total_ms: u64 = 0,
+}
+
+pub struct Usage { pub input: Option<u64> = .None, pub output: Option<u64> = .None, pub reasoning: Option<u64> = .None, pub cached: Option<u64> = .None, pub cost: Option<f64> = .None, pub estimated: bool = false }
+priv struct Tool { priv key: str, priv id: str = "", priv name: str = "", priv args: str = "" }
+
+/// What has come until now.
+pub struct Reply {
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub usage: Usage = Usage {},
+    pub finish: str = "",
+    pub upstream: str = "",
+    pub cited: Vec<AiCitation> = [],
+    pub tools: Vec<AiToolCall> = [],
+    pub started: bool = false,
+    pub media: bool = false,
+    pub ttft_ms: u64 = 0,
+    pub total_ms: u64 = 0,
+    priv parts: Vec<Tool> = [],
+}
+
+/// The words of OpenAI for why an answer ended; another word stays as it is.
+pub fn finish_word(w: str) -> str { match w { "end_turn" | "stop_sequence" => "stop", "max_tokens" => "length", "tool_use" => "tool_calls", x => x.clone() } }
+
+priv fn count(v: std.json.Value, key: str) -> Option<u64> { if v.get_view(key) is .Some(x) { x.as_u64() } else { .None } }
+priv fn later(new: Option<u64>, old: Option<u64>) -> Option<u64> { if new is .Some(_) { new } else { old } }
+
+priv fn tool_piece(mut r: Reply, key: str, id: str, name: str, args: str) {
+    r.started = true
+    let known: Option<u64> = for i in 0..r.parts.len() { if r.parts[i].key == key { break .Some(i) } } else { .None }
+    let i = known ?? r.parts.len()
+    if known is .None { r.parts.push(Tool { key: key.clone() }) }
+    if r.parts[i].id.is_empty() { r.parts[i].id = id.clone() }
+    if r.parts[i].name.is_empty() { r.parts[i].name = name.clone() }
+    r.parts[i].args.push(args)
+}
+
+priv fn cite(mut r: Reply, url: str, title: str, text: str) {
+    if url.is_empty() { return }
+    for c in r.cited { if c.url == url { return } }
+    r.cited.push(AiCitation { url: url.clone(), title: title.clone(), text: text.clone() })
+}
+
+/// One piece in the form of OpenAI. Gives the text and the thinking that are new.
+pub fn read_openai(mut r: Reply, v: std.json.Value) -> (str, str) {
+    let (text, thought) = ("", "")
+    for c in router.elements(router.sub(v, "choices")) {
+        let d = if c.get_view("delta") is .Some(x) { x.to_owned() } else { router.sub(c, "message") }
+        text.push(router.raw_text(d, "content"))
+        thought.push(router.raw_text(d, "reasoning"))
+        thought.push(router.raw_text(d, "reasoning_content"))
+        text.push(router.raw_text(router.sub(d, "audio"), "transcript"))
+        if !router.elements(router.sub(d, "images")).is_empty() || !router.raw_text(router.sub(d, "audio"), "data").is_empty() { r.started = true; r.media = true }
+        for t in router.elements(router.sub(d, "tool_calls")) {
+            let (f, id) = (router.sub(t, "function"), router.raw_text(t, "id"))
+            tool_piece(mut r, if count(t, "index") is .Some(i) { "#$i" } else { id.clone() }, id, router.raw_text(f, "name"), router.raw_text(f, "arguments"))
+        }
+        let end = router.raw_text(c, "finish_reason")
+        if !end.is_empty() { r.finish = finish_word(end) }
+        for n in router.elements(router.sub(d, "annotations")) { let u = router.sub(n, "url_citation"); cite(mut r, router.raw_text(u, "url"), router.raw_text(u, "title"), router.raw_text(u, "content")) }
+    }
+    for s in router.elements(router.sub(v, "search_results")) { cite(mut r, router.raw_text(s, "url"), router.raw_text(s, "title"), router.raw_text(s, "snippet")) }
+    for u in router.texts(router.sub(v, "citations")) { cite(mut r, u, "", "") }
+    let who = router.raw_text(v, "provider")
+    if !who.is_empty() { r.upstream = who }
+    let u = router.sub(v, "usage")
+    if u.is_object() {
+        let o = r.usage
+        r.usage = Usage { input: later(count(u, "prompt_tokens"), o.input), output: later(count(u, "completion_tokens"), o.output), reasoning: later(count(router.sub(u, "completion_tokens_details"), "reasoning_tokens"), o.reasoning),
+            cached: later(count(router.sub(u, "prompt_tokens_details"), "cached_tokens"), o.cached), cost: if u.get_view("cost") is .Some(x) && x.as_f64() is .Some(f) { .Some(f) } else { o.cost } }
+    }
+    took(mut r, text, thought)
+    (text, thought)
+}
+
+priv fn took(mut r: Reply, text: str, thought: str) {
+    if !text.is_empty() || !thought.is_empty() { r.started = true }
+    r.text.push(text)
+    r.reasoning.push(thought)
+}
+
+pub fn read_anthropic(mut r: Reply, v: std.json.Value) -> (str, str) {
+    let (d, at) = (router.sub(v, "delta"), "#${count(v, "index") ?? 0}")
+    let (text, thought) = ("", "")
+    let u = if router.raw_text(v, "type") == "message_start" { router.sub(router.sub(v, "message"), "usage") } else { router.sub(v, "usage") }
+    if u.is_object() {
+        let o = r.usage
+        r.usage = Usage { input: later(count(u, "input_tokens"), o.input), output: later(count(u, "output_tokens"), o.output), cached: later(count(u, "cache_read_input_tokens"), o.cached), cost: o.cost }
+    }
+    match router.raw_text(v, "type") {
+        "content_block_start" => { let b = router.sub(v, "content_block"); if router.raw_text(b, "type") == "tool_use" { tool_piece(mut r, at, router.raw_text(b, "id"), router.raw_text(b, "name"), "") } },
+        "content_block_delta" => match router.raw_text(d, "type") {
+            "text_delta" => text = router.raw_text(d, "text"),
+            "thinking_delta" => thought = router.raw_text(d, "thinking"),
+            "input_json_delta" => tool_piece(mut r, at, "", "", router.raw_text(d, "partial_json")),
+            _ => (),
+        },
+        "message_delta" => { let end = router.raw_text(d, "stop_reason"); if !end.is_empty() { r.finish = finish_word(end) } },
+        _ => (),
+    }
+    took(mut r, text, thought)
+    (text, thought)
+}
+
+pub fn is_json(x: str) -> bool { try { let _ = std.json.Value.parse(x)?; true } catch { std.json.Bad { .. } => false } }
+
+/// Arguments that were cut off, closed. To take them for "none" would be a lie.
+priv fn mended(args: str) -> str {
+    if is_json(args) { return args.clone() }
+    let (open, inside, skip): (Vec<str>, bool, bool) = ([], false, false)
+    for c in args.chars() {
+        if skip { skip = false } else if inside { if c == '\\' { skip = true } else if c == '"' { inside = false } }
+        else if c == '"' { inside = true } else if c == '{' { open.push("}") } else if c == '[' { open.push("]") } else if c == '}' || c == ']' { open = open[0..std.num.max(open.len(), 1) - 1].to_vec() }
+    }
+    let out = if skip { args[0..args.len() - 1].clone() } else { args.clone() }
+    if inside { out.push("\"") }
+    let bare = out.trim().clone()
+    if bare.ends_with(",") { bare = bare[0..bare.len() - 1].clone() }
+    open.reverse()
+    let end = std.text.join(open, "")
+    for t in ["$bare$end", "${bare}null$end", "$bare:null$end"] { if is_json(t) { return t.clone() } }
+    "{}"
+}
+
+priv fn close_tools(mut r: Reply) {
+    r.tools = [AiToolCall { id: if t.id.is_empty() { t.key.clone() } else { t.id.clone() }, name: t.name.clone(), arguments: if t.args.is_empty() { "{}" } else { mended(t.args) } } for t in r.parts]
+}
+
+// What a provider says when it does not answer.
+
+priv const SPENT: [str; 13] = ["insufficient_quota", "insufficient quota", "insufficient credit", "insufficient_credits", "insufficient balance", "exceeded your current quota", "quota exceeded", "out of credit", "no credit", "billing", "payment required", "credit balance is too low", "spending limit"]
+
+pub fn first_of(x: str, n: u64) -> str { if x.len() <= n { x.clone() } else { x[0..x.floor_char_boundary(n)].clone() } }
+
+pub fn trouble_of(who: str, status: u64, head: str, body: str) -> Trouble {
+    let code = router.raw_text(router.sub(std.json.Value.parse(body.trim()) ?? std.json.Value.Null, "error"), "code")
+    let short = first_of(body, 800)
+    let (low, detail) = (body.lower(), "HTTP $status: $short")
+    if status >= 400 && status < 500 && (code == "insufficient_credit" || code == "not_verified") { return Trouble { kind: .Refused, text: "provider $who refused the caller ($code): HTTP $status: $body", detail } }
+    if status == 402 || (for s in SPENT { if low.contains(s) { break true } } else { false }) { return Trouble { kind: .Quota, text: "provider $who quota exhausted: $detail", detail } }
+    if status == 404 || (status == 400 && body.contains("model_not_found")) { return Trouble { kind: .NotFound, text: "provider $who: not found: $detail", detail } }
+    if status == 401 || status == 403 { return Trouble { kind: .Auth, text: "provider $who rejected credentials", detail } }
+    if status == 429 {
+        let secs = std.text.parse_u64(router.header_in(head, "retry-after")) ?? 0
+        let ms: Option<u64> = if secs > 0 { .Some(secs * 1000) } else { .None }
+        return Trouble { kind: .Rate, text: "rate limited; retry after ${if ms is .Some(m) { "${m}ms" } else { "unknown" }}", detail, retry_ms: ms }
+    }
+    if status >= 500 { return Trouble { kind: .Gone, text: "provider $who unavailable: $detail", detail } }
+    Trouble { kind: .Decode, text: "decode failed: unexpected HTTP $status from $who; raw: ${q(short)}", detail }
+}
+
+pub const STALLED: str = "stream stalled — time-to-first-token bound"
+pub const NO_LINE: str = "connect failed: "
+pub fn gone(who: str, detail: str) -> Trouble { Trouble { kind: .Gone, text: "provider $who unavailable: $detail", detail: detail.clone() } }
+
+/// For how long a route is down after this; nothing when it is not. It is not when it had begun to answer, nor when the
+/// provider only does not take this one request.
+pub fn outage_of(t: Trouble, begun: bool) -> Option<u64> {
+    if begun { return .None }
+    if t.kind is .Quota || t.kind is .Auth { return .Some(900) }
+    if t.kind is .Gone {} else { return .None }
+    if t.detail.starts_with(NO_LINE) || t.detail.starts_with(STALLED) { return .Some(60) }
+    if !t.detail.starts_with("HTTP 5") { return .None }
+    let said = t.detail[8..t.detail.len()].trim().clone()
+    let told = router.raw_text(router.sub(std.json.Value.parse(said) ?? std.json.Value.Null, "error"), "message")
+    let lead = (if told.is_empty() { first_of(said, 100) } else { told }).lower()
+    for m in ["upstream 404", "no endpoints found", "does not support image", "support image input"] { if lead.contains(m) { return .None } }
+    let at = said.find("Retry in ") ?? said.len()
+    let digits = ""
+    if t.detail.starts_with("HTTP 503") && at < said.len() { for c in said[at + 9..said.len()].chars() { if c >= '0' && c <= '9' { digits.push_char(c) } else { break } } }
+    .Some(if digits.is_empty() || !said.contains("Retry in ${digits}s") { 60 } else { std.num.min(std.num.max(std.text.parse_u64(digits) ?? 300, 1), 300) })
+}
+
+/// What a model does not take in a body, as it says itself in its refusal. No table of models: that would be old tomorrow.
+priv fn unwanted(t: Trouble, b: Pairs) -> str {
+    if t.kind is .Decode {} else { return "" }
+    let low = t.text.lower()
+    for k in ["chat_template_kwargs", "reasoning_effort"] { if b.has(k) && low.contains(k) { return k.clone() } }
+    if b.has("thinking") && low.contains("thinking") { return if b.get("thinking").contains("disabled") && low.contains("between_tools") { "between_tools" } else { "thinking" } }
+    for k in ["temperature", "top_p", "top_k"] { if low.contains(k) { return if b.has(k) { k.clone() } else { "" } } }
+    ""
+}
+
+priv fn leave_out(mut b: Pairs, what: str) {
+    match what {
+        "between_tools" => if b.get("thinking").contains("disabled") { b.put("thinking", "{\"type\":\"between_tools\"}") },
+        "chat_template_kwargs" => {
+            let off = b.get(what).contains("false")
+            if b.drop(what) && off && !b.has("reasoning_effort") { b.put("reasoning_effort", "\"none\"") }
+        },
+        k => { let _ = b.drop(k) },
+    }
+}
+
+priv const FIRST_NS: i64 = 60000000000
+priv const GAP_NS: i64 = 60000000000
+
+priv fn since(start: i64) -> u64 needs { std.sys.Clock } { ((std.sys.Clock.wall().ns - start) / 1000000).to_u64() }
+
+/// A call that somebody waits for: where its text goes, and whether it is still wanted.
+pub struct Listener { pub call_id: str = "", pub tell: bool = false, pub race: str = "" }
+
+pub const OTHER_FIRST: str = "another route was first"
+priv fn is_off(to: Listener) -> bool needs { Windows } { !to.race.is_empty() && Windows.is_down(to.race, 0) }
+
+/// Sends it once. The pieces go to who follows the call.
+priv fn send_once(c: AiConnection, b: Pairs, key: Option<(str, str, str)>, to: Listener, until: i64, mut r: Reply) -> bool
+    needs { Windows, rpcbin.Live, router.Box, std.sys.Process, std.sys.Clock } fails { Trouble }
+{
+    let start = std.sys.Clock.wall().ns
+    let anthropic = c.protocol == AiConnectionType.Anthropic
+    let headers: Vec<(str, str)> = [("Accept", "text/event-stream")]
+    if anthropic { headers.push(("anthropic-version", "2023-06-01")) }
+    let secs = std.num.max((until - start) / 1000000000, 1).to_u64()
+    let w = router.start_wire(router.WebAsk { address: "${address_of(c)}/${if anthropic { "messages" } else { "chat/completions" }}", headers, key: key.clone(), body: std.bytes.of_str(b.text()), secs }) catch { router.NoWeb { why, .. } => fail gone(c.name, "send: $why") }
+    while !router.head_within(mut w, 250000000) {
+        if is_off(to) { router.end_wire(move w); fail Trouble { kind: .CutOff, text: OTHER_FIRST } }
+        if std.sys.Clock.wall().ns - start > std.num.min(FIRST_NS, until - start) { router.end_wire(move w); fail gone(c.name, "$STALLED tripped after ${since(start).to_f64() / 1000.0}s") }
+    }
+    if w.status == 0 {
+        let e = router.end_of(move w)
+        fail gone(c.name, if e.late { "$STALLED tripped after ${since(start).to_f64() / 1000.0}s" } else if e.connected { "send: ${e.why}" } else { "$NO_LINE${e.why}" })
+    }
+    if w.status < 200 || w.status >= 300 {
+        let (status, head) = (w.status, w.head.clone())
+        let said: Vec<u8> = router.rest_of(move w, 1048576) catch { router.NoWeb { .. } => Vec.new() }
+        fail trouble_of(c.name, status, head, std.text.from_utf8_lossy(said))
+    }
+    let data = ""
+    let last = std.sys.Clock.wall().ns
+    loop {
+        let now = std.sys.Clock.wall().ns
+        let idle = last + (if r.started { GAP_NS } else { FIRST_NS })
+        if now >= std.num.min(idle, until) {
+            router.end_wire(move w)
+            fail gone(c.name, "${if now >= until { "call ran too long — total bound" } else if r.started { "stream stalled — inter-token bound" } else { STALLED }} tripped after ${since(start).to_f64() / 1000.0}s")
+        }
+        if is_off(to) { router.end_wire(move w); fail Trouble { kind: .CutOff, text: OTHER_FIRST } }
+        let line = router.line_within(mut w, 250000000)
+        match line {
+            .Quiet => continue,
+            .End => break,
+            .Line { text } => {
+                if text.starts_with("data:") { if !data.is_empty() { data.push("\n") }; data.push(text[5..text.len()].trim()); continue }
+                if !text.is_empty() || data.is_empty() { continue }
+            },
+        }
+        take_event(mut r, data, anthropic, to, start)
+        data = ""
+        last = std.sys.Clock.wall().ns
+    }
+    let why = router.over(move w)
+    if !why.is_empty() { fail gone(c.name, "stream read: $why") }
+    if !data.is_empty() { take_event(mut r, data, anthropic, to, start) }
+    r.total_ms = since(start)
+    true
+}
+
+priv fn take_event(mut r: Reply, data: str, anthropic: bool, to: Listener, start: i64) needs { rpcbin.Live, std.sys.Clock } {
+    if data == "[DONE]" { return }
+    let v = std.json.Value.parse(data) catch { std.json.Bad { .. } => return }
+    let begun = r.started
+    let (text, thought) = if anthropic { read_anthropic(mut r, v) } else { read_openai(mut r, v) }
+    if r.started && !begun { r.ttft_ms = std.num.max(since(start), 1) }
+    if !to.tell { return }
+    if !thought.is_empty() { tell(to.call_id, "chat.reasoning", "\"text\":${q(thought)}") }
+    if !text.is_empty() { tell(to.call_id, "chat.delta", "\"text\":${q(text)}") }
+}
+
+pub fn call_topic(id: str) -> str { "aimodels.call.$id" }
+/// One event of a chat for who follows it.
+pub fn tell(id: str, name: str, rest: str) needs { rpcbin.Live } { rpcbin.Live.publish(call_topic(id), name, "{\"event\":${q(name)},\"call_id\":${q(id)},$rest}") }
+
+priv const LEFT_OUT: str = "ai_left_out"
+
+/// The whole of it: sends, heals, changes keys and tries again. `secs` is for all of it together.
+pub fn ask_model(c: AiConnection, model: str, asked: Pairs, max_tokens: u32, secs: u64, to: Listener) -> Reply
+    needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble }
+{
+    let start = std.sys.Clock.wall().ns
+    let until = start + secs.to_i64() * 1000000000
+    let body = asked.clone()
+    let place = "${c.endpoint}::$model"
+    let learned: Vec<str> = std.json.decode<Vec<str>>((router.kept(LEFT_OUT, place) catch { rpcbin.Fault { .. } => .None }) ?? "[]") ?? []
+    for w in learned { leave_out(mut body, w) }
+    let (healed, switched, tries): (u64, u64, u64) = (0, 0, 1)
+    loop {
+        let key = key_header(c) catch { rpcbin.Fault { text, .. } => fail Trouble { kind: .NoKey, text } }
+        let r = Reply {}
+        let trouble: Option<Trouble> = try { let _ = send_once(c, body, key, to, until, mut r)?; .None } catch { t => .Some(move t) }
+        let .Some(t) = trouble else { return finished(move r, c, model, max_tokens)? }
+        let what = unwanted(t, body)
+        if !r.started && !what.is_empty() && healed < 3 {
+            healed += 1
+            leave_out(mut body, what)
+            if !learned.contains(what) { learned.push(what); router.keep_as(LEFT_OUT, place, std.json.encode(learned)) ?? () }
+            continue
+        }
+        if !r.started && key is .Some(k) && (t.kind is .Auth || t.kind is .Quota || t.kind is .Rate) {
+            Windows.mark_down(bench_name(c.key_name, k.2), router.now() + (if t.kind is .Rate { ((t.retry_ms ?? 60000) / 1000).to_i64() } else { 1800 }))
+            if switched < 16 && fresh_keys(c) > 0 { switched += 1; continue }
+        }
+        let wait = pause_ms(t, tries, since(start))
+        if !r.started && wait is .Some(ms) && std.sys.Clock.wall().ns + ms.to_i64() * 1000000 < until {
+            tries += 1
+            std.time.sleep(std.time.millis(ms.to_i64()))
+            continue
+        }
+        fail Trouble { ttft_ms: r.ttft_ms, total_ms: since(start), ..t }
+    }
+}
+
+/// How long to wait before the next try, when there is one.
+priv fn pause_ms(t: Trouble, tries: u64, spent_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let may_pass = t.kind is .Rate || t.kind is .Gone || t.kind is .Decode
+    if !may_pass || tries >= 3 || (tries > 1 && spent_ms >= 90000) { return .None }
+    if t.retry_ms is .Some(ms) { return if ms > 20000 { .None } else { .Some(ms) } }
+    // Not all who failed together come back together.
+    .Some((std.sys.Clock.wall().ns / 1000).to_u64() % (500 * tries))
+}
+
+priv fn finished(move r: Reply, c: AiConnection, model: str, max_tokens: u32) -> Reply fails { Trouble } {
+    close_tools(mut r)
+    if r.usage.cost is .None && r.usage.input is .Some(_) {
+        r.usage.cost = price_of(model, r.usage.input ?? 0, r.usage.output ?? 0, if c.protocol == AiConnectionType.Anthropic { r.usage.cached ?? 0 } else { 0 })
+        r.usage.estimated = r.usage.cost is .Some(_)
+    }
+    if r.finish == "length" && r.text.trim().is_empty() && r.tools.is_empty() && !r.media {
+        fail Trouble { kind: .CutOff, text: "answer cut off: the model used its whole max_tokens budget before answering; raise max_tokens (model $model, max_tokens ${if max_tokens > 0 { "$max_tokens" } else { "provider default" }})", cost: r.usage.cost ?? 0.0, ttft_ms: r.ttft_ms, total_ms: r.total_ms }
+    }
+    if r.ttft_ms == 0 { r.ttft_ms = r.total_ms }
+    move r
+}
+
+test "the pieces of an answer" {
+    let r = Reply {}
+    for t in ["{\"provider\":\"Groq\",\"choices\":[{\"delta\":{\"content\":\"He\",\"reasoning\":\"hm\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"y\",\"annotations\":[{\"url_citation\":{\"url\":\"u\",\"title\":\"t\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"[1,\\\"x\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"cost\":0.5,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"] { let _ = read_openai(mut r, std.json.Value.parse(t)?) }
+    close_tools(mut r)
+    assert r.text == "Hey" && r.reasoning == "hm" && r.upstream == "Groq" && r.cited.len() == 1 && r.finish == "tool_calls"
+    assert r.tools.len() == 1 && r.tools[0].id == "c1" && r.tools[0].arguments == "{\"a\":[1,\"x\"]}"
+    assert r.usage.input == Option.Some(7u64) && r.usage.cached == Option.Some(2u64) && r.usage.cost == Option.Some(0.5)
+    let a = Reply {}
+    for t in ["{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"g\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}"] { let _ = read_anthropic(mut a, std.json.Value.parse(t)?) }
+    close_tools(mut a)
+    assert a.tools[0].name == "g" && a.finish == "tool_calls" && a.usage.input == Option.Some(9u64) && a.usage.output == Option.Some(4u64)
+}
+
+test "what a refusal means" {
+    assert outage_of(trouble_of("p", 503, "", "Retry in 20s"), false) == Option.Some(20u64) && outage_of(trouble_of("p", 502, "", "upstream 404"), false) is .None
+    assert outage_of(trouble_of("p", 401, "", "x"), false) == Option.Some(900u64) && outage_of(gone("p", "$NO_LINE no"), false) == Option.Some(60u64) && outage_of(gone("p", "$NO_LINE no"), true) is .None
+    assert trouble_of("p", 400, "", "{\"error\":{\"code\":\"insufficient_credit\"}}").kind is .Refused && trouble_of("p", 429, "retry-after: 3\r\n", "").retry_ms == Option.Some(3000u64)
+    let b = Pairs { all: [("temperature", "0"), ("chat_template_kwargs", "{\"enable_thinking\":false}")] }
+    let w = unwanted(trouble_of("p", 400, "", "property chat_template_kwargs is unsupported"), b)
+    leave_out(mut b, w)
+    assert w == "chat_template_kwargs" && b.get("reasoning_effort") == "\"none\"" && unwanted(trouble_of("p", 400, "", "temperature is fixed"), b) == "temperature"
+}

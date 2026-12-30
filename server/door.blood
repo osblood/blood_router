@@ -11,6 +11,11 @@ priv const UNLOCK: u32 = 5
 priv const VISIT: u32 = 6
 priv const VISIT_HEAD: u32 = 7
 priv const VISIT_UNLOCK: u32 = 8
+/// The doors for programs that speak to OpenAI or Anthropic.
+priv const V1_MODELS: u32 = 30
+priv const V1_MODEL: u32 = 31
+priv const V1_CHAT: u32 = 32
+priv const V1_MESSAGES: u32 = 33
 /// From here the addresses of MCP. Every address must have a number of its own.
 priv const MCP: u32 = 10
 priv const MCP_LEAVE: u32 = 20
@@ -18,7 +23,7 @@ priv const MCP_AT: [str; 4] = ["/{node}/mcp", "/{node}/{service}/mcp", "/{node}/
 
 /// The headers only a relay writes. A request with one of them, whatever its value, is somebody's call: never that of
 /// this Hero itself.
-priv const RELAY: [str; 11] = [
+pub const RELAY: [str; 11] = [
     "x-hero-peer", "x-hero-person", "x-hero-user", "x-hero-source", "x-hero-provider", "x-hero-external-id", "x-hero-relay-seal",
     "x-proxy-auth-method", "x-hero-claims", "x-hero-lang", "x-hero-audience",
 ]
@@ -110,7 +115,7 @@ priv fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfac
 /// All that makes one session another than the next.
 priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
 
-priv fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
     let mark = mark_of(of)
     let now = seconds()
     if again { Upstream.drop_pass(mark) } else if Upstream.pass(mark, now) is .Some(id) { return id }
@@ -154,7 +159,7 @@ pub fn ask_here(name: str, domain: str, method: str, params: str) -> str
     forward(socket_at(Box.sockets(), name), name, domain, doc, rpcbin.LocalSession { r#service: NAME })?
 }
 
-priv fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
+pub fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
 
 priv fn error_body(id: str, f: rpcbin.Fault) -> str {
     // What a service gives as the details of an error is JSON in a text.
@@ -222,6 +227,12 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sy
             if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
             return visit(Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, of, connection(meta))
         }
+        if meta.route_id >= V1_MODELS {
+            // The lines as they came: over the port one that says to be a relay is no program of this Hero either.
+            let no = v1_refused(asked, meta.route_id == V1_MESSAGES)
+            if no is .Some(r) { return r }
+            return match meta.route_id { V1_MODELS => v1_models(""), V1_MODEL => v1_models(req.param(0) ?? "?"), n => v1_chat(req.body_bytes(), n == V1_MESSAGES, connection(meta)) }
+        }
         if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
         if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
         let counted = (meta.route_id == RPC || meta.route_id > MCP) && node == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
@@ -267,6 +278,10 @@ pub layer Routes: http.Exchange needs { Taps, Box } {
         b.add_with_plan(.Post, "/api/{domain}/rpc", OWN_RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
         b.add_with_plan(.Post, "/api/secrets/unlock", UNLOCK, .Worker { max_bytes: .Some(1024) })?
         b.add_with_plan(.Get, "/{node}/{service}/api/{domain}/openrpc.json", DEFINITIONS, .Worker {})?
+        b.add_with_plan(.Get, "/v1/models", V1_MODELS, .Worker {})?
+        b.add_with_plan(.Get, "/v1/models/{id}", V1_MODEL, .Worker {})?
+        b.add_with_plan(.Post, "/v1/chat/completions", V1_CHAT, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
+        b.add_with_plan(.Post, "/v1/messages", V1_MESSAGES, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
         // The page of the same address as the code is a GET of its own.
         b.add_with_plan(.Get, "/api/secrets/unlock", VISIT_UNLOCK, .Worker {})?
         b.add_with_plan(.Get, "/*rest", VISIT, .Worker {})?
@@ -280,7 +295,7 @@ pub layer Routes: http.Exchange needs { Taps, Box } {
         if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(if req.match_status == 405 { empty_reply(405).with_header("allow", if req.head.method == .Post { "GET,HEAD" } else { "POST" }) } else { empty_reply(404) }) }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Taps.drink(flight.raw(), mut out) }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == VISIT { Taps.leave(connection(meta)) } }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == VISIT || meta.route_id == V1_CHAT || meta.route_id == V1_MESSAGES { Taps.leave(connection(meta)) } }
 }
 
 test "a relay never makes a call that of this Hero" {

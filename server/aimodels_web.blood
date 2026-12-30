@@ -1,0 +1,217 @@
+/// A search of the web and the text of a page, by the tools that a provider offers over MCP.
+namespace router.aimodels
+
+priv const SEARCH_TOOL: str = "__hero_web_search"
+priv const FETCH_TOOL: str = "__hero_web_fetch"
+priv const SEARCH_SECS: u64 = 20
+priv const FETCH_SECS: u64 = 25
+priv const BODY_MOST: u64 = 16777216
+
+priv struct Blocks { priv all: Vec<str>, priv cost: f64 }
+
+/// The one answer in a body: JSON as it is, or in an event of a stream.
+priv fn answer_in(body: str, id: u64) -> std.json.Value fails { NoGo } {
+    let t = body.trim().clone()
+    if t.starts_with("{") { return std.json.Value.parse(t) catch { _ => fail NoGo { why: "answer is not JSON" } } }
+    let events: Vec<str> = [""]
+    for l in body.lines() {
+        let line = l.clone()
+        let at = events.len() - 1
+        if line.starts_with("data:") { if !events[at].is_empty() { events[at].push("\n") }; events[at].push(line[5..line.len()].trim()) } else if line.trim().is_empty() { events.push("") }
+    }
+    for e in events {
+        let v = std.json.Value.parse(e) ?? std.json.Value.Null
+        if count(v, "id") == Option.Some(id) && (v.get_view("result") is .Some(_) || v.get_view("error") is .Some(_)) { return v }
+    }
+    fail NoGo { why: "answer carries no JSON message" }
+}
+
+priv fn mcp_of(c: AiConnection) -> str { let e = c.endpoint.trim().clone(); while e.ends_with("/") { e = e[0..e.len() - 1].clone() }; "$e/mcp" }
+
+/// One message to an MCP server. Gives the answer and the session it opened. `id` 0: nothing is awaited.
+priv fn say_mcp(p: Path, key: Option<(str, str, str)>, session: str, id: u64, method: str, params: str, until: i64) -> (std.json.Value, str) needs { std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let left = (until - std.sys.Clock.wall().ns) / 1000000000
+    if left <= 0 { fail NoGo { why: "late" } }
+    let headers: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
+    if !session.is_empty() { headers.push(("Mcp-Session-Id", session.clone())) }
+    let said = "{\"jsonrpc\":\"2.0\",\"method\":${q(method)},\"params\":$params${if id > 0 { ",\"id\":$id" } else { "" }}}"
+    let a = router.web(router.WebAsk { address: "${mcp_of(p.to)}", headers, key: key.clone(), body: std.bytes.of_str(said), secs: left.to_u64() + 1 }) catch { router.NoWeb { why, late, .. } => fail NoGo { why: if late { "late" } else { "$method: $why" } } }
+    if a.body.len() > BODY_MOST { fail NoGo { why: "$method: answer is larger than 16 MiB" } }
+    if a.status < 200 || a.status >= 300 { fail NoGo { why: "$method: HTTP ${a.status}: ${first_of(a.text(), 200).trim()}" } }
+    let open = router.header_in(a.head, "mcp-session-id")
+    if id == 0 { return (std.json.Value.Null, open) }
+    let v = answer_in(a.text(), id) catch { NoGo { why } => fail NoGo { why: "$method: $why" } }
+    let e = router.sub(v, "error")
+    if !(e is .Null) {
+        let m = router.raw_text(e, "message")
+        fail NoGo { why: "$method: ${if m.is_empty() { "error" } else { m }}${if router.sub(e, "code") is .Number { value } { " (${value.text})" } else { "" }}" }
+    }
+    (router.sub(v, "result"), open)
+}
+
+/// Calls one tool, with a session of its own. The key is never in an error.
+priv fn use_tool(p: Path, tool: str, args: str, secs: u64) -> Blocks needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let key = key_header(p.to) catch { rpcbin.Fault { .. } => fail NoGo { why: "not available on this Hero: connection `${p.to.name}` has no key (${p.to.key_name} is not set)" } }
+    if !p.to.endpoint.trim().starts_with("http://") && !p.to.endpoint.trim().starts_with("https://") { fail NoGo { why: "connection `${p.to.name}` has no http(s) endpoint to reach MCP on" } }
+    let until = std.sys.Clock.wall().ns + secs.to_i64() * 1000000000
+    let session = ""
+    let got: std.Result<Blocks, str> = try {
+        let (_, open) = say_mcp(p, key, "", 1, "initialize", "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hero_router\",\"version\":\"${router.VERSION}\"}}", until)?
+        session = open
+        // A server without sessions may answer anything to this.
+        let _ = say_mcp(p, key, session, 0, "notifications/initialized", "{}", until) catch { NoGo { why } => if session.is_empty() { (std.json.Value.Null, "") } else { fail NoGo { why } } }
+        let (v, _) = say_mcp(p, key, session, 2, "tools/call", "{\"name\":${q(tool)},\"arguments\":$args}", until)?
+        let all = [router.raw_text(b, "text") for b in router.elements(router.sub(v, "content")) if b.get_view("text") is .Some(_)]
+        if router.is_yes(v, "isError") { fail NoGo { why: "$tool reported an error: ${first_of(std.text.join(all, " "), 300)}" } }
+        let cost: f64 = 0.0
+        let costs: Vec<std.json.Value> = [router.sub(router.sub(v, "_meta"), "cost_usd"), router.sub(v, "cost_usd"), router.sub(router.sub(v, "_meta"), "cost"), router.sub(v, "cost")]
+        for f in costs { if cost == 0.0 && f.as_f64() is .Some(x) && x > 0.0 { cost = x } }
+        .Ok(Blocks { all, cost })
+    } catch { NoGo { why } => .Err(why) }
+    if !session.is_empty() { Windows.hand_out(Errand { kind: "bye", call_id: session, caller: "", asked: std.json.encode(p.to) }) }
+    match got {
+        .Ok(b) => Blocks { all: b.all.clone(), cost: b.cost },
+        .Err(why) => fail NoGo { why: if why == "late" { "no answer within ${secs}s" } else if key is .Some(k) { why.replace(k.2, "***") } else { why } },
+    }
+}
+
+/// Closes a session of MCP; nobody waits for it.
+priv fn bye_errand(e: Errand) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let to: Vec<AiConnection> = std.json.decode<Vec<AiConnection>>("[${e.asked}]") ?? []
+    if to.is_empty() { return }
+    let key = key_header(to[0]) catch { rpcbin.Fault { .. } => return }
+    // A server that keeps no sessions refuses it, and that is fine.
+    let _ = router.web(router.WebAsk { address: "${mcp_of(to[0])}", verb: "DELETE", headers: [("Mcp-Session-Id", e.call_id.clone())], key, secs: 3 }) catch { router.NoWeb { .. } => return }
+}
+
+priv fn hits_in(blocks: Vec<str>) -> Vec<AiWebHit> {
+    let out: Vec<AiWebHit> = []
+    for b in std.text.join(blocks, "\n---\n").split("\n---\n") {
+        let (h, inside) = (AiWebHit { url: "" }, false)
+        for l in b.lines() {
+            let line = l.trim().clone()
+            if line.starts_with("Title:") { h.title = line[6..line.len()].trim().clone(); inside = false }
+            else if line.starts_with("URL:") { h.url = line[4..line.len()].trim().clone(); inside = false }
+            else if line.starts_with("Snippet:") { h.snippet = line[8..line.len()].trim().clone(); inside = true }
+            else if inside { h.snippet.push(" "); h.snippet.push(line) }
+        }
+        if !h.url.is_empty() { out.push(h) }
+    }
+    out
+}
+
+/// The title, the address and the text of a page; nothing when it has no text.
+priv fn page_in(blocks: Vec<str>, asked: str) -> Option<(str, str, str)> {
+    let (title, url, from) = ("", asked.clone(), 0u64)
+    if !blocks.is_empty() && blocks[0].starts_with("Title:") {
+        from = 1
+        for l in blocks[0].lines() {
+            let line = l.clone()
+            if line.starts_with("Title:") { title = line[6..line.len()].trim().clone() } else if line.starts_with("URL:") && !line[4..line.len()].trim().is_empty() { url = line[4..line.len()].trim().clone() }
+        }
+    }
+    let text = std.text.join(blocks[from..blocks.len()].to_vec(), "\n\n").trim().clone()
+    if text.is_empty() || text == "No content found" { return .None }
+    .Some((if title == "(untitled)" { "" } else { title }, url, text))
+}
+
+priv fn role_or_web(name: str) -> str { if name.trim().is_empty() { "web" } else { name.trim().clone() } }
+
+pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let query = r.query.trim().clone()
+    if query.is_empty() { fail store.refused("query is empty") }
+    let most = if r.limit == 0 { 10 } else { std.num.min(r.limit.to_u64(), 50) }
+    let t = begin(.Web, role_or_web(r.name), id_or_new(r.call_id, .Web), caller, "")?
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<(Vec<AiWebHit>, f64), str> = try {
+            let b = use_tool(p, SEARCH_TOOL, "{\"query\":${q(query)}}", SEARCH_SECS)?
+            let hits = hits_in(b.all)
+            if hits.is_empty() { fail NoGo { why: "no results" } }
+            .Ok((hits[0..std.num.min(most, hits.len())].to_vec(), b.cost))
+        } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => { there(mut t, p, Counts { cost: g.1 })?; return AiWebSearchResult { connection: p.to.name.clone(), results: g.0.clone(), call: t.call.clone() } },
+        }
+    }
+    fail nobody(mut t)
+}
+
+pub fn fetch_page(r: AiWebFetchArgs, caller: str) -> AiWebFetchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let url = r.url.trim().clone()
+    if !is_public(url) { fail store.refused("url must be an http(s) address of a public host") }
+    let most = if r.max_chars == 0 { 100000 } else { std.num.min(r.max_chars.to_u64(), 1000000) }
+    let t = begin(.Web, role_or_web(r.name), id_or_new(r.call_id, .Web), caller, "")?
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<((str, str, str), f64), str> = try {
+            let b = use_tool(p, FETCH_TOOL, "{\"url\":${q(url)}}", FETCH_SECS)?
+            let .Some(page) = page_in(b.all, url) else { fail NoGo { why: "the page gave no content" } }
+            .Ok((page, b.cost))
+        } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => {
+                there(mut t, p, Counts { cost: g.1 })?
+                let (text, cut) = first_chars(g.0.2, most)
+                return AiWebFetchResult { connection: p.to.name.clone(), url: g.0.1.clone(), title: g.0.0.clone(), text, truncated: cut, call: t.call.clone() }
+            },
+        }
+    }
+    fail nobody(mut t)
+}
+
+/// So many characters of a text, and whether there were more.
+priv fn first_chars(text: str, most: u64) -> (str, bool) {
+    if text.len() <= most { return (text.clone(), false) }
+    let (n, out) = (0u64, "")
+    for c in text.chars() { if n >= most { return (out, true) }; out.push_char(c); n += 1 }
+    (out, false)
+}
+
+/// The tool runs elsewhere, but an address of this machine or this network is no business of it.
+priv fn is_public(url: str) -> bool {
+    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+    let low = url.lower()
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return false }
+    let end = url.len()
+    for i in from..url.len() { let c = std.bytes.of_str(url)[i]; if c == '/' || c == '?' || c == '#' { end = i; break } }
+    let whole = low[from..end].clone()
+    if whole.is_empty() || whole.contains("@") { return false }
+    let host = if whole.starts_with("[") { whole[1..whole.find("]") ?? whole.len()].clone() } else { whole[0..whole.find(":") ?? whole.len()].clone() }
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    if host.is_empty() { return false }
+    let v4: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    if v4 is .Some(a) { return !is_inner4(a.octets()) }
+    let v6: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    if v6 is .Some(a) { return !is_inner6(a.octets()) }
+    let last = ""
+    for x in host.split(".") { last = x.clone() }
+    let digits = for c in last.chars() { if c < '0' || c > '9' { break false } } else { true }
+    !(digits || host.starts_with("0x") || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal"))
+}
+
+priv fn is_inner4(b: [u8]) -> bool {
+    b[0] == 0 || b[0] == 10 || b[0] == 127 || (b[0] == 100 && b[1] >= 64 && b[1] < 128) || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255)
+}
+priv fn is_inner6(b: [u8]) -> bool {
+    let zeros: u64 = 0
+    for i in 0..b.len { if b[i] == 0 { zeros += 1 } else { break } }
+    // An address of version 4 in one of version 6.
+    if zeros == 10 && b[10] == 255 && b[11] == 255 { return is_inner4(b[12..16]) }
+    (zeros == 15 && b[15] == 1) || zeros == 16 || b[0] == 252 || b[0] == 253 || (b[0] == 254 && b[1] >= 128 && b[1] < 192)
+}
+
+test "an address of the world" {
+    for u in ["https://example.com/x", "http://93.184.216.34", "https://[2606:4700::1111]/", "HTTPS://a.b:8080/?q"] { assert is_public(u) }
+    for u in ["ftp://x.y", "http://127.0.0.1/", "http://10.1.2.3", "http://100.64.0.1", "http://[::1]/", "http://[::ffff:10.0.0.1]/", "http://[fd00::1]", "http://localhost:80", "http://x.internal", "http://u@example.com", "http://2130706433/", "http://a b.c"] { assert !is_public(u) }
+}
+
+test "what the tools say" {
+    let hits = hits_in(["Title: A\nURL: https://a\nSnippet: one\ntwo\n---\nTitle: B\nURL: https://b", "Title: no address"])
+    assert hits.len() == 2 && hits[0].snippet == "one two" && hits[1].title == "B"
+    let page = page_in(["Title: (untitled)\nURL: https://a/b", "x", "y"], "https://a")
+    assert page == Option.Some(("", "https://a/b", "x\n\ny")) && page_in(["No content found"], "u") is .None
+    assert first_chars("héé", 2) == ("hé", true)
+}

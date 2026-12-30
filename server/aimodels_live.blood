@@ -6,7 +6,7 @@ priv fn admin(what: str) needs { rpcbin.Caller } fails { rpcbin.Fault } {
     if !who.box && !who.admin { fail rpcbin.Fault { status: 1, code: -32001, text: "$what is for the machine itself or the router's admins" } }
 }
 
-pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn ai_catalog_get(connection: str) -> AiCatalog fails { rpcbin.Fault } { catalog_of(connection)? }
     fn ai_catalog_refresh(connection: str) -> AiCatalog fails { rpcbin.Fault } { admin("ai_catalog_refresh")?; fetch_list(connection)? }
     fn ai_catalog_add(req: AiCatalogAddArgs) -> AiModel fails { rpcbin.Fault } { admin("ai_catalog_add")?; add_from_list(req)? }
@@ -14,11 +14,11 @@ pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.L
     fn ai_roles_health() -> std.Vec<AiRoleHealth> fails { rpcbin.Fault } { health()? }
     fn ai_defaults_plan() -> AiDefaultsPlan fails { rpcbin.Fault } { admin("ai_defaults_plan")?; planned_now()? }
     fn ai_defaults_reset() fails { rpcbin.Fault } { admin("ai_defaults_reset")?; let _ = sync_defaults(true)? }
-    fn ai_model_test(req: AiModelTestArgs) -> std.Vec<AiModelBenchmark> fails { rpcbin.Fault } { rpcbin.not_made("ai_model_test")? }
+    fn ai_model_test(req: AiModelTestArgs) -> std.Vec<AiModelBenchmark> fails { rpcbin.Fault } { admin("ai_model_test")?; test_model(req)? }
     fn ai_benchmark_list(model: str) -> std.Vec<AiModelBenchmark> fails { rpcbin.Fault } { benchmarks_of(model)? }
-    fn ai_resolve(req: AiResolveArgs) -> AiResolution fails { rpcbin.Fault } { if req.test { admin("ai_resolve with test")? }; resolve(req)? }
-    fn ai_chat(req: AiChatArgs) -> AiChatResult fails { rpcbin.Fault } { rpcbin.not_made("ai_chat")? }
-    fn ai_chat_start(req: AiChatArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_chat_start")? }
+    fn ai_resolve(req: AiResolveArgs) -> AiResolution fails { rpcbin.Fault } { if req.test { admin("ai_resolve with test")?; test_unknown(req)? }; resolve(req)? }
+    fn ai_chat(req: AiChatArgs) -> AiChatResult fails { rpcbin.Fault } { chat(req, asker())? }
+    fn ai_chat_start(req: AiChatArgs) -> str fails { rpcbin.Fault } { chat_later(req, asker())? }
     fn ai_call_get(call_id: str) -> AiCallRecord fails { rpcbin.Fault } { admin("ai_call_get")?; call_of(call_id)? }
     fn ai_call_list(req: AiCallListArgs) -> std.Vec<AiCallRecord> fails { rpcbin.Fault } { 
         admin("ai_call_list")?
@@ -31,23 +31,23 @@ pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.L
     fn ai_call_totals(req: AiCallListArgs) -> AiCallTotals fails { rpcbin.Fault } { admin("ai_call_totals")?; totals_of(calls_like(req)?) }
     fn ai_model_live(model: str) -> std.Vec<AiModelLive> fails { rpcbin.Fault } { lives(model)? }
     fn ai_call_report(req: AiCallReportArgs) fails { rpcbin.Fault } { admin("ai_call_report")?; reported(req)? }
-    fn ai_chat_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("ai_chat_follow")? }
-    fn ai_embed(req: AiEmbedArgs) -> AiEmbedResult fails { rpcbin.Fault } { rpcbin.not_made("ai_embed")? }
-    fn ai_rerank(req: AiRerankArgs) -> AiRerankResult fails { rpcbin.Fault } { rpcbin.not_made("ai_rerank")? }
-    fn ai_transcribe(req: AiTranscribeArgs) -> AiTranscribeResult fails { rpcbin.Fault } { rpcbin.not_made("ai_transcribe")? }
-    fn ai_listen_start(req: AiListenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_start")? }
-    fn ai_listen_push(req: AiListenPushArgs) fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_push")? }
-    fn ai_listen_end(call_id: str) -> AiTranscribeResult fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_end")? }
-    fn ai_speak(req: AiSpeakArgs) -> AiSpeakResult fails { rpcbin.Fault } { rpcbin.not_made("ai_speak")? }
-    fn ai_speak_start(req: AiSpeakArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_speak_start")? }
-    fn ai_image(req: AiImageArgs) -> AiImageResult fails { rpcbin.Fault } { rpcbin.not_made("ai_image")? }
-    fn ai_image_start(req: AiImageArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_image_start")? }
-    fn ai_video_start(req: AiVideoArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_video_start")? }
-    fn ai_video_get(call_id: str) -> AiVideoJob fails { rpcbin.Fault } { rpcbin.not_made("ai_video_get")? }
-    fn ai_video_content(call_id: str) -> AiMedia fails { rpcbin.Fault } { rpcbin.not_made("ai_video_content")? }
-    fn ai_realtime_start(req: AiRealtimeArgs) -> AiRealtimeSession fails { rpcbin.Fault } { rpcbin.not_made("ai_realtime_start")? }
-    fn ai_realtime_connect(req: AiRealtimeConnectArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_realtime_connect")? }
-    fn ai_web_search(req: AiWebSearchArgs) -> AiWebSearchResult fails { rpcbin.Fault } { rpcbin.not_made("ai_web_search")? }
-    fn ai_web_fetch(req: AiWebFetchArgs) -> AiWebFetchResult fails { rpcbin.Fault } { rpcbin.not_made("ai_web_fetch")? }
-    fn ai_media_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("ai_media_follow")? }
+    fn ai_chat_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.Follow { topic: call_topic(call_id) } }
+    fn ai_embed(req: AiEmbedArgs) -> AiEmbedResult fails { rpcbin.Fault } { embed(req, asker())? }
+    fn ai_rerank(req: AiRerankArgs) -> AiRerankResult fails { rpcbin.Fault } { rerank(req, asker())? }
+    fn ai_transcribe(req: AiTranscribeArgs) -> AiTranscribeResult fails { rpcbin.Fault } { transcribe(req, asker())? }
+    fn ai_listen_start(req: AiListenArgs) -> str fails { rpcbin.Fault } { listen_open(req, asker())? }
+    fn ai_listen_push(req: AiListenPushArgs) fails { rpcbin.Fault } { listen_push(req)? }
+    fn ai_listen_end(call_id: str) -> AiTranscribeResult fails { rpcbin.Fault } { listen_close(call_id)? }
+    fn ai_speak(req: AiSpeakArgs) -> AiSpeakResult fails { rpcbin.Fault } { speak(req, asker())? }
+    fn ai_speak_start(req: AiSpeakArgs) -> str fails { rpcbin.Fault } { speak_later(req, asker())? }
+    fn ai_image(req: AiImageArgs) -> AiImageResult fails { rpcbin.Fault } { image(req, id_or_new(req.call_id, .Image), asker())? }
+    fn ai_image_start(req: AiImageArgs) -> str fails { rpcbin.Fault } { image_later(req, asker())? }
+    fn ai_video_start(req: AiVideoArgs) -> str fails { rpcbin.Fault } { video_start(req, asker())? }
+    fn ai_video_get(call_id: str) -> AiVideoJob fails { rpcbin.Fault } { video_job(call_id)? }
+    fn ai_video_content(call_id: str) -> AiMedia fails { rpcbin.Fault } { video_file(call_id)? }
+    fn ai_realtime_start(req: AiRealtimeArgs) -> AiRealtimeSession fails { rpcbin.Fault } { realtime_start(req, asker())? }
+    fn ai_realtime_connect(req: AiRealtimeConnectArgs) -> str fails { rpcbin.Fault } { realtime_open(req)? }
+    fn ai_web_search(req: AiWebSearchArgs) -> AiWebSearchResult fails { rpcbin.Fault } { search_web(req, asker())? }
+    fn ai_web_fetch(req: AiWebFetchArgs) -> AiWebFetchResult fails { rpcbin.Fault } { fetch_page(req, asker())? }
+    fn ai_media_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.Follow { topic: call_topic(call_id) } }
 }

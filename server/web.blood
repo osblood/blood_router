@@ -57,16 +57,20 @@ priv fn command_of(q: WebAsk) -> std.sys.Command {
 }
 
 /// An answer that is still coming.
-pub struct Wire { priv child: std.sys.PipeChild, priv rx: std.bytes.Bytes, pub status: u64, pub head: str }
+pub struct Wire { priv child: std.sys.PipeChild, priv rx: std.bytes.Bytes, pub status: u64, pub head: str, priv follow: bool }
 
-/// Sends it, and waits for the head of the answer.
-pub fn open_wire(q: WebAsk, first_ns: u64) -> Wire needs { std.sys.Process, std.sys.Clock } fails { NoWeb } {
+/// Sends it. The answer comes later.
+pub fn start_wire(q: WebAsk) -> Wire needs { std.sys.Process, std.sys.Clock } fails { NoWeb } {
     let child = std.sys.spawn_stdin(command_of(q)) catch { std.sys.IoError { kind, .. } => fail NoWeb { why: "curl: $kind" } }
     // One that closes early says why in its answer.
     std.sys.PipeChild.write_all(mut child, q.body) ?? ()
     std.sys.PipeChild.close_stdin(mut child)
-    let w = Wire { child: move child, rx: std.bytes.Bytes.new(), status: 0, head: "" }
-    let until = std.sys.Clock.wall().ns + first_ns.to_i64()
+    Wire { child: move child, rx: std.bytes.Bytes.new(), status: 0, head: "", follow: q.follow }
+}
+
+/// Whether the head of the answer is there, or the end without one: then the status is 0, and `end_of` says why.
+pub fn head_within(mut w: Wire, ns: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.wall().ns + ns.to_i64()
     loop {
         // An answer that only announces another (100, or one that is followed) goes.
         let at = head_end(w.rx.view_of(), 0)
@@ -76,18 +80,23 @@ pub fn open_wire(q: WebAsk, first_ns: u64) -> Wire needs { std.sys.Process, std.
             let rest = w.rx.view_of()[at..w.rx.len()].to_vec()
             w.rx = std.bytes.Bytes.new()
             w.rx.push_bytes(rest)
-            if status < 200 || (q.follow && status >= 300 && status < 400 && !header_in(head, "location").is_empty()) { continue }
+            if status < 200 || (w.follow && status >= 300 && status < 400 && !header_in(head, "location").is_empty()) { continue }
             w.status = status
             w.head = head
-            return move w
+            return true
         }
         let left = until - std.sys.Clock.wall().ns
-        let n: Option<u64> = if left <= 0 { .None } else { more(mut w, left.to_u64()) }
-        match n {
-            .None => { std.sys.PipeChild.abort(move w.child); fail NoWeb { why: "no answer in ${first_ns / 1000000000} s", connected: true, late: true } },
-            .Some(k) => if k == 0 { fail end_of(move w) },
-        }
+        if left <= 0 { return false }
+        match more(mut w, left.to_u64()) { .None => return false, .Some(n) => if n == 0 { return true } }
     }
+}
+
+/// Sends it, and waits for the head of the answer.
+pub fn open_wire(q: WebAsk, first_ns: u64) -> Wire needs { std.sys.Process, std.sys.Clock } fails { NoWeb } {
+    let w = start_wire(q)?
+    if !head_within(mut w, first_ns) { end_wire(move w); fail NoWeb { why: "no answer in ${first_ns / 1000000000} s", connected: true, late: true } }
+    if w.status == 0 { fail end_of(move w) }
+    move w
 }
 
 priv fn head_end(b: [u8], from: u64) -> u64 {
@@ -106,7 +115,7 @@ priv fn more(mut w: Wire, ns: u64) -> Option<u64> needs { std.sys.Process } {
 }
 
 /// What `curl` says of it when it is over: nothing when all came.
-priv fn end_of(move w: Wire) -> NoWeb needs { std.sys.Process } {
+pub fn end_of(move w: Wire) -> NoWeb needs { std.sys.Process } {
     let out = std.sys.PipeChild.close(move w.child) catch { std.sys.IoError { kind, .. } => return NoWeb { why: "curl: $kind", connected: true } }
     let code = if out.status is .Code(c) { c } else { 1 }
     let said = out.stderr.trim()
@@ -117,8 +126,11 @@ priv fn end_of(move w: Wire) -> NoWeb needs { std.sys.Process } {
     NoWeb { why: if code == 0 { "" } else { why }, connected: !nobody.contains(code.to_i64()), late: code == 28 }
 }
 
-/// The next line of the body, without its end; nothing at the end of the answer.
-pub fn next_line(mut w: Wire, gap_ns: u64) -> Option<str> needs { std.sys.Process } fails { NoWeb } {
+pub enum Heard { Line { text: str }, Quiet, End }
+
+/// The next line of the body, without its end. `Quiet`: none came in that time.
+pub fn line_within(mut w: Wire, ns: u64) -> Heard needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.wall().ns + ns.to_i64()
     let from: u64 = 0
     loop {
         let b = w.rx.view_of()
@@ -128,20 +140,25 @@ pub fn next_line(mut w: Wire, gap_ns: u64) -> Option<str> needs { std.sys.Proces
             let rest = b[i + 1..b.len()].to_vec()
             w.rx = std.bytes.Bytes.new()
             w.rx.push_bytes(rest)
-            return .Some(line)
+            return .Line { text: line }
         }
         from = w.rx.len()
-        match more(mut w, gap_ns) {
-            .None => fail NoWeb { why: "nothing came for ${gap_ns / 1000000000} s", connected: true, late: true },
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 { return .Quiet }
+        match more(mut w, left.to_u64()) {
+            .None => return .Quiet,
             .Some(n) => if n == 0 {
-                if w.rx.is_empty() { return .None }
+                if from == 0 { return .End }
                 let last = std.text.from_utf8_lossy(w.rx.view_of().to_vec())
                 w.rx = std.bytes.Bytes.new()
-                return .Some(last)
+                return .Line { text: last }
             },
         }
     }
 }
+
+/// Closes one that came to its end. Says why, when not all of it came.
+pub fn over(move w: Wire) -> str needs { std.sys.Process } { end_of(move w).why }
 
 /// Stops it, wherever it is.
 pub fn end_wire(move w: Wire) needs { std.sys.Process } { std.sys.PipeChild.abort(move w.child) }

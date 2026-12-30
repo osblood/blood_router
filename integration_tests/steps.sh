@@ -347,4 +347,45 @@ is "a model in use too" "$(ai ai_model_delete "{\"sid\":\"$M\"}")" "a.startswith
 is "in order they go" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(ai ai_model_delete "{\"sid\":\"$M\"}") $(ai ai_connection_delete "{\"sid\":\"$C\"}")" "a == 'true true true'"
 is "no call was made" "$(ai ai_call_count '{"req":{}}') $(ai ai_call_totals '{"req":{}}')" "a.startswith('0 ') and '\"calls\": 0' in a.replace(':0', ': 0').replace(':  ', ': ')"
 
+# Real calls: a small cheap model behind hero_router, at its door for programs that know OpenAI. A few hundred tokens in all.
+C=$(row ai_connection_set '{"name":"test_real","endpoint":"service:hero_router/rpc","protocol":"openai","key_name":""}')
+D=$(row ai_connection_set '{"name":"test_none","endpoint":"http://127.0.0.1:9/v1","protocol":"openai","key_name":""}')
+M1=$(row ai_model_set '{"name":"test_gone","kind":"completion","model":"test_no_such","connection":"test_real"}')
+M2=$(row ai_model_set '{"name":"test_dead","kind":"completion","model":"x","connection":"test_none"}')
+M3=$(row ai_model_set '{"name":"test_live","kind":"completion","model":"deepseek-flash-or","connection":"test_real"}')
+A=$(row ai_alias_set '{"name":"test_role","models":["test_dead","test_gone","test_live"]}')
+say() { printf '[{"role":"user","content":"%s","tool_call_id":""}]' "$1"; }
+is "a chat goes on to the model that answers" "$(ai ai_chat "{\"req\":{\"name\":\"test_role\",\"max_tokens\":600,\"messages\":$(say 'Reply with the single word OK.')}}")" "'OK' in a['text'] and [bool(x['error']) for x in a['call']['attempts']] == [True, True, False] and a['call']['model'] == 'test_live' and a['call']['output_tokens'] > 0 and a['finish_reason'] == 'stop'"
+is "one that did not connect is last now" "$(ai ai_resolve '{"req":{"name":"test_role"}}')" "a['chain'] == ['test_gone', 'test_live', 'test_dead']"
+is "a tool is called" "$(ai ai_chat "{\"req\":{\"name\":\"test_live\",\"max_tokens\":600,\"messages\":$(say 'Weather in Gent? Use the tool.'),\"tool_choice\":\"required\",\"tools\":[{\"name\":\"weather\",\"description\":\"of a city\",\"parameters\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"city\\\":{\\\"type\\\":\\\"string\\\"}}}\"}]}}")" "a['tool_calls'][0]['name'] == 'weather' and 'Gent' in json.loads(a['tool_calls'][0]['arguments'])['city'] and a['finish_reason'] == 'tool_calls'"
+is "no model at all" "$(ai ai_chat "{\"req\":{\"name\":\"test_gone\",\"messages\":$(say x)}}")" "a.startswith('error -32603: no model of \`test_gone\` answered: test_gone: provider test_real: not found: HTTP 404')"
+ID="test_call_$$"
+EVENTS=$(curl -sSN -m 60 --unix-socket "$DOOR" "http://localhost/api/aimodels/events?call_id=$ID" & sleep 0.3; ai ai_chat_start "{\"req\":{\"name\":\"test_live\",\"call_id\":\"$ID\",\"max_tokens\":600,\"messages\":$(say 'Count from 1 to 5.')}}" >/dev/null; wait)
+is "a chat is followed while it comes" "$(printf %s "$EVENTS" | python3 -c '
+import json, sys
+e = [json.loads(l[6:]) for l in sys.stdin if l.startswith("data: ")]
+print(json.dumps([e[0]["event"], e[-1]["event"], "".join(x["text"] for x in e if x["event"] == "chat.delta") == e[-1]["text"], "5" in e[-1]["text"]]))')" "a == ['chat.attempt', 'chat.done', True, True]"
+is "and is in the log" "$(ai ai_call_get "{\"call_id\":\"$ID\"}")" "a['status'] == 'ok' and a['caller'] == 'local'"
+v1() { curl -sS -m 60 -w ' %{http_code}' --unix-socket "$HOME/hero/var/sockets/local/$1/rpc.sock" "http://localhost/v1/$2" "${@:3}"; }
+is "programs that know OpenAI" "$(v1 "$SERVICE" chat/completions -H 'Authorization: Bearer x' -d '{"model":"test_live","max_tokens":600,"messages":[{"role":"user","content":"Reply with the single word OK."}]}' | sed 's/ 200$//')" "'OK' in a['choices'][0]['message']['content'] and a['object'] == 'chat.completion' and a['model'] == 'test_live' and a['usage']['total_tokens'] > 0"
+is "and Anthropic" "$(v1 "$SERVICE" messages -d '{"model":"test_live","max_tokens":600,"system":"Be short.","messages":[{"role":"user","content":[{"type":"text","text":"Reply with the single word OK."}]}]}' | sed 's/ 200$//')" "a['content'][-1]['type'] == 'text' and 'OK' in a['content'][-1]['text'] and a['stop_reason'] == 'end_turn' and a['id'].startswith('msg_')"
+is "as a stream" "$(v1 "$SERVICE" chat/completions -N -d '{"model":"test_live","stream":true,"max_tokens":600,"messages":[{"role":"user","content":"Reply with the single word OK."}]}' | python3 -c '
+import json, sys
+t = [l[6:].split(" 200")[0].strip() for l in sys.stdin if l.startswith("data: ")]
+c = [json.loads(x) for x in t if x != "[DONE]"]
+print(json.dumps([t[-1], "".join(x["choices"][0]["delta"].get("content", "") for x in c), c[-1]["choices"][0]["finish_reason"], c[-1]["usage"]["total_tokens"] > 0]))')" "a[0] == '[DONE]' and 'OK' in a[1] and a[2] == 'stop' and a[3]"
+is "and one of Anthropic" "$(v1 "$SERVICE" messages -N -d '{"model":"test_live","stream":true,"max_tokens":600,"messages":[{"role":"user","content":"Reply with the single word OK."}]}' | grep '^event: ' | uniq | tr '\n' ' ')" "a.startswith('event: message_start event: content_block_start event: content_block_delta') and a.strip().endswith('event: content_block_stop event: message_delta event: message_stop')"
+both() { for s in hero_router "$SERVICE"; do v1 "$s" "$@"; echo; done; }
+SAME=""
+for p in chat/completions messages; do
+    for b in '{}' '{"model":"test_nope","messages":[{"role":"user","content":"x"}]}' '{"model":"fast"}' '{"model":"fast","messages":[{"role":"user","content":[{"type":"audio"}]}]}' '{"model":"fast","messages":[{"role":"user","content":"x"}],"tool_choice":"f"}'; do
+        SAME="$SAME$(both $p -d "$b" | uniq | wc -l)"
+    done
+done
+is "refusals are those of hero_router" "$SAME$(both models/test_nope | uniq | wc -l)$(both models/fast | uniq | wc -l)$(both models -H 'X-Hero-Person: x' | uniq | wc -l)" "a == '1' * 13 or a == 1111111111111"
+is "no web search without a role for it" "$(ai ai_web_search '{"req":{"query":"blood"}}')$(ai ai_web_fetch '{"req":{"url":"http://127.0.0.1/"}}')" "'no alias or model named' in a and 'public host' in a"
+is "no vectors, sound or picture either" "$(ai ai_embed '{"req":{"name":"test_live","texts":["a"]}}')$(ai ai_speak '{"req":{"name":"test_live","text":"a"}}')$(ai ai_image '{"req":{"name":"test_live","prompt":"a"}}')" "'is a completion model, not a embedding model' in a and 'not a tts model' in a and 'not a image model' in a"
+is "a test measures and is kept" "$(ai ai_model_test '{"req":{"model":"test_live","samples":1,"prompt_tokens":200,"output_tokens":100}}')$(ai ai_benchmark_list '{"model":"test_live"}')" "json.loads(a.split('][')[0] + ']')[0]['ok'] and json.loads(a.split('][')[0] + ']')[0]['latency_ms'] > 0 and a.count('tested_at') == 2"
+is "they all go again" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(for m in $M1 $M2 $M3; do ai ai_model_delete "{\"sid\":\"$m\"}"; done) $(for c in $C $D; do ai ai_connection_delete "{\"sid\":\"$c\"}"; done)" "a.split() == ['true'] * 6"
+
 echo "$good steps are good"

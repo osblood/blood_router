@@ -8,14 +8,30 @@ priv const STICKY: str = "ai_sticky"
 priv const ENDPOINTS: str = "ai_endpoints"
 priv const DAY: i64 = 86400
 
-/// The header with the key of a connection. A secret may hold several keys with a comma between: they take turns.
-pub fn key_header(c: AiConnection) -> Option<(str, str, str)> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
-    if c.key_name.is_empty() { return .None }
+priv fn key_pool(c: AiConnection) -> Vec<str> needs { sql.Db, router.Sealer, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
     let kept = if router.secrets.find(c.key_name)? is .Some(k) { k.value.clone() } else { "" }
     let pool: Vec<str> = []
     for k in kept.split(",") { let one = k.trim().clone(); if !one.is_empty() && !pool.contains(one) { pool.push(one) } }
+    pool
+}
+
+/// The name under which a key rests after a refusal; the key itself is not in it.
+pub fn bench_name(name: str, key: str) -> str { "key:$name:${router.mark(key)}" }
+/// How many keys of a connection do not rest.
+pub fn fresh_keys(c: AiConnection) -> u64 needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Clock } {
+    let pool = key_pool(c) catch { rpcbin.Fault { .. } => [] }
+    [k.clone() for k in pool if !Windows.is_down(bench_name(c.key_name, k), router.now())].len()
+}
+
+/// The header with the key of a connection. A secret may hold several keys with a comma between: they take turns, and one
+/// that was refused rests.
+pub fn key_header(c: AiConnection) -> Option<(str, str, str)> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    if c.key_name.is_empty() { return .None }
+    let pool = key_pool(c)?
     if pool.is_empty() { fail store.refused("secret `${c.key_name}` is not set") }
-    let one = pool[Windows.turn(c.key_name, pool.len())].clone()
+    let fresh = [k.clone() for k in pool if !Windows.is_down(bench_name(c.key_name, k), router.now())]
+    let some = if fresh.is_empty() { pool } else { fresh }
+    let one = some[Windows.turn(c.key_name, some.len())].clone()
     .Some(if c.protocol == AiConnectionType.Anthropic { ("x-api-key", "", one) } else { ("Authorization", "Bearer ", one) })
 }
 

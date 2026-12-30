@@ -41,8 +41,8 @@ pub fn order_of_calls(all: Vec<AiCandidate>, skip: Vec<str>, down: Vec<str>) -> 
     out
 }
 
-/// `test`: a route with nothing fresh to go on is measured first, which costs money and time.
-pub fn resolve(req: AiResolveArgs) -> AiResolution needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+/// `test` is not looked at here: `test_unknown` measures first.
+pub fn resolve(req: AiResolveArgs) -> AiResolution needs { Windows, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
     let max_age = if req.max_age_s > 0 { req.max_age_s.to_i64() } else { 86400 }
     let all = setup()?
     let known = named(all.aliases, req.name)
@@ -70,10 +70,6 @@ pub fn resolve(req: AiResolveArgs) -> AiResolution needs { Windows, sql.Db, stor
             let now = router.now()
             let live = Windows.view(route, now)
             let j = judge(a, m.kind, live, last, now, max_age)
-            if req.test && (j.verdict == AiCandidateVerdict.Untested || j.verdict == AiCandidateVerdict.Stale || j.verdict == AiCandidateVerdict.Error) {
-                last = .Some(test_route(m, pinned, AiModelTestArgs { model: name.clone(), provider: pinned.clone() })?)
-                j = judge(a, m.kind, live, last, router.now(), max_age)
-            }
             if Windows.is_down(route, now) { down.push(route.clone()) }
             out.candidates.push(AiCandidate { sticky: if pinned.is_empty() { sticky_of(route)? } else { "" }, route, model: name.clone(), provider: pinned.clone(), verdict: j.verdict, reason: j.reason.clone(), source: j.source,
                 benchmark_at: if last is .Some(b) { .Some(b.tested_at) } else { .None }, latency_ms: j.latency, throughput_prompt: j.prompt, throughput_output: j.output })

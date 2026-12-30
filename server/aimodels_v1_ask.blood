@@ -1,0 +1,219 @@
+/// The two forms in which other programs ask for a chat, OpenAI and Anthropic, as a chat of ours.
+namespace router.aimodels
+
+pub struct NotTaken { pub why: str }
+pub struct V1Ask { pub args: AiChatArgs, pub stream: bool }
+
+priv fn fault(why: str) -> NotTaken { NotTaken { why: why.clone() } }
+/// Nothing, and `null`, are the same.
+priv fn has(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { !(x is .Null) } else { false } }
+priv fn whole(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(x) { (x.as_f64() ?? 0.0).to_i64() } else { 0 } }
+priv fn part_of(v: std.json.Value, key: str) -> f64 { router.sub(v, key).as_f64() ?? 0.0 }
+priv fn at_least_0(n: i64) -> u32 { if n <= 0 { 0 } else { small(n.to_u64()) } }
+/// A text, or JSON as a text.
+priv fn as_text(v: std.json.Value, key: str, none: str) -> str {
+    let x = router.sub(v, key)
+    if x is .Null { return none.clone() }
+    if x.as_str() is .Some(s) { if s.trim().is_empty() { none.clone() } else { s.clone() } } else { std.json.encode(x) }
+}
+
+priv fn a_message(role: str, content: str) -> AiChatMessage { AiChatMessage { role: role.clone(), content: content.clone(), tool_call_id: "" } }
+priv fn a_part(kind: str) -> AiContentPart { AiContentPart { kind: kind.clone(), url: "" } }
+
+/// `data:<mime>;base64,<data>`.
+priv fn data_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("data:") { return .None }
+    let at = url.find(",") catch { std.NotFound => return .None }
+    let meta = url[5..at].clone()
+    if !meta.ends_with(";base64") || meta.len() == 7 || at + 1 == url.len() { return .None }
+    .Some((meta[0..meta.len() - 7].clone(), url[at + 1..url.len()].clone()))
+}
+
+priv fn image_part(img: std.json.Value) -> AiContentPart {
+    let url = if img.as_str() is .Some(s) { s.clone() } else { router.raw_text(img, "url") }
+    let p = if data_url(url) is .Some(d) { AiContentPart { mime_type: d.0.clone(), data: d.1.clone(), ..a_part("image_base64") } } else { AiContentPart { url: url.clone(), ..a_part("image_url") } }
+    p.detail = router.raw_text(img, "detail")
+    p
+}
+
+priv fn openai_content(role: str, c: std.json.Value) -> (str, Vec<AiContentPart>) fails { NotTaken } {
+    if c is .Null { return ("", []) }
+    if c.as_str() is .Some(s) { return (s.clone(), []) }
+    if !c.is_array() { fail fault("message content must be a string, null, or array") }
+    let (text, parts, only_text): (str, Vec<AiContentPart>, bool) = ("", [], true)
+    for x in router.elements(c) {
+        match router.raw_text(x, "type") {
+            "text" => { let t = router.raw_text(x, "text"); text.push(t); parts.push(AiContentPart { text: t, ..a_part("text") }) },
+            "image_url" => {
+                if role != "user" { fail fault("only user messages may carry image_url parts") }
+                only_text = false
+                parts.push(image_part(router.sub(x, "image_url")))
+            },
+            k => fail fault("unsupported OpenAI content part type `$k`"),
+        }
+    }
+    if only_text || role != "user" { (text, []) } else { ("", parts) }
+}
+
+priv fn openai_stop(v: std.json.Value) -> Option<Vec<str>> fails { NotTaken } {
+    if v is .Null { return .None }
+    if v.as_str() is .Some(s) { return .Some([s.clone()]) }
+    if !v.is_array() { fail fault("stop must be a string or an array of strings") }
+    let out: Vec<str> = []
+    for x in router.elements(v) { if x.as_str() is .Some(s) { out.push(s.clone()) } else { fail fault("stop array elements must be strings") } }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn openai_choice(v: std.json.Value) -> str fails { NotTaken } {
+    if v is .Null { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if !v.is_object() { fail fault("tool_choice must be a string or object") }
+    if router.sub(router.sub(v, "function"), "name").as_str() is .Some(s) { s.clone() } else { fail fault("tool_choice object must name function.name") }
+}
+
+pub fn ask_of_openai(v: std.json.Value) -> V1Ask fails { NotTaken } {
+    if router.raw_text(v, "model").trim().is_empty() { fail fault("model is empty") }
+    let r = AiChatArgs { name: router.raw_text(v, "model"), context_name: .Some("openai_compat"), temperature: part_of(v, "temperature"), top_p: part_of(v, "top_p") }
+    for m in router.elements(router.sub(v, "messages")) {
+        let role = router.raw_text(m, "role")
+        if role == "developer" { role = "system" }
+        let (content, parts) = openai_content(role, router.sub(m, "content"))?
+        let calls = [AiToolCall { id: router.raw_text(t, "id"), name: router.raw_text(router.sub(t, "function"), "name"), arguments: as_text(router.sub(t, "function"), "arguments", "{}") } for t in router.elements(router.sub(m, "tool_calls"))]
+        r.messages.push(AiChatMessage { role, content, parts, tool_calls: calls, tool_call_id: router.raw_text(m, "tool_call_id") })
+    }
+    r.max_tokens = at_least_0(whole(v, if has(v, "max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" }))
+    r.tools = [AiTool { name: router.raw_text(f, "name"), description: router.raw_text(f, "description"), parameters: as_text(f, "parameters", "") } for f in [router.sub(t, "function") for t in router.elements(router.sub(v, "tools"))]]
+    let form = router.sub(v, "response_format")
+    match router.raw_text(form, "type") { "json_object" => r.json = true, "json_schema" => r.schema = std.json.encode(router.sub(form, "json_schema")), _ => () }
+    r.thinking = router.raw_text(v, "reasoning_effort")
+    if r.thinking == "none" { r.thinking = "off" }
+    r.stop = openai_stop(router.sub(v, "stop"))?
+    r.tool_choice = openai_choice(router.sub(v, "tool_choice"))?
+    V1Ask { args: r, stream: router.is_yes(v, "stream") }
+}
+
+// Anthropic.
+
+priv fn texts_of(v: std.json.Value) -> Vec<str> { [router.raw_text(b, "text") for b in router.elements(v) if b.get_view("text") is .Some(_)] }
+
+priv fn system_of(v: std.json.Value) -> str fails { NotTaken } {
+    if v is .Null { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if !v.is_array() { fail fault("system must be a string or an array of text blocks") }
+    std.text.join([t.clone() for t in texts_of(v) if !t.is_empty()], "\n\n")
+}
+
+priv fn source_part(word: str, b: std.json.Value) -> AiContentPart fails { NotTaken } {
+    if b.get_view("source") is .None { fail fault("$word block is missing source") }
+    let s = router.sub(b, "source")
+    let title: Option<str> = if router.sub(b, "title").as_str() is .Some(t) { .Some(t.clone()) } else { .None }
+    match router.raw_text(s, "type") {
+        "base64" => AiContentPart { mime_type: router.raw_text(s, "media_type"), data: router.raw_text(s, "data"), filename: title, ..a_part("${word}_base64") },
+        "url" => AiContentPart { url: router.raw_text(s, "url"), filename: title, ..a_part("${word}_url") },
+        k => fail fault("unsupported $word source type `$k`"),
+    }
+}
+
+priv fn result_text(c: std.json.Value) -> str {
+    if c is .Null { return "" }
+    if c.as_str() is .Some(s) { return s.clone() }
+    if !c.is_array() { return std.json.encode(c) }
+    std.text.join([router.raw_text(b, "text") for b in router.elements(c) if b.get_view("text") is .Some(_) && one_of(router.raw_text(b, "type"), ["text", ""])], "\n")
+}
+
+priv fn from_assistant(c: std.json.Value) -> AiChatMessage fails { NotTaken } {
+    let m = a_message("assistant", "")
+    for b in router.elements(c) {
+        match router.raw_text(b, "type") {
+            "text" => m.content.push(router.raw_text(b, "text")),
+            "thinking" | "redacted_thinking" => (),
+            "tool_use" => m.tool_calls.push(AiToolCall { id: router.raw_text(b, "id"), name: router.raw_text(b, "name"), arguments: as_text(b, "input", "{}") }),
+            k => fail fault("unsupported assistant content block `$k`"),
+        }
+    }
+    m
+}
+
+/// The results of tools go before what the person says.
+priv fn from_user(c: std.json.Value) -> Vec<AiChatMessage> fails { NotTaken } {
+    let out: Vec<AiChatMessage> = []
+    let (m, only_text) = (a_message("user", ""), true)
+    for b in router.elements(c) {
+        match router.raw_text(b, "type") {
+            "tool_result" => out.push(AiChatMessage { tool_call_id: router.raw_text(b, "tool_use_id"), ..a_message("tool", result_text(router.sub(b, "content"))) }),
+            "text" => { let t = router.raw_text(b, "text"); m.content.push(t); m.parts.push(AiContentPart { text: t, ..a_part("text") }) },
+            "image" => { only_text = false; m.parts.push(source_part("image", b)?) },
+            "document" => { only_text = false; m.parts.push(source_part("file", b)?) },
+            k => fail fault("unsupported user content block `$k`"),
+        }
+    }
+    if m.parts.is_empty() { return out }
+    if only_text { m.parts = [] } else { m.content = "" }
+    out.push(m)
+    out
+}
+
+priv fn anthropic_choice(v: std.json.Value) -> str fails { NotTaken } {
+    if v is .Null { return "" }
+    if v.as_str() is .Some(s) { return if s == "any" { "required" } else { s.clone() } }
+    if !v.is_object() { fail fault("tool_choice must be a string or object") }
+    let kind = router.sub(v, "type")
+    let .Some(k) = kind.as_str() else { fail fault("tool_choice object missing type") }
+    match k {
+        "auto" | "none" => k.clone(),
+        "any" => "required",
+        "tool" => if router.sub(v, "name").as_str() is .Some(n) { n.clone() } else { fail fault("tool_choice type=tool needs name") },
+        x => fail fault("unsupported tool_choice type `$x`"),
+    }
+}
+
+priv fn anthropic_thinking(v: std.json.Value) -> str fails { NotTaken } {
+    let t = router.sub(v, "thinking")
+    if t is .Null { return "" }
+    if !t.is_object() { fail fault("thinking must be an object") }
+    let kind = router.sub(t, "type")
+    let .Some(k) = kind.as_str() else { fail fault("thinking object missing type") }
+    match k {
+        "disabled" => "off",
+        "enabled" => { let n = whole(t, "budget_tokens"); if n >= 10000 { "high" } else if n >= 4000 { "medium" } else { "low" } },
+        "adaptive" => { let e = router.raw_text(router.sub(v, "output_config"), "effort"); if e.is_empty() { "medium" } else { e } },
+        x => fail fault("unsupported thinking type `$x`"),
+    }
+}
+
+pub fn ask_of_anthropic(v: std.json.Value) -> V1Ask fails { NotTaken } {
+    if router.raw_text(v, "model").trim().is_empty() { fail fault("model is empty") }
+    let r = AiChatArgs { name: router.raw_text(v, "model"), context_name: .Some("anthropic_compat"), max_tokens: at_least_0(whole(v, "max_tokens")), temperature: part_of(v, "temperature"), top_p: part_of(v, "top_p") }
+    let system = system_of(router.sub(v, "system"))?
+    if !system.is_empty() { r.messages.push(a_message("system", system)) }
+    for m in router.elements(router.sub(v, "messages")) {
+        let (role, c) = (router.raw_text(m, "role"), router.sub(m, "content"))
+        if c is .Null || c.as_str() is .Some(_) || (role != "user" && role != "assistant") { r.messages.push(a_message(role, router.raw_text(m, "content"))) }
+        else if !c.is_array() { fail fault("$role content must be a string or array") }
+        else if role == "assistant" { r.messages.push(from_assistant(c)?) }
+        else { r.messages.append_move(from_user(c)?) }
+    }
+    // A tool without a schema is one of the provider itself, which we do not have.
+    r.tools = [AiTool { name: router.raw_text(t, "name"), description: router.raw_text(t, "description"), parameters: as_text(t, "input_schema", "") } for t in router.elements(router.sub(v, "tools")) if has(t, "input_schema")]
+    if has(v, "top_k") { r.top_k = .Some(at_least_0(whole(v, "top_k"))) }
+    let stop = router.texts(router.sub(v, "stop_sequences"))
+    if !stop.is_empty() { r.stop = .Some(stop) }
+    r.tool_choice = anthropic_choice(router.sub(v, "tool_choice"))?
+    r.thinking = anthropic_thinking(v)?
+    V1Ask { args: r, stream: router.is_yes(v, "stream") }
+}
+
+test "a chat of OpenAI" {
+    let a = ask_of_openai(std.json.Value.parse("{\"model\":\"fast\",\"stream\":true,\"max_completion_tokens\":7,\"stop\":\"x\",\"reasoning_effort\":\"none\",\"response_format\":{\"type\":\"json_object\"},\"tool_choice\":{\"function\":{\"name\":\"f\"}},\"tools\":[{\"function\":{\"name\":\"f\",\"parameters\":{\"a\":1}}}],\"messages\":[{\"role\":\"developer\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QQ==\"}}]},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"\"}}]}]}")?)?
+    assert a.stream && a.args.max_tokens == 7 && a.args.thinking == "off" && a.args.json && a.args.tool_choice == "f" && a.args.tools[0].parameters == "{\"a\":1}"
+    assert a.args.messages[0].role == "system" && a.args.messages[0].content == "ab" && a.args.messages[1].parts[0].kind == "image_base64" && a.args.messages[1].parts[0].data == "QQ==" && a.args.messages[2].tool_calls[0].arguments == "{}"
+}
+
+test "a chat of Anthropic" {
+    let a = ask_of_anthropic(std.json.Value.parse("{\"model\":\"m\",\"system\":[{\"text\":\"s\"}],\"max_tokens\":9,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":5000},\"tool_choice\":{\"type\":\"any\"},\"tools\":[{\"name\":\"f\",\"input_schema\":{}},{\"name\":\"web_search\"}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"f\",\"input\":{\"x\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"go\"},{\"type\":\"tool_result\",\"tool_use_id\":\"c\",\"content\":[{\"type\":\"text\",\"text\":\"7\"}]}]}]}")?)?
+    let m = a.args.messages.clone()
+    assert m.len() == 4 && m[0].content == "s" && m[1].tool_calls[0].arguments == "{\"x\":1}" && m[2].role == "tool" && m[2].content == "7" && m[3].content == "go"
+    assert a.args.thinking == "medium" && a.args.tool_choice == "required" && a.args.tools.len() == 1 && !a.stream
+    let why = try { let _ = ask_of_anthropic(std.json.Value.parse("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"audio\"}]}]}")?)?; "" } catch { NotTaken { why } => why, std.json.Bad { .. } => "json" }
+    assert why == "unsupported user content block `audio`"
+}

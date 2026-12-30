@@ -1,0 +1,578 @@
+/// The calls that are no chat: vectors, order, speech, pictures, films and realtime. All go the same way: the routes of the
+/// role are tried in order, each try is measured, and the call is in the log.
+namespace router.aimodels
+
+priv const MOST_64: u64 = 67108864
+priv const SPEAK_PIECE: u64 = 49152
+
+priv struct NoGo { priv why: str }
+/// A call on its way through its routes.
+priv struct Trip { priv call: AiCallRecord, priv paths: Vec<Path> = [], priv start: i64 = 0, priv cost: f64 = 0.0, priv pin: str = "" }
+@derive(Copy) priv struct Counts { priv input: u64 = 0, priv output: u64 = 0, priv ttft_ms: u64 = 0, priv cost: f64 = 0.0, priv audio_ms: u64 = 0 }
+
+pub fn id_or_new(id: str, kind: AiModelType) -> str needs { Windows, std.sys.Clock, std.sys.Random } { if id.is_empty() { new_call_id(word_of(kind)) } else { id.clone() } }
+
+/// `pin`: only a route on this very model may answer, since vectors of two models do not compare.
+priv fn begin(kind: AiModelType, name: str, id: str, caller: str, pin: str) -> Trip
+    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+{
+    if name.is_empty() { fail store.refused("name is empty: give a role or a model profile") }
+    check_call_id(id)?
+    let t = Trip { pin: pin.clone(), call: AiCallRecord { call_id: id.clone(), kind, name: name.clone(), model_id: "", status: .Running, started_at: rpcbin.Time { secs: router.now() }, caller: caller.clone() } }
+    let all = setup()?
+    for key in resolve(AiResolveArgs { name: name.clone() })?.chain {
+        let p = path_of(key, kind, all) catch { NoPath { why } => {
+            let (m, pinned) = split_route(key)
+            t.call.attempts.push(AiCallAttempt { model: m, provider: pinned, error: why })
+            continue
+        } }
+        if pin.is_empty() || p.model.model == pin { t.paths.push(p) }
+    }
+    t
+}
+
+priv fn go(mut t: Trip) needs { std.sys.Clock } { t.start = std.sys.Clock.wall().ns }
+
+priv fn there(mut t: Trip, p: Path, n: Counts) needs { Windows, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let total = since(t.start)
+    let s = Sample { at: router.now(), ok: true, input: n.input, output: n.output, ttft_ms: if n.ttft_ms > 0 { n.ttft_ms } else { total }, total_ms: total }
+    Windows.note(p.key, s)
+    let tries = t.call.attempts.clone()
+    tries.push(AiCallAttempt { model: p.model.name.clone(), provider: p.pinned.clone(), ttft_ms: small(s.ttft_ms), total_ms: small(total) })
+    t.call = AiCallRecord { status: .Ok, model: p.model.name.clone(), provider: p.pinned.clone(), model_id: p.model.model.clone(), input_tokens: small(n.input), output_tokens: small(n.output), ttft_ms: small(s.ttft_ms), total_ms: small(total),
+        throughput_prompt: small(s.prompt_speed()), throughput_output: small(s.output_speed()), audio_ms: small(n.audio_ms), attempts: tries, ..t.call.clone() }
+    put_cost(mut t.call, n.cost, false)
+    keep_call(t.call)?
+}
+
+priv fn failed(mut t: Trip, p: Path, why: str) needs { Windows, std.sys.Clock } {
+    let total = since(t.start)
+    Windows.note(p.key, Sample { at: router.now(), total_ms: total, error: why.clone() })
+    t.call.attempts.push(AiCallAttempt { model: p.model.name.clone(), provider: p.pinned.clone(), error: why.clone(), total_ms: small(total) })
+}
+
+/// No route answered.
+priv fn nobody(mut t: Trip) -> rpcbin.Fault needs { sql.Db } {
+    let name = t.call.name.clone()
+    t.call.status = .Failed
+    t.call.error = if !t.call.attempts.is_empty() { "no model of `$name` answered: ${std.text.join(["${route_of(a.model, a.provider)}: ${a.error}" for a in t.call.attempts], "; ")}" }
+        else if t.pin.is_empty() { "`$name` has no model to call" } else { "`$name` has no route on model `${t.pin}`" }
+    keep_call(t.call) catch { rpcbin.Fault { text, .. } => t.call.error.push(" ($text)") }
+    broke(t.call.error)
+}
+
+/// Asks a provider; anything but a good answer is why not.
+priv fn ask_kind(p: Path, verb: str, path: str, body: Vec<u8>, kind: str, secs: u64) -> router.WebAnswer needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let key = key_header(p.to) catch { rpcbin.Fault { .. } => fail NoGo { why: "not available on this Hero: connection `${p.to.name}` has no key (${p.to.key_name} is not set)" } }
+    let address = "${address_of(p.to)}$path"
+    let a = router.web(router.WebAsk { address: address.clone(), verb: verb.clone(), key, body: body.clone(), body_kind: kind.clone(), secs }) catch { router.NoWeb { why, late, .. } => fail NoGo { why: "$address: ${if late { "timed out" } else { why }}" } }
+    if a.status < 200 || a.status >= 300 { fail NoGo { why: trouble_of(p.to.name, a.status, a.head, a.text()).text } }
+    a
+}
+
+priv fn ask_json(p: Path, path: str, body: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    json_of(p, ask_kind(p, "", path, std.bytes.of_str(body), "application/json", secs)?.text())?
+}
+
+priv fn json_of(p: Path, text: str) -> std.json.Value fails { NoGo } {
+    let v = std.json.Value.parse(text) catch { _ => fail NoGo { why: "unexpected response from ${p.to.name}: not JSON" } }
+    let e = router.sub(v, "error")
+    if !(e is .Null) { fail NoGo { why: "unexpected response from ${p.to.name}: ${if router.raw_text(e, "message").is_empty() { "provider returned error object" } else { router.raw_text(e, "message") }}" } }
+    v
+}
+
+priv fn unpack(what: str, text: str) -> Vec<u8> fails { rpcbin.Fault } {
+    if text.len() > MOST_64 { fail store.refused("$what is larger than 64 MiB") }
+    let t = text.trim().clone()
+    let at = t.find(";base64,") ?? t.len()
+    let bare = if at < t.len() { t[at + 8..t.len()].clone() } else { t }
+    std.enc.base64_decode_vec_with(std.bytes.of_str(bare), .Standard, .Strict) catch { std.Malformed { .. } => fail store.refused("$what is not base64") }
+}
+
+// Vectors and order.
+
+pub fn embed(r: AiEmbedArgs, caller: str) -> AiEmbedResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.texts.is_empty() { fail store.refused("texts is empty") }
+    let t = begin(.Embedding, r.name, id_or_new(r.call_id, .Embedding), caller, r.model.trim())?
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<(Vec<AiVector>, u64), str> = try { .Ok(embed_once(p, r.texts, r.dimensions)?) } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => {
+                there(mut t, p, Counts { input: g.1 })?
+                if g.0.len() != r.texts.len() { fail broke("`${p.key}` returned ${g.0.len()} vectors for ${r.texts.len()} texts") }
+                return AiEmbedResult { model_id: p.model.model.clone(), dimensions: small(g.0[0].values.len()), vectors: g.0.clone(), call: t.call.clone() }
+            },
+        }
+    }
+    fail nobody(mut t)
+}
+
+/// The vectors in the order of the texts, and the tokens that were read.
+priv fn embed_once(p: Path, texts: Vec<str>, dims: u32) -> (Vec<AiVector>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let v = ask_json(p, "/embeddings", "{\"model\":${q(p.model.model)},\"input\":${std.json.encode(texts)}${if dims > 0 { ",\"dimensions\":$dims" } else { "" }}}", 120)?
+    if !router.sub(v, "data").is_array() { fail NoGo { why: "unexpected response from ${p.to.name}: no `data` array in response" } }
+    let all: Vec<(u64, AiVector)> = []
+    for d in router.elements(router.sub(v, "data")) {
+        if !router.sub(d, "embedding").is_array() { fail NoGo { why: "unexpected response from ${p.to.name}: missing `embedding` array on data entry" } }
+        // They are numbers of 32 bits, whatever was written.
+        all.push((count(d, "index") ?? 0, AiVector { values: [(x.as_f64() ?? 0.0).to_f32().to_f64() for x in router.elements(router.sub(d, "embedding"))] }))
+    }
+    all.sort_by() { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    ([x.1.clone() for x in all], count(router.sub(v, "usage"), "prompt_tokens") ?? 0)
+}
+
+pub fn rerank(r: AiRerankArgs, caller: str) -> AiRerankResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.query.trim().is_empty() { fail store.refused("query is empty") }
+    if r.documents.is_empty() { fail store.refused("documents is empty") }
+    let t = begin(.Rerank, r.name, id_or_new(r.call_id, .Rerank), caller, "")?
+    let most = if r.top_n > 0 { ",\"top_n\":${r.top_n}" } else { "" }
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<(Vec<AiRerankItem>, u64), str> = try { .Ok(rerank_once(p, "{\"model\":${q(p.model.model)},\"query\":${q(r.query)},\"documents\":${std.json.encode(r.documents)}$most}")?) } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => { there(mut t, p, Counts { input: g.1 })?; return AiRerankResult { model_id: p.model.model.clone(), results: g.0.clone(), call: t.call.clone() } },
+        }
+    }
+    fail nobody(mut t)
+}
+
+priv fn rerank_once(p: Path, body: str) -> (Vec<AiRerankItem>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let v = ask_json(p, "/rerank", body, 120)?
+    if !router.sub(v, "results").is_array() { fail NoGo { why: "unexpected response from ${p.to.name}: no `results` array in response" } }
+    let out: Vec<AiRerankItem> = []
+    for x in router.elements(router.sub(v, "results")) {
+        let .Some(i) = count(x, "index") else { fail NoGo { why: "unexpected response from ${p.to.name}: missing `index` on result entry" } }
+        let score = if x.get_view("relevance_score") is .Some(s) { s.as_f64() } else { router.sub(x, "score").as_f64() }
+        let .Some(f) = score else { fail NoGo { why: "unexpected response from ${p.to.name}: missing `relevance_score` on result entry" } }
+        out.push(AiRerankItem { index: small(i), score: f.to_f32().to_f64() })
+    }
+    out.sort_by() { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    (out, count(router.sub(v, "usage"), "total_tokens") ?? 0)
+}
+
+// Speech.
+
+priv struct Said { priv text: str, priv language: str = "", priv secs: f64 = 0.0 }
+
+pub fn transcribe(r: AiTranscribeArgs, caller: str) -> AiTranscribeResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let audio = unpack("audio", r.audio)?
+    if audio.is_empty() { fail store.refused("audio is empty") }
+    write_down(r.name, id_or_new(r.call_id, .Stt), caller, audio, r.filename.trim(), r.language.trim(), r.prompt.trim())?
+}
+
+priv fn write_down(name: str, id: str, caller: str, audio: Vec<u8>, file: str, language: str, prompt: str) -> AiTranscribeResult
+    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+{
+    let t = begin(.Stt, name, id, caller, "")?
+    let named_as = if file.is_empty() { "audio.wav" } else { file.clone() }
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<Said, str> = try { .Ok(if p.to.protocol == AiConnectionType.HeroVoice { hear_here(p, audio, named_as)? } else { hear(p, audio, named_as, language, prompt)? }) } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => {
+                there(mut t, p, Counts { audio_ms: (std.num.max(g.secs, 0.0) * 1000.0).round().to_u64() })?
+                return AiTranscribeResult { model_id: p.model.model.clone(), text: g.text.clone(), language: g.language.clone(), duration_s: g.secs, call: t.call.clone() }
+            },
+        }
+    }
+    fail nobody(mut t)
+}
+
+/// A form with a file, as a browser sends it.
+priv fn form(fields: Vec<(str, str)>, file: str, data: Vec<u8>, edge: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for (k, v) in fields { b.push_bytes(std.bytes.of_str("--$edge\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n")) }
+    if !file.is_empty() {
+        b.push_bytes(std.bytes.of_str("--$edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${file.replace("\"", "_").replace("\r", "_").replace("\n", "_")}\"\r\nContent-Type: application/octet-stream\r\n\r\n"))
+        b.push_bytes(data)
+        b.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    b.push_bytes(std.bytes.of_str("--$edge--\r\n"))
+    b.view_of().to_vec()
+}
+
+priv fn hear(p: Path, audio: Vec<u8>, file: str, language: str, prompt: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let fields: Vec<(str, str)> = [("model", p.model.model.clone()), ("response_format", "json")]
+    if !language.is_empty() { fields.push(("language", language.clone())) }
+    if !prompt.is_empty() { fields.push(("prompt", prompt.clone())) }
+    let edge = "hero-${router.mark("${std.sys.Clock.wall().ns}")}"
+    let v = json_of(p, ask_kind(p, "", "/audio/transcriptions", form(fields, file, audio, edge), "multipart/form-data; boundary=$edge", 120)?.text())?
+    if router.sub(v, "text").as_str() is .None { fail NoGo { why: "decode failed: missing `text` field in response" } }
+    Said { text: router.raw_text(v, "text"), language: router.raw_text(v, "language"), secs: router.sub(v, "duration").as_f64() ?? 0.0 }
+}
+
+/// hero_voice on this Hero, or where the connection says.
+priv fn ask_voice(p: Path, method: str, args: str) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let here = Path { to: AiConnection { endpoint: if p.to.endpoint.trim().is_empty() { "unix://${router.Box.sockets()}/local/hero_voice/rpc.sock" } else { p.to.endpoint.clone() }, ..p.to.clone() }, ..p.clone() }
+    let a = ask_kind(here, "", "/api/voice/rpc", std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{\"args\":$args}}"), "application/json", 600) catch { NoGo { why } => fail NoGo { why: "hero_voice $method: $why" } }
+    let v = std.json.Value.parse(a.text()) catch { _ => fail NoGo { why: "hero_voice $method: not JSON" } }
+    let e = router.sub(v, "error")
+    if !(e is .Null) { fail NoGo { why: "hero_voice $method: ${if router.raw_text(e, "message").is_empty() { "error" } else { router.raw_text(e, "message") }}" } }
+    router.sub(v, "result")
+}
+
+priv fn hear_here(p: Path, audio: Vec<u8>, file: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let v = ask_voice(p, "transcribe_verbose", "{\"audio_base64\":\"${router.base64(audio)}\",\"filename\":${q(file)},\"session_id\":\"\"}")?
+    Said { text: router.raw_text(v, "text"), language: router.raw_text(v, "language") }
+}
+
+priv fn voice_of(p: Path, r: AiSpeakArgs, format: str) -> Vec<u8> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let (voice, speed) = (r.voice.trim().clone(), if r.speed > 0.0 { r.speed } else { 1.0 })
+    if p.to.protocol == AiConnectionType.HeroVoice {
+        let model = if p.model.model.trim() == "default" { "" } else { p.model.model.trim().clone() }
+        let v = ask_voice(p, "synthesize_speech", "{\"text\":${q(r.text)},\"voice\":${q(voice)},\"speed\":$speed${if model.is_empty() { "" } else { ",\"model\":${q(model)}" }}}")?
+        let .Some(s) = v.as_str() else { fail NoGo { why: "hero_voice synthesize_speech: no audio in the answer" } }
+        return unpack("audio", s) catch { rpcbin.Fault { .. } => fail NoGo { why: "hero_voice synthesize_speech: audio is not base64" } }
+    }
+    let a = ask_kind(p, "", "/audio/speech", std.bytes.of_str("{\"model\":${q(p.model.model)},\"input\":${q(r.text)},\"voice\":${q(if voice.is_empty() { "default" } else { voice })},\"response_format\":${q(format)}${if speed == 1.0 { "" } else { ",\"speed\":$speed" }}}"), "application/json", 120)?
+    if a.body.is_empty() { fail NoGo { why: "provider ${p.to.name} returned no audio" } }
+    a.body.clone()
+}
+
+/// The call, the sound, its form and the model.
+priv fn sound(r: AiSpeakArgs, id: str, caller: str) -> (AiCallRecord, Vec<u8>, str, str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.text.trim().is_empty() { fail store.refused("text is empty") }
+    let format = if r.format.trim().is_empty() { "wav" } else { r.format.trim().lower() }
+    if !one_of(format, ["wav", "mp3", "flac", "opus", "aac", "pcm"]) { fail store.refused("format `${r.format}` is not wav, mp3, flac, opus, aac or pcm") }
+    let t = begin(.Tts, r.name, id, caller, "")?
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<Vec<u8>, str> = try { .Ok(voice_of(p, r, format)?) } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => { there(mut t, p, Counts {})?; return (t.call.clone(), g, if p.to.protocol == AiConnectionType.HeroVoice { "wav" } else { format }, p.model.model.clone()) },
+        }
+    }
+    fail nobody(mut t)
+}
+
+pub fn speak(r: AiSpeakArgs, caller: str) -> AiSpeakResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let (call, audio, format, model_id) = sound(r, id_or_new(r.call_id, .Tts), caller)?
+    AiSpeakResult { call, model_id, format, audio: router.base64(audio) }
+}
+
+pub fn speak_later(r: AiSpeakArgs, caller: str) -> str needs { Windows, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.text.trim().is_empty() { fail store.refused("text is empty") }
+    let id = id_or_new(r.call_id, .Tts)
+    check_call_id(id)?
+    Windows.hand_out(Errand { kind: "speak", call_id: id.clone(), caller: caller.clone(), asked: std.json.encode(r) })
+    id
+}
+
+priv fn speak_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (id, topic) = (q(e.call_id), call_topic(e.call_id))
+    try {
+        let (call, audio, format, model) = sound(std.json.decode<AiSpeakArgs>(e.asked) ?? AiSpeakArgs {}, e.call_id, e.caller)?
+        let (at, seq): (u64, u64) = (0, 0)
+        while at < audio.len() {
+            let to = std.num.min(at + SPEAK_PIECE, audio.len())
+            rpcbin.Live.publish(topic, "speak.audio", "{\"call_id\":$id,\"seq\":$seq,\"audio\":\"${router.base64(audio[at..to])}\"}")
+            at = to
+            seq += 1
+        }
+        rpcbin.Live.finish(topic, "speak.done", "{\"call_id\":$id,\"call\":${std.json.encode(call)},\"format\":${q(format)},\"model_id\":${q(model)}}")
+    } catch { rpcbin.Fault { text, .. } => rpcbin.Live.finish(topic, "speak.done", "{\"call_id\":$id,\"error\":${q(text)}}") }
+}
+
+// Speech that comes while it is spoken: 16 bits, one channel.
+
+priv fn little(n: u64, bytes: u64) -> Vec<u8> { let out: Vec<u8> = []; let x = n; for _ in 0..bytes { out.push((x % 256).to_u8()); x = x / 256 }; out }
+
+priv fn wav(pcm: [u8], rate: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str("RIFF"))
+    b.push_bytes(little(36 + pcm.len, 4))
+    b.push_bytes(std.bytes.of_str("WAVEfmt "))
+    for (n, size) in [(16u64, 4u64), (1, 2), (1, 2), (rate.to_u64(), 4), (rate.to_u64() * 2, 4), (2, 2), (16, 2)] { b.push_bytes(little(n, size)) }
+    b.push_bytes(std.bytes.of_str("data"))
+    b.push_bytes(little(pcm.len, 4))
+    b.push_bytes(pcm)
+    b.view_of().to_vec()
+}
+
+pub fn listen_open(r: AiListenArgs, caller: str) -> str needs { Windows, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.name.is_empty() { fail store.refused("name is empty: give a role or a model profile") }
+    let id = id_or_new(r.call_id, .Stt)
+    check_call_id(id)?
+    let rate = if r.sample_rate > 0 { r.sample_rate } else { 16000 }
+    let ms = if r.partial_ms > 0 { r.partial_ms.to_u64() } else { 3000 }
+    if !Windows.open_talk(id, Talk { name: r.name.clone(), caller: caller.clone(), rate, language: r.language.trim().clone(), every: ms * rate.to_u64() * 2 / 1000, touched: router.now() }) { fail store.refused("a live transcription `$id` is already open") }
+    id
+}
+
+pub fn listen_push(r: AiListenPushArgs) needs { Windows, std.sys.Clock } fails { rpcbin.Fault } {
+    match Windows.push_talk(r.call_id, unpack("audio", r.audio)?, router.now()) {
+        .Unknown => fail missing("live transcription", r.call_id),
+        .TooLong => fail store.refused("the live transcription is longer than two hours"),
+        .Kept => (),
+        .Partial { n } => Windows.hand_out(Errand { kind: "partial", call_id: r.call_id.clone(), caller: "", asked: "$n" }),
+    }
+}
+
+/// What was said until now. When it fails, the next one may do better.
+priv fn partial_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(t) = Windows.talk(e.call_id) else { return }
+    let id = if e.call_id.len() + 8 <= 64 { "${e.call_id}-p${e.asked}" } else { new_call_id("stt") }
+    try {
+        let a = write_down(t.name, id, t.caller, wav(t.pcm[0..t.until], t.rate), "live.wav", t.language, "")?
+        rpcbin.Live.publish(call_topic(e.call_id), "listen.partial", "{\"call_id\":${q(e.call_id)},\"text\":${q(a.text)}}")
+    } catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("listen ${e.call_id}: $text") }
+    Windows.free_talk(e.call_id)
+}
+
+pub fn listen_close(id: str) -> AiTranscribeResult needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(t) = Windows.end_talk(id) else { fail missing("live transcription", id) }
+    if t.pcm.is_empty() { fail store.refused("no audio was pushed") }
+    let a = write_down(t.name, id, t.caller, wav(t.pcm[0..t.pcm.len()], t.rate), "live.wav", t.language, "") catch { rpcbin.Fault { status, code, text, data } => {
+        rpcbin.Live.finish(call_topic(id), "listen.done", "{\"call_id\":${q(id)},\"error\":${q(text)}}")
+        fail rpcbin.Fault { status, code, text, data }
+    } }
+    rpcbin.Live.finish(call_topic(id), "listen.done", "{\"call_id\":${q(id)},\"call\":${std.json.encode(a.call)},\"text\":${q(a.text)},\"language\":${q(a.language)}}")
+    a
+}
+
+// Pictures.
+
+priv const SHAPES: [str; 14] = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"]
+
+/// A picture in an answer: its address, or itself.
+priv fn picture(url: str) -> AiMedia {
+    let at = url.find(",") ?? 0
+    if url.starts_with("data:") && at > 0 { let mime = url[5..at].clone()
+        AiMedia { mime: mime.split(";")[0].clone(), data: url[at + 1..url.len()].clone() }
+    } else { AiMedia { url: url.clone() } }
+}
+
+/// Ideogram has a form of its own, and gives addresses that are gone soon: the pictures are fetched.
+priv fn draw_ideogram(p: Path, prompt: str, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    let edge = "hero-${router.mark("${std.sys.Clock.wall().ns}")}"
+    let v = json_of(p, ask_kind(p, "", "/generate", form([("text_prompt", prompt.clone()), ("rendering_speed", "DEFAULT")], "", [], edge), "multipart/form-data; boundary=$edge", secs)?.text())?
+    let out: Vec<AiMedia> = []
+    for d in router.elements(router.sub(v, "data")) {
+        let url = router.raw_text(d, "url")
+        if url.is_empty() { continue }
+        let a = router.web(router.WebAsk { address: url.clone(), secs, follow: true }) catch { router.NoWeb { why, .. } => fail NoGo { why: "$url: $why" } }
+        if a.status != 200 { fail NoGo { why: "$url: HTTP ${a.status}" } }
+        out.push(AiMedia { mime: router.header_in(a.head, "content-type"), data: router.base64(a.body) })
+    }
+    if out.is_empty() { fail NoGo { why: "decode failed: no image URLs in Ideogram `data`" } }
+    (out, "")
+}
+
+priv fn draw(p: Path, r: AiImageArgs, refs: Vec<str>, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+    if address_of(p.to).contains("ideogram") { return draw_ideogram(p, r.prompt, secs)? }
+    let content = if refs.is_empty() { q(r.prompt) } else { "[{\"type\":\"text\",\"text\":${q(r.prompt)}},${std.text.join(["{\"type\":\"image_url\",\"image_url\":{\"url\":${q(u)}}}" for u in refs], ",")}]" }
+    let how: Vec<str> = []
+    if !r.aspect_ratio.trim().is_empty() { how.push("\"aspect_ratio\":${q(r.aspect_ratio.trim())}") }
+    if !r.size.trim().is_empty() { how.push("\"image_size\":${q(r.size.trim())}") }
+    let v = ask_json(p, "/chat/completions", "{\"model\":${q(p.model.model)},\"messages\":[{\"role\":\"user\",\"content\":$content}],\"modalities\":[\"image\",\"text\"]${if how.is_empty() { "" } else { ",\"image_config\":{${std.text.join(how, ",")}}" }}}", secs)?
+    let choices = router.elements(router.sub(v, "choices"))
+    if choices.is_empty() { fail NoGo { why: "decode failed: no `choices` array in response" } }
+    let m = router.sub(choices[0], "message")
+    let out: Vec<AiMedia> = []
+    let parts = router.elements(router.sub(m, "images"))
+    for x in router.elements(router.sub(m, "content")) { if router.raw_text(x, "type") == "image_url" { parts.push(x.clone()) } }
+    for x in parts { let url = router.raw_text(router.sub(x, "image_url"), "url"); if !url.is_empty() { out.push(picture(url)) } }
+    let text = router.raw_text(m, "content")
+    if out.is_empty() { fail NoGo { why: "no image came back${if text.is_empty() { "" } else { ": $text" }}" } }
+    (out, text)
+}
+
+pub fn image(r: AiImageArgs, id: str, caller: str) -> AiImageResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.prompt.trim().is_empty() { fail store.refused("prompt is empty") }
+    let shape = r.aspect_ratio.trim()
+    if !shape.is_empty() && !(for s in SHAPES { if s == shape { break true } } else { false }) { fail store.refused("aspect_ratio `$shape` is not one the router knows") }
+    if !one_of(r.size.trim(), ["", "0.5K", "1K", "2K", "4K"]) { fail store.refused("size `${r.size.trim()}` is not 0.5K, 1K, 2K or 4K") }
+    let refs: Vec<str> = []
+    for x in r.references {
+        let one = x.trim().clone()
+        if one.starts_with("http://") || one.starts_with("https://") { refs.push(one); continue }
+        let bytes = unpack("reference", one)?
+        let after = if one.starts_with("data:") { one[5..one.len()].clone() } else { "image/png" }
+        let mime = after.split(";")[0].clone()
+        refs.push("data:$mime;base64,${router.base64(bytes)}")
+    }
+    let t = begin(.Image, r.name, id, caller, "")?
+    t.call.context_name = r.context_name.clone() ?? ""
+    t.call.context_path = r.context_path.clone() ?? ""
+    for p in t.paths.clone() {
+        go(mut t)
+        let got: std.Result<(Vec<AiMedia>, str), str> = try { .Ok(draw(p, r, refs, if r.timeout_s > 0 { r.timeout_s.to_u64() } else { 300 })?) } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => { there(mut t, p, Counts {})?; return AiImageResult { model_id: p.model.model.clone(), images: g.0.clone(), text: g.1.clone(), call: t.call.clone() } },
+        }
+    }
+    fail nobody(mut t)
+}
+
+pub fn image_later(r: AiImageArgs, caller: str) -> str needs { Windows, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.prompt.trim().is_empty() { fail store.refused("prompt is empty") }
+    let id = id_or_new(r.call_id, .Image)
+    check_call_id(id)?
+    Windows.hand_out(Errand { kind: "image", call_id: id.clone(), caller: caller.clone(), asked: std.json.encode(r) })
+    id
+}
+
+priv fn image_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = try { "\"result\":${std.json.encode(image(std.json.decode<AiImageArgs>(e.asked) ?? AiImageArgs {}, e.call_id, e.caller)?)}" } catch { rpcbin.Fault { text, .. } => "\"error\":${q(text)}" }
+    rpcbin.Live.finish(call_topic(e.call_id), "image.done", "{\"call_id\":${q(e.call_id)},$said}")
+}
+
+// Films: a provider works on one for minutes, so it is asked again and again.
+
+priv const FILM_EVERY: u64 = 5000000000
+priv const FILM_MOST: i64 = 10800
+
+priv fn film_state(word: str) -> AiVideoStatus { if word.is_empty() { .Queued } else { std.json.decode<AiVideoStatus>(q(word)) ?? .InProgress } }
+priv fn is_over(s: AiVideoStatus) -> bool { match s { .Completed | .Failed | .Cancelled | .Expired => true, _ => false } }
+
+pub fn video_start(r: AiVideoArgs, caller: str) -> str needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.prompt.trim().is_empty() { fail store.refused("prompt is empty") }
+    let id = id_or_new(r.call_id, .Video)
+    let t = begin(.Video, r.name, id, caller, "")?
+    for p in t.paths.clone() {
+        go(mut t)
+        let b = Pairs { all: [("model", q(p.model.model)), ("prompt", q(r.prompt))] }
+        if r.seconds > 0 { b.put("seconds", "\"${r.seconds}\"") }
+        if !r.size.trim().is_empty() { b.put("size", q(r.size.trim())) }
+        if !r.reference.trim().is_empty() { b.put("input_reference", q(r.reference.trim())) }
+        let got: std.Result<std.json.Value, str> = try {
+            let v = ask_json(p, "/videos", b.text(), 120)?
+            if router.raw_text(v, "id").is_empty() { fail NoGo { why: "the provider returned no job id: ${std.json.encode(v)}" } }
+            .Ok(v)
+        } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(v) => {
+                there(mut t, p, Counts {})?
+                t.call.status = .Running
+                keep_call(t.call)?
+                Windows.put_film(id, Film { at: p.to.clone(), started: router.now(), job: AiVideoJob { call: t.call.clone(), model_id: p.model.model.clone(), upstream_id: router.raw_text(v, "id"), status: film_state(router.raw_text(v, "status")), progress: small(count(v, "progress") ?? 0) } })
+                return id
+            },
+        }
+    }
+    fail nobody(mut t)
+}
+
+priv fn film_path(f: Film) -> Path { Path { key: "", model: AiModel { name: f.job.call.model.clone(), kind: .Video, model: f.job.model_id.clone(), connection: f.at.name.clone() }, pinned: "", to: f.at.clone() } }
+
+/// Asks for all that are not over, again and again.
+pub fn watch_films() needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(FILM_EVERY) {
+            for (id, f) in Windows.films() { if !is_over(f.job.status) { look_at_film(id, f) catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("video $id: $text") } } }
+        }
+    }
+}
+
+priv fn look_at_film(id: str, film: Film) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let f = film.clone()
+    let p = film_path(f)
+    let late = router.now() - f.started >= FILM_MOST
+    let why = ""
+    try {
+        let v = json_loose(ask_kind(p, "GET", "/videos/${f.job.upstream_id}", [], "", 120)?.text())?
+        f.job.status = film_state(router.raw_text(v, "status"))
+        f.job.progress = small(count(v, "progress") ?? 0)
+        let e = router.sub(v, "error")
+        why = if e.as_str() is .Some(s) { s.clone() } else { router.raw_text(e, "message") }
+    } catch { NoGo { why: w } => { if !late { return () }; f.job.status = .Failed; f.job.progress = 0; why = w } }
+    if late && !is_over(f.job.status) { f.job.status = .Failed }
+    let good = f.job.status == AiVideoStatus.Completed
+    if good { f.job.progress = 100 }
+    if is_over(f.job.status) {
+        f.job.error = if good { "" } else if why.is_empty() { "the job ended ${word_of(f.job.status)}" } else { why }
+        f.job.call.total_ms = small((router.now() - f.started).to_u64() * 1000)
+        f.job.call.status = if good { .Ok } else { .Failed }
+        f.job.call.error = f.job.error.clone()
+        keep_call(f.job.call)?
+    }
+    let said = "\"status\":${std.json.encode(f.job.status)},\"progress\":${f.job.progress}"
+    if said != f.told { f.told = said.clone(); rpcbin.Live.publish(call_topic(id), "video.progress", "{\"call_id\":${q(id)},$said}") }
+    Windows.put_film(id, f)
+    if is_over(f.job.status) { rpcbin.Live.finish(call_topic(id), "video.done", "{\"call_id\":${q(id)},\"job\":${std.json.encode(f.job)}}") }
+}
+
+/// The error of a film stands in its answer, which is a good one all the same.
+priv fn json_loose(text: str) -> std.json.Value fails { NoGo } { std.json.Value.parse(text) catch { _ => fail NoGo { why: "not JSON" } } }
+
+pub fn video_job(id: str) -> AiVideoJob needs { Windows } fails { rpcbin.Fault } { let .Some(f) = Windows.film(id) else { fail missing("video job", id) }; f.job.clone() }
+
+pub fn video_file(id: str) -> AiMedia needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(f) = Windows.film(id) else { fail missing("video job", id) }
+    if f.job.status != AiVideoStatus.Completed { fail store.refused("video `$id` is ${word_of(f.job.status)}, not completed") }
+    let a = ask_kind(film_path(f), "GET", "/videos/${f.job.upstream_id}/content", [], "", 600) catch { NoGo { why } => fail broke(why) }
+    let mime = router.header_in(a.head, "content-type")
+    AiMedia { mime: if mime.is_empty() { "video/mp4" } else { mime }, data: router.base64(a.body) }
+}
+
+// Realtime: the browser talks to the provider itself. We only get it a secret for one session, and open the line.
+
+pub fn realtime_start(r: AiRealtimeArgs, caller: str) -> AiRealtimeSession needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if !r.session.trim().is_empty() && !is_object(r.session) { fail store.refused("session must be a JSON object") }
+    let id = id_or_new(r.call_id, .Realtime)
+    let t = begin(.Realtime, r.name, id, caller, "")?
+    for p in t.paths.clone() {
+        go(mut t)
+        let s = pairs_of(r.session)
+        if !s.has("type") { s.put("type", "\"realtime\"") }
+        s.put("model", q(p.model.model))
+        let got: std.Result<(str, i64), str> = try {
+            let v = ask_json(p, "/realtime/client_secrets", "{\"session\":${s.text()}}", 30)?
+            let c = if v.get_view("client_secret") is .Some(x) { x.to_owned() } else { v }
+            if router.raw_text(c, "value").is_empty() { fail NoGo { why: "the provider returned no session secret" } }
+            .Ok((router.raw_text(c, "value"), (count(c, "expires_at") ?? 0).to_i64()))
+        } catch { NoGo { why } => .Err(why) }
+        match got {
+            .Err(why) => failed(mut t, p, why),
+            .Ok(g) => {
+                there(mut t, p, Counts {})?
+                Windows.put_line(id, Line { base: address_of(p.to), secret: g.0.clone(), ends: g.1 }, router.now())
+                return AiRealtimeSession { model_id: p.model.model.clone(), expires_at: if g.1 > 0 { .Some(rpcbin.Time { secs: g.1 }) } else { .None }, call: t.call.clone() }
+            },
+        }
+    }
+    fail nobody(mut t)
+}
+
+pub fn realtime_open(r: AiRealtimeConnectArgs) -> str needs { Windows, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if r.sdp.trim().is_empty() { fail store.refused("sdp is empty") }
+    let .Some(l) = Windows.take_line(r.call_id) else { fail missing("realtime session", r.call_id) }
+    if l.ends > 0 && l.ends <= router.now() { fail store.refused("realtime session `${r.call_id}` expired; start a new one") }
+    if !l.base.starts_with("http") { fail broke("realtime needs an http(s) endpoint, not `${l.base}`") }
+    let url = "${l.base}/realtime/calls"
+    let a = router.web(router.WebAsk { address: url.clone(), key: .Some(("Authorization", "Bearer ", l.secret.clone())), body: std.bytes.of_str(r.sdp), body_kind: "application/sdp" }) catch { router.NoWeb { why, .. } => fail broke("POST $url: $why") }
+    if a.status < 200 || a.status >= 300 { fail broke("POST $url: HTTP ${a.status}: ${a.text()}") }
+    a.text()
+}
+
+// Who does the work that nobody waits for.
+
+pub const HANDS: u64 = 24
+
+pub fn work() needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let .Some(e) = Windows.take_errand(500000000) else { continue }
+            match e.kind { "chat" => chat_errand(e), "speak" => speak_errand(e), "image" => image_errand(e), "partial" => partial_errand(e), "bye" => bye_errand(e), _ => () }
+        }
+    }
+}
+
+test "sound with its head" {
+    let w = wav([1u8, 2, 3, 4], 16000)
+    assert w.len() == 48 && w[4] == 40 && w[24] == 128 && w[25] == 62 && w[40] == 4 && w[44] == 1
+}
+
+test "a form and a picture" {
+    assert std.text.from_utf8_lossy(form([("a", "1")], "x\".wav", [65u8], "E")) == "--E\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--E\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x_.wav\"\r\nContent-Type: application/octet-stream\r\n\r\nA\r\n--E--\r\n"
+    assert picture("data:image/png;base64,QQ==").mime == "image/png" && picture("data:image/png;base64,QQ==").data == "QQ==" && picture("https://x/y").url == "https://x/y"
+}
