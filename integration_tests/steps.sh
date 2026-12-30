@@ -138,7 +138,7 @@ is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test
 is "the farm is not asked yet" "$(dir freshness_list '{"args":{"names":["hero_db"]}}')" "'not written yet' in a"
 is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
 is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
-is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
+is "a method that is not written says so" "$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
 door() { curl -sS -m 10 --unix-socket "$DOOR" "http://x$1" "${@:2}" 2>&1 || true; }
@@ -182,4 +182,11 @@ is "it sees only the catalog" "$(sql "SELECT name FROM sqlite_schema" 1000)" "no
 is "it changes nothing" "$(sql "DELETE FROM run")$(sql "DROP TABLE run")$(sql "SELECT count(*) FROM run")" "a.count('-32602') == 2 and 'columns' in a"
 is "one without end is stopped" "$(sql "SELECT count(*) FROM method a, method b WHERE instr(a.body || b.body, 'nothing has this') > 0")" "'interrupted' in a"
 is "and leaves no process behind" "$(pgrep -fc -- '--catalog-ask' || true)" "a == 0"
+
+is "a new look at everything" "$(call services discovery_scan)" "a is None or a == ''"
+is "what a service carries" "$(call services metadata_get "{\"req\":{\"hero\":\"\",\"service\":\"$SERVICE\"}}")" "len(a['hash']) == 64 and 'catalog' in a['domains'] and a['methods'] > 500"
+is "its apps by kind" "$(call services happ_list '{"req":{"hero":"local","kind":"happs2"}}')" "all(h['kind'] == 'happs2' and h['service'] for h in a)"
+is "its reference" "$(call services service_markdown "{\"service_id\":\"$SERVICE\"}" | wc -c)" "a > 300000"
+is "it has a door of its own" "$(call services service_markdown "{\"service_id\":\"$SERVICE\"}" | grep -c 'no HTTP socket' || true)" "a == 0"
+is "the registry is asked for" "$(call services manifest_sync)$(call services manifest_sync_status)" "'running' in a or 'done' in a"
 echo "$good steps are good"

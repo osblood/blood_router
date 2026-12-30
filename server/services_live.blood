@@ -51,7 +51,7 @@ priv fn wanted(x: router.Seen, filter: ServiceFindArgs) -> bool {
     match filter.status { .None => true, .Some(.Healthy) => x.info is .Some(_), .Some(.Inactive) => x.info is .None, _ => false }
 }
 
-pub layer ServicesApi.Live: ServicesApi needs { router.Box, router.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+pub layer ServicesApi.Live: ServicesApi needs { rpcbin.Caller, router.catalog.Shelf, router.servicedir.Desk, router.Box, router.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
     fn service_list() -> std.Vec<ServiceEntry> fails { rpcbin.Fault } {
         let t = router.now()
         [entry(x, t) for x in router.scan(router.Box.sockets())]
@@ -83,19 +83,69 @@ pub layer ServicesApi.Live: ServicesApi needs { router.Box, router.Interfaces, s
         if x.info is .None { return ServiceProbe { checked_at: t, error: "$name: ${x.problem}" } }
         ServiceProbe { answers: true, serves_method: router.Interfaces.serves(name, std.text.trim(req.domain), std.text.trim(req.method)), checked_at: t }
     }
-    fn service_markdown(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_markdown")? }
+    fn service_markdown(service_id: str) -> str fails { rpcbin.Fault } {
+        let x = one(service_id)?
+        let .Some(i) = x.info else { fail no_definitions() }
+        let text = std.text.from_utf8(rpcbin.ask_meta(x.path, rpcbin.META_API)?) ?? ""
+        let api = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail no_definitions() }
+        let own = x.path.replace("/rpc_bin.sock", "/rpc.sock")
+        let at = if std.sys.Fs.exists(own) ?? false { Place { socket: own } } else { Place { socket: "${router.Box.sockets()}/local/${router.Box.facts().name}/rpc.sock", front: "/local/${x.name}", own: false } }
+        markdown_of(x, at, i.version, api)
+    }
     fn service_html(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_html")? }
-    fn service_kill(service_id: str) fails { rpcbin.Fault } { rpcbin.not_made("service_kill")? }
-    fn discovery_scan() fails { rpcbin.Fault } { rpcbin.not_made("discovery_scan")? }
-    fn discovery_clean() -> u32 fails { rpcbin.Fault } { rpcbin.not_made("discovery_clean")? }
-    fn discovery_stale_list() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("discovery_stale_list")? }
-    fn metadata_list(hero: str) -> std.Vec<ServiceMetadata> fails { rpcbin.Fault } { rpcbin.not_made("metadata_list")? }
-    fn metadata_get(req: MetadataRef) -> ServiceMetadata fails { rpcbin.Fault } { rpcbin.not_made("metadata_get")? }
-    fn happ_list(req: HappListArgs) -> std.Vec<HappOffer> fails { rpcbin.Fault } { rpcbin.not_made("happ_list")? }
-    fn metadata_openrpc(req: MetadataRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("metadata_openrpc")? }
-    fn metadata_pack(req: MetadataRef) -> MetadataPack fails { rpcbin.Fault } { rpcbin.not_made("metadata_pack")? }
-    fn metadata_file_list(req: MetadataRef) -> std.Vec<MetadataFile> fails { rpcbin.Fault } { rpcbin.not_made("metadata_file_list")? }
-    fn metadata_file(req: MetadataFileRef) -> rpcbin.Bin fails { rpcbin.Fault } { rpcbin.not_made("metadata_file")? }
-    fn manifest_sync() fails { rpcbin.Fault } { rpcbin.not_made("manifest_sync")? }
-    fn manifest_sync_status() -> SyncStatus fails { rpcbin.Fault } { rpcbin.not_made("manifest_sync_status")? }
+    fn service_kill(service_id: str) fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        let x = one(service_id)?
+        std.sys.Fs.remove(x.path) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 9, code: -32603, text: "${x.path}: $kind" } }
+    }
+    fn discovery_scan() fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        router.catalog.Shelf.look(true)?
+    }
+    fn discovery_clean() -> u32 fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        clean_stale()
+    }
+    fn discovery_stale_list() -> std.Vec<str> fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        stale()
+    }
+    fn metadata_list(hero: str) -> std.Vec<ServiceMetadata> fails { rpcbin.Fault } {
+        listed(hero)?
+    }
+    fn metadata_get(req: MetadataRef) -> ServiceMetadata fails { rpcbin.Fault } {
+        for s in listed(req.hero)? { if s.r#service == req.r#service { return s.clone() } }
+        fail store.refused("no running service ${req.r#service}")
+    }
+    fn happ_list(req: HappListArgs) -> std.Vec<HappOffer> fails { rpcbin.Fault } {
+        let out: Vec<HappOffer> = []
+        for s in listed(req.hero)? {
+            if req.kind != .Happs2 { for h in s.happs { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs, happ: h.clone() }) } }
+            if req.kind != .Happs { for h in s.happs2 { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs2, happ: h.clone() }) } }
+        }
+        out
+    }
+    fn metadata_openrpc(req: MetadataRef) -> str fails { rpcbin.Fault } {
+        documents(req.hero, req.r#service)?
+    }
+    fn metadata_pack(req: MetadataRef) -> MetadataPack fails { rpcbin.Fault } {
+        let p = carried(req.hero, req.r#service)?
+        MetadataPack { hash: rpcbin.hex(p.hash), packed: rpcbin.Bin { bytes: p.packed.clone() } }
+    }
+    fn metadata_file_list(req: MetadataRef) -> std.Vec<MetadataFile> fails { rpcbin.Fault } {
+        [MetadataFile { path: f.path.clone(), size: f.data.len() } for f in files_of(req.hero, req.r#service)?]
+    }
+    fn metadata_file(req: MetadataFileRef) -> rpcbin.Bin fails { rpcbin.Fault } {
+        for f in files_of(req.hero, req.r#service)? { if f.path == req.path { return rpcbin.Bin { bytes: f.data.clone() } } }
+        fail store.refused("${req.r#service} has no file ${req.path}")
+    }
+    fn manifest_sync() fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        // One at a time: who asks while it runs, gets that one.
+        if sync_status().phase == .Running { return () }
+        router.servicedir.Desk.add("$SYNC${router.servicedir.new_id()?}", .Refresh, [])
+    }
+    fn manifest_sync_status() -> SyncStatus fails { rpcbin.Fault } {
+        sync_status()
+    }
 }

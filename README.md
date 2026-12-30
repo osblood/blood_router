@@ -17,7 +17,7 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | Part | State |
 | --- | --- |
 | JSON to packed calls and back, for any service, from its own definitions (`lib/json_wire`) | done; the same method ids as each running service |
-| `services` | list, find, get, OpenRPC and probe, from the sockets that are here. Not: metadata, happs, documents, kill, stale list, manifest sync |
+| `services` | list, find, get, OpenRPC and probe, from the sockets that are here; the reference in markdown; what each service carries (files, apps, flows), read from the service itself; sockets nobody listens on; the registry, through `lab services sync`. `service_kill` and `discovery_clean` are written, but no test runs them, since they take away sockets of this Hero. Not written: `service_html`, which needs the web files |
 | `router` | status, info, whoami, surfaces (methods only, not pages). Not: logs, MCP, drive, upgrade, restart |
 | `sessions` | open, get, may, close. Not: another Hero, groups, the rights of another machine (it has none until `remoting` is written) |
 | `users` | the rows with their rules, `user_view_*`, `user_mine`. Not: connecting devices, guest passes, callers |

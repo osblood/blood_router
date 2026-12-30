@@ -1,0 +1,183 @@
+/// The reference of a service in markdown: every domain with how to call it, its methods and its types. The same text as
+/// hero_router makes.
+namespace router.services
+
+priv const DEEPEST: u64 = 32
+
+/// The text of `first`, or of `second` when there is no `first`.
+priv fn either(v: std.json.Value, first: str, second: str) -> str { if v.get_view(first) is .Some(x) { x.as_str() ?? "" } else { router.raw_text(v, second) } }
+
+/// `a/b/C` is `C`.
+priv fn last_step(at: str) -> str { let steps = at.split("/"); steps[steps.len() - 1].clone() }
+
+/// The types of a document by their names. A `$ref` elsewhere is not followed: the generators of the schemas make none.
+priv struct Types { priv all: Map<str, std.json.Value> }
+priv fn types_in(spec: std.json.Value) -> Types {
+    let all: Map<str, std.json.Value> = Map.new()
+    for m in router.members(router.sub(router.sub(spec, "components"), "schemas")) { let _ = all.insert(m.key.clone(), m.node.clone()) }
+    Types { all }
+}
+
+/// What a `$ref` names, or the schema itself.
+priv fn Types.real(t: Types, s: std.json.Value) -> std.json.Value {
+    let at = router.raw_text(s, "$$ref")
+    if at.is_empty() { return s.clone() }
+    t.all.get(last_step(at)) ?? s.clone()
+}
+
+priv fn Types.label(t: Types, s: std.json.Value, depth: u64) -> str {
+    if depth > DEEPEST { return "any" }
+    let at = router.raw_text(s, "$$ref")
+    if !at.is_empty() { return last_step(at) }
+    let kind = router.sub(s, "type")
+    if kind.as_str() is .Some(k) { return if k == "array" { "Array<${t.label(router.sub(s, "items"), depth + 1)}>" } else { k } }
+    if kind.is_array() { return std.text.join(router.texts(kind), " | ") }
+    if s.get_view("properties") is .Some(_) { "object" } else { "any" }
+}
+
+/// The table of the fields of an object, with those of what is in it. Or the values of a choice.
+priv fn Types.table(t: Types, s: std.json.Value, depth: u64) -> str {
+    if depth > 3 { return "" }
+    let real = t.real(s)
+    let choice = router.sub(real, "enum")
+    if choice.is_array() { return "Enum values: ${std.text.join([if v.as_str() is .Some(x) { "`\"$x\"`" } else { "`${router.canonical(v)}`" } for v in router.elements(choice)], ", ")}\n\n" }
+    if router.raw_text(real, "type") == "array" { return if real.get_view("items") is .Some(i) { t.table(i, depth + 1) } else { "" } }
+    let fields = router.sub(real, "properties")
+    if !(fields is .Object { .. }) { return "" }
+    let must = router.texts(router.sub(real, "required"))
+    let gap = ""
+    for _ in 0..depth { gap.push("  ") }
+    let out = "$gap| Field | Type | Required | Description |\n$gap|-------|------|----------|-------------|\n"
+    let inner = ""
+    for f in router.members(fields) {
+        let own = t.real(f.node)
+        let values = router.sub(own, "enum")
+        let which = if values.is_array() { " (enum: ${std.text.join(["`$x`" for x in router.texts(values)], ", ")})" } else { "" }
+        out.push("$gap| `${f.key}` | `${t.label(f.node, depth + 1)}` | ${if must.contains(f.key) { "yes" } else { "no" }} | ${router.raw_text(own, "description")}$which |\n")
+        let more = if own.get_view("properties") is .Some(_) { true } else if router.raw_text(own, "type") == "array" { t.real(router.sub(own, "items")).get_view("properties") is .Some(_) } else { false }
+        if more { inner.push("$gap**`${f.key}` items:**\n\n${t.table(f.node, depth + 1)}") }
+    }
+    "$out\n$inner"
+}
+
+/// The types that are named in a schema, and in those types, in the order they are met.
+priv fn Types.named(t: Types, s: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > DEEPEST { return () }
+    let at = router.raw_text(s, "$$ref")
+    let real = t.real(s)
+    if !at.is_empty() {
+        let name = last_step(at)
+        if out.contains(name) { return () }
+        out.push(name)
+    } else if real.get_view("items") is .Some(i) { t.named(i, mut out, depth + 1) }
+    for f in router.members(router.sub(real, "properties")) { t.named(f.node, mut out, depth + 1) }
+}
+
+priv fn Types.example(t: Types, s: std.json.Value, depth: u64) -> str {
+    if depth > DEEPEST || s is .Null { return "null" }
+    let real = t.real(s)
+    match router.raw_text(real, "type") {
+        "string" => { let all = router.elements(router.sub(real, "enum")); if all.len() > 0 && all[0].as_str() is .Some(x) { router.json_text(x) } else { "\"...\"" } },
+        "integer" => "0",
+        "number" => "0.0",
+        "boolean" => "false",
+        "array" => if real.get_view("items") is .Some(i) { "[${t.example(i, depth + 1)}]" } else { "[]" },
+        _ => "{${std.text.join(["${router.json_text(f.key)}:${t.example(f.node, depth + 1)}" for f in router.members(router.sub(real, "properties"))], ",")}}",
+    }
+}
+
+/// JSON with an item on each line, as serde_json writes it.
+priv fn pretty(v: std.json.Value, gap: str) -> str {
+    let more = "$gap  "
+    let parts: Vec<str> = if v.is_array() { ["$more${pretty(x, more)}" for x in router.elements(v)] } else { ["$more${router.json_text(m.key)}: ${pretty(m.node, more)}" for m in router.members(v)] }
+    if v.is_array() { if parts.is_empty() { "[]" } else { "[\n${std.text.join(parts, ",\n")}\n$gap]" } }
+    else if v is .Object { .. } { if parts.is_empty() { "{}" } else { "{\n${std.text.join(parts, ",\n")}\n$gap}" } }
+    else { router.canonical(v) }
+}
+
+priv fn put_method(t: Types, m: std.json.Value, domain: str, mut out: str, mut named: Vec<str>) {
+    let name = if router.raw_text(m, "name").is_empty() { "unknown" } else { router.raw_text(m, "name") }
+    out.push("#### `$domain.$name`\n\n")
+    let line = either(m, "summary", "description")
+    if !line.is_empty() { out.push("$line\n\n") }
+    let params = router.elements(router.sub(m, "params"))
+    let given: Vec<str> = []
+    if params.is_empty() { out.push("**Parameters:** none\n\n") } else {
+        out.push("**Parameters:**\n\n| Name | Type | Required | Description |\n|------|------|----------|-------------|\n")
+        let tables = ""
+        for p in params {
+            let own = if router.raw_text(p, "name").is_empty() { "?" } else { router.raw_text(p, "name") }
+            let s = router.sub(p, "schema")
+            out.push("| `$own` | `${t.label(s, 0)}` | ${if router.is_yes(p, "required") { "yes" } else { "no" }} | ${either(p, "summary", "description")} |\n")
+            t.named(s, mut named, 0)
+            let fields = t.table(s, 0)
+            if !fields.is_empty() { tables.push("**`$own` schema:**\n\n$fields\n") }
+            given.push("${router.json_text(own)}:${t.example(s, 0)}")
+        }
+        out.push("\n$tables")
+    }
+    let s = router.sub(router.sub(m, "result"), "schema")
+    out.push("**Result:** `${t.label(s, 0)}`\n\n")
+    let fields = t.table(s, 0)
+    if !fields.is_empty() { out.push("**Result schema:**\n\n$fields\n") }
+    t.named(s, mut named, 0)
+    let call = "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":${router.json_text(name)},\"params\":${if given.is_empty() { "[]" } else { "{${std.text.join(given, ",")}}" }}}"
+    out.push("**Example:**\n```json\n${pretty(std.json.Value.parse(call) ?? std.json.Value.Null, "")}\n```\n\n")
+}
+
+/// How to call it: at its own HTTP socket, or through the router when it only has one for packed calls.
+priv fn put_connection(domain: str, x: Place, mut out: str) {
+    out.push(if x.own { "### Connection\n\nThis domain is addressed under its own path segment, `/api/$domain/…`, on the service's Unix socket.\n\n" } else { "### Connection\n\nThis service has no HTTP socket of its own: the router takes the call and passes it on.\n\n" })
+    let (socket, front) = (x.socket.clone(), x.front.clone())
+    out.push("```bash\n# The spec this document was generated from\ncurl --unix-socket $socket \\\n  http://localhost$front/api/$domain/openrpc.json\n\n# One JSON-RPC call\n")
+    out.push("curl --unix-socket $socket \\\n  -X POST http://localhost$front/api/$domain/rpc \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"METHOD_NAME\",\"params\":[]}'\n```\n\n")
+}
+
+/// Where a service takes HTTP calls. `own`: at its own socket, else at that of the router, behind `front`.
+priv struct Place { priv socket: str, priv front: str = "", priv own: bool = true }
+
+priv fn put_domain(domain: str, spec: std.json.Value, x: Place, mut out: str) {
+    out.push("---\n\n## $domain\n\n")
+    if router.sub(router.sub(spec, "info"), "description").as_str() is .Some(line) { out.push("$line\n\n") }
+    put_connection(domain, x, mut out)
+    out.push("### Methods\n\n")
+    let t = types_in(spec)
+    let named: Vec<str> = []
+    let methods = router.elements(router.sub(spec, "methods"))
+    if methods.is_empty() { out.push("*No methods defined in this spec.*\n\n") }
+    for i in 0..methods.len() {
+        if i > 0 { out.push("---\n\n") }
+        put_method(t, methods[i], domain, mut out, mut named)
+    }
+    if named.is_empty() { return () }
+    out.push("---\n\n### Types\n\n")
+    for name in named {
+        let .Some(s) = t.all.get_view(name) else { continue }
+        out.push("#### `$domain.$name`\n\n")
+        if router.sub(s, "description").as_str() is .Some(line) { out.push("$line\n\n") }
+        let fields = t.table(s, 0)
+        out.push(if fields.is_empty() { "```json\n${pretty(s, "")}\n```\n\n" } else { "$fields\n" })
+    }
+}
+
+/// `api`: the documents of all domains, as the service gives them.
+priv fn markdown_of(x: router.Seen, at: Place, version: str, api: std.json.Value) -> str {
+    let socket = if at.own { at.socket.clone() } else { x.path.clone() }
+    let all = router.members(api)
+    let methods: u64 = 0
+    for d in all { methods += router.elements(router.sub(d.node, "methods")).len() }
+    let out = "# ${x.about.title} — RPC API Reference\n\n> **Source:** Unix socket: `$socket`  \n"
+    if !version.is_empty() { out.push("> **Version:** $version  \n") }
+    out.push("> **Status:** ${if x.info is .Some(_) { "Healthy" } else { "Inactive" }}  \n> **Domains:** ${std.text.join([d.key.clone() for d in all], ", ")}  \n> **Methods:** $methods  \n\n")
+    if !x.about.line.is_empty() { out.push("${x.about.line}\n\n") }
+    for d in all { put_domain(d.key, d.node, at, mut out) }
+    out
+}
+
+test "a method with a type in a type" {
+    let api = std.json.Value.parse("{\"d\":{\"info\":{\"description\":\"D\"},\"components\":{\"schemas\":{\"A\":{\"type\":\"object\",\"required\":[\"b\"],\"properties\":{\"b\":{\"$$ref\":\"#/components/schemas/B\"}}},\"B\":{\"type\":\"string\",\"enum\":[\"x\"]}}},\"methods\":[{\"name\":\"m\",\"params\":[{\"name\":\"a\",\"required\":true,\"schema\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/A\"}}}]}]}}")?
+    let text = markdown_of(router.Seen { name: "s", path: "/s/rpc_bin.sock", about: router.About { title: "S" } }, Place { socket: "/r.sock", front: "/local/s", own: false }, "1", api)
+    assert text.contains("Unix socket: `/s/rpc_bin.sock`") && text.contains("--unix-socket /r.sock \\\n  http://localhost/local/s/api/d/openrpc.json")
+    assert text.contains("| `a` | `Array<A>` | yes |  |\n\n**`a` schema:**\n\n  | Field |") && text.contains("  | `b` | `B` | yes |  (enum: `x`) |\n")
+    assert text.contains("  \"params\": {\n    \"a\": [\n      {\n        \"b\": \"x\"\n      }\n    ]\n  }\n}") && text.contains("**Result:** `any`") && text.contains("#### `d.B`\n\nEnum values: `\"x\"`")
+}

@@ -1,0 +1,194 @@
+/// What services carry in themselves: the text about them, their apps and their flows. It is read from the service that
+/// runs, and here only its list is kept.
+namespace router.services
+
+@derive(std.Json) priv struct NeedsFile { priv flows: Vec<str> = [] }
+@derive(std.Json) priv struct HappFile {
+    priv name: str = "", priv id: str = "", priv title: str = "", priv line: str = "", priv stage: str = "research", priv entry: str = "views/main.hview",
+    priv icon: str = "grid", priv group: str = "Apps", priv core: bool = false, priv needs: NeedsFile = NeedsFile {},
+}
+@derive(std.Json) priv struct TextFile { priv title: str = "", priv line: str = "" }
+
+/// The JSON of an OTOML file.
+priv fn as_json(data: Vec<u8>) -> str fails { router.BadToml } {
+    let text = std.text.from_utf8(data) ?? ""
+    router.toml_as_json(if text.starts_with("O:") { text[2..text.len()].clone() } else { text.clone() })?
+}
+
+/// Puts what the files say of the service in `out`. A file that cannot be read is left out.
+priv fn describe(files: Vec<rpcbin.MetaFile>, mut out: ServiceMetadata) {
+    out.line = ""
+    for f in files {
+        let steps = f.path.split("/")
+        if steps.len() < 3 || steps[0] != "services" { continue }
+        let what = steps[steps.len() - 1]
+        if steps.len() == 3 && what == "service.otoml" {
+            let t = std.json.decode<TextFile>(as_json(f.data) ?? "{}") ?? TextFile {}
+            if !t.title.is_empty() { out.title = t.title.clone() }
+            out.line = t.line.clone()
+        } else if steps.len() == 5 && what == "happ.otoml" && (steps[2] == "happs" || steps[2] == "happs2") {
+            let read: Option<HappFile> = try { .Some(std.json.decode<HappFile>(as_json(f.data)?)?) } catch { router.BadToml { .. } => .None, std.json.Bad { .. } => .None }
+            let .Some(h) = read else { continue }
+            let brief = HappBrief { name: h.name.clone(), id: h.id.clone(), title: h.title.clone(), line: h.line.clone(), icon: h.icon.clone(), group: h.group.clone(), stage: h.stage.clone(), entry: h.entry.clone(), core: h.core, flows: h.needs.flows.clone() }
+            if steps[2] == "happs" { out.happs.push(brief) } else { out.happs2.push(brief) }
+        } else if steps.len() == 5 && what == "flow.otoml" && steps[2] == "flows" {
+            let t = std.json.decode<TextFile>(as_json(f.data) ?? "{}") ?? TextFile {}
+            out.flows.push(FlowBrief { name: steps[3].clone(), title: t.title.clone(), line: t.line.clone(), path: f.path[0..f.path.len() - "/flow.otoml".len()].clone() })
+        }
+    }
+}
+
+priv struct Pack { priv hash: Vec<u8>, priv packed: Vec<u8> }
+
+/// All that a service carries, from itself. Nothing: it carries nothing, or does not run.
+priv fn pack_of(name: str) -> Option<Pack> needs { router.Box, std.sys.Net, std.sys.Fs } {
+    if !router.is_name(name) { return .None }
+    let path = router.socket_at(router.Box.sockets(), name)
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let hash = rpcbin.ask_meta(path, rpcbin.META_HASH) ?? []
+    if hash.is_empty() { return .None }
+    let packed = rpcbin.ask_meta(path, rpcbin.META_FILES) ?? []
+    if packed.is_empty() { .None } else { .Some(Pack { hash, packed }) }
+}
+
+/// Only this Hero: there is no network to others in this program yet.
+priv fn here(hero: str) fails { rpcbin.Fault } { if !(hero.is_empty() || hero == "local") { fail store.refused("this router knows no Hero `$hero`") } }
+
+priv fn carried(hero: str, name: str) -> Pack needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
+    here(hero)?
+    pack_of(name) ?? { fail store.refused("$name does not run here, or carries nothing") }
+}
+
+priv fn files_of(hero: str, name: str) -> Vec<rpcbin.MetaFile> needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
+    let p = carried(hero, name)?
+    rpcbin.unpack_meta(p.packed, p.hash) catch { rpcbin.BadMeta { what } => fail rpcbin.Fault { status: 9, code: -32603, text: what } }
+}
+
+/// Every service that runs, with what the catalog knows and what it carries.
+priv fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    here(hero)?
+    router.catalog.Shelf.look(false)?
+    let rows = provide { router.catalog.OnShelf } {
+        try { if router.catalog.hero(router.catalog.LOCAL)? is .Some(h) { router.catalog.services(h, .None)? } else { [] } } catch { e => fail store.broken(e) }
+    }
+    let out: Vec<ServiceMetadata> = []
+    for s in rows {
+        if !s.live { continue }
+        let one = ServiceMetadata { r#service: s.r#service.clone(), title: s.title.clone(), line: if router.lines_of(s.description).is_empty() { "" } else { router.lines_of(s.description)[0].clone() }, version: s.version.clone(), commit: s.commit.clone(), spec_hash: s.spec_hash.clone(), domains: s.domains.clone(), methods: s.methods }
+        if pack_of(s.r#service) is .Some(p) {
+            one.hash = rpcbin.hex(p.hash)
+            describe(rpcbin.unpack_meta(p.packed, p.hash) ?? [], mut one)
+        }
+        out.push(one)
+    }
+    out
+}
+
+/// The documents of all domains of a service, by their names.
+priv fn documents(hero: str, name: str) -> str needs { router.catalog.Shelf } fails { rpcbin.Fault } {
+    here(hero)?
+    router.catalog.Shelf.look(false)?
+    provide { router.catalog.OnShelf } {
+        try {
+            let parts: Vec<str> = []
+            if router.catalog.hero(router.catalog.LOCAL)? is .Some(h) {
+                for s in router.catalog.services(h, .Some(name.clone()))? {
+                    if s.live { for d in s.domains { if router.catalog.document(h, name, d)? is .Some(text) { parts.push("${router.json_text(d)}:$text") } } }
+                }
+            }
+            if parts.is_empty() { fail store.refused("Service not found") }
+            "{${std.text.join(parts, ",")}}"
+        } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+    }
+}
+
+/// The sockets nobody listens on: refused, not only slow. Our own are left out.
+priv fn stale() -> Vec<str> needs { router.Box, std.sys.Fs, std.sys.Net } {
+    let out: Vec<str> = []
+    let root = router.Box.sockets()
+    look_for_sockets(root, 0, router.Box.facts().name, mut out)
+    out.sort()
+    out
+}
+
+priv fn look_for_sockets(folder: str, depth: u64, own: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Net } {
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        let .Ok(about) = try std.sys.Fs.stat(path) else { continue }
+        if about.kind == .Dir { if depth < 2 && !(depth == 1 && e.name == own) { look_for_sockets(path, depth + 1, own, mut out) } }
+        else if about.kind != .File && e.name.ends_with(".sock") && is_gone(path) { out.push(path) }
+    }
+}
+
+priv fn is_gone(path: str) -> bool needs { std.sys.Net } {
+    provide { std.sys.Unix.Live } {
+        try { std.sys.Net.close_quiet(std.sys.Unix.connect(path)?); false } catch { std.sys.IoError { kind, .. } => kind == .NotFound || kind == .Other { code: std.os.ECONNREFUSED } }
+    }
+}
+
+/// Takes them away, each after another look: a service may have started again. Gives how many.
+priv fn clean_stale() -> u32 needs { router.Box, std.sys.Fs, std.sys.Net } {
+    let out: u32 = 0
+    for path in stale() { if is_gone(path) && (try std.sys.Fs.remove(path)) is .Ok(_) { out += 1 } }
+    out
+}
+
+// The registry: what the build farm publishes, in a file that every program here reads.
+
+@derive(std.Json) priv struct RegName { priv name: str = "" }
+@derive(std.Json) priv struct RegService { priv r#service: RegName = RegName {}, priv conflict: str = "" }
+@derive(std.Json) priv struct RegRepo { priv repo: str = "", priv manifest: Option<std.json.Value> = .None, priv services: Vec<RegService> = [] }
+@derive(std.Json) priv struct Registry { priv branch: str = "", priv generation: u64 = 0, priv repos: Vec<RegRepo> = [] }
+
+/// The job that asks the farm has this in front of its number.
+pub const SYNC: str = "manifest_sync_"
+priv const REGISTRY_BRANCH: str = "development"
+
+priv fn registry_file() -> str needs { router.Box } { "${router.Box.facts().home}/hero/var/registry/$REGISTRY_BRANCH.json" }
+
+priv fn report(text: str, freshness: RegistryFreshness) -> SyncReport fails { std.json.Bad } {
+    let r = std.json.decode<Registry>(text)?
+    let twice: Vec<str> = []
+    let manifests: u32 = 0
+    for one in r.repos {
+        if one.manifest is .Some(m) { if !(m is .Null) { manifests += 1 } }
+        for s in one.services {
+            if s.conflict.is_empty() { continue }
+            let pair = [one.repo.clone(), s.conflict.clone()]
+            pair.sort()
+            let line = "${s.r#service.name}: ${pair[0]}, ${pair[1]}"
+            if !twice.contains(line) { twice.push(line) }
+        }
+    }
+    twice.sort()
+    SyncReport { branch: r.branch.clone(), generation: r.generation, repos_seen: r.repos.len().to_u32(), manifests, freshness, errors: twice }
+}
+
+/// How the last job went. Before the first one: when the file was made.
+priv fn sync_status() -> SyncStatus needs { router.servicedir.Desk, router.Box, std.sys.Fs } {
+    let path = registry_file()
+    let last: Option<router.servicedir.Sheet> = .None
+    for s in router.servicedir.Desk.all() { if last is .None && s.id.starts_with(SYNC) { last = .Some(s.clone()) } }
+    let made: Option<i64> = if (try std.sys.Fs.stat(path)) is .Ok(x) { .Some(x.modified.ns / 1000000000) } else { .None }
+    let .Some(s) = last else { return SyncStatus { phase: .Idle, finished_at: if made is .Some(t) { .Some(rpcbin.Time { secs: t }) } else { .None } } }
+    if !s.ended() { return SyncStatus { phase: .Running } }
+    let at: Option<rpcbin.Time> = if s.finished_at is .Some(t) { .Some(rpcbin.Time { secs: t }) } else { .None }
+    if s.phase == .Error { return SyncStatus { phase: .Error, error: s.error.clone(), finished_at: at } }
+    // `lab` writes the file only when the farm gave another one.
+    let new = (made ?? 0) >= (s.started_at ?? 0)
+    try { SyncStatus { phase: .Done, report: .Some(report(std.sys.Fs.read_text(path)?, if new { .Fetched } else { .Unchanged })?), finished_at: at } } catch {
+        std.sys.IoError { kind, .. } => SyncStatus { phase: .Error, error: "$path: $kind", finished_at: at },
+        std.Malformed { .. } | std.json.Bad { .. } => SyncStatus { phase: .Error, error: "$path cannot be read", finished_at: at },
+    }
+}
+
+priv fn a_file(path: str, text: str) -> rpcbin.MetaFile { rpcbin.MetaFile { path: path.clone(), data: std.bytes.of_str(text) } }
+
+test "what the files of a service say, and what is twice in the registry" {
+    let out = ServiceMetadata { title: "old", line: "old" }
+    describe([a_file("services/a/service.otoml", "title = \"A\"\n"), a_file("services/a/happs/x/happ.otoml", "O:\nid = \"x\"\n[needs]\nflows = [\"f\"]\n"), a_file("services/a/happs2/y/happ.otoml", "id = 3\n"), a_file("services/a/flows/f/flow.otoml", "line = \"L\"\n")], mut out)
+    assert out.title == "A" && out.line == "" && out.happs.len() == 1 && out.happs[0].flows == ["f"] && out.happs[0].entry == "views/main.hview"
+    assert out.happs2.is_empty() && out.flows[0].path == "services/a/flows/f" && out.flows[0].line == "L"
+    let r = report("{\"branch\":\"b\",\"generation\":4,\"repos\":[{\"repo\":\"o/b\",\"manifest\":{},\"services\":[{\"service\":{\"name\":\"s\"},\"conflict\":\"o/a\"}]},{\"repo\":\"o/a\",\"services\":[]}]}", .Cached)?
+    assert r.repos_seen == 2 && r.manifests == 1 && r.errors == ["s: o/a, o/b"]
+}

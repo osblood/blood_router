@@ -164,7 +164,7 @@ priv fn job(id: str) -> Sheet needs { Desk } fails { rpcbin.Fault } { if Desk.ge
 priv fn is_core(n: str) -> bool { for c in CORE { if n == c || n.starts_with("${c}_") { return true } }; false }
 
 /// 32 random digits in the form of a UUID of version 4.
-priv fn new_id() -> str needs { std.sys.Random } fails { rpcbin.Fault } {
+pub fn new_id() -> str needs { std.sys.Random } fails { rpcbin.Fault } {
     let b = router.random(16)?
     b[6] = (b[6] & 15) | 64
     b[8] = (b[8] & 63) | 128

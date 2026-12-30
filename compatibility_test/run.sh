@@ -8,9 +8,12 @@ python3 - "$BIN" "$OURS" <<'P'
 import json, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 bin_, ours = sys.argv[1:]
-def ask(svc, domain, method, params=None):
+def ask(svc, domain, method, params=None, again=True):
     try: r = subprocess.run([bin_, 'call', svc, domain, method] + ([json.dumps(params)] if params is not None else []), capture_output=True, text=True, timeout=10)
-    except subprocess.TimeoutExpired: return f'{svc} gives no answer in 10 s'
+    except subprocess.TimeoutExpired:
+        # hero_router now and then takes much longer for what it otherwise says at once. We may not.
+        if again and svc == 'hero_router': return ask(svc, domain, method, params, False)
+        return f'{svc} gives no answer in 10 s'
     return json.loads(r.stdout) if r.returncode == 0 else r.stderr.strip()
 bad = same = 0
 def compare(what, a, b):
@@ -171,6 +174,23 @@ for m, p in [('catalog_service_get', {'svc': at('test_nope')}), ('catalog_domain
              ('catalog_query', {'req': {'sql': "SELECT m.name, m.line, m.deprecated FROM offer o JOIN method m ON m.id = o.method_id WHERE o.hero = 'local' AND o.service = 'hero_proc' ORDER BY o.domain, m.name, m.line", 'max': 0}}),
              ('catalog_query', {'req': {'sql': "SELECT f.type_name, f.name, f.kind, f.required FROM field f JOIN domain_type dt ON dt.type = f.type JOIN domain d ON d.id = dt.domain WHERE d.service = 'hero_db' ORDER BY d.name, f.type_name, f.name", 'max': 1000}})]:
     both(f'{m} {p}', 'catalog', m, p)
+# The rest of `services`: what services carry, and their reference in markdown. Not the titles: see above. hero_router may
+# be older than the list of `happs2`, and then does not give it.
+a, b = ({s['service']: s for s in ask(s, 'services', 'metadata_list', {'hero': ''})} for s in ('hero_router', ours))
+same_pack = [s for s in known if s in a and s in b and a[s]['hash'] == b[s]['hash']]
+assert len(same_pack) >= 3, same_pack
+for s in same_pack:
+    drop = [k for k in b[s] if k not in a[s]] + (['title', 'line'] if not a[s]['hash'] else ['title'] if not a[s]['line'] else []); assert set(drop) <= {'happs2', 'title', 'line'}, drop
+    compare(f'metadata of {s}', {k: v for k, v in a[s].items() if k not in drop}, {k: v for k, v in b[s].items() if k not in drop})
+    for m in ['metadata_openrpc', 'metadata_pack', 'metadata_file_list']: both(f'{m} {s}', 'services', m, {'req': {'hero': '', 'service': s}}, lambda x: json.loads(x) if isinstance(x, str) and x.startswith('{') else x)
+    if a[s]['hash']: both(f'a file of {s}', 'services', 'metadata_file', {'req': {'hero': '', 'service': s, 'path': f'services/{s}/service.otoml'}})
+def without_top(x): return x if not isinstance(x, str) or not x.startswith('# ') else ([l for l in x.split('\n---\n')[0].split('\n') if l.startswith('> ')], x.split('\n---\n')[1:])
+# Of a service without an HTTP socket hero_router makes one list of all methods, and does not say how to call them.
+import os
+with_door = [s for s in known if os.path.exists(os.path.expanduser(f'~/hero/var/sockets/local/{s}/rpc.sock'))]; assert len(with_door) >= 3, with_door
+for s in with_door: both(f'markdown of {s}', 'services', 'service_markdown', {'service_id': s}, without_top)
+for m, p in [('service_markdown', {'service_id': 'test_nope'}), ('service_kill', {'service_id': 'test_nope'}), ('metadata_get', {'req': {'hero': '', 'service': 'test_nope'}}), ('metadata_openrpc', {'req': {'hero': '', 'service': 'test_nope'}}), ('metadata_pack', {'req': {'hero': '', 'service': 'test_nope'}}),
+             ('metadata_file', {'req': {'hero': '', 'service': 'hero_proc', 'path': 'nope'}}), ('metadata_list', {'hero': 'nope'})]: both(f'{m} {p}', 'services', m, p)
 for what, pick, a, b in asked: compare(what, pick(a.result()), pick(b.result()))
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P
