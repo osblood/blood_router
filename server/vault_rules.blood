@@ -1,0 +1,233 @@
+/// What a vault is, without asking anybody: names, patterns, what it offers of what was read, and what it says when not.
+namespace router.vault
+
+pub const SYSTEM: str = "system"
+/// The repository all services share in vault 0.
+pub const SHARED_REPO: str = "default"
+pub const SHARED_ABOUT: str = "The data of every app on this Hero"
+pub const MARKER: str = ".osis_instance"
+pub const COLLECTION: str = ".collection_"
+
+/// These never share a repository: in vault 0 they have `hero_<category>`, and another vault has none of them.
+pub fn keeps_apart(category: str) -> bool { category == "communicator" }
+
+pub fn refused(text: str, data: Option<str> = .None) -> rpcbin.Fault { rpcbin.declared(0, text, data) }
+pub fn not_found(text: str) -> rpcbin.Fault { rpcbin.declared(2, text, .None) }
+pub fn taken(text: str) -> rpcbin.Fault { rpcbin.declared(3, text, .None) }
+pub fn unknown_vid(vid: u16) -> rpcbin.Fault { rpcbin.declared(5, "No vault with id $vid on this Hero.", .Some("{\"vid\":$vid}")) }
+pub fn unknown_name(name: str) -> rpcbin.Fault { rpcbin.declared(5, "No vault named $name on this Hero.", .Some("{\"name\":${std.json.encode(name)}}")) }
+pub fn not_yet() -> rpcbin.Fault { refused("Sharing vaults between Heros is not available yet (coming next): share, follow and decline arrive with the router-to-router vault messages.") }
+
+/// `Vault Lumen Ventures (lumen)`
+pub fn title(v: Vault) -> str { if v.label.is_empty() || v.label == v.name { "Vault ${v.name}" } else { "Vault ${v.label} (${v.name})" } }
+
+pub fn repo_label(r: VaultRepo) -> str {
+    if r.foundry is .Some(f) { return f.name.clone() }
+    if r.git is .Some(g) { return g.url.clone() }
+    "?"
+}
+
+pub fn osis_address(category: str, instance: str) -> str { "osis:$category/$instance" }
+pub fn collection_address(kind: str, name: str) -> str { "collection:$kind/$name" }
+
+pub fn list_instances(all: Vec<OsisInstance>) -> str { std.text.join(["${osis_address(i.category, i.instance)} in ${repo_label(i.repo)}" for i in all], ", ") }
+
+priv fn facts_of(v: Vault) -> str { "\"vid\":${v.vid},\"name\":${std.json.encode(v.name)},\"label\":${std.json.encode(v.label)}" }
+
+pub fn details(v: Vault, category: str, found: Vec<OsisInstance>) -> str {
+    let rows = ["{\"address\":${std.json.encode(osis_address(i.category, i.instance))},\"instance\":${std.json.encode(i.instance)},\"repo\":${std.json.encode(repo_label(i.repo))},\"path\":${std.json.encode(i.path)}}" for i in found]
+    "{${facts_of(v)},\"category\":${std.json.encode(category)},\"instances\":[${std.text.join(rows, ",")}]}"
+}
+
+pub fn unreadable(v: Vault, category: str, why: str) -> rpcbin.Fault {
+    refused("${title(v)} cannot be read now ($why); try again when hero_foundry answers.", .Some("{${facts_of(v)},\"category\":${std.json.encode(category)}}"))
+}
+
+pub fn offers_none(v: Vault, category: str) -> rpcbin.Fault {
+    let why = if keeps_apart(category) { "$category works in This Hero only, not in ${title(v)}." } else { "${title(v)} has no $category instance; create one or add a repository to the vault." }
+    rpcbin.declared(4, why, .Some(details(v, category, [])))
+}
+
+pub fn offers_more(v: Vault, category: str, found: Vec<OsisInstance>, would: bool) -> rpcbin.Fault {
+    let verb = if would { "would offer" } else { "offers" }
+    rpcbin.declared(7, "${title(v)} $verb ${found.len()} $category instances (${list_instances(found)}); exclude one in the vault.", .Some(details(v, category, found)))
+}
+
+pub fn is_archived(v: Vault) -> rpcbin.Fault { rpcbin.declared(6, "${title(v)} is archived; unarchive it to write in it.", .Some("{${facts_of(v)}}")) }
+
+/// 1 to 64 of a-z, 0-9 and _
+pub fn is_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false } }
+    true
+}
+
+pub fn need_slug(what: str, s: str) fails { rpcbin.Fault } { if !is_slug(s) { fail store.refused("$what ${std.json.encode(s)}: use 1 to 64 of a-z, 0-9 and _") } }
+
+/// Vault 0 before anybody changed it.
+pub fn system_vault() -> Vault {
+    let never = rpcbin.Time { secs: 0 }
+    Vault {
+        name: SYSTEM, label: "This Hero", state: .Active, origin: .Own, created_at: never, updated_at: never,
+        about: "The box's own repositories: every service's own data, together in the Foundry repository default; the communicator keeps its own.",
+    }
+}
+
+// The selection of a repository.
+
+pub struct Selection { priv include: Vec<regex.Matcher>, priv exclude: Vec<(regex.Matcher, str)> }
+
+priv fn pattern(p: str) -> regex.Matcher fails { rpcbin.Fault } {
+    let body = if p == "*" { ".*" } else { p.clone() }
+    // The patterns come from people: what is too large to prepare is looked for step by step.
+    regex.Matcher.compile("(?:$body)", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => fail store.refused("pattern ${std.json.encode(p)}: this is no regular expression") }
+}
+
+priv fn lines_of(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in list { for l in p.split("\n") { let t = std.text.trim(l); if !t.is_empty() { out.push(t.clone()) } } }
+    out
+}
+
+pub fn selection(r: VaultRepo) -> Selection fails { rpcbin.Fault } {
+    let out = Selection { include: [], exclude: [] }
+    for p in lines_of(r.include) { out.include.push(pattern(p)?) }
+    for p in lines_of(r.exclude) { out.exclude.push((pattern(p)?, "^(?:${if p == "*" { ".*" } else { p }})$$")) }
+    out
+}
+
+pub fn Selection.includes(s: Selection, address: str) -> bool {
+    if s.include.is_empty() { return true }
+    for m in s.include { if m.matches(address) { return true } }
+    false
+}
+
+/// The pattern that keeps this address out.
+pub fn Selection.kept_out_by(s: Selection, address: str) -> Option<str> {
+    for (m, text) in s.exclude { if m.matches(address) { return .Some(text.clone()) } }
+    .None
+}
+
+pub fn Selection.has(s: Selection, address: str) -> bool { s.includes(address) && s.kept_out_by(address) is .None }
+
+/// An entry as it is stored: one of the two kinds, trimmed, its introducer filled in, every pattern one that works.
+pub fn put_right(r: VaultRepo, own_key: str) -> VaultRepo fails { rpcbin.Fault } {
+    let out = r.clone()
+    if (r.git is .Some(_)) == (r.foundry is .Some(_)) { fail store.refused("a vault repository is either git or foundry, exactly one of them") }
+    if r.git is .Some(g) {
+        let url = std.text.trim(g.url)
+        if url.is_empty() { fail store.refused("a Git repository needs its url") }
+        out.git = .Some(GitRepo { url: url.clone(), branch: std.text.trim(g.branch).clone() })
+    }
+    if r.foundry is .Some(f) {
+        let name = std.text.trim(f.name)
+        if name.is_empty() { fail store.refused("a Foundry repository needs its name") }
+        let from = std.text.trim(f.introducer)
+        out.foundry = .Some(FoundryRepo { introducer: if from.is_empty() { own_key.clone() } else { from.clone() }, name: name.clone(), branch: std.text.trim(f.branch).clone() })
+    }
+    out.include = lines_of(r.include)
+    if out.include.is_empty() { out.include = ["*"] }
+    out.exclude = lines_of(r.exclude)
+    let _ = selection(out) catch { rpcbin.Fault { text, .. } => fail store.refused("${repo_label(out)}: $text") }
+    out
+}
+
+// Vault 0, and what an app gets.
+
+pub fn own_repo(name: str, own_key: str) -> VaultRepo { VaultRepo { foundry: .Some(FoundryRepo { introducer: own_key.clone(), name: name.clone() }), include: ["*"] } }
+
+/// The repository vault 0 keeps a category in.
+pub fn system_repo(category: str) -> str { if keeps_apart(category) { "hero_$category" } else { SHARED_REPO } }
+
+pub fn system_instance(category: str, own_key: str) -> OsisInstance {
+    OsisInstance { category: category.clone(), instance: SYSTEM, repo: own_repo(system_repo(category), own_key), path: "_osis/$category/$SYSTEM" }
+}
+
+/// The categories vault 0 offers from this repository, which holds `found`.
+pub fn system_offers(repo: str, found: Vec<(str, str)>) -> Vec<str> { [c.clone() for (c, i) in found if i == SYSTEM && system_repo(c) == repo] }
+
+pub fn first_foundry(v: Vault) -> Option<u64> {
+    for i in 0..v.repos.len() { if v.repos[i].foundry is .Some(_) { return .Some(i) } }
+    .None
+}
+
+/// Whether an app that opens in `v` for the first time gets its instance: the vault is ours, in use, and so is its repository.
+pub fn makes_instances(v: Vault, category: str, own_key: str) -> bool {
+    if v.state != .Active || v.origin != .Own || keeps_apart(category) { return false }
+    let .Some(i) = first_foundry(v) else { return false }
+    if v.repos[i].foundry is .Some(f) { f.introducer == own_key } else { false }
+}
+
+/// A new vault starts empty, also when one that was removed left its repository behind.
+pub fn free_repo_name(name: str, there: Vec<str>) -> str {
+    let out = "${name}_data"
+    let n: u64 = 2
+    while there.contains(out) { out = "${name}_data_$n"; n += 1 }
+    out
+}
+
+/// Several times the same instance through two entries of one repository is once.
+pub fn sorted_once(all: Vec<OsisInstance>) -> Vec<OsisInstance> {
+    let list = all.clone()
+    list.sort_by() { a, b =>
+        let first = std.text.cmp(repo_label(a.repo), repo_label(b.repo))
+        if first != .Equal { first } else { std.text.cmp(a.path, b.path) }
+    }
+    let out: Vec<OsisInstance> = []
+    for i in list {
+        if !out.is_empty() && repo_label(out[out.len() - 1].repo) == repo_label(i.repo) && out[out.len() - 1].path == i.path { continue }
+        out.push(i.clone())
+    }
+    out
+}
+
+priv fn test_repo(include: Vec<str>, exclude: Vec<str>) -> VaultRepo {
+    VaultRepo { foundry: .Some(FoundryRepo { introducer: "k", name: "lumen_data" }), include: include.clone(), exclude: exclude.clone() }
+}
+
+test "a pattern is of the whole address" {
+    let s = selection(test_repo(["*"], ["osis:.*/archive_.*"]))?
+    assert s.has("osis:planner/lumen") && !s.has("osis:planner/archive_2025")
+    assert s.kept_out_by("osis:planner/archive_2025") == Option.Some("^(?:osis:.*/archive_.*)$$")
+    let t = selection(test_repo(["osis:planner/lumen", "collection:docs/.*"], []))?
+    assert t.has("collection:docs/handbook") && !t.has("osis:planner/lumen2") && !t.has("collection:slides/pitch")
+    assert selection(test_repo([], []))?.has("anything")
+    assert (try { let _ = selection(test_repo(["("], []))?; false } catch { rpcbin.Fault { .. } => true })
+}
+
+test "an entry is one kind, and gets our key" {
+    let r = put_right(VaultRepo { foundry: .Some(FoundryRepo { name: " a " }), exclude: ["x\n y "] }, "k")?
+    assert r.include == ["*"] && r.exclude == ["x", "y"] && repo_label(r) == "a"
+    assert (r.foundry is .Some(f) && f.introducer == "k")
+    for w in [VaultRepo {}, VaultRepo { git: .Some(GitRepo { url: " " }) }, VaultRepo { git: .Some(GitRepo { url: "u" }), foundry: .Some(FoundryRepo { name: "a" }) }] {
+        assert (try { let _ = put_right(w, "k")?; false } catch { rpcbin.Fault { .. } => true })
+    }
+}
+
+test "this Hero keeps all apps together but the communicator" {
+    for c in ["planner", "business", "provider_media"] { assert system_repo(c) == "default" }
+    assert system_repo("communicator") == "hero_communicator" && system_instance("planner", "k").path == "_osis/planner/system"
+    let there: Vec<(str, str)> = [("business", "system"), ("planner", "system"), ("planner", "other"), ("communicator", "system")]
+    assert system_offers("default", there) == ["business", "planner"] && system_offers("hero_communicator", there) == ["communicator"]
+}
+
+test "a new vault never gets a repository that is there already" {
+    assert free_repo_name("lumen", ["default"]) == "lumen_data" && free_repo_name("lumen", ["lumen_data", "lumen_data_2"]) == "lumen_data_3"
+}
+
+test "an app gets its place in a vault of ours that is in use" {
+    let v = system_vault()
+    v.vid = 4
+    v.repos = [own_repo("lumen_data", "me")]
+    assert makes_instances(v, "planner", "me") && !makes_instances(v, "communicator", "me") && !makes_instances(v, "planner", "other")
+    let old = v.clone()
+    old.state = .Archived
+    assert !makes_instances(old, "planner", "me")
+    let followed = v.clone()
+    followed.origin = .Followed
+    assert !makes_instances(followed, "planner", "me")
+    v.repos = []
+    assert !makes_instances(v, "planner", "me")
+}
+
+test "names" { assert is_slug("lumen_2") && !is_slug("Lumen") && !is_slug("") && !is_slug("a-b") }

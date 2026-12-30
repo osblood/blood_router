@@ -21,8 +21,9 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `router` | status, info, whoami, surfaces (methods only, not pages). Not: logs, MCP, drive, upgrade, restart |
 | `sessions` | open, get, may, close. Not: another Hero, groups, the rights of another machine (it has none until `remoting` is written) |
 | `users` | the rows with their rules, `user_view_*`, `user_mine`. Not: connecting devices, guest passes, callers |
+| `vault` | the registry, what a vault offers (read through `hero_foundry`), instances, `vault_watch`, and `?vid=` or `X-VID` at the door. Not: asking another Hero. Git repositories are kept and not read, and sharing is refused, both as in Rust |
 | `aimodels`, `deployer`, `droppool`, `remoting`, `secrets` | closed, also their generated row methods: without their rules a secret would be stored as plain text |
-| `catalog`, `codegen`, `intent`, `lazy`, `messages`, `mycelium`, `servicedir`, `signing`, `sshkeys`, `uicache`, `usage`, `vault` | not written: every method says so |
+| `catalog`, `codegen`, `intent`, `lazy`, `messages`, `mycelium`, `servicedir`, `signing`, `sshkeys`, `uicache`, `usage` | not written: every method says so |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
 | The TCP door, pages, MCP, live streams | not written |
 
@@ -39,6 +40,7 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 
 ## Differences from Rust
 
+- The key of this Hero is asked at `hero_router` and then kept, because the network (`mycelium`) is not written.
 - The title and description of a service come from what the service carries, not from a checkout.
 - A service is one that has a socket now. Rust also lists those that were declared or seen before.
 - Changing `user_key` of a user is ignored; Rust refuses it.
@@ -54,8 +56,8 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 | `make -C integration_tests/e2e performance` | both routers in containers under the same load, about 4 minutes; writes [docs/performance.md](docs/performance.md) |
 | `make -C integration_tests clean` | takes the test service and its databases away |
 
-In the place of `hero_router` (30 December 2026) every running service knew who called, except hero_planner and hero_proxy: they ask
-for the vaults, and `vault` is not written. Keys, other Heroes and the TCP port are away too, so it is not a replacement yet.
+In the place of `hero_router` (30 December 2026) every running service knew who called, except hero_planner and hero_proxy: they
+asked for the vaults, which were not written then; it was not tried again since. Keys, other Heroes and the TCP port are away too, so it is not a replacement yet.
 
 ## Layout
 

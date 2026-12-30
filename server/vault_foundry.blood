@@ -1,0 +1,55 @@
+/// The hero_foundry of this Hero, as the vaults read and write it. A refusal of hero_foundry keeps its code, so that a
+/// repository that is not there can be told from a hero_foundry that does not answer.
+namespace router.vault
+
+pub const FOUNDRY: str = "hero_foundry"
+
+@derive(std.Json) pub struct FileEntry { pub name: str, pub path: str, pub is_dir: bool = false }
+@derive(std.Json) priv struct Named { priv name: str = "" }
+@derive(std.Json) priv struct Tip { priv tip: str = "" }
+@derive(std.Json) priv struct Text { priv content: Option<str> = .None }
+
+/// hero_foundry did not answer at all.
+pub fn is_away(f: rpcbin.Fault) -> bool { f.status == 8 || f.status == 9 }
+pub fn is_missing(f: rpcbin.Fault) -> bool { !is_away(f) && f.code == -32002 }
+pub fn told(f: rpcbin.Fault) -> str { if is_away(f) { "hero_foundry not reachable: ${f.text}" } else { "hero_foundry [${f.code}] ${f.text}" } }
+
+priv fn ask(domain: str, method: str, params: str) -> str needs { Ways } fails { rpcbin.Fault } { Ways.ask(FOUNDRY, domain, method, params)? }
+
+priv fn read<T: std.Json>(text: str, method: str) -> T fails { rpcbin.Fault } {
+    std.json.decode<T>(text) catch { _ => fail rpcbin.Fault { status: 9, code: -32603, text: "$method: an answer that cannot be read" } }
+}
+
+priv fn quoted(x: str) -> str { std.json.encode(x) }
+/// How Foundry calls its main line.
+priv fn branch_of(x: str) -> str { if std.text.trim(x).is_empty() { "trunk" } else { x.clone() } }
+
+/// The last commit of a branch: what was read of the repository holds until it is another one.
+pub fn branch_tip(repo: str, branch: str) -> str needs { Ways } fails { rpcbin.Fault } {
+    read<Tip>(ask("repo", "repo_get_branch", "{\"req\":{\"repo_name\":${quoted(repo)},\"name\":${quoted(branch_of(branch))}}}")?, "repo_get_branch")?.tip
+}
+
+/// What is directly in `dir`; `""` is the root.
+pub fn list_dir(repo: str, branch: str, dir: str) -> Vec<FileEntry> needs { Ways } fails { rpcbin.Fault } {
+    read<Vec<FileEntry>>(ask("repo", "repo_list_files", "{\"req\":{\"repo_name\":${quoted(repo)},\"branch\":${quoted(branch_of(branch))},\"directory\":${quoted(dir)}}}")?, "repo_list_files")?
+}
+
+pub fn read_text(repo: str, branch: str, path: str) -> str needs { Ways } fails { rpcbin.Fault } {
+    read<Text>(ask("repo", "repo_read_file", "{\"req\":{\"repo_name\":${quoted(repo)},\"branch\":${quoted(branch_of(branch))},\"path\":${quoted(path)}}}")?, "repo_read_file")?.content ?? ""
+}
+
+pub fn write_text(repo: str, branch: str, path: str, content: str) needs { Ways } fails { rpcbin.Fault } {
+    let _ = ask("repo", "repo_write_file", "{\"req\":{\"repo_name\":${quoted(repo)},\"branch\":${quoted(branch_of(branch))},\"path\":${quoted(path)},\"content\":${quoted(content)},\"encoding\":\"utf-8\"}}")?
+}
+
+/// The names of the repositories of this Hero.
+pub fn repositories() -> Vec<str> needs { Ways } fails { rpcbin.Fault } {
+    [r.name.clone() for r in read<Vec<Named>>(ask("server", "server_list_repositories", "{}")?, "server_list_repositories")?]
+}
+
+pub fn create_repository(name: str, about: str) needs { Ways } fails { rpcbin.Fault } {
+    let _ = ask("server", "server_create_repository", "{\"req\":{\"name\":${quoted(name)},\"description\":${quoted(about)}}}")?
+}
+
+/// With everything in it.
+pub fn delete_repository(name: str) needs { Ways } fails { rpcbin.Fault } { let _ = ask("server", "server_delete_repository", "{\"repo_name\":${quoted(name)}}")? }

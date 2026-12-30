@@ -1,0 +1,62 @@
+/// What the vaults ask and remember: hero_foundry, the key of this Hero, what was read of a repository, and who follows.
+namespace router.vault
+
+/// What a repository holds. Each part is read when somebody asks for it.
+pub struct Scan { pub tip: str = "", pub osis: Option<Vec<(str, str)>> = .None, pub collections: Option<Vec<(str, str, str)>> = .None }
+
+/// What is remembered while the router runs.
+pub struct Memory { pub scans: Map<str, Scan>, pub last: Map<u64, str>, pub own: str = "" }
+
+pub fn no_memory() -> Memory { Memory { scans: Map.new(), last: Map.new() } }
+
+/// The topic of `vault_watch`.
+pub const CHANGES: str = "vault"
+
+pub service Ways {
+    /// One call to a service of this Hero, as this Hero.
+    fn ask(name: str, domain: str, method: str, params: str) -> str fails { rpcbin.Fault }
+    /// The router key of this Hero, or nothing when it was never known here.
+    fn own_key() -> str
+    /// What was read of a branch when it was at this commit.
+    fn scan_at(repo: str, branch: str, tip: str) -> Scan
+    fn keep_scan(repo: str, branch: str, scan: Scan)
+    fn forget_scans()
+    /// Remembers what a vault offers. True when it offered something else before.
+    fn note(vid: u16, all: str) -> bool
+    fn forget(vid: u16)
+    fn changed(vid: u16, name: str)
+}
+
+@derive(std.Json) priv struct Node { priv node_pubkey: str = "" }
+
+pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn ask(name: str, domain: str, method: str, params: str) -> str fails { rpcbin.Fault } { router.ask_here(name, domain, method, params)? }
+    fn own_key() -> str {
+        let known = memory.with { mut m => m.own.clone() }
+        if !known.is_empty() { return known }
+        // The network is in hero_router: `mycelium` is not written here yet. The key does not change, so it is kept.
+        let said = router.ask_here(router.CONTRACT, "mycelium", "node_status", "{}") catch { rpcbin.Fault { .. } => "{}" }
+        let node = std.json.decode<Node>(said) catch { _ => Node {} }
+        let before: Option<str> = try { router.kept("mycelium", "own_key")? } catch { rpcbin.Fault { .. } => .None }
+        let key: str = if router.hex_key(node.node_pubkey, 64) is .Some(k) { k } else if before is .Some(b) { b.clone() } else { "" }
+        if !key.is_empty() && before is .None { router.keep_as("mycelium", "own_key", key) catch { rpcbin.Fault { .. } => () } }
+        memory.with { mut m => m.own = key.clone() }
+        key
+    }
+    fn scan_at(repo: str, branch: str, tip: str) -> Scan {
+        memory.with { mut m =>
+            match m.scans.get_view("$repo\n$branch") { .Some(s) => if s.tip == tip { s.to_owned() } else { Scan { tip: tip.clone() } }, .None => Scan { tip: tip.clone() } }
+        }
+    }
+    fn keep_scan(repo: str, branch: str, scan: Scan) { memory.with { mut m => let _ = m.scans.insert("$repo\n$branch", scan.clone()) } }
+    fn forget_scans() { memory.with { mut m => m.scans.clear() } }
+    fn note(vid: u16, all: str) -> bool {
+        memory.with { mut m =>
+            let before = m.last.remove(vid.to_u64())
+            let _ = m.last.insert(vid.to_u64(), all.clone())
+            match before { .Some(b) => b != all, .None => false }
+        }
+    }
+    fn forget(vid: u16) { memory.with { mut m => let _ = m.last.remove(vid.to_u64()) } }
+    fn changed(vid: u16, name: str) { rpcbin.Live.publish(CHANGES, "vault.changed", "{\"vid\":$vid,\"name\":${std.json.encode(name)}}") }
+}

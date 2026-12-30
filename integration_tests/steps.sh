@@ -49,6 +49,27 @@ is "a user that is over has no rights, at once" "$(may hero_db kvs kv_get)" "a i
 is "a session is closed once" "$(call sessions session_close "{\"rpc_session\":$ID}")$(call sessions session_close "{\"rpc_session\":$ID}")" "a == 'truefalse'"
 is "and then unknown" "$(call sessions session_get "{\"rpc_session\":$ID}")" "a == 'error -32053: no such session'"
 
+# Vaults. No step makes or takes away anything in hero_foundry: only categories that are never made are asked for.
+V=test_vault
+vault() { call vault "$@"; }
+DEF='{"foundry":{"name":"default"},"exclude":["osis:.*"]}'
+is "vault 0 is there" "$(vault vault_list)" "a[0]['vid'] == 0 and a[0]['name'] == 'system'"
+is "a vault is made, with our key in it" "$(vault vault_create "{\"req\":{\"name\":\"$V\",\"label\":\"Test\",\"repos\":[$DEF]}}")" "a['vid'] == 1 and a['version'] == 1 and a['repos'][0]['include'] == ['*'] and len(a['repos'][0]['foundry']['introducer']) == 64"
+is "its name is taken" "$(vault vault_create "{\"req\":{\"name\":\"$V\",\"repos\":[$DEF]}}")" "a.startswith('error -32003')"
+is "a name has rules" "$(vault vault_create "{\"req\":{\"name\":\"Te-st\",\"repos\":[$DEF]}}")" "a.startswith('error -32602')"
+is "a pattern must work" "$(vault vault_preview '{"repos":[{"foundry":{"name":"default"},"include":["("]}]}')" "a.startswith('error -32602') and 'pattern' in a"
+is "a vault by its name" "$(vault vault_get "{\"key\":\"$V\"}")" "a['vid'] == 1"
+is "a vault that is not there" "$(vault vault_get '{"key":"999"}')" "a.startswith('error -32005')"
+is "what it offers" "$(vault vault_contents '{"vid":1}')" "a['repos'][0]['available'] and a['osis'] == []"
+is "a repository that is not here" "$(vault vault_preview '{"repos":[{"foundry":{"name":"test_not_here"}}]}')" "not a['repos'][0]['available'] and 'holds no copy' in a['repos'][0]['note']"
+is "no communicator in a vault" "$(vault vault_osis '{"req":{"vid":1,"category":"communicator"}}')" "a.startswith('error -32004')"
+is "a change is a new version" "$(vault vault_update '{"req":{"vid":1,"label":"Other"}}')" "a['version'] == 2 and a['label'] == 'Other' and len(a['repos']) == 1"
+is "it is archived" "$(vault vault_archive '{"vid":1}')" "a['state'] == 'archived' and a['version'] == 3"
+is "and then not written in" "$(vault vault_repo_add '{"req":{"vid":1,"name":"test_not_here"}}')" "a.startswith('error -32006')"
+is "vault 0 stays" "$(vault vault_remove '{"vid":0}')$(vault vault_archive '{"vid":0}')" "a.count('error -32000') == 2"
+is "a reset needs the words" "$(vault vault_reset '{"confirm":"yes"}')" "a.startswith('error -32602')"
+is "our own key is reachable" "$(vault vault_router_check "{\"key\":\"$(vault vault_get '{"key":"1"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["repos"][0]["foundry"]["introducer"])')\"}")" "a['own'] and a['reachable']"
+
 is "a secret is not kept while it cannot be encrypted" "$(call secrets secret_list)" "'is not written yet' in a"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
@@ -67,4 +88,8 @@ for h in x-hero-peer X-Hero-Person X-HERO-USER x-hero-source x-hero-claims x-her
 done
 is "64 calls at once" "$(for _ in $(seq 64); do door /local/hero_proc/api/system/rpc -d "$P" & done | grep -o '"result":true' | wc -l)" "a == 64"
 
+is "the door takes a vault by name" "$(door "/local/hero_proc/api/system/rpc?vid=$V" -d "$P")" "a['result'] is True"
+is "and refuses one that is not there" "$(door /local/hero_proc/api/system/rpc -H 'X-VID: 999' -d "$P")$(door '/local/hero_proc/api/system/rpc?vid=nope' -d "$P")" "a.count('-32005') == 2"
+is "and two that differ" "$(door "/local/hero_proc/api/system/rpc?vid=$V" -H 'X-VID: 0' -d "$P")" "a['error']['code'] == -32600"
+is "a vault is taken away" "$(vault vault_remove '{"vid":1}')$(vault vault_get '{"key":"1"}')" "a.startswith('true') and '-32005' in a"
 echo "$good steps are good"

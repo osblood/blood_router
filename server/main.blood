@@ -50,11 +50,11 @@ priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
 }
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>): rpcbin.Handler needs { sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
-        if methods[index].reads || !short(methods[index].full).starts_with("users/") { return answer(index, who, params)? }
-        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { answer(index, who, params)? } }? } catch {
+        if methods[index].reads || !short(methods[index].full).starts_with("users/") { return answer(index, who, params, vaults)? }
+        try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { answer(index, who, params, vaults)? } }? } catch {
             rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
             rpcbin.Malformed { what } => fail rpcbin.Malformed { what },
             e => fail store.broken(e),
@@ -62,6 +62,7 @@ priv layer App(methods: Vec<rpcbin.Method>): rpcbin.Handler needs { sql.Db, stor
     }
     fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
+        if short(methods[index].full) == "vault/vault_watch" { return rpcbin.Follow { topic: router.vault.CHANGES } }
         rpcbin.no_stream()?
     }
 }
@@ -74,8 +75,8 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> needs { sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
-    provide { rpcbin.Caller.Is(who) } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
+    provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
             router.remoting.RemotingRows.Stored, router.secrets.SecretsRows.Stored, router.users.UsersRows.Stored,
@@ -96,6 +97,7 @@ priv fn open_all() needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } f
     router.remoting.open_rows()?
     router.secrets.open_rows()?
     router.users.open_rows()?
+    open_kept()?
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
@@ -103,7 +105,36 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
-    provide { App(server.methods) } { rpcbin.serve_until_told(server, bus, watch) }
+    let vaults: std.sync.Mutex<router.vault.Memory> = std.sync.Mutex.new(router.vault.no_memory())
+    let code = serve_with_bus(server, bus, watch, vaults)
+    let _ = std.sync.Mutex.into_inner(move vaults)
+    code
+}
+
+/// `bus` and `vaults` as params: a layer may not hold a local.
+priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>) -> u8
+    needs { sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+{
+    provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
+        scope {
+            let around = fork { watch_vaults(vaults) }
+            let code = provide { App(server.methods, vaults) } { rpcbin.serve_until_told(server, bus, watch) }
+            std.tasks.Task.cancel(move around)
+            code
+        }
+    }
+}
+
+/// Looks at the vaults again and again, for who follows them. A hero_foundry that is not there is left alone.
+priv fn watch_vaults(vaults: std.sync.Mutex<router.vault.Memory>) needs { Box, Interfaces, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    provide { router.vault.Ways.Here(vaults) } {
+        scope {
+            let until = std.tasks.scope_token()
+            while !until.wait_timeout(router.vault.WATCH_SECS * 1000000000) {
+                if std.sys.Fs.exists(socket_at(Box.sockets(), router.vault.FOUNDRY)) ?? false { router.vault.look_around() }
+            }
+        }
+    }
 }
 
 /// Calls through the door that run at the same time.
@@ -222,6 +253,7 @@ priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mut
     needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
+        name: name.clone(),
         user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? ""), pid: std.sys.Process.pid(),
         machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
         database: file.clone(), started: now(),

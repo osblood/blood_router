@@ -42,5 +42,11 @@ for q in [{}, {'anonymous': True}, {'user_key': '7e57' + '0' * 36}, {'user_key':
     compare(f'session {q}', pick(a), pick(b))
     for s, x in (('hero_router', a), (ours, b)):
         if isinstance(x, dict): ask(s, 'sessions', 'session_close', {'rpc_session': x['rpc_session']})
+for m, p in [('vault_list', None), ('vault_get', {'key': '0'}), ('vault_get', {'key': 'test_nope'}), ('vault_get', {'key': '70000'}), ('vault_foundry_repos', None), ('vault_contents', {'vid': 0}),
+             ('vault_contents', {'vid': 9999}), ('vault_preview', {'repos': [{'foundry': {'name': 'default'}}, {'git': {'url': 'u'}}, {'foundry': {'name': 'test_not_here'}}]}), ('vault_preview', {'repos': [{}]}),
+             ('vault_osis', {'req': {'vid': 9999, 'category': 'x'}}), ('vault_osis', {'req': {'vid': 0, 'category': 'A b'}}), ('vault_reset', {'confirm': 'no'}), ('vault_archive', {'vid': 0}), ('vault_remove', {'vid': 0}),
+             ('vault_repo_add', {'req': {'vid': 0, 'name': 'x'}}), ('vault_instance_create', {'req': {'vid': 0, 'category': 'x', 'instance': 'y'}}), ('vault_share', {'req': {'vid': 0, 'peer': {}}}), ('vault_shares', {'vid': 0}),
+             ('vault_incoming', None), ('vault_decline', {'id': 'x'}), ('vault_copy', {'req': {'id': 'x', 'name': 'y'}})]:
+    both(f'{m} {p}', 'vault', m, p)
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

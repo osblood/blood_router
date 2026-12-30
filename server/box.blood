@@ -9,6 +9,8 @@ pub shareable service Box {
 
 /// What does not change while this router runs. A worker may not ask the environment itself.
 pub struct Facts {
+    /// The name this router runs under, which is also its folder in the sockets.
+    pub name: str = "",
     /// The account it runs as.
     pub user: str = "unknown",
     pub program: str = "",

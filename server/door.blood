@@ -42,6 +42,62 @@ pub fn who_sent(lines: str) -> rpcbin.LocalSession fails { rpcbin.Fault } {
     out
 }
 
+priv fn hex_digit(b: u8) -> Option<u8> { if b >= 48 && b <= 57 { .Some(b - 48) } else if b >= 97 && b <= 102 { .Some(b - 87) } else if b >= 65 && b <= 70 { .Some(b - 55) } else { .None } }
+
+/// A value in an address, as it was meant.
+pub fn percent_decoded(x: str) -> str {
+    let b = std.bytes.of_str(x)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37 && i + 2 < b.len() && hex_digit(b[i + 1]) is .Some(h) && hex_digit(b[i + 2]) is .Some(l) {
+            out.push(h * 16 + l)
+            i += 3
+            continue
+        }
+        out.push(if b[i] == 43 { 32 } else { b[i] })
+        i += 1
+    }
+    std.text.from_utf8(out) ?? "?"
+}
+
+/// `?vid=` of an address, when it is there.
+pub fn vid_asked(query: str) -> Option<str> {
+    for part in query.split("&") {
+        if part == "vid" { return .Some("") }
+        if part.starts_with("vid=") { return .Some(percent_decoded(part[4..part.len()])) }
+    }
+    .None
+}
+
+@derive(std.Json) priv struct Numbered { priv vid: u64 }
+
+/// The number of a vault. The workers of the door have no database, so the router asks itself.
+priv fn vault_here(key: str) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let said = ask_here(Box.facts().name, "vault", "vault_get", "{\"key\":${std.json.encode(key)}}")?
+    let v = std.json.decode<Numbered>(said) catch { _ => fail rpcbin.Fault { status: 9, code: -32603, text: "vault_get: an answer that cannot be read" } }
+    v.vid
+}
+
+/// The vault a request works in: `?vid=<number or name>` or the header `X-VID`, which must not say two things. Only a
+/// vault that is here is one: a wrong number must not end in the main one, nor in a new one.
+priv fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(asked) = vid_asked(query) else {
+        if sent > 65535 { fail rpcbin.declared(5, "X-VID: No vault with id $sent on this Hero (a vid is 0 to 65535).", .None) }
+        if sent != 0 {
+            let _ = vault_here("$sent") catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text: "X-VID: $text", data } }
+        }
+        return sent
+    }
+    let key = std.text.trim(asked).clone()
+    if key.is_empty() { fail store.refused("?vid= is empty: give a vault id or name (?vid=3 or ?vid=lumen)") }
+    let vid = vault_here(key) catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text: "?vid=$key: $text", data } }
+    if !values_of(lines, "x-vid").is_empty() && sent != vid {
+        fail rpcbin.Fault { status: 6, code: -32600, text: "?vid=$key names vault $vid but the X-VID header says \"$sent\": send one of them, or make them agree" }
+    }
+    vid
+}
+
 /// All that makes one session another than the next.
 priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
 
@@ -79,6 +135,14 @@ priv fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin
         fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
     }
     fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
+}
+
+/// One call to a service of this Hero, as this Hero, for the router itself. The params and the answer are JSON.
+pub fn ask_here(name: str, domain: str, method: str, params: str) -> str
+    needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let doc = std.json.Doc.parse("{\"method\":${std.json.encode(method)},\"params\":$params}") catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "the params are not JSON" } }
+    forward(socket_at(Box.sockets(), name), name, domain, doc, rpcbin.LocalSession { r#service: NAME })?
 }
 
 priv fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
@@ -121,7 +185,9 @@ pub layer Door: http.WorkerHandler needs { Box, Interfaces, Upstream, rpcbin.Ses
         try {
             // Keys are of the domain `secrets`, which is not written: no key is a key we can trust.
             if req.header("authorization") is .Some(_) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
-            let of = who_sent(header_lines(req))?
+            let lines = header_lines(req)
+            let of = who_sent(lines)?
+            of.vid = vault_of(std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines, of.vid)?
             let result = forward(path, name, domain, doc, of)?
             json_reply(200, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}")
         } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
@@ -153,4 +219,10 @@ test "a relay never makes a call that of this Hero" {
     assert who_sent("X-Hero-Person: $person\r\nX-Hero-Person: $person\r\n")?.anonymous
     assert who_sent("X-Hero-Person: bob\r\n")?.anonymous
     assert (try { let _ = who_sent("X-VID: -1\r\n")?; false } catch { rpcbin.Fault { .. } => true })
+}
+
+test "the vault in an address" {
+    assert vid_asked("a=1&vid=lumen") == Option.Some("lumen") && vid_asked("vid=%33") == Option.Some("3") && vid_asked("vid") == Option.Some("")
+    assert vid_asked("vids=3") is .None && vid_asked("") is .None
+    assert percent_decoded("a+b%2f%") == "a b/%"
 }
