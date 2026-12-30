@@ -16,7 +16,8 @@ well() { for _ in $(seq 150); do curl -s -m 1 --unix-socket "$SOCK" http://x/hea
 running() { hero_proc service list 2> /dev/null | awk '/●/ && $3 == "running" {print $2}' | grep -v '^test_' | sort; }
 gone() { for _ in $(seq 150); do pgrep -u "$(id -u)" -f "^$LIVE --server" > /dev/null || return 0; sleep 0.1; done; echo "it does not stop"; return 1; }
 keys() { [ ! -e "$HOME/.ssh/authorized_keys" ] || awk 'NF && $1 !~ /^#/' "$HOME/.ssh/authorized_keys" | sort; }
-put() { cp -p "$1" "$LIVE.new"; chmod 755 "$LIVE.new"; mv -f "$LIVE.new" "$LIVE"; }
+# Of this account, whoever built it: who may write this file has all rights of the router.
+put() { rm -f "$LIVE.new"; install -m 755 "$1" "$LIVE.new"; mv -f "$LIVE.new" "$LIVE"; }
 
 # lab installs each new build of hero_router in Rust by itself: that would end this. give_back.sh allows it again.
 lab service lhumina_code/hero_router autoupdate off
