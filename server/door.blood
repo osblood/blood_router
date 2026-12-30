@@ -10,6 +10,7 @@ priv const OWN_RPC: u32 = 4
 priv const UNLOCK: u32 = 5
 priv const VISIT: u32 = 6
 priv const VISIT_HEAD: u32 = 7
+priv const VISIT_UNLOCK: u32 = 8
 /// From here the addresses of MCP. Every address must have a number of its own.
 priv const MCP: u32 = 10
 priv const MCP_LEAVE: u32 = 20
@@ -214,7 +215,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sy
         if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }
         let lines = counted_lines(tcp, name == Box.facts().name, asked)
         if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
-        if meta.route_id == VISIT || meta.route_id == VISIT_HEAD {
+        if meta.route_id >= VISIT && meta.route_id <= VISIT_UNLOCK {
             if asked.has("authorization") && asked.path.contains("/api/") { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
             let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
             // A page needs no vault, and one that is not there is no reason to show none.
@@ -266,6 +267,8 @@ pub layer Routes: http.Exchange needs { Taps, Box } {
         b.add_with_plan(.Post, "/api/{domain}/rpc", OWN_RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
         b.add_with_plan(.Post, "/api/secrets/unlock", UNLOCK, .Worker { max_bytes: .Some(1024) })?
         b.add_with_plan(.Get, "/{node}/{service}/api/{domain}/openrpc.json", DEFINITIONS, .Worker {})?
+        // The page of the same address as the code is a GET of its own.
+        b.add_with_plan(.Get, "/api/secrets/unlock", VISIT_UNLOCK, .Worker {})?
         b.add_with_plan(.Get, "/*rest", VISIT, .Worker {})?
         b.add_with_plan(.Head, "/*rest", VISIT_HEAD, .Worker {})?
         for i in 0..MCP_AT.len() {
@@ -274,7 +277,7 @@ pub layer Routes: http.Exchange needs { Taps, Box } {
         }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(http.Response.status(if req.match_status == 405 { 405 } else { 404 })) }
+        if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(if req.match_status == 405 { empty_reply(405).with_header("allow", if req.head.method == .Post { "GET,HEAD" } else { "POST" }) } else { empty_reply(404) }) }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Taps.drink(flight.raw(), mut out) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == VISIT { Taps.leave(connection(meta)) } }

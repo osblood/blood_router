@@ -1,0 +1,150 @@
+/// The document of a service as one web page that needs nothing else: what it carries is inside it, so it looks the same
+/// on a machine without internet. The same page as hero_router makes.
+namespace router
+
+/// Where hero_router keeps the styles and scripts that pages share.
+pub fn shared_folder(sockets: str) -> str {
+    let parts = sockets.split("/")
+    "${sockets[0..sockets.len() - parts[parts.len() - 1].len()]}cache/webserver/static"
+}
+
+priv fn asset(rel: str) -> Vec<u8> needs { Box, std.sys.Fs } fails { rpcbin.Fault } {
+    std.sys.Fs.read("${shared_folder(Box.sockets())}/$rel") catch { std.sys.IoError { .. } => fail rpcbin.Fault { status: 9, code: -32603, text: "static asset $rel is not in the store of this Hero" } }
+}
+
+priv fn asset_text(rel: str) -> str needs { Box, std.sys.Fs } fails { rpcbin.Fault } { std.text.from_utf8(asset(rel)?) ?? "" }
+
+/// The icons with their font inside: a path to a file would lead nowhere from where the page is kept.
+priv fn with_font(css: str, font: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let parts = css.split("src:")
+    for i in 0..parts.len() {
+        if i == 0 { out.push_str(parts[0]); continue }
+        out.push_str("src:")
+        let p = parts[i]
+        let end = std.num.min(p.find(";") ?? p.len(), p.find("}") ?? p.len())
+        let said = p[0..end].clone()
+        out.push_str(if said.contains("url(\"fonts/") || said.contains("url(fonts/") { font } else { said })
+        out.push_str(p[end..p.len()])
+    }
+    out.to_str() ?? css
+}
+
+priv fn type_label(p: std.json.Value) -> str {
+    let schema = sub(p, "schema")
+    let kind = raw_text(schema, "type")
+    if kind == "array" { let of = raw_text(sub(schema, "items"), "type"); return "Array&lt;${if of.is_empty() { "object" } else { of }}&gt;" }
+    if !kind.is_empty() { kind } else if p.get_view("schema") is .Some(_) { "object" } else { "any" }
+}
+
+priv fn example_of(name: str, kind: str) -> str {
+    match kind { "string" => "\"$name\"", "integer" | "number" => "0", "boolean" => "false", _ => if kind.starts_with("Array") { "[]" } else { "{}" } }
+}
+
+priv fn named_or(v: std.json.Value, other: str) -> str { if v.get_view("name") is .Some(n) { n.as_str() ?? other } else { other } }
+
+/// The first of the two that is there, and nothing when that is no text.
+priv fn said_in(v: std.json.Value) -> str { if v.get_view("summary") is .Some(s) { s.as_str() ?? "" } else { raw_text(v, "description") } }
+
+priv fn put_params(params: Vec<std.json.Value>, mut out: std.bytes.Bytes) {
+    if params.is_empty() { out.push_str("<p class=\"text-muted small mb-0\">No parameters.</p>"); return () }
+    out.push_str("<table class=\"table table-sm param-table mb-0\"><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>")
+    for p in params {
+        out.push_str("<tr><td><code>${escaped(named_or(p, "?"))}</code></td><td><code>${escaped(type_label(p))}</code></td><td>${if is_yes(p, "required") { "yes" } else { "no" }}</td><td>${escaped(said_in(p))}</td></tr>")
+    }
+    out.push_str("</tbody></table>")
+}
+
+/// All methods of one domain. `ids` begins the id of each, `parent` is the element around them.
+priv fn put_methods(spec: std.json.Value, ids: str, parent: str, domain: str, mut out: std.bytes.Bytes) {
+    let methods = elements(sub(spec, "methods"))
+    if methods.is_empty() { out.push_str("      <p class=\"text-muted\">No methods defined.</p>\n"); return () }
+    for i in 0..methods.len() {
+        let m = methods[i]
+        let name = named_or(m, "unknown")
+        let params = elements(sub(m, "params"))
+        let given = std.text.join(["\"${named_or(p, "param")}\": ${example_of(named_or(p, "param"), type_label(p))}" for p in params], ", ")
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$name\",\"params\":${if params.is_empty() { "[]" } else { "{$given}" }}}"
+        let result = if m.get_view("result") is .Some(r) { type_label(r.to_owned()) } else { "object" }
+        out.push_str("      <div class=\"accordion-item\">\n        <h2 class=\"accordion-header\">\n")
+        out.push_str("          <button class=\"accordion-button ${if i == 0 { "" } else { "collapsed" }}\" type=\"button\" data-bs-toggle=\"collapse\" data-bs-target=\"#$ids$i\">\n")
+        out.push_str("            <code class=\"method-name me-2\">${escaped(if domain.is_empty() { name.clone() } else { "$domain.$name" })}</code>\n")
+        out.push_str("            <span class=\"text-muted small\">${escaped(said_in(m))}</span>\n          </button>\n        </h2>\n")
+        out.push_str("        <div id=\"$ids$i\" class=\"accordion-collapse collapse ${if i == 0 { "show" } else { "" }}\" data-bs-parent=\"#$parent\">\n          <div class=\"accordion-body\">\n            ")
+        put_params(params, mut out)
+        out.push_str("\n            <div class=\"mt-2 small\"><strong>Result:</strong> <code>$result</code></div>\n            <div class=\"mt-2\">\n              <strong class=\"small\">Example request:</strong>\n")
+        out.push_str("              <pre class=\"mt-1 mb-0\">${escaped(call)}</pre>\n            </div>\n          </div>\n        </div>\n      </div>\n")
+    }
+}
+
+/// How a domain is called. A service in Blood has no HTTP socket of its own: there it is the one of the router.
+priv fn put_way(domain: str, front: str, mut out: std.bytes.Bytes) {
+    let where = if front.is_empty() { "service&#39;s" } else { "router&#39;s" }
+    out.push_str("    <p class=\"mb-1 small text-muted\">This domain is addressed under its own path segment, <code>${escaped("$front/api/$domain/…")}</code>, on the $where Unix socket.</p>\n")
+    out.push_str("    <p class=\"mb-0 small text-muted\">Addressed at <code>POST ${escaped("$front/api/$domain/rpc")}</code></p>\n")
+}
+
+/// The page of a service, or of its one domain `only`.
+pub fn service_page(name: str, only: Option<str>) -> str needs { Box, Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let folder = Box.sockets()
+    let x = look(folder, name)
+    let none = "No cached OpenRPC spec for this service"
+    let .Some(info) = x.info else { fail store.refused(none) }
+    let said = std.text.from_utf8(rpcbin.ask_meta(x.path, rpcbin.META_API)?) ?? ""
+    let api = std.json.Value.parse(said) catch { std.json.Bad { .. } => fail store.refused(none) }
+    let all = [d.clone() for d in members(api) if only is .None || (only ?? "") == d.key]
+    if all.is_empty() { fail store.refused(if only is .Some(d) { "No cached OpenRPC spec for '$name' domain '$d'" } else { none }) }
+    let own = x.path.replace("/rpc_bin.sock", "/rpc.sock")
+    let is_own = std.sys.Fs.exists(own) ?? false
+    let front = if is_own { "" } else { "/local/$name" }
+    let source = if is_own { own } else { "$folder/local/${Box.facts().name}/rpc.sock" }
+    let font = "url(\"data:font/woff2;base64,${base64(asset("css/fonts/bootstrap-icons.woff2")?)}\") format(\"woff2\")"
+    let css = "${asset_text("css/bootstrap.min.css")?}\n${with_font(asset_text("css/bootstrap-icons.min.css")?, font)}"
+    let count: u64 = 0
+    for d in all { count += elements(sub(d.node, "methods")).len() }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(filled(DOCUMENT_HEAD, [
+        ("title", escaped(x.about.title)), ("css", css), ("version", "<span class=\"badge bg-secondary\">${escaped(info.version)}</span>"),
+        ("status", "        <span class=\"badge bg-success\">Healthy</span>\n"),
+    ]))
+    out.push_str("  <div class=\"container py-4\">\n    <div class=\"card mb-4\">\n      <div class=\"card-body\">\n        <div class=\"row g-2\">\n          <div class=\"col-md-8\">\n")
+    out.push_str("            <p class=\"mb-1 small text-muted\"><i class=\"bi bi-link-45deg me-1\"></i>Socket: <code>${escaped(source)}</code></p>\n")
+    if only is .None { out.push_str("            <p class=\"mb-1 small text-muted\">Domains: ${escaped(std.text.join([d.key.clone() for d in all], ", "))}</p>\n") }
+    let about = if x.about.line.is_empty() { "" } else { "<p class=\"text-muted${if only is .None { " mb-0" } else { "" }}\">${escaped(x.about.line)}</p>" }
+    out.push_str("            $about\n          </div>\n          <div class=\"col-md-4 text-md-end\">\n            <span class=\"badge bg-primary\">$count methods</span>\n          </div>\n        </div>\n      </div>\n    </div>\n\n")
+    if only is .Some(d) {
+        out.push_str("    <h5 class=\"mb-3\"><i class=\"bi bi-plug me-2\"></i>Connection</h5>\n    <div class=\"card mb-4\">\n      <div class=\"card-body\">\n")
+        put_way(d, front, mut out)
+        out.push_str("      </div>\n    </div>\n\n    <h5 class=\"mb-3\"><i class=\"bi bi-list-ul me-2\"></i>Methods</h5>\n    <div class=\"accordion\" id=\"methodsAccordion\">\n")
+        put_methods(all[0].node, "method", "methodsAccordion", "", mut out)
+        out.push_str("    </div>\n")
+    } else {
+        for d in all {
+            let slug = escaped(d.key)
+            out.push_str("    <h2 class=\"h5 mt-4 mb-2\"><i class=\"bi bi-diagram-3 me-2\"></i>$slug</h2>\n")
+            put_way(d.key, front, mut out)
+            out.push_str("    <div class=\"accordion mb-4\" id=\"methodsAccordion-$slug\">\n")
+            put_methods(d.node, "method-$slug-", "methodsAccordion-$slug", d.key, mut out)
+            out.push_str("    </div>\n")
+        }
+    }
+    out.push_str("  </div>\n\n")
+    out.push_str(filled(DOCUMENT_TAIL, [("script", asset_text("js/bootstrap.bundle.min.js")?)]))
+    out.to_str() ?? ""
+}
+
+test "the icon font goes into the style" {
+    assert with_font("a{src:url(\"fonts/x.woff2\") format(\"woff2\"),url(\"fonts/x.woff\")}b{src:local(\"I\")}", "F") == "a{src:F}b{src:local(\"I\")}"
+}
+
+test "a method in the document" {
+    let spec = std.json.Value.parse("{\"methods\":[{\"name\":\"a\",\"summary\":\"x<y\",\"params\":[{\"name\":\"n\",\"required\":true,\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},{\"name\":\"m\",\"schema\":{\"type\":\"string\"}}]}]}")?
+    let out = std.bytes.Bytes.new()
+    put_methods(spec, "m-", "all", "d", mut out)
+    let text = out.to_str()?
+    assert text.contains("<code class=\"method-name me-2\">d.a</code>")
+    assert text.contains("x&lt;y")
+    assert text.contains("&quot;params&quot;:{&quot;n&quot;: [], &quot;m&quot;: &quot;m&quot;}}</pre>")
+    assert text.contains("<strong>Result:</strong> <code>object</code>")
+}

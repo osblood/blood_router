@@ -223,7 +223,7 @@ pub fn stream_at(path: str, name: str, address: str, a: Asked, of: rpcbin.LocalS
             } }
             if !Taps.open(key, raw, name, now()) { hang_up(raw); return .Some(http.Outcome.Reply(plain_reply(429, "router: too many live streams"))) }
             let head = http.ResponseHead { status: 200 }
-            for (k, v) in [("content-type", "text/event-stream"), ("cache-control", "no-cache")] { head.headers.set(k, v) ?? () }
+            for (k, v) in [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("x-frame-options", "SAMEORIGIN"), ("content-security-policy", "frame-ancestors 'self'")] { head.headers.set(k, v) ?? () }
             return .Some(http.Outcome.Pull { head, flight: http.FlightId.new(key) })
         }
     }

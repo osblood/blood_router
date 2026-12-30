@@ -10,7 +10,7 @@ pub const COOKIE: str = "hero_secrets"
 priv const LOOK_SECS: i64 = 30
 
 /// Codes and cookies are only here as their hash.
-pub struct Doorkeeper { pub code: str = "", pub code_until: i64 = 0, pub wrong: u64 = 0, pub open: Map<str, i64> = Map.new(), pub look: str = "", pub hosts: str = "", pub look_until: i64 = 0 }
+pub struct Doorkeeper { pub code: str = "", pub code_until: i64 = 0, pub wrong: u64 = 0, pub open: Map<str, i64> = Map.new(), pub look: str = "", pub hosts: str = "", pub look_until: i64 = 0, pub ports: Vec<str> = [] }
 
 pub shareable service Gates {
     /// This code opens the secrets once, until then. The one before it does no more.
@@ -21,6 +21,9 @@ pub shareable service Gates {
     /// What a page needs to know of light, dark and colour, and the host names that are allowed. `.None`: ask again.
     fn look(at: i64) -> Option<(str, str)>
     fn keep_look(look: str, hosts: str, at: i64)
+    /// The addresses of this machine where the door is open.
+    fn opened(address: str)
+    fn ports() -> Vec<str>
 }
 
 priv fn mark_of_code(x: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str(x))[..].to_vec()) }
@@ -44,6 +47,8 @@ pub layer Gates.Kept(all: std.sync.Mutex<Doorkeeper>): Gates {
     fn is_open(cookie: str, at: i64) -> bool { all.with { mut d => (d.open.get(mark_of_code(cookie)) ?? 0) > at } }
     fn look(at: i64) -> Option<(str, str)> { all.with { mut d => if d.look_until > at { .Some((d.look.clone(), d.hosts.clone())) } else { .None } } }
     fn keep_look(look: str, hosts: str, at: i64) { all.with { mut d => d.look = look.clone(); d.hosts = hosts.clone(); d.look_until = at + LOOK_SECS } }
+    fn opened(address: str) { all.with { mut d => d.ports.push(address.clone()) } }
+    fn ports() -> Vec<str> { all.with { mut d => d.ports.clone() } }
 }
 
 /// A new code for who sits at this machine, and until when it is good.

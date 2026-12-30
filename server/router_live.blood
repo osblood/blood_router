@@ -32,17 +32,17 @@ priv fn end(code: u8) -> bool needs { router.Diary, router.Box, std.sys.Process 
     true
 }
 
-pub layer RouterApi.Live: RouterApi needs { sql.Db, store.Place, router.Diary, router.catalog.Shelf, std.sys.Process, router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+pub layer RouterApi.Live: RouterApi needs { router.Gates, router.remoting.Known, sql.Db, store.Place, router.Diary, router.catalog.Shelf, std.sys.Process, router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     fn router_status() -> RouterStatus fails { rpcbin.Fault } {
         let seen = router.scan(router.Box.sockets())
         let well: u32 = 0
         for x in seen { if x.info is .Some(_) { well += 1 } }
         let all = seen.len().to_u32()
         let t = router.now()
-        // Every question looks again, so the last look is now. There is no TCP door yet.
+        // Every question looks again, so the last look is now.
         RouterStatus {
             last_scan_at: .Some(rpcbin.Time { secs: t }), uptime_secs: std.num.max(0, t - router.Box.facts().started).to_u64(),
-            services_total: all, services_healthy: well, services_inactive: all - well, services_auto: all,
+            services_total: all, services_healthy: well, services_inactive: all - well, services_auto: all, tcp_listeners: router.Gates.ports(),
         }
     }
     fn router_info() -> RouterInfo fails { rpcbin.Fault } {
@@ -87,7 +87,25 @@ pub layer RouterApi.Live: RouterApi needs { sql.Db, store.Place, router.Diary, r
     fn surface_list() -> std.Vec<ServiceSurfaces> fails { rpcbin.Fault } {
         [surfaces(x.name) for x in router.scan(router.Box.sockets())]
     }
-    fn pages_mine() -> std.Vec<PageMine> fails { rpcbin.Fault } { rpcbin.not_made("pages_mine")? }
+    fn pages_mine() -> std.Vec<PageMine> fails { rpcbin.Fault } {
+        let who = rpcbin.Caller.who()
+        // This Hero and its admins see every page, another Hero those that a grant opens to its key.
+        let key = if who.box || who.admin { "" } else { who.router_key ?? "" }
+        if !who.box && !who.admin {
+            if key.is_empty() { fail rpcbin.Fault { status: 4, code: -32001, text: "this is for the router's admins only" } }
+            if !router.remoting.check(key, router.CONTRACT, "router", .Some("pages_mine"))?.allowed { fail rpcbin.Fault { status: 4, code: -32001, text: "your key has no access to ${router.CONTRACT}/router/pages_mine on this router" } }
+        }
+        let www = router.www_of(router.Box.sockets())
+        let out: Vec<PageMine> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(www) ?? []]
+        names.sort()
+        for name in names {
+            if !router.has_page(www, name, "ui") { continue }
+            let open = key.is_empty() || router.remoting.check(key, name, "ui", .None)?.allowed || router.remoting.check(key, name, "ui", .Some("bundle"))?.allowed
+            if open { out.push(PageMine { r#service: name.clone(), path: "$name/ui" }) }
+        }
+        out
+    }
     fn mcp_endpoint_list() -> std.Vec<McpEndpoint> fails { rpcbin.Fault } {
         router.catalog.Shelf.look(false)?
         provide { router.catalog.OnShelf } {

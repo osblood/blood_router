@@ -37,8 +37,8 @@ priv fn Asked.goes_to_page(a: Asked) -> bool { a.wants_page() && a.first("sec-fe
 
 pub fn text_reply(status: u16, kind: str, text: str) -> http.Response { http.Response.bytes(status, std.bytes.of_str(text)).with_content_type(kind) }
 pub fn plain_reply(status: u16, text: str) -> http.Response { text_reply(status, "text/plain; charset=utf-8", text) }
-pub fn empty_reply(status: u16) -> http.Response { http.Response.status(status) }
-pub fn go_to(status: u16, address: str) -> http.Response { http.Response.status(status).with_header("location", address) }
+pub fn empty_reply(status: u16) -> http.Response { http.Response.bytes(status, []) }
+pub fn go_to(status: u16, address: str) -> http.Response { empty_reply(status).with_header("location", address) }
 
 pub fn escaped(x: str) -> str { x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
 

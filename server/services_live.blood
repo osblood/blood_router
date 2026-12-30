@@ -92,7 +92,10 @@ pub layer ServicesApi.Live: ServicesApi needs { rpcbin.Caller, router.catalog.Sh
         let at = if std.sys.Fs.exists(own) ?? false { Place { socket: own } } else { Place { socket: "${router.Box.sockets()}/local/${router.Box.facts().name}/rpc.sock", front: "/local/${x.name}", own: false } }
         markdown_of(x, at, i.version, api)
     }
-    fn service_html(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_html")? }
+    fn service_html(service_id: str) -> str fails { rpcbin.Fault } {
+        let _ = one(service_id)?
+        router.service_page(service_id, .None)?
+    }
     fn service_kill(service_id: str) fails { rpcbin.Fault } {
         rpcbin.Caller.who().require_admin()?
         let x = one(service_id)?

@@ -180,7 +180,7 @@ is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test
 is "the farm is not asked yet" "$(dir freshness_list '{"args":{"names":["hero_db"]}}')" "'not written yet' in a"
 is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
 is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
-is "a method that is not written says so" "$(call router pages_mine)" "'not written yet' in a"
+is "a method that is not written says so" "$(call router drive_get)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
 door() { curl -sS -m 10 --unix-socket "$DOOR" "http://x$1" "${@:2}" 2>&1 || true; }
@@ -246,4 +246,45 @@ is "with all of it" "$(call router mcp_log_get "{\"id\":$LAST}")" "'users__user_
 is "an address that led nowhere too" "$(call router routing_log_list)" "[x for x in a if x['path'] == '/local/test_nope/api/system/rpc' and x['reason'] == 'no rpc.sock for api']"
 is "the logs are emptied" "$(call router mcp_log_clear)$(call router routing_log_clear)$(call router mcp_log_list)$(call router routing_log_list)" "a.replace('null', '').replace(chr(10), '') == '[][]'"
 is "every service has its place for agents" "$(call router mcp_endpoint_list)" "{x['service']: x['url'] for x in a}['hero_proc'] == '/local/hero_proc/mcp'"
+# Pages. All of them are compared with hero_router in compatibility_test/door.sh.
+at() { curl -sS -m 10 -o /dev/null -w '%{http_code} %{redirect_url}' --unix-socket "$DOOR" "http://localhost$1" "${@:2}" 2>&1 || true; }
+is "a service leads to its page" "$(at /local/hero_proc)" "a == '303 http://localhost/local/hero_proc/ui/'"
+is "its page is there" "$(at /local/hero_proc/ui/)" "str(a).startswith('200')"
+is "nothing outside of its folder" "$(at /local/hero_proc/ui/%2e%2e/%2e%2e/hero_db/ui/index.html)$(at /local/hero_proc/ui/..%2f..%2f..%2fhero_router/box.key --path-as-is)" "'200' not in str(a)"
+is "no path leaves the shared files" "$(at /static/shared/..%2f..%2f..%2fhero_router/box.key --path-as-is)$(at /static/shared/../../x --path-as-is)" "'200' not in a"
+is "the pages that are placed" "$(call router pages_mine)" "{'service': 'hero_proc', 'path': 'hero_proc/ui'} in a"
+is "the document of a service" "$(call services service_html "{\"service_id\":\"$SERVICE\"}" | wc -c)" "a > 1000000"
+
+# The port, on this machine only. A browser is a program of this account too, so what a page of another site sends is refused.
+ports=$(call router router_status | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)["tcp_listeners"]))')
+is "the port is open, on this machine only" "$ports" "len(a.split()) == 2 and a.split()[0].startswith('127.0.0.1:') and a.split()[1].startswith('[::1]:')"
+PORT=http://${ports%% *}
+tcp() { curl -sS -m 10 -w ' %{http_code}' "$PORT$1" "${@:2}" 2>&1 || true; }
+is "who asks there is this Hero" "$(tcp "/local/$SERVICE/api/router/rpc" -d '{"id":1,"method":"whoami"}')" "'\"role\":\"box\"' in a"
+is "it forwards" "$(tcp /local/hero_proc/api/system/rpc -d "$P")" "'\"result\":true' in a"
+is "not for another host name" "$(tcp / -H 'Host: test.example')" "str(a).endswith(' 403')"
+is "nor for another site" "$(tcp /local/hero_proc/api/system/rpc -H 'Sec-Fetch-Site: cross-site' -d "$P")$(tcp /local/hero_proc/api/system/rpc -H 'Origin: http://test.example' -d "$P")" "a.count(' 403') == 2"
+is "nobody says there to be a relay" "$(tcp "/local/$SERVICE/api/users/rpc" -H 'Host: 127.0.0.1' -H 'X-Hero-Person: root' -d '{"id":1,"method":"user_list"}')" "'-32054' in a"
+secret() { tcp "/local/$SERVICE/api/secrets/rpc" -d '{"id":1,"method":"secret_status"}' "$@"; }
+is "the secrets are locked there" "$(secret)$(tcp /api/secrets/rpc -d '{"id":1,"method":"secret_status"}')$(tcp "/%6cocal/$SERVICE/api/%73ecrets/rpc" -d '{"id":1,"method":"secret_status"}')" "a.count(' 403') == 3 and 'count' not in a"
+is "MCP gives none either" "$(tcp "/local/$SERVICE/mcp" -d '{"id":1,"method":"tools/call","params":{"name":"secrets__secret_status"}}')$(tcp "/local/mcp/$SERVICE/secrets" -d '{"id":1,"method":"tools/list"}')" "'count' not in str(a) and 'secrets__' not in str(a)"
+is "a wrong code opens nothing" "$(tcp /api/secrets/unlock -d '{"code":"TESTTEST"}')" "str(a).endswith(' 403')"
+CODE=$(call secrets secret_unlock_code | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')
+COOKIE=$(curl -sS -m 10 -o /dev/null -D - "$PORT/api/secrets/unlock" -d "{\"code\":\"$CODE\"}" | tr -d '\r' | sed -n 's/^set-cookie: \([^;]*\);.*/\1/Ip')
+is "a code opens them to one browser" "$(secret -H "Cookie: $COOKIE")" "str(a).endswith(' 200') and '\"count\"' in a"
+is "once" "$(tcp /api/secrets/unlock -d "{\"code\":\"$CODE\"}")$(secret)" "a.count(' 403') == 2"
+
+# A live stream: the lines of a job of hero_proc, over both doors.
+hero_proc -q job submit test_door_events --exec 'sleep 2; for i in 1 2 3; do echo "test line $i"; done' --timeout-ms 20000 >/dev/null
+JOB=$(hero_proc job list --format json | python3 -c 'import json,sys
+def all(x):
+    if isinstance(x, dict): yield x; x = list(x.values())
+    if isinstance(x, list):
+        for y in x: yield from all(y)
+print([x for x in all(json.load(sys.stdin)) if x.get("name") == "test_door_events"][0]["sid"])')
+A="/local/hero_proc/api/logs/events?job_sid=$JOB"
+LINES=$(for _ in 1 2 3 4; do curl -sSN -m 9 --unix-socket "$DOOR" "http://localhost$A" & done; curl -sSN -m 9 "$PORT$A" & wait)
+is "five follow a job to its end" "$(printf %s "$LINES" | grep -c '^data: .*test line') $(printf %s "$LINES" | grep -c '^event: log.done')" "a == '15 5'"
+is "a stream that is not there" "$(at /local/hero_proc/api/logs/nope)" "str(a).startswith('404')"
+
 echo "$good steps are good"

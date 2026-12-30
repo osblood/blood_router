@@ -11,7 +11,7 @@ priv const FORMER: [(str, str); 3] = [("hdag", "hflow"), ("jsdag", "jsflow"), ("
 
 /// A value of the secrets of this Hero, for the router itself. Empty when it is not there.
 priv fn told_here(key: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let said = ask_here(Box.facts().name, "secrets", "secret_get_by_key", json_text(key)) catch { rpcbin.Fault { .. } => return "" }
+    let said = ask_here(Box.facts().name, "secrets", "secret_get_by_key", "{\"key\":${json_text(key)}}") catch { rpcbin.Fault { .. } => return "" }
     raw_text(std.json.Value.parse(said) ?? std.json.Value.Null, "value")
 }
 
@@ -23,7 +23,7 @@ pub fn look_here() -> (str, str) needs { Gates, Box, Interfaces, Upstream, rpcbi
         let who = "default"
         for k in ["HERO_HUB_CONTEXT", "HERO_DESKTOP_CONTEXT"] { let v = std.text.trim(told_here(k)).clone(); if !v.is_empty() && v != "default" && v != "0" { who = v } }
         for sid in [who, "default"] {
-            let said = ask_here("hero_desktop", "main", "pref_get", json_text(sid)) catch { rpcbin.Fault { code, .. } => {
+            let said = ask_here("hero_desktop", "main", "pref_get", "{\"sid\":${json_text(sid)}}") catch { rpcbin.Fault { code, .. } => {
                 if code != -32002 { break }
                 look.colour = .Some("")
                 continue
@@ -43,7 +43,7 @@ pub fn look_here() -> (str, str) needs { Gates, Box, Interfaces, Upstream, rpcbi
 /// A file that the domain `codegen` makes. Nothing is kept: it is made from what the service says now.
 priv fn made_file(method: str, name: str, domain: str, kind: str, file: str) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let of = if domain.is_empty() { "" } else { ",\"domain\":${json_text(domain)}" }
-    let said = ask_here(Box.facts().name, "codegen", method, "{\"service\":${json_text(name)}$of}") catch { rpcbin.Fault { text, .. } => return plain_reply(404, text) }
+    let said = ask_here(Box.facts().name, "codegen", method, "{\"req\":{\"service\":${json_text(name)}$of}}") catch { rpcbin.Fault { text, .. } => return plain_reply(404, text) }
     text_reply(200, kind, std.json.decode<str>(said) ?? "").with_header("content-disposition", "inline; filename=\"$file\"")
 }
 
@@ -70,12 +70,12 @@ priv fn flow_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs {
     plain_reply(404, "Available: $all (without <domain>: the whole service)")
 }
 
-/// The document with all of a service, which the domain `services` makes.
-priv fn document(name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+/// The document with all of a service, or of one domain.
+priv fn document(name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
     if rest.len() > 1 { return plain_reply(404, "Available: /html, /html/<domain>") }
-    if rest.len() == 1 { return plain_reply(501, "The document of one domain is not written yet.") }
-    let said = ask_here(Box.facts().name, "services", "service_html", json_text(name)) catch { rpcbin.Fault { text, .. } => return plain_reply(501, text) }
-    text_reply(200, "text/html; charset=utf-8", std.json.decode<str>(said) ?? "").with_header("content-disposition", "inline; filename=\"$name.html\"")
+    let only: Option<str> = if rest.is_empty() { .None } else { .Some(rest[0].clone()) }
+    let page = service_page(name, only) catch { rpcbin.Fault { status, text, .. } => return if status == 9 { plain_reply(503, "Could not build the document: $text") } else { plain_reply(404, text) } }
+    text_reply(200, "text/html; charset=utf-8", page).with_header("content-disposition", "inline; filename=\"$name${if only is .Some(d) { "-$d" } else { "" }}.html\"")
 }
 
 @derive(std.Json) priv struct Named_ { priv name: Option<str> = .None, priv admin: bool = false }
@@ -87,7 +87,7 @@ priv fn who_is(a: Asked) -> http.Response needs { Box, Interfaces, Upstream, rpc
     let r = match key {
         .None => text_reply(401, "application/json", "{\"authenticated\":false,\"email\":null,\"is_admin\":false,\"name\":null,\"person\":null,\"username\":null}"),
         .Some(k) => {
-            let row = std.json.decode<Named_>(ask_here(Box.facts().name, "users", "user_get", json_text(k)) ?? "{}") ?? Named_ {}
+            let row = std.json.decode<Named_>(ask_here(Box.facts().name, "users", "user_get", "{\"sid\":${json_text(k)}}") ?? "{}") ?? Named_ {}
             let name = std.text.trim(row.name ?? "").clone()
             let person = json_text(k.upper())
             let shown = if name.is_empty() { person.clone() } else { json_text(name) }
@@ -101,10 +101,8 @@ priv fn who_is(a: Asked) -> http.Response needs { Box, Interfaces, Upstream, rpc
 /// not fetched from the internet here.
 priv fn shared_file(rel: str) -> http.Response needs { Box, std.sys.Fs } {
     for part in rel.split("/") { if part.is_empty() || part.starts_with(".") || part.contains("\\") || part.contains("\0") { return plain_reply(404, "no such file") } }
-    let sockets = Box.sockets()
-    let parts = sockets.split("/")
-    let bytes = std.sys.Fs.read("${sockets[0..sockets.len() - parts[parts.len() - 1].len()]}cache/webserver/static/$rel") catch { std.sys.IoError { .. } => return plain_reply(404, "static asset $rel is not in the store of this Hero") }
-    http.Response.bytes(200, bytes).with_content_type(media_of(rel)).with_header("cache-control", "public, max-age=3600")
+    let bytes = std.sys.Fs.read("${shared_folder(Box.sockets())}/$rel") catch { std.sys.IoError { .. } => return plain_reply(404, "static asset $rel is not in the store of this Hero") }
+    http.Response.bytes(200, bytes).with_content_type(if rel.ends_with(".js") { "application/javascript; charset=utf-8" } else { media_of(rel) }).with_header("cache-control", "public, max-age=3600")
 }
 
 /// A service in this Hero: it runs, sleeps, or has a page.
@@ -119,6 +117,8 @@ priv fn page_root(name: str, kind: str) -> Option<str> needs { Box, std.sys.Fs }
 }
 
 priv fn health_of(path: str, name: str) -> http.Response needs { std.sys.Net } {
+    // A service with an HTTP socket says it itself, and there it can say more.
+    if fetch(path.replace("/rpc_bin.sock", "/rpc.sock"), "/health.json") is .Some(said) { return http.Response.bytes(200, said).with_content_type("application/json") }
     let i = rpcbin.info(path) catch { rpcbin.Fault { text, .. } => return plain_reply(502, text) }
     text_reply(200, "application/json", "{\"commit\":${json_text(rpcbin.hex(i.commit.bytes))},\"service\":${json_text(name)},\"status\":\"${if i.ready { "ok" } else { "starting" }}\",\"version\":${json_text(i.version)}}")
 }
