@@ -10,7 +10,7 @@ priv const FILES: [(str, str, str); 12] = [
 priv const FORMER: [(str, str); 3] = [("hdag", "hflow"), ("jsdag", "jsflow"), ("pydag", "pyflow")]
 
 /// A value of the secrets of this Hero, for the router itself. Empty when it is not there.
-priv fn told_here(key: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn told_here(key: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let said = ask_here(Box.facts().name, "secrets", "secret_get_by_key", "{\"key\":${json_text(key)}}") catch { rpcbin.Fault { .. } => return "" }
     raw_text(std.json.Value.parse(said) ?? std.json.Value.Null, "value")
 }

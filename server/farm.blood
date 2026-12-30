@@ -1,0 +1,281 @@
+/// Is what runs here the newest build of the build farm? What is installed is read from the record `lab` writes at each
+/// install, as long as its programs are untouched, else from what the program says of itself. The farm is another Hero, and
+/// only `hero_router` has the network: its socket is asked. Without it the answer is that it is not known.
+namespace router.servicedir
+
+priv const FARM: str = "hero_build_master"
+priv const FARM_MS: i64 = 60000
+/// The owners a name without one is tried with, in this order.
+priv const OWNERS: [str; 2] = ["lhumina_code", "geomind_code"]
+pub const MOST_NAMES: u64 = 64
+
+/// A name that was asked for, and what it is here.
+pub struct Target { pub name: str, pub entry: Option<DirEntry> = .None, pub repo: str = "" }
+pub fn Target.of(t: Target) -> str { if t.entry is .Some(e) { e.name.clone() } else { "" } }
+pub fn Target.runs(t: Target) -> bool { if t.entry is .Some(e) { !e.binaries.is_empty() } else { false } }
+
+priv fn last_part(repo: str) -> str { let parts = repo.split("/"); parts[parts.len() - 1].clone() }
+
+priv fn first_of(all: Vec<DirEntry>, fits: |DirEntry| -> bool) -> Option<DirEntry> { for e in all { if fits(e) { return .Some(e.clone()) } }; .None }
+
+/// A service, else a program of one, else a repository, for which its first service with programs stands.
+pub fn target_of(raw: str, all: Vec<DirEntry>) -> Target {
+    let n = std.text.trim(raw).clone()
+    let of_repo = [e.clone() for e in all if if n.contains("/") { e.repo.lower() == n.lower() } else { last_part(e.repo) == n }]
+    let found = first_of(all) { e => e.name == n }
+    if found is .None { found = first_of(all) { e => e.binaries.contains(n) } }
+    if found is .None { found = first_of(of_repo) { e => !e.binaries.is_empty() } }
+    if found is .None && !of_repo.is_empty() { found = .Some(of_repo[0].clone()) }
+    let repo = if found is .Some(e) { e.repo.clone() } else if n.contains("/") { n } else { "" }
+    Target { name: raw.clone(), entry: found, repo }
+}
+
+/// What the farm calls this machine, the best first.
+pub fn platforms(machine: str) -> Vec<str> {
+    if !std.os.linux() { return [if machine == "aarch64" { "macos-arm64" } else { "macos-x86_64" }] }
+    if machine == "aarch64" { ["linux-musl-arm64", "linux-arm64"] } else { ["linux-musl-x86_64", "linux-x86_64"] }
+}
+
+pub fn quality() -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let said = std.text.trim(router.told_here("HERO_QUALITY_LEVEL")).lower()
+    if said.is_empty() { return "development" }
+    if said == "development" || said == "integration" || said == "main" { return said }
+    fail Failed { why: "HERO_QUALITY_LEVEL: unknown quality level `$said`" }
+}
+
+pub fn profile_of(p: Option<str>) -> str fails { rpcbin.Fault } {
+    let x = std.text.trim(p ?? "").clone()
+    if x.is_empty() || x == "release" || x == "debug" { x } else { fail store.refused("profile is release or debug, not ${router.json_text(x)}") }
+}
+
+/// The first key of the farm this Hero knows.
+priv fn farm_key() -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    for part in router.told_here("HERO_BUILD_FARM").split(",") { if router.hex_key(std.text.trim(part), 64) is .Some(k) { return k } }
+    fail Failed { why: "this box knows no build farm: set HERO_BUILD_FARM (`lab builder farm status`)" }
+}
+
+pub fn farm_call(method: str, params: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let key = farm_key()?
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${router.json_text(method)},\"params\":$params}"
+    let got = with_timeout(std.time.millis(FARM_MS)) { router.post("${router.Box.sockets()}/local/${router.CONTRACT}/rpc.sock", "/$key/$FARM/api/build/rpc", body) } catch { std.tasks.Timeout { .. } => fail Failed { why: "the build farm (build.$method): no answer in ${FARM_MS / 1000} s" } }
+    let .Some(bytes) = got else { fail Failed { why: "the build farm (build.$method): it cannot be reached" } }
+    let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
+    if v.get_view("result") is .Some(r) { return r.to_owned() }
+    let said = router.raw_text(router.sub(v, "error"), "message")
+    fail Failed { why: "the build farm (build.$method): ${if said.is_empty() { "it gives no answer that can be read" } else { said }}" }
+}
+
+/// What the farm has: for this machine, and for others.
+pub struct Latest { pub repo: str = "", pub commit: str = "", pub report: str = "", pub sid: str = "", pub other: str = "", pub platforms: Vec<str> = [] }
+
+priv fn report_on(build: std.json.Value, platform: str) -> Option<std.json.Value> {
+    for r in router.elements(router.sub(build, "install_reports")) { if router.raw_text(r, "platform") == platform { return .Some(r.clone()) } }
+    .None
+}
+
+/// The report of a build for this machine.
+pub fn drop_of(build: std.json.Value, platform: str) -> str { if report_on(build, platform) is .Some(r) { router.raw_text(r, "drop") } else { "" } }
+
+/// Of the builds that are done, newest first: for each platform a release build goes before one for debugging.
+pub fn pick(repo: str, builds: Vec<std.json.Value>, wanted: Vec<str>) -> Latest {
+    let done = [b.clone() for b in builds if router.raw_text(b, "state") == "done"]
+    let out = Latest { repo: repo.clone() }
+    for b in done {
+        for r in router.elements(router.sub(b, "install_reports")) { let p = router.raw_text(r, "platform"); if !p.is_empty() && !out.platforms.contains(p) { out.platforms.push(p) } }
+        if out.other.is_empty() { out.other = router.raw_text(router.sub(b, "request"), "commit") }
+    }
+    for p in wanted {
+        let best: Option<std.json.Value> = .None
+        for b in done {
+            if report_on(b, p) is .None { continue }
+            if router.raw_text(router.sub(b, "request"), "profile") == "release" { best = .Some(b.clone()); break }
+            if best is .None { best = .Some(b.clone()) }
+        }
+        if best is .Some(b) { out.commit = router.raw_text(router.sub(b, "request"), "commit"); out.report = drop_of(b, p); out.sid = router.raw_text(b, "sid"); break }
+    }
+    out
+}
+
+/// The new name in the refusal of an old one.
+pub fn renamed(repo: str, error: str) -> Option<str> {
+    let mark = "repo $repo was renamed to "
+    let at = error.find(mark) ?? error.len()
+    if at == error.len() { return .None }
+    let name = ""
+    for c in error[at + mark.len()..error.len()].chars() { if c == ';' || c == ' ' || c == '"' { break }; name.push_char(c) }
+    if is_slug(name) && name != repo { .Some(name) } else { .None }
+}
+
+priv fn look_up(repo: str, tag: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    farm_call("build_lookup", "{\"req\":{\"repo\":${router.json_text(repo)},\"tag\":${router.json_text(tag)}}}")?
+}
+
+pub fn latest(repo: str, channel: str, profile: str, wanted: Vec<str>) -> Latest needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    if repo.is_empty() { fail Failed { why: "no repo: the name is no declared service, binary or repo" } }
+    let tries: Vec<str> = if repo.contains("/") { [repo.clone()] } else { [for_owner(o, repo) for o in OWNERS] }
+    let last = Latest {}
+    for r in tries {
+        let name = r.clone()
+        let said = look_up(r, "latest-$channel") catch { Failed { why } => {
+            let .Some(now) = renamed(r, why) else { fail Failed { why } }
+            name = now
+            look_up(name, "latest-$channel")?
+        } }
+        last = pick(name, [b.clone() for b in router.elements(said) if profile.is_empty() || router.raw_text(router.sub(b, "request"), "profile") == profile], wanted)
+        if !last.platforms.is_empty() { return last }
+    }
+    last
+}
+
+priv fn for_owner(owner: str, repo: str) -> str { "$owner/$repo" }
+
+@derive(std.Json) priv struct RecordFile { priv kind: str = "", priv sha256: str = "", priv path: str = "" }
+@derive(std.Json) priv struct Record { priv report: str = "", priv commit: str = "", priv installed_at: str = "", priv files: Vec<RecordFile> = [] }
+
+priv fn record_of(repo: str) -> Record needs { router.Box, std.sys.Fs } {
+    let name = last_part(repo)
+    if !router.is_name(name) { return Record {} }
+    std.json.decode<Record>(router.toml_as_json(std.sys.Fs.read_text("${router.Box.facts().home}/hero/var/install/records/$name.toml") ?? "") ?? "{}") ?? Record {}
+}
+
+/// Every program of the record is still the one that was placed. A file nothing touched since is not read.
+priv fn is_intact(r: Record) -> bool needs { std.sys.Fs } {
+    let programs = [f.clone() for f in r.files if f.kind == "bin"]
+    if programs.is_empty() { return false }
+    let at: i64 = (std.time.parse_rfc3339(r.installed_at) ?? std.time.Timestamp { ns: 0 }).ns
+    for f in programs {
+        let s = std.sys.Fs.stat(f.path) catch { std.sys.IoError { .. } => return false }
+        if f.sha256.is_empty() || s.changed.ns != 0 && s.changed.ns <= at { continue }
+        let bytes = std.sys.Fs.read(f.path) catch { std.sys.IoError { .. } => return false }
+        if rpcbin.hex(std.crypto.sha256(bytes)[..].to_vec()) != f.sha256.lower() { return false }
+    }
+    true
+}
+
+@derive(std.Json) priv struct BuildSaid { priv sha: str = "" }
+@derive(std.Json) priv struct InfoSaid { priv build: BuildSaid = BuildSaid {} }
+
+/// The commit a program says it is of.
+priv fn commit_of(binary: str) -> str needs { router.Box, std.sys.Process, std.sys.Fs } {
+    let path = "${router.Box.facts().home}/hero/bin/$binary"
+    if !router.is_name(binary) || !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let out = std.sys.Process.run_status(std.sys.Command { args: ["--info"], timeout_ns: 5000000000, ..std.sys.command(path) }) catch { std.sys.IoError { .. } => return "" }
+    let sha = (std.json.decode<InfoSaid>(out.stdout) ?? InfoSaid {}).build.sha
+    if sha.len() < 7 { return "" }
+    for c in sha.lower().chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" } }
+    sha
+}
+
+/// What is installed: its commit, and `farm` or `local`.
+priv fn installed_of(repo: str, e: Option<DirEntry>) -> (str, str) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let r = record_of(repo)
+    if is_intact(r) { return (r.commit.clone(), "farm") }
+    let sha = ""
+    if e is .Some(x) {
+        if proc_name(x.name) is .Some(known) { sha = (std.json.decode<FullStatus>(proc_of("service_status_full", known) ?? "{}") ?? FullStatus {}).build_sha ?? "" }
+        if sha.is_empty() && !x.binaries.is_empty() { sha = commit_of(x.binaries[0]) }
+    }
+    (sha, "local")
+}
+
+/// `have` against `farm`, by the history of the checkout here.
+priv fn relation(repo: str, have: str, farm: str) -> str needs { router.Box, std.sys.Process, std.sys.Fs } {
+    if have.len() < 7 || farm.len() < 7 { return "unknown" }
+    let n = std.num.min(have.len(), farm.len())
+    if have[0..n].lower() == farm[0..n].lower() { return "same" }
+    let folder = "${router.Box.facts().home}/hero/code/${last_part(repo)}"
+    if !router.is_name(last_part(repo)) || !(std.sys.Fs.exists("$folder/.git") ?? false) { return "unknown" }
+    let older = is_before(folder, have, farm)
+    if older == .Some(true) { return "older" }
+    let newer = is_before(folder, farm, have)
+    if newer == .Some(true) { "newer" } else if older is .Some(_) && newer is .Some(_) { "diverged" } else { "unknown" }
+}
+
+/// `.None`: the checkout does not have both.
+priv fn is_before(folder: str, a: str, b: str) -> Option<bool> needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(std.sys.Command { args: ["-C", folder.clone(), "merge-base", "--is-ancestor", "--end-of-options", a.clone(), b.clone()], timeout_ns: 20000000000, ..std.sys.command("git") }) catch { std.sys.IoError { .. } => return .None }
+    match out.status { .Code(0) => .Some(true), .Code(1) => .Some(false), _ => .None }
+}
+
+priv fn short(c: str) -> str { c[0..std.num.min(c.len(), 10)].clone() }
+
+/// What it comes to, and why.
+pub fn verdict_of(f: ServiceFreshness) -> (FreshnessVerdict, str) {
+    let have = short(f.installed_commit)
+    let list = std.text.join(f.other_platforms, ", ")
+    let kept = "kept (replace_local replaces it)"
+    let farms = if f.latest_commit.is_empty() { short(f.other_commit) } else { short(f.latest_commit) }
+    let local = if f.relation == "newer" { "built here at $have, newer than the farm's $farms; $kept" }
+        else if f.relation == "diverged" { "built here at $have, beside the farm's $farms (diverged); $kept" }
+        else if have.is_empty() { "built here (commit unknown); the farm has $farms; $kept" }
+        else { "built here at $have, which the checkout cannot place against the farm's $farms; $kept" }
+    if f.latest_commit.is_empty() {
+        if f.installed && f.relation == "same" { return (.Current, "runs $have, the commit the farm's latest-${f.channel} has on $list") }
+        if f.installed && f.installed_from == "local" && f.relation != "older" && !f.other_commit.is_empty() { return (.Local, local) }
+        if f.other_platforms.is_empty() { return (.NoBuild, "the farm has no latest-${f.channel} build of ${f.repo}; ensure_run asks it to build the ${f.channel} head for ${f.platform}") }
+        return (.NoBuild, "the farm's latest-${f.channel} of ${f.repo} is built at $farms for $list but not for ${f.platform}; ensure_run asks the farm to build the ${f.channel} head for ${f.platform}")
+    }
+    if !f.installed { return (.Missing, "not installed; the farm serves $farms for ${f.platform}") }
+    if f.relation == "same" { return (.Current, "runs the farm's latest-${f.channel} ($have)") }
+    if f.installed_from == "farm" || f.relation == "older" { return (.Outdated, "${if f.installed_from == "farm" { "installed" } else { "built here at" }} $have, the farm serves $farms") }
+    (.Local, local)
+}
+
+/// One name against the farm.
+pub fn compare(t: Target, channel: str, profile: str) -> ServiceFreshness
+    needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    let here = platforms(router.Box.facts().machine)
+    let out = ServiceFreshness {
+        name: t.name.clone(), r#service: t.of(), repo: if t.repo.is_empty() && t.entry is .None { std.text.trim(t.name).clone() } else { t.repo.clone() }, platform: here[0].clone(), channel: channel.clone(), verdict: .Unknown,
+        installed: if t.entry is .Some(e) { e.state != .NotInstalled } else { false }, running: if t.entry is .Some(e) { e.state == .Running } else { false },
+    }
+    if out.installed { let (commit, from) = installed_of(out.repo, t.entry); out.installed_commit = commit; out.installed_from = from }
+    let l = latest(out.repo, channel, profile, here) catch { Failed { why } => { out.note = why; return out } }
+    if !l.repo.is_empty() { out.repo = l.repo.clone() }
+    out.other_commit = l.other.clone(); out.other_platforms = l.platforms.clone()
+    out.latest_commit = l.commit.clone(); out.latest_report = l.report.clone(); out.latest_sid = l.sid.clone()
+    if out.installed { out.relation = relation(out.repo, out.installed_commit, if l.commit.is_empty() { l.other } else { l.commit }) }
+    let (v, note) = verdict_of(out)
+    out.verdict = v; out.note = note
+    if v == .Current && !profile.is_empty() && !out.latest_report.is_empty() {
+        // One commit has a build for release and one for debugging: the commit alone does not say which is here.
+        let parts = record_of(out.repo).report.split("/")
+        let has = if parts.len() == 5 { parts[2].clone() } else { "" }
+        if (has == "release" || has == "debug") && has != profile { out.verdict = .Outdated; out.note = "runs the $has build; the farm has the $profile one asked for" }
+    }
+    out
+}
+
+/// All names, eight at a time.
+pub fn compare_all(all: Vec<Target>, channel: str, profile: str) -> Vec<ServiceFreshness>
+    needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    let out: Vec<ServiceFreshness> = []
+    let from: u64 = 0
+    while from < all.len() {
+        let to = std.num.min(from + 8, all.len())
+        scope {
+            let asked = [fork { compare(all[i], channel, profile) } for i in from..to]
+            for t in move asked { out.push(std.tasks.Task.join_ok(move t)) }
+        }
+        from = to
+    }
+    out
+}
+
+test "which build serves, and what it is against ours" {
+    let builds = router.elements(std.json.Value.parse("[{\"state\":\"running\",\"request\":{\"commit\":\"zz\"}},{\"state\":\"done\",\"sid\":\"b\",\"request\":{\"commit\":\"cc\",\"profile\":\"debug\"},\"install_reports\":[{\"platform\":\"p\",\"drop\":\"1\"},{\"platform\":\"q\",\"drop\":\"2\"}]},{\"state\":\"done\",\"sid\":\"c\",\"request\":{\"commit\":\"dd\",\"profile\":\"release\"},\"install_reports\":[{\"platform\":\"p\",\"drop\":\"3\"}]}]")?)
+    let l = pick("o/r", builds, ["x", "p"])
+    assert l.sid == "c" && l.commit == "dd" && l.report == "3" && l.other == "cc" && l.platforms == ["p", "q"]
+    assert pick("o/r", builds, ["q"]).sid == "b" && pick("o/r", builds, ["x"]).commit.is_empty()
+    assert renamed("o/a", "x: repo o/a was renamed to o/b; use o/b") == Option.Some("o/b") && renamed("o/a", "repo o/a was renamed to ../b") is .None && renamed("o/a", "no") is .None
+    let f = ServiceFreshness { repo: "o/r", platform: "p", channel: "main", verdict: .Unknown, installed: true, installed_commit: "0123456789abc", installed_from: "local", latest_commit: "fedcba9876543", relation: "newer" }
+    assert verdict_of(f) == (FreshnessVerdict.Local, "built here at 0123456789, newer than the farm's fedcba9876; kept (replace_local replaces it)")
+    f.relation = "older"
+    assert verdict_of(f) == (FreshnessVerdict.Outdated, "built here at 0123456789, the farm serves fedcba9876")
+    f.installed = false
+    assert verdict_of(f).0 == FreshnessVerdict.Missing
+    let all: Vec<DirEntry> = [DirEntry { name: "a_ui", repo: "o/a", source: .Local, state: .Stopped }, DirEntry { name: "a", repo: "o/a", source: .Local, state: .Stopped, binaries: ["a_server"] }]
+    assert target_of("a_server", all).of() == "a" && target_of("O/A", all).of() == "a" && target_of("a_ui", all).of() == "a_ui" && target_of("x/y", all).repo == "x/y" && target_of("z", all).repo.is_empty()
+}

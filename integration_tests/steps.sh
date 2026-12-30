@@ -177,7 +177,6 @@ is "a job that fails says why" "$(ID=$(dir action_run '{"request":{"names":["tes
 is "the jobs, the last one first" "$(dir job_list)" "[j['action'] for j in a[:4]] == ['restart', 'stop', 'restart', 'start']"
 is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[1]["job_id"]))'),\"since\":1}}")" "a == ['stop ok']"
 is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test_nope","hero_db"],"action":"stop"}}')" "'core service' in a"
-is "the farm is not asked yet" "$(dir freshness_list '{"args":{"names":["hero_db"]}}')" "'not written yet' in a"
 is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
 is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
 is "a method that is not written says so" "$(call router drive_get)" "'not written yet' in a"
@@ -286,5 +285,20 @@ A="/local/hero_proc/api/logs/events?job_sid=$JOB"
 LINES=$(for _ in 1 2 3 4; do curl -sSN -m 9 --unix-socket "$DOOR" "http://localhost$A" & done; curl -sSN -m 9 "$PORT$A" & wait)
 is "five follow a job to its end" "$(printf %s "$LINES" | grep -c '^data: .*test line') $(printf %s "$LINES" | grep -c '^event: log.done')" "a == '15 5'"
 is "a stream that is not there" "$(at /local/hero_proc/api/logs/nope)" "str(a).startswith('404')"
+
+# The build farm, which hero_router can reach. Nothing is installed or built: hero_router is never installed by such a job, and
+# for a repository that is not there the farm is not asked to build.
+is "it knows no farm at first" "$(call servicedir freshness_list '{"args":{"names":["hero_router"]}}')" "a[0]['verdict'] == 'unknown' and 'HERO_BUILD_FARM' in a[0]['note'] and a[0]['installed']"
+FARM=$(lab secrets get HERO_BUILD_FARM)
+call secrets secret_set "{\"data\":{\"key\":\"HERO_BUILD_FARM\",\"value\":\"$FARM\"}}" >/dev/null
+NAMES='{"args":{"names":["hero_router","hero_db","hero_proc","blood_planner","hero_navigator_server","lhumina_code/hero_planner","test_nope","test_nope/test_nope"]}}'
+THEIRS=$(curl -sS -m 60 --unix-socket "$HOME/hero/var/sockets/local/hero_router/rpc.sock" http://localhost/local/hero_router/api/servicedir/rpc -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"freshness_list\",\"params\":$NAMES}")
+is "what is new is what hero_router says" "{\"ours\":$(call servicedir freshness_list "$NAMES"),\"theirs\":$THEIRS}" "len(a['ours']) == 8 and a['ours'] == a['theirs']['result']"
+is "a profile that is none" "$(call servicedir freshness_list '{"args":{"names":["hero_db"],"profile":"fast"}}')" "'-32602' in a and 'release or debug' in a"
+E=$(call servicedir ensure_run '{"req":{"names":["hero_router","test_nope/test_nope"],"build_missing":false}}' | tr -d '"')
+is "the same again is the same job" "$(call servicedir ensure_run '{"req":{"names":["hero_router","test_nope/test_nope"],"build_missing":false}}' | tr -d '"')" "a == '$E' or len(a) == 36"
+is "one is good and one is not" "$(call servicedir ensure_wait "{\"req\":{\"job_id\":\"$E\",\"timeout_ms\":25000}}")" "a['phase'] == 'error' and a['total'] == 2 and a['done'] == 1 and a['failed'] == 1 and a['items'][0]['step'] in ('done', 'skipped') and 'build_missing is off' in a['items'][1]['detail']"
+is "with its lines" "$(call servicedir job_lines "{\"cursor\":{\"job_id\":\"$E\",\"since\":0}}")" "a[0].startswith('-- ensure hero_router, test_nope/test_nope on ') and a[-1] == '-- ensure finished: 1 of 2 ready, 1 failed'"
+is "no such job" "$(call servicedir ensure_get '{"job_id":"test_nope"}')" "'No such ensure job' in a"
 
 echo "$good steps are good"

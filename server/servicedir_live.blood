@@ -218,7 +218,7 @@ priv fn core_need(name: str, c: Catalog, now: Vec<ServiceCurrency>) -> CoreDepSt
 
 priv fn find_set(name: str, all: Vec<router.Manifest>) -> DeploymentEntry fails { rpcbin.Fault } { if find_deployment(name) is .Some(d) { entry_of(d, all) } else { fail store.refused("no deployment named '$name'") } }
 
-pub layer ServicedirApi.Live: ServicedirApi needs { Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer ServicedirApi.Live: ServicedirApi needs { std.sys.Process, Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn catalog_get() -> CatalogResult fails { rpcbin.Fault } { let c = catalog(); CatalogResult { entries: c.rows, warnings: c.warnings, forge_url: .Some(FORGE) } }
     fn catalog_page(args: CatalogPageArgs) -> CatalogPage fails { rpcbin.Fault } {
         let c = catalog()
@@ -290,9 +290,50 @@ pub layer ServicedirApi.Live: ServicedirApi needs { Desk, rpcbin.Caller, rpcbin.
         s.lines[std.num.min(if from > s.dropped { from - s.dropped } else { 0 }, s.lines.len())..].to_vec()
     }
     fn job_watch(job_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.Caller.who().require_admin()?; rpcbin.Follow { topic: job_topic(job(job_id)?.id) } }
-    fn freshness_list(args: FreshnessArgs) -> std.Vec<ServiceFreshness> fails { rpcbin.Fault } { rpcbin.not_made("freshness_list")? }
-    fn ensure_run(req: EnsureRequest) -> str fails { rpcbin.Fault } { rpcbin.not_made("ensure_run")? }
-    fn ensure_get(job_id: str) -> EnsureReport fails { rpcbin.Fault } { rpcbin.not_made("ensure_get")? }
-    fn ensure_wait(req: JobWaitArgs) -> EnsureReport fails { rpcbin.Fault } { rpcbin.not_made("ensure_wait")? }
+    fn freshness_list(args: FreshnessArgs) -> std.Vec<ServiceFreshness> fails { rpcbin.Fault } {
+        if args.names.is_empty() { fail store.refused("No services named") }
+        if args.names.len() > MOST_NAMES { fail store.refused("at most $MOST_NAMES names at once") }
+        let channel = std.text.trim(args.channel ?? "").clone()
+        if channel.is_empty() { channel = quality() catch { Failed { why } => fail rpcbin.Fault { status: 9, code: -32000, text: why } } }
+        let profile = profile_of(args.profile)?
+        let rows = catalog().rows
+        compare_all([target_of(n, rows) for n in args.names], channel, profile)
+    }
+    fn ensure_run(req: EnsureRequest) -> str fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        let names: Vec<str> = [std.text.trim(n).clone() for n in req.names if !std.text.trim(n).is_empty()]
+        if names.is_empty() { fail store.refused("No services named") }
+        let profile = profile_of(req.profile)?
+        if names.len() > MOST_NAMES { fail store.refused("${names.len()} names: one ensure takes at most $MOST_NAMES") }
+        for s in Desk.all() {
+            if s.ended() { continue }
+            let both = [n.clone() for n in names if s.targets.contains(n)]
+            if both.is_empty() { continue }
+            if s.action == .Ensure && both.len() == names.len() { say(s.id, "joined: the same services were asked to be ensured again"); return s.id.clone() }
+            fail store.refused("busy: job ${s.id} is running '${std.json.decode<str>(std.json.encode(s.action)) ?? ""}' on some of these services; wait for it (job_wait) or cancel it (job_cancel), then retry")
+        }
+        let id = new_id()?
+        let hands = req.parallel ?? 0
+        let seconds = req.timeout_s ?? 0
+        let report = EnsureReport {
+            job_id: id.clone(), phase: .Queued, channel: std.text.trim(req.channel ?? "").clone(), platform: platforms(router.Box.facts().machine)[0].clone(),
+            parallel: if hands == 0 { 4 } else { std.num.min(hands, 16) }, total: names.len().to_u32(), items: [EnsureItem { name: n.clone(), step: .Queued } for n in names],
+        }
+        Desk.order(Order { profile, build: req.build_missing ?? true, start: req.start ?? true, replace: req.replace_local ?? false, seconds: if seconds == 0 { 3600 } else { std.num.min(seconds, 14400).to_i64() }, report })
+        Desk.add(id, .Ensure, names)
+        id
+    }
+    fn ensure_get(job_id: str) -> EnsureReport fails { rpcbin.Fault } { rpcbin.Caller.who().require_admin()?; report_of(job_id)? }
+    fn ensure_wait(req: JobWaitArgs) -> EnsureReport fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        // Less than the 30 seconds a step of a flow waits for its answer.
+        let ms = if req.timeout_ms == 0 { 25000 } else { std.num.min(req.timeout_ms, 25000).to_u64() }
+        let until = std.sys.Clock.now() + ms * 1000000
+        loop {
+            let r = report_of(req.job_id)?
+            if r.phase == .Done || r.phase == .Error || std.sys.Clock.now() >= until { return r }
+            std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => return r }
+        }
+    }
     fn core_deps_status() -> std.Vec<CoreDepStatus> fails { rpcbin.Fault } { let c = catalog(); let now = currency([n.clone() for n in CORE_NEEDS]); [core_need(n, c, now) for n in CORE_NEEDS] }
 }

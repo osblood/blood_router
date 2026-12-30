@@ -15,15 +15,22 @@ pub struct Sheet {
     /// So many lines are gone from the front.
     pub dropped: u64 = 0,
     pub stop: bool = false,
+    /// Then it is told to stop.
+    pub until: Option<i64> = .None,
 }
+
+/// What an ensure job was asked, and how far each name is.
+pub struct Order { pub profile: str = "", pub build: bool = true, pub start: bool = true, pub replace: bool = false, pub seconds: i64 = 3600, pub report: EnsureReport }
+
 
 pub fn Sheet.ended(s: Sheet) -> bool { s.phase == .Done || s.phase == .Error }
 pub fn Sheet.count(s: Sheet) -> u64 { s.dropped + s.lines.len() }
 
-pub struct Drawer { pub jobs: Vec<Sheet> = [], pub used: Map<str, Vec<StatSample>> = Map.new() }
+pub struct Drawer { pub jobs: Vec<Sheet> = [], pub used: Map<str, Vec<StatSample>> = Map.new(), pub orders: Vec<Order> = [], pub installs: str = "" }
 
 priv const LINES: u64 = 4000
 priv const JOBS: u64 = 50
+priv const ORDERS: u64 = 20
 /// An hour, with one look every five seconds.
 priv const SAMPLES: u64 = 720
 
@@ -43,6 +50,15 @@ pub shareable service Desk {
     /// Asks it to stop. False: there is no such job.
     fn stop(id: str) -> bool
     fn told_to_stop(id: str) -> bool
+    fn limit(id: str, until: i64)
+    fn order(o: Order)
+    fn order_of(id: str) -> Option<Order>
+    /// Changes one item of an ensure job.
+    fn mark(id: str, at: u64, x: EnsureItem)
+    fn channel_is(id: str, channel: str)
+    /// One install at a time: false when somebody else is at it.
+    fn take_turn(who: str) -> bool
+    fn give_turn(who: str)
     fn used(name: str, x: StatSample)
     fn usage() -> Map<str, Vec<StatSample>>
 }
@@ -103,6 +119,13 @@ pub layer Desk.Kept(all: std.sync.Mutex<Drawer>, due: std.sync.Channel<str>): De
     fn all() -> Vec<Sheet> { all.with { mut d => let out = d.jobs.clone(); out.reverse(); out } }
     fn stop(id: str) -> bool { all.with { mut d => let there = false; change(mut d, id) { mut s => there = true; if !s.ended() { s.stop = true } }; there } }
     fn told_to_stop(id: str) -> bool { all.with { mut d => for s in d.jobs { if s.id == id { return s.stop } }; true } }
+    fn limit(id: str, until: i64) { all.with { mut d => change(mut d, id) { mut s => s.until = .Some(until) } } }
+    fn order(o: Order) { all.with { mut d => d.orders.push(o.clone()); if d.orders.len() > ORDERS { d.orders = d.orders[1..].to_vec() } } }
+    fn order_of(id: str) -> Option<Order> { all.with { mut d => for o in d.orders { if o.report.job_id == id { return .Some(o.clone()) } }; .None } }
+    fn mark(id: str, at: u64, x: EnsureItem) { all.with { mut d => for i in 0..d.orders.len() { if d.orders[i].report.job_id == id && at < d.orders[i].report.items.len() { d.orders[i].report.items[at] = x.clone() } } } }
+    fn channel_is(id: str, channel: str) { all.with { mut d => for i in 0..d.orders.len() { if d.orders[i].report.job_id == id { d.orders[i].report.channel = channel.clone() } } } }
+    fn take_turn(who: str) -> bool { all.with { mut d => let free = d.installs.is_empty(); if free { d.installs = who.clone() }; free } }
+    fn give_turn(who: str) { all.with { mut d => if d.installs == who { d.installs = "" } } }
     fn used(name: str, x: StatSample) {
         all.with { mut d =>
             let row = d.used.remove(name) ?? []

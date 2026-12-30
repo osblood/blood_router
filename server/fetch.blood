@@ -1,16 +1,23 @@
-/// One GET at the HTTP door of a service of this Hero.
+/// One request at the HTTP door of a service of this Hero.
 namespace router
 
 priv const FETCH_MOST: u64 = 16777216
 
 /// The body, or nothing when the service has no such address or does not answer. In HTTP 1.0 the end of the body is the
 /// end of the connection, so nothing has to be put together.
-pub fn fetch(socket: str, address: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+pub fn fetch(socket: str, address: str) -> Option<Vec<u8>> needs { std.sys.Net } { request(socket, "GET $address HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n") }
+
+/// The same with a JSON body.
+pub fn post(socket: str, address: str, body: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+    request(socket, "POST $address HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+priv fn request(socket: str, text: str) -> Option<Vec<u8>> needs { std.sys.Net } {
     try {
         // `std.sys.Unix` is not `shareable`, so a worker of a server can only have its own.
         let fd = provide { std.sys.Unix.Live } { std.sys.Unix.connect(socket)? }
         defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.send(fd, std.bytes.of_str("GET $address HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+        std.sys.Net.send(fd, std.bytes.of_str(text))?
         let rx = std.bytes.Bytes.new()
         while rx.len() < FETCH_MOST { if std.sys.Net.recv(fd, mut rx)? == 0 { break } }
         let all = std.bytes.Bytes.into_vec(move rx)

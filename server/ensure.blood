@@ -1,0 +1,267 @@
+/// An ensure job: brings services to the newest build of the farm for this machine, and has them run. The names go by
+/// repository, since that is what `lab` installs, and some repositories go side by side. An install goes alone: one at a
+/// time on a machine.
+namespace router.servicedir
+
+/// Their restart would end the job or who asked for it.
+priv const NOT_BY_US: [str; 2] = ["hero_router", "hero_reflex"]
+priv const BUILD_EVERY: i64 = 15
+priv const UP_WAIT: i64 = 60
+/// So long an install is tried again while the farm does not hand out a build it has just made.
+priv const POOL_WAIT: i64 = 300
+
+/// What the repositories of one job have in common.
+priv struct Job { priv id: str, priv channel: str, priv order: Order, priv targets: Vec<Target>, priv groups: Vec<Vec<u64>> }
+
+pub fn report_of(id: str) -> EnsureReport needs { Desk } fails { rpcbin.Fault } {
+    let .Some(o) = Desk.order_of(id) else { fail store.refused("No such ensure job") }
+    let r = o.report.clone()
+    r.phase = if Desk.get(id) is .Some(s) { s.phase } else { .Done }
+    for i in r.items { if i.step == .Done || i.step == .Skipped { r.done += 1 } else if i.step == .Failed { r.failed += 1 } }
+    r
+}
+
+priv fn is_over(s: EnsureStep) -> bool { s == .Done || s == .Failed || s == .Skipped }
+
+priv fn item(id: str, at: u64) -> EnsureItem needs { Desk } { if Desk.order_of(id) is .Some(o) && at < o.report.items.len() { o.report.items[at].clone() } else { EnsureItem { step: .Failed } } }
+
+priv fn step(id: str, group: Vec<u64>, s: EnsureStep, detail: str) needs { Desk, std.sys.Clock } {
+    for i in group {
+        let x = item(id, i)
+        if is_over(x.step) { continue }
+        let t = rpcbin.Time { secs: router.now() }
+        if x.started_at is .None { x.started_at = .Some(t) }
+        x.step = s
+        if !detail.is_empty() { x.detail = detail.clone() }
+        if is_over(s) { x.finished_at = .Some(t) }
+        Desk.mark(id, i, x)
+    }
+}
+
+priv fn label(id: str, group: Vec<u64>) -> str needs { Desk } { let x = item(id, group[0]); if x.repo.is_empty() { x.name } else { x.repo } }
+
+priv fn give_up(id: str, group: Vec<u64>, why: str) needs { Desk, rpcbin.Live, std.sys.Clock } { say(id, "${label(id, group)}: failed: $why"); step(id, group, .Failed, why) }
+
+/// The service that stands for its repository.
+priv fn lead(j: Job, group: Vec<u64>) -> Target { for i in group { if j.targets[i].runs() { return j.targets[i].clone() } }; j.targets[group[0]].clone() }
+
+priv fn runs_now(name: str) -> bool needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let known = proc_name(name) ?? name.clone()
+    if supervised().get_view(known) is .Some(s) { s.state == .Running } else { false }
+}
+
+/// The newest commit of a branch, as git here may read it.
+priv fn head_of(repo: str, branch: str) -> str needs { std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    let url = "$FORGE/$repo.git"
+    let none = "the farm has never built $repo on $branch, and its head cannot be read: $url"
+    if !is_slug(repo) || !router.is_name(branch) { fail Failed { why: none } }
+    let out = std.sys.Process.run_status(std.sys.Command { args: ["-c", "credential.interactive=false", "ls-remote", "--", url, "refs/heads/$branch"], timeout_ns: 30000000000, ..std.sys.command("git") }) catch { std.sys.IoError { kind, .. } => fail Failed { why: "$none: $kind" } }
+    let sha = out.stdout.split("\t")[0].clone()
+    if router.hex_key(sha, 40) is .Some(k) { k } else { fail Failed { why: none } }
+}
+
+/// Has the farm build for this machine and follows that. Gives the report to install from.
+priv fn build(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> str
+    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+{
+    step(j.id, group, .Building, "asking the farm to build")
+    // The farm gives out only what the branch points at. An older commit is asked for only when the head cannot be read.
+    let commit = head_of(repo, j.channel) catch { Failed { why } => if f.other_commit.len() == 40 { f.other_commit.clone() } else { fail Failed { why } } }
+    let profile = if j.order.profile.is_empty() { "release" } else { j.order.profile }
+    let b = farm_call("build_start", "{\"req\":{\"kind\":\"final\",\"repo\":${router.json_text(repo)},\"branch\":${router.json_text(j.channel)},\"base\":${router.json_text(j.channel)},\"commit\":\"$commit\",\"platforms\":[\"${f.platform}\"],\"profile\":\"$profile\"}}")?
+    let sid = router.raw_text(b, "sid")
+    if sid.is_empty() { fail Failed { why: "the farm answered build_start without a build id: ${router.canonical(b)}" } }
+    say(j.id, "$repo: farm build $sid of ${short(commit)} for ${f.platform} (${router.raw_text(b, "state")})")
+    let last = ""
+    let empty: u64 = 0
+    loop {
+        for i in group { let x = item(j.id, i); x.build_sid = sid.clone(); Desk.mark(j.id, i, x) }
+        let state = router.raw_text(b, "state")
+        if state != last {
+            step(j.id, group, .Building, "farm build $sid: $state")
+            if !last.is_empty() { say(j.id, "$repo: farm build $sid: $state") }
+            last = state.clone()
+        }
+        if state == "done" {
+            let drop = drop_of(b, f.platform)
+            if !drop.is_empty() { return drop }
+            // The report comes when the build lands.
+            empty += 1
+            if empty > 8 { fail Failed { why: "farm build $sid is done but has no install report for ${f.platform}" } }
+        }
+        if state == "failed" || state == "cancelled" {
+            let error = router.raw_text(b, "error")
+            fail Failed { why: "farm build $sid $state${if error.is_empty() { "" } else { ": $error" }}; why: build_prompt {\"req\":{\"sid\":\"$sid\"}} on the farm" }
+        }
+        wait(j.id, BUILD_EVERY)?
+        b = farm_call("build_status", "{\"sid\":${router.json_text(sid)}}")?
+        let now = router.raw_text(b, "sid")
+        if !now.is_empty() && now != sid { say(j.id, "$repo: farm build $sid was replaced by $now"); sid = now }
+    }
+}
+
+priv fn wait(id: str, seconds: i64) needs { Desk, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } { let until = router.now() + seconds; while router.now() < until { pause(id)? } }
+
+/// What has to be installed: nothing, the newest, or one build.
+priv enum Todo { Nothing, Newest, This { drop: str }, Ended }
+
+priv fn todo_of(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> Todo
+    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+{
+    if f.verdict == .Unknown { fail Failed { why: f.note.clone() } }
+    if f.verdict == .Current { return .Nothing }
+    if f.verdict == .Local && !j.order.replace { for i in group { let x = item(j.id, i); x.detail = f.note.clone(); Desk.mark(j.id, i, x) }; return .Nothing }
+    let name = last_part(repo)
+    for n in NOT_BY_US {
+        if name != n { continue }
+        let why = "${std.json.decode<str>(std.json.encode(f.verdict)) ?? ""} (${f.note}); an ensure never installs $name, whose restart ends it: run `lab service $repo --download --start`"
+        say(j.id, "$repo: skipped: $why")
+        step(j.id, group, .Skipped, why)
+        return .Ended
+    }
+    if f.verdict == .NoBuild && !j.order.build { fail Failed { why: "${f.note}; build_missing is off" } }
+    if f.latest_commit.is_empty() { return .This { drop: build(j, group, repo, f)? } }
+    if !j.order.profile.is_empty() && !f.latest_report.is_empty() { .This { drop: f.latest_report.clone() } } else { .Newest }
+}
+
+priv fn install_one(j: Job, repo: str, todo: Todo) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    let drops: Map<str, str> = Map.new()
+    if todo is .This { drop } { let _ = drops.insert(repo.clone(), drop.lower()) }
+    let until = if drops.is_empty() { 0 } else { router.now() + POOL_WAIT }
+    loop {
+        let why = ""
+        try { install(j.id, [repo.clone()], j.channel, drops)?; return () } catch { Failed { why: w } => { why = w }, std.tasks.Cancelled { .. } => fail std.tasks.Cancelled {} }
+        // The builder still tells others of its new files.
+        if !why.contains("answered HTTP 404 for drop") || router.now() >= until { fail Failed { why: "install: $why" } }
+        say(j.id, "$repo: the pool does not have the new build yet; trying again in $BUILD_EVERY s")
+        wait(j.id, BUILD_EVERY)?
+    }
+}
+
+/// Starts what has programs, and looks again. `false`: it did not start, and may be tried later.
+priv fn finish(j: Job, group: Vec<u64>, last: bool) -> bool
+    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+{
+    let repo = label(j.id, group)
+    if j.order.start {
+        step(j.id, group, .Starting, "")
+        for i in group {
+            if !j.targets[i].runs() { continue }
+            let name = j.targets[i].of()
+            let why = up(j.id, name)?
+            if why.is_empty() { continue }
+            if last { fail Failed { why } }
+            say(j.id, "$repo: $why; tried again when the other repos are done")
+            step(j.id, group, .Starting, "waits for a second start: $why")
+            return false
+        }
+    }
+    let after = compare(target_of(lead(j, group).name, catalog().rows), j.channel, j.order.profile)
+    for i in group {
+        let x = item(j.id, i)
+        x.after = .Some(after.verdict)
+        x.commit = after.installed_commit.clone()
+        x.running = j.targets[i].runs() && runs_now(j.targets[i].of())
+        Desk.mark(j.id, i, x)
+    }
+    let word = std.json.decode<str>(std.json.encode(after.verdict)) ?? ""
+    if !(after.verdict == .Current || after.verdict == .Local && !j.order.replace) { fail Failed { why: "still $word after the ensure: ${after.note}" } }
+    say(j.id, "$repo: done: $word — ${after.note}")
+    step(j.id, group, .Done, "$word — ${after.note}")
+    true
+}
+
+/// Has a service run. Nothing, or why it does not.
+priv fn up(id: str, name: str) -> str needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    if runs_now(name) { return "" }
+    let good = one(id, .Start, name) catch { Failed { why } => return "start $name: $why", std.tasks.Cancelled { .. } => fail std.tasks.Cancelled {} }
+    if !good { return "start $name: refused by hero_proc" }
+    let until = router.now() + UP_WAIT
+    while router.now() < until { if runs_now(name) { return "" }; pause(id)? }
+    "$name does not run ${UP_WAIT}s after its start"
+}
+
+/// One repository from the first look to the last. `false`: its start is tried once more at the end.
+priv fn one_repo(j: Job, group: Vec<u64>) -> bool
+    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    try {
+        must_go_on(j.id)?
+        step(j.id, group, .Checking, "")
+        let f = compare(lead(j, group), j.channel, j.order.profile)
+        for i in group {
+            let x = item(j.id, i)
+            x.before = .Some(f.verdict)
+            if x.repo.is_empty() { x.repo = f.repo.clone() }
+            Desk.mark(j.id, i, x)
+        }
+        let repo = f.repo.clone()
+        say(j.id, "$repo: ${std.json.decode<str>(std.json.encode(f.verdict)) ?? ""} — ${f.note}")
+        let todo = todo_of(j, group, repo, f)?
+        if todo is .Ended { return true }
+        if !(todo is .Nothing) {
+            step(j.id, group, .Installing, "installing")
+            install_one(j, repo, todo)?
+            say(j.id, "$repo: installed")
+        }
+        finish(j, group, false)?
+    } catch {
+        Failed { why } => { give_up(j.id, group, why); true },
+        std.tasks.Cancelled { .. } => { give_up(j.id, group, "the router stops"); true },
+    }
+}
+
+priv fn some(j: Job, first: u64) -> Vec<u64> needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let late: Vec<u64> = []
+    let i = first
+    while i < j.groups.len() { if !one_repo(j, j.groups[i]) { late.push(i) }; i += j.order.report.parallel.to_u64() }
+    late
+}
+
+/// The whole job.
+pub fn ensure_all(id: str)
+    needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed }
+{
+    let .Some(o) = Desk.order_of(id) else { fail Failed { why: "the report is gone" } }
+    let until = router.now() + o.seconds
+    Desk.limit(id, until)
+    let channel = if o.report.channel.is_empty() { quality()? } else { o.report.channel }
+    Desk.channel_is(id, channel)
+    let names = [x.name.clone() for x in o.report.items]
+    say(id, "-- ensure ${std.text.join(names, ", ")} on ${o.report.platform} (latest-$channel), ${o.report.parallel} at once")
+    let rows = catalog().rows
+    let targets = [target_of(n, rows) for n in names]
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let x = item(id, i)
+        x.r#service = t.of()
+        x.repo = t.repo.clone()
+        Desk.mark(id, i, x)
+        let key = if t.repo.is_empty() { std.text.trim(t.name).clone() } else { t.repo.lower() }
+        let there = for k in 0..keys.len() { if keys[k] == key { groups[k].push(i); break true } } else { false }
+        if !there { keys.push(key); groups.push([i]) }
+    }
+    let j = Job { id: id.clone(), channel, order: o, targets, groups }
+    let late: Vec<u64> = []
+    scope {
+        let hands = [fork { some(j, n) } for n in 0..std.num.min(j.order.report.parallel.to_u64(), j.groups.len())]
+        for h in move hands { for g in std.tasks.Task.join_ok(move h) { late.push(g) } }
+    }
+    late.sort()
+    for g in late {
+        let group = j.groups[g].clone()
+        if Desk.told_to_stop(id) { give_up(id, group, "cancelled"); continue }
+        say(id, "${label(id, group)}: starting again, the other repos are done")
+        try { let _ = finish(j, group, true)? } catch { Failed { why } => give_up(id, group, why), std.tasks.Cancelled { .. } => give_up(id, group, "the router stops") }
+    }
+    let timed_out = router.now() >= until
+    let end = "timed out: the job's deadline of ${j.order.seconds} s passed"
+    if timed_out { for i in 0..names.len() { let x = item(id, i); if x.step == .Failed && x.detail.ends_with("cancelled") { x.detail = end.clone(); Desk.mark(id, i, x) } } }
+    let r = report_of(id) catch { rpcbin.Fault { .. } => fail Failed { why: "the report is gone" } }
+    say(id, "-- ensure finished: ${r.done} of ${r.items.len()} ready, ${r.failed} failed")
+    if timed_out && r.failed > 0 { fail Failed { why: end } }
+    if Desk.told_to_stop(id) { fail Failed { why: "cancelled" } }
+    if r.failed > 0 { fail Failed { why: "${r.failed} of ${r.items.len()} failed: ${std.text.join([x.name.clone() for x in r.items if x.step == .Failed], ", ")}" } }
+}

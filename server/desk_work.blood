@@ -51,7 +51,11 @@ pub fn say(id: str, line: str) needs { Desk, rpcbin.Live } {
     rpcbin.Live.publish(topic(id), "servicedir.job.line", "{\"job_id\":${std.json.encode(id)},\"line_no\":$n,\"line\":${std.json.encode(clean)}}")
 }
 
-priv fn must_go_on(id: str) needs { Desk } fails { Failed } { if Desk.told_to_stop(id) { fail Failed { why: "cancelled" } } }
+priv fn must_go_on(id: str) needs { Desk, std.sys.Clock } fails { Failed } {
+    // The deadline of a job is a stop that nobody asks for.
+    if Desk.get(id) is .Some(s) && s.until is .Some(t) && router.now() >= t { let _ = Desk.stop(id) }
+    if Desk.told_to_stop(id) { fail Failed { why: "cancelled" } }
+}
 priv fn pause(id: str) needs { Desk, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } { must_go_on(id)?; std.tasks.sleep(std.time.seconds(LOOK))?; must_go_on(id)? }
 
 /// The last lines, as one.
@@ -136,25 +140,37 @@ priv fn verb(a: ActionKind) -> str { match a { .Start => "start", .Stop => "stop
 
 priv fn is_slug(x: str) -> bool { let parts = x.split("/"); if parts.len() != 2 { return false }; for p in parts { if !router.is_name(p) { return false } }; true }
 
-priv fn install(id: str, repos: Vec<str>) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+/// `drops`: the build a repository is installed from, where it is not just the newest.
+priv fn install(id: str, repos: Vec<str>, channel: str, drops: Map<str, str>) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     let what = std.text.join(repos, ",")
     for r in repos { if !is_slug(r) { fail Failed { why: "not an owner/repo: `$r`" } } }
+    let pinned: Vec<str> = []
+    for (r, drop) in drops.entries() {
+        for b in std.bytes.of_str(drop) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { fail Failed { why: "the report of `$r` is not a drop id" } } }
+        pinned.push("$r=$drop")
+    }
     Desk.now_at(id, what)
-    say(id, "-- install $what from the build farm (latest-$CHANNEL)")
+    say(id, "-- install $what from the build farm (latest-$channel)")
     let filter = "{\"filter\":{\"tags\":[\"hero_install\"],\"created_after\":${router.now() - INSTALL_WAIT - 3600},\"limit\":200,\"offset\":0,\"include_archived\":false,\"archived_only\":false}}"
+    let who = "$id $what"
     let said = false
+    defer Desk.give_turn(who)
     loop {
-        let busy = false
-        for j in std.json.decode<Vec<ProcState>>(proc_ask("job_query", filter) catch { rpcbin.Fault { .. } => "[]" }) ?? [] { if !(j.status == "succeeded" || j.status == "failed" || j.status == "cancelled") { busy = true } }
-        if !busy { break }
+        let busy = !Desk.take_turn(who)
+        if !busy {
+            for j in std.json.decode<Vec<ProcState>>(proc_ask("job_query", filter) catch { rpcbin.Fault { .. } => "[]" }) ?? [] { if !(j.status == "succeeded" || j.status == "failed" || j.status == "cancelled") { busy = true } }
+            if !busy { break }
+            Desk.give_turn(who)
+        }
         if !said { say(id, "waiting for the install already running"); said = true }
         pause(id)?
     }
-    run_lab(id, "hero_install", ["deployer", "hero_install"], "lab service $what --download --start --ql $CHANNEL", "a deploy asked by hero_router: lab installs the stack", INSTALL_WAIT)?
+    let report = if pinned.is_empty() { "" } else { " --report \"${std.text.join(pinned, ",")}\"" }
+    run_lab(id, "hero_install", ["deployer", "hero_install"], "lab service $what --download --start --ql $channel$report", "a deploy asked by hero_router: lab installs the stack", INSTALL_WAIT)?
 }
 
 /// Does the job, and gives the code of the last step.
-priv fn do_all(id: str, s: Sheet) -> i32 needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn do_all(id: str, s: Sheet) -> i32 needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     if s.action == .Refresh {
         Desk.now_at(id, "registry")
         say(id, "-- registry: refreshing the service registry from the build farm")
@@ -162,11 +178,12 @@ priv fn do_all(id: str, s: Sheet) -> i32 needs { Desk, rpcbin.Live, router.Box, 
         say(id, "checkouts are not fetched: where they are is what lab wrote last")
         return 0
     }
+    if s.action == .Ensure { ensure_all(id)?; return 0 }
     let names = s.targets.clone()
     if s.action == .Start {
         let p = plan_of(names, catalog().rows)
         for n in p.notes { say(id, n) }
-        if !p.repos.is_empty() { install(id, p.repos)? }
+        if !p.repos.is_empty() { install(id, p.repos, CHANNEL, Map.new())? }
         names = p.start
     }
     for n in names {
@@ -188,7 +205,7 @@ priv fn tell_phase(id: str) needs { Desk, rpcbin.Live } {
 }
 
 /// One pair of hands: job after job, until the router stops.
-pub fn work() needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn work() needs { std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while Desk.next() is .Some(id) {
         let .Some(s) = Desk.get(id) else { continue }
         Desk.begin(id, router.now())
