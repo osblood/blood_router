@@ -44,4 +44,5 @@ logs: ## what it printed
 
 clean: stop ## take it out of hero_proc, with its databases
 	hero_proc -q service remove $(SERVICE)
+	-hero_proc -q service remove test_directory_nap
 	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration.sqlite*

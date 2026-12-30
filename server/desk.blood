@@ -1,0 +1,139 @@
+/// The jobs of the service directory, and how much its services used. All of it is in memory: a job ends with the router.
+namespace router.servicedir
+
+pub struct Sheet {
+    pub id: str,
+    pub action: ActionKind,
+    pub targets: Vec<str> = [],
+    pub phase: JobPhase = .Queued,
+    pub current: str = "",
+    pub started_at: Option<i64> = .None,
+    pub finished_at: Option<i64> = .None,
+    pub exit_code: Option<i32> = .None,
+    pub error: str = "",
+    pub lines: Vec<str> = [],
+    /// So many lines are gone from the front.
+    pub dropped: u64 = 0,
+    pub stop: bool = false,
+}
+
+pub fn Sheet.ended(s: Sheet) -> bool { s.phase == .Done || s.phase == .Error }
+pub fn Sheet.count(s: Sheet) -> u64 { s.dropped + s.lines.len() }
+
+pub struct Drawer { pub jobs: Vec<Sheet> = [], pub used: Map<str, Vec<StatSample>> = Map.new() }
+
+priv const LINES: u64 = 4000
+priv const JOBS: u64 = 50
+/// An hour, with one look every five seconds.
+priv const SAMPLES: u64 = 720
+
+pub shareable service Desk {
+    fn add(id: str, action: ActionKind, targets: Vec<str>)
+    /// The next job to do; waits for one. Nothing: the router stops.
+    fn next() -> Option<str>
+    fn begin(id: str, at: i64)
+    fn now_at(id: str, target: str)
+    /// Gives the number of the line.
+    fn say(id: str, line: str) -> u64
+    /// Without `error` it went well when the code is 0.
+    fn end(id: str, at: i64, code: Option<i32>, error: str)
+    fn get(id: str) -> Option<Sheet>
+    /// The last one first.
+    fn all() -> Vec<Sheet>
+    /// Asks it to stop. False: there is no such job.
+    fn stop(id: str) -> bool
+    fn told_to_stop(id: str) -> bool
+    fn used(name: str, x: StatSample)
+    fn usage() -> Map<str, Vec<StatSample>>
+}
+
+/// The last number after `status ` in a text, when it is not 0.
+priv fn code_in(x: str) -> Option<i32> {
+    let out: Option<i32> = .None
+    for part in x.split("status ")[1..] {
+        let digits = ""
+        for c in part.chars() { if (c >= '0' && c <= '9') || (c == '-' && digits.is_empty()) { digits.push_char(c) } else { break } }
+        let n = std.text.parse_i64(digits) ?? 0
+        if n != 0 { out = .Some(n.to_i32()) }
+    }
+    out
+}
+
+priv fn change(mut d: Drawer, id: str, f: |mut Sheet|) { for i in 0..d.jobs.len() { if d.jobs[i].id == id { f(mut d.jobs[i]) } } }
+
+pub layer Desk.Kept(all: std.sync.Mutex<Drawer>, due: std.sync.Channel<str>): Desk {
+    fn add(id: str, action: ActionKind, targets: Vec<str>) {
+        all.with { mut d =>
+            d.jobs.push(Sheet { id: id.clone(), action, targets: targets.clone() })
+            // A job that still runs is never thrown away.
+            while d.jobs.len() > JOBS {
+                let at: Option<u64> = .None
+                for i in 0..d.jobs.len() { if d.jobs[i].ended() { at = .Some(i); break } }
+                let .Some(i) = at else { break }
+                let _ = d.jobs.remove(i) catch { std.NotFound { .. } => break }
+            }
+        }
+        let _ = due.try_send(id.clone())
+    }
+    fn next() -> Option<str> { try { .Some(due.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+    fn begin(id: str, at: i64) { all.with { mut d => change(mut d, id) { mut s => s.phase = .Running; s.started_at = .Some(at) } } }
+    fn now_at(id: str, target: str) { all.with { mut d => change(mut d, id) { mut s => s.current = target.clone() } } }
+    fn say(id: str, line: str) -> u64 {
+        all.with { mut d =>
+            let n: u64 = 0
+            change(mut d, id) { mut s =>
+                n = s.count()
+                s.lines.push(line.clone())
+                if s.lines.len() > LINES { s.dropped += 1; s.lines = s.lines[1..].to_vec() }
+            }
+            n
+        }
+    }
+    fn end(id: str, at: i64, code: Option<i32>, error: str) {
+        all.with { mut d => change(mut d, id) { mut s =>
+            s.finished_at = .Some(at)
+            s.current = ""
+            let good = error.is_empty() && code == Option.Some(0i32)
+            s.phase = if good { .Done } else { .Error }
+            s.exit_code = if error.is_empty() { code } else { code_in(error) }
+            s.error = if good { "" } else if error.is_empty() { "exited with status ${code ?? 1}" } else { error.clone() }
+        } }
+    }
+    fn get(id: str) -> Option<Sheet> { all.with { mut d => for s in d.jobs { if s.id == id { return .Some(s.clone()) } }; .None } }
+    fn all() -> Vec<Sheet> { all.with { mut d => let out = d.jobs.clone(); out.reverse(); out } }
+    fn stop(id: str) -> bool { all.with { mut d => let there = false; change(mut d, id) { mut s => there = true; if !s.ended() { s.stop = true } }; there } }
+    fn told_to_stop(id: str) -> bool { all.with { mut d => for s in d.jobs { if s.id == id { return s.stop } }; true } }
+    fn used(name: str, x: StatSample) {
+        all.with { mut d =>
+            let row = d.used.remove(name) ?? []
+            row.push(x.clone())
+            if row.len() > SAMPLES { row = row[1..].to_vec() }
+            let _ = d.used.insert(name.clone(), row)
+        }
+    }
+    fn usage() -> Map<str, Vec<StatSample>> { all.with { mut d => d.used.clone() } }
+}
+
+priv fn try_out(all: std.sync.Mutex<Drawer>, due: std.sync.Channel<str>) -> bool {
+    provide { Desk.Kept(all, due) } {
+        Desk.add("a", .Stop, ["x"])
+        let first = Desk.next() ?? ""
+        Desk.begin("a", 5)
+        let n = Desk.say("a", "one") + Desk.say("a", "two")
+        let there = Desk.stop("a") && !Desk.stop("b") && Desk.told_to_stop("a")
+        Desk.end("a", 6, .None, "x failed with status 3")
+        let .Some(s) = Desk.get("a") else { return false }
+        for i in 0..60u64 { Desk.add("j$i", .Start, []); Desk.end("j$i", 7, .Some(0i32), "") }
+        first == "a" && n == 1 && there && s.phase == .Error && s.exit_code == Option.Some(3i32) && s.lines == ["one", "two"] && Desk.get("a") is .None && Desk.all().len() == JOBS && Desk.all()[0].id == "j59"
+    }
+}
+
+test "a job from the start to the end" {
+    let all: std.sync.Mutex<Drawer> = std.sync.Mutex.new(Drawer {})
+    let due: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let good = try_out(all, due)
+    let _ = std.sync.Mutex.into_inner(move all)
+    let _ = std.sync.Channel.into_vec(move due)
+    assert good
+    assert code_in("status 0") is .None && code_in("a status 2, b status 12.") == Option.Some(12i32)
+}

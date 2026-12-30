@@ -9,3 +9,7 @@ INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_tests
 contract: ## Copy the contract again from ../hero_router. Commit it by itself
 	@rsync -a --delete ../hero_router/services/hero_router/ services/hero_router/
 	@git status --short services
+
+.PHONY: deployments
+deployments: ## Make server/deployments.blood again from ../hero_lab
+	@python3 scripts/deployments.py

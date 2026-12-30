@@ -2,13 +2,25 @@
 /// of the registry, which the build farm makes and `lab` keeps in a file. A checkout goes before the registry.
 namespace router
 
-@derive(std.Json) pub struct ManifestSocket { pub name: str = "", pub path: str = "" }
-@derive(std.Json, Copy) pub struct ManifestPort { pub port: u32 = 0 }
+@derive(std.Json) pub struct ManifestSocket { pub name: str = "", pub path: str = "", pub protocol: Vec<str> = [] }
+@derive(std.Json) pub struct ManifestPort { pub port: u32 = 0, pub address: str = "", pub description: str = "", pub protocol: Vec<str> = [] }
 @derive(std.Json) pub struct ManifestBinary { pub name: str = "" }
 @derive(std.Json) pub struct ManifestNeed { pub repo: str = "", pub r#service: str = "" }
 
+@derive(std.Json) pub struct ManifestEnv { pub var: str = "", pub r#default: str = "", pub desc: str = "" }
+@derive(std.Json) pub struct ManifestWidget { pub name: str = "", pub path: str = "" }
+
 @derive(std.Json) pub struct ManifestService {
     pub name: str = "",
+    pub display: str = "",
+    pub description: str = "",
+    pub path: str = "",
+    pub version: str = "",
+    pub implementation: str = "",
+    pub purpose: Vec<str> = [],
+    pub tags: Vec<str> = [],
+    pub env: Vec<ManifestEnv> = [],
+    pub dioxuswidgets: Vec<ManifestWidget> = [],
     pub status: str = "ok",
     pub sockets: Vec<ManifestSocket> = [],
     pub tcp: Vec<ManifestPort> = [],
@@ -18,13 +30,25 @@ namespace router
     pub never_sleep: bool = false,
 }
 
-@derive(std.Json) pub struct Manifest { pub name: str = "", pub forge_org: str = "", pub forge_repo: str = "", pub services: Vec<ManifestService> = [] }
+@derive(std.Json) pub struct Manifest {
+    pub name: str = "",
+    pub display: str = "",
+    pub status: str = "ok",
+    pub forge_org: str = "",
+    pub forge_repo: str = "",
+    pub forge_repo_branch: str = "",
+    pub services: Vec<ManifestService> = [],
+    /// Where it was read. Empty: it is of the registry.
+    pub file: str = "",
+}
 
 @derive(std.Json) priv struct RegistryRow { priv repo: str = "", priv manifest: Option<Manifest> = .None }
 @derive(std.Json) priv struct RegistryFile { priv repos: Vec<RegistryRow> = [] }
 
-pub struct Manifests { pub all: Vec<Manifest> = [], pub registry: Vec<Manifest> = [] }
+/// `bad`: the files that could not be read, and why.
+pub struct Manifests { pub all: Vec<Manifest> = [], pub registry: Vec<Manifest> = [], pub bad: Vec<str> = [] }
 
+pub fn Manifest.dormant(m: Manifest) -> bool { m.status == "suspended" || m.status == "archived" }
 pub fn ManifestService.dormant(s: ManifestService) -> bool { s.status == "suspended" || s.status == "archived" }
 
 /// `local/<folder>/<role>.sock`, or nothing when it names no socket.
@@ -42,13 +66,40 @@ pub fn socket_path(s: ManifestSocket, repo: str) -> str {
 
 priv fn key_of(m: Manifest) -> str { "${m.forge_org.lower()}/${m.forge_repo.lower()}" }
 
-priv fn checkouts(code: str) -> Vec<Manifest> needs { std.sys.Fs } {
+priv const PROTOCOLS: [str; 11] = ["openrpc", "http", "redis", "raw", "sse", "rest", "webui", "resp", "proxy", "static", "dioxus"]
+priv const PURPOSES: [str; 6] = ["rpc", "adminui", "webui", "protocolserver", "cli", "static"]
+priv const KINDS: [str; 4] = ["", "rustcrate", "pythonlib", "other"]
+priv const STATES: [str; 5] = ["ok", "error", "construction", "suspended", "archived"]
+
+priv fn stranger(words: Vec<str>, known: [str], mut out: Vec<str>) {
+    for w in words { let there = false; for k in known { if w == k { there = true } }; if !there && out.is_empty() { out.push("unknown word `$w`, expected one of ${std.text.join([k.clone() for k in known], ", ")}") } }
+}
+
+/// `lab` and the services in Rust do not read a manifest with a word they do not know: then nobody may see it as one that works.
+priv fn wrong_word(m: Manifest) -> str {
+    let out: Vec<str> = []
+    stranger([m.status.clone()], STATES, mut out)
+    for s in m.services {
+        stranger([s.status.clone()], STATES, mut out)
+        stranger(s.purpose, PURPOSES, mut out)
+        stranger([s.implementation.clone()], KINDS, mut out)
+        for x in s.sockets { stranger(x.protocol, PROTOCOLS, mut out) }
+        for x in s.tcp { stranger(x.protocol, PROTOCOLS, mut out) }
+    }
+    if out.is_empty() { "" } else { out[0].clone() }
+}
+
+priv fn checkouts(code: str, mut bad: Vec<str>) -> Vec<Manifest> needs { std.sys.Fs } {
     let out: Vec<Manifest> = []
     for e in std.sys.Fs.list(code) ?? [] {
-        let text = std.sys.Fs.read_text("$code/${e.name}/hero_repo.toml") ?? ""
+        let file = "$code/${e.name}/hero_repo.toml"
+        let text = std.sys.Fs.read_text(file) ?? ""
         if text.is_empty() { continue }
-        // A manifest that cannot be read is as one that is not there.
-        let m = std.json.decode<Manifest>(toml_as_json(text) ?? "{}") ?? Manifest {}
+        let json = toml_as_json(text) catch { BadToml { line, what } => { bad.push("$file: line $line: $what"); continue } }
+        let m = std.json.decode<Manifest>(json) catch { e => { bad.push("$file: $e"); continue } }
+        let wrong = wrong_word(m)
+        if !wrong.is_empty() { bad.push("$file: $wrong"); continue }
+        m.file = file
         if !m.name.is_empty() { out.push(m) }
     }
     out
@@ -58,7 +109,8 @@ priv fn by_name(mut all: Vec<Manifest>) { all.sort_by() { a, b => std.text.cmp(a
 
 /// Everything, read from the disk now. `branch` is that of the registry.
 pub fn read_manifests(home: str, branch: str) -> Manifests needs { std.sys.Fs } {
-    let here = checkouts("$home/hero/code")
+    let bad: Vec<str> = []
+    let here = checkouts("$home/hero/code", mut bad)
     let file = std.json.decode<RegistryFile>(std.sys.Fs.read_text("$home/hero/var/registry/$branch.json") ?? "{}") ?? RegistryFile {}
     let rows: Vec<str> = [r.repo.lower() for r in file.repos if r.manifest is .Some(_)]
     let registry: Vec<Manifest> = []
@@ -75,7 +127,7 @@ pub fn read_manifests(home: str, branch: str) -> Manifests needs { std.sys.Fs } 
     let rest = [m.clone() for m in registry if !seen.contains(key_of(m))]
     by_name(mut rest)
     here.append_move(move rest)
-    Manifests { all: here, registry }
+    Manifests { all: here, registry, bad }
 }
 
 test "where a socket of a manifest is" {
@@ -83,4 +135,9 @@ test "where a socket of a manifest is" {
     assert socket_path(ManifestSocket { name: "x/rpc.sock" }, "hero_db") == "local/x/rpc.sock"
     assert socket_path(ManifestSocket { path: "y/rpc.sock" }, "hero_db") == "local/y/rpc.sock"
     assert socket_path(ManifestSocket {}, "hero_db") == ""
+}
+
+test "a manifest with a word nobody knows" {
+    assert wrong_word(Manifest { services: [ManifestService { purpose: ["rpc", "cli"] }] }).is_empty()
+    assert wrong_word(Manifest { services: [ManifestService { purpose: ["cli", "daemon"] }] }).starts_with("unknown word `daemon`, expected one of rpc, ")
 }

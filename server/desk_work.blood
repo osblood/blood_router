@@ -1,0 +1,229 @@
+/// What the jobs of the service directory do. hero_proc starts and stops services; what it does not know, or what is not
+/// installed, `lab` does, in a job of hero_proc.
+namespace router.servicedir
+
+pub struct Failed { pub why: str }
+
+/// So many jobs run at once.
+pub const HANDS: u64 = 8
+/// Seconds between two looks at a job of hero_proc, and between two looks at what services use.
+priv const LOOK: i64 = 2
+priv const SAMPLE_EVERY: u64 = 5
+priv const START_WAIT: i64 = 300
+priv const INSTALL_WAIT: i64 = 7200
+priv const CHANNEL: str = "development"
+priv const PATHS: str = "set -eu\nexport PATH=\"$$HOME/.local/bin:$${PATH_ROOT:-$$HOME/hero}/bin:$$PATH\"\n"
+
+@derive(std.Json, Copy) priv struct ProcOne { priv pid: i64 = 0 }
+@derive(std.Json, Copy) priv struct ProcJob { priv job: ProcOne = ProcOne {} }
+@derive(std.Json) priv struct ProcRow { priv name: str = "", priv state: str = "", priv error: str = "", priv restarts: i64 = 0, priv jobs: Vec<ProcJob> = [] }
+@derive(std.Json, Copy) priv struct ProcUse { priv cpu_percent: f64 = 0.0, priv memory_bytes: i64 = 0, priv pid: i64 = 0 }
+@derive(std.Json) priv struct ProcState { priv sid: str = "", priv status: str = "", priv error: str = "" }
+@derive(std.Json) priv struct ProcInfo { priv job: ProcState = ProcState {} }
+@derive(std.Json) priv struct ProcLine { priv line: str = "" }
+
+pub fn proc_ask(method: str, params: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    router.ask_here("hero_proc", "jobs", method, params)?
+}
+pub fn proc_of(method: str, name: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    proc_ask(method, "{\"sid\":${std.json.encode(name)}}")?
+}
+
+/// What hero_proc runs. Empty when it does not answer.
+pub fn supervised() -> Map<str, Supervised> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out: Map<str, Supervised> = Map.new()
+    let said = proc_ask("services_status_all", "{}") catch { rpcbin.Fault { .. } => "[]" }
+    for r in std.json.decode<Vec<ProcRow>>(said) ?? [] {
+        let pid: Option<u32> = .None
+        for j in r.jobs { if j.job.pid > 0 && pid is .None { pid = .Some(j.job.pid.to_u32()) } }
+        let _ = out.insert(r.name.clone(), Supervised { state: run_state(r.state), restarts: std.num.max(r.restarts, 0).to_u32(), error: r.error.clone(), pid })
+    }
+    out
+}
+
+priv fn topic(id: str) -> str { job_topic(id) }
+/// Who follows a job gets the events of this topic.
+pub fn job_topic(id: str) -> str { "servicedir.job.$id" }
+
+pub fn say(id: str, line: str) needs { Desk, rpcbin.Live } {
+    let clean = no_colours(line)
+    let n = Desk.say(id, clean)
+    rpcbin.Live.publish(topic(id), "servicedir.job.line", "{\"job_id\":${std.json.encode(id)},\"line_no\":$n,\"line\":${std.json.encode(clean)}}")
+}
+
+priv fn must_go_on(id: str) needs { Desk } fails { Failed } { if Desk.told_to_stop(id) { fail Failed { why: "cancelled" } } }
+priv fn pause(id: str) needs { Desk, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } { must_go_on(id)?; std.tasks.sleep(std.time.seconds(LOOK))?; must_go_on(id)? }
+
+/// The last lines, as one.
+priv fn tail(lines: Vec<str>, error: str) -> str {
+    let all: Vec<str> = [std.text.trim(l).clone() for l in lines if !std.text.trim(l).is_empty()]
+    if all.is_empty() { return std.text.trim(error).clone() }
+    std.text.join(all[if all.len() > 5 { all.len() - 5 } else { 0 }..].to_vec(), " / ")
+}
+
+/// Runs a command as a job of hero_proc and shows what it says, until it ends.
+priv fn run_lab(id: str, name: str, tags: Vec<str>, command: str, about: str, seconds: i64) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    let spec = "{\"req\":{\"spec\":{\"name\":${std.json.encode(name)},\"interpreter\":\"bash\",\"script\":${std.json.encode("$PATHS$command\n")},\"timeout_ms\":${seconds * 1000},\"tags\":${std.json.encode(tags)},\"description\":${std.json.encode(about)}},\"inputs\":\"\",\"retry\":1}}"
+    let sid = std.json.decode<str>(proc_ask("job_create", spec) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` could not be started: $text" } }) ?? ""
+    if sid.is_empty() { fail Failed { why: "`$command` could not be started: hero_proc gave no number for the job" } }
+    say(id, "hero_proc job $sid: $command")
+    let shown: u64 = 0
+    let until = router.now() + seconds + 10
+    loop {
+        let info = std.json.decode<ProcInfo>(proc_of("job_info", sid) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` (hero_proc job $sid): $text" } }) ?? ProcInfo {}
+        let lines = [l.line.clone() for l in std.json.decode<Vec<ProcLine>>(proc_ask("job_logs", "{\"req\":{\"sid\":${std.json.encode(sid)},\"lines\":4000}}") catch { rpcbin.Fault { .. } => "[]" }) ?? []]
+        while shown < lines.len() { say(id, lines[shown]); shown += 1 }
+        let status = info.job.status
+        if status == "succeeded" { return () }
+        let ended = if status == "failed" { "failed" } else if status == "cancelled" { "was cancelled" } else if router.now() >= until { "did not finish" } else { "" }
+        if ended == "did not finish" || (ended.is_empty() && Desk.told_to_stop(id)) { let _ = proc_of("job_stop", sid) ?? "false" }
+        if !ended.is_empty() {
+            let why = tail([no_colours(l) for l in lines], info.job.error)
+            fail Failed { why: "`$command` (hero_proc job $sid) $ended${if why.is_empty() { "" } else { ": $why" }}" }
+        }
+        pause(id)?
+    }
+}
+
+/// The programs of a service, and all programs of the catalog.
+priv struct Programs { priv own: Vec<str> = [], priv declared: Vec<str> = [] }
+priv fn programs(name: str) -> Programs needs { router.Box, std.sys.Fs } {
+    let out = Programs {}
+    for m in router.read_manifests(router.Box.facts().home, CHANNEL).all { for s in m.services {
+        for b in s.binaries { out.declared.push(b.name.clone()); if s.name == name && !out.own.contains(b.name) { out.own.push(b.name.clone()) } }
+    } }
+    out
+}
+
+priv fn proc_name(name: str) -> Option<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { let p = programs(name); known_as(supervised(), name, p.own, p.declared) }
+
+priv fn one(id: str, action: ActionKind, name: str) -> bool needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    let known = proc_name(name)
+    if known is .None && action == .Start {
+        if !router.is_name(name) { fail Failed { why: "not a service name: `$name`" } }
+        say(id, "$name is not registered with hero_proc: lab registers and starts it")
+        run_lab(id, "servicedir_start_$name", ["servicedir", "start"], "lab service $name start", "hero_router: lab registers and starts a service the supervisor has no registration of", START_WAIT)?
+        return true
+    }
+    let sid = known ?? name.clone()
+    if sid != name { say(id, "$name is supervised as $sid") }
+    let method = match action { .Start => "service_start", .Stop => "service_stop", .Restart => "service_restart", _ => "service_delete" }
+    // One that does not run cannot be stopped, and is deleted all the same.
+    if action == .Delete { let _ = proc_of("service_stop", sid) ?? "false" }
+    let said = proc_of(method, sid) catch { rpcbin.Fault { text, .. } => fail Failed { why: text.clone() } }
+    said == "true"
+}
+
+/// What to install and what to start.
+pub struct Plan { pub repos: Vec<str> = [], pub start: Vec<str> = [], pub notes: Vec<str> = [] }
+pub fn plan_of(names: Vec<str>, all: Vec<DirEntry>) -> Plan {
+    let out = Plan {}
+    let here: Vec<str> = []
+    for e in all { if names.contains(e.name) && !e.binaries.is_empty() && e.state != .NotInstalled { here.push(e.repo.clone()) } }
+    for n in names {
+        let found: Option<DirEntry> = .None
+        for e in all { if e.name == n { found = .Some(e.clone()) } }
+        let .Some(e) = found else { out.start.push(n.clone()); continue }
+        if e.state == .NotInstalled {
+            if here.contains(e.repo) { out.notes.push("$n is not installed and left alone: ${e.repo} is installed; start $n by itself to install the repo's published build") }
+            else if !out.repos.contains(e.repo) { out.repos.push(e.repo.clone()) }
+        } else if e.binaries.is_empty() { out.notes.push("$n is an installed web bundle: nothing to start") } else { out.start.push(n.clone()) }
+    }
+    out
+}
+
+priv fn verb(a: ActionKind) -> str { match a { .Start => "start", .Stop => "stop", .Restart => "restart", .Delete => "delete", .Refresh => "refresh", .Ensure => "ensure" } }
+
+priv fn is_slug(x: str) -> bool { let parts = x.split("/"); if parts.len() != 2 { return false }; for p in parts { if !router.is_name(p) { return false } }; true }
+
+priv fn install(id: str, repos: Vec<str>) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    let what = std.text.join(repos, ",")
+    for r in repos { if !is_slug(r) { fail Failed { why: "not an owner/repo: `$r`" } } }
+    Desk.now_at(id, what)
+    say(id, "-- install $what from the build farm (latest-$CHANNEL)")
+    let filter = "{\"filter\":{\"tags\":[\"hero_install\"],\"created_after\":${router.now() - INSTALL_WAIT - 3600},\"limit\":200,\"offset\":0,\"include_archived\":false,\"archived_only\":false}}"
+    let said = false
+    loop {
+        let busy = false
+        for j in std.json.decode<Vec<ProcState>>(proc_ask("job_query", filter) catch { rpcbin.Fault { .. } => "[]" }) ?? [] { if !(j.status == "succeeded" || j.status == "failed" || j.status == "cancelled") { busy = true } }
+        if !busy { break }
+        if !said { say(id, "waiting for the install already running"); said = true }
+        pause(id)?
+    }
+    run_lab(id, "hero_install", ["deployer", "hero_install"], "lab service $what --download --start --ql $CHANNEL", "a deploy asked by hero_router: lab installs the stack", INSTALL_WAIT)?
+}
+
+/// Does the job, and gives the code of the last step.
+priv fn do_all(id: str, s: Sheet) -> i32 needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+    if s.action == .Refresh {
+        Desk.now_at(id, "registry")
+        say(id, "-- registry: refreshing the service registry from the build farm")
+        run_lab(id, "servicedir_refresh", ["servicedir", "refresh"], "lab services sync", "hero_router: the service registry from the build farm", START_WAIT)?
+        say(id, "checkouts are not fetched: where they are is what lab wrote last")
+        return 0
+    }
+    let names = s.targets.clone()
+    if s.action == .Start {
+        let p = plan_of(names, catalog().rows)
+        for n in p.notes { say(id, n) }
+        if !p.repos.is_empty() { install(id, p.repos)? }
+        names = p.start
+    }
+    for n in names {
+        must_go_on(id)?
+        Desk.now_at(id, n)
+        say(id, "-- ${verb(s.action)} $n")
+        let good = one(id, s.action, n) catch { Failed { why } => { say(id, "error: $why"); fail Failed { why } }, std.tasks.Cancelled { .. } => fail Failed { why: "the router stops" } }
+        say(id, if good { "${verb(s.action)} ok" } else { "${verb(s.action)} refused by hero_proc" })
+        if !good { fail Failed { why: "$n failed with status 1" } }
+    }
+    0
+}
+
+priv fn tell_phase(id: str) needs { Desk, rpcbin.Live } {
+    let .Some(s) = Desk.get(id) else { return () }
+    let phase = std.json.encode(s.phase)
+    rpcbin.Live.publish(topic(id), "servicedir.job.phase", "{\"job_id\":${std.json.encode(id)},\"phase\":$phase}")
+    if s.ended() { rpcbin.Live.finish(topic(id), "servicedir.job.done", "{\"job_id\":${std.json.encode(id)},\"phase\":$phase,\"exit_code\":${std.json.encode(s.exit_code)},\"error\":${std.json.encode(s.error)}}") }
+}
+
+/// One pair of hands: job after job, until the router stops.
+pub fn work() needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while Desk.next() is .Some(id) {
+        let .Some(s) = Desk.get(id) else { continue }
+        Desk.begin(id, router.now())
+        tell_phase(id)
+        try { let code = do_all(id, s)?; Desk.end(id, router.now(), .Some(code), "") } catch {
+            Failed { why } => Desk.end(id, router.now(), .None, why),
+            std.tasks.Cancelled { .. } => Desk.end(id, router.now(), .None, "the router stops"),
+        }
+        tell_phase(id)
+    }
+}
+
+/// Every few seconds: what each running service uses. hero_proc knows only the present.
+pub fn sample() needs { Desk, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(SAMPLE_EVERY * 1000000000) {
+            let said = proc_ask("services_status_all", "{}") catch { rpcbin.Fault { .. } => "[]" }
+            for r in std.json.decode<Vec<ProcRow>>(said) ?? [] {
+                if r.state != "running" { continue }
+                let x = std.json.decode<ProcUse>(proc_of("service_stats", r.name) ?? "{}") ?? ProcUse {}
+                if x.pid > 0 { Desk.used(r.name, StatSample { at: rpcbin.Time { secs: router.now() }, cpu_percent: x.cpu_percent, memory_bytes: x.memory_bytes, pid: x.pid }) }
+            }
+        }
+    }
+}
+
+test "what a start installs, starts and leaves alone" {
+    let all: Vec<DirEntry> = [
+        DirEntry { name: "a", repo: "o/a", source: .Local, state: .Stopped, binaries: ["a"] },
+        DirEntry { name: "a_ui", repo: "o/a", source: .Local, state: .NotInstalled },
+        DirEntry { name: "b", repo: "o/b", source: .Registry, state: .NotInstalled, binaries: ["b"] },
+        DirEntry { name: "c", repo: "o/c", source: .Local, state: .Unknown },
+    ]
+    let p = plan_of(["a", "a_ui", "b", "c", "d"], all)
+    assert p.repos == ["o/b"] && p.start == ["a", "d"] && p.notes.len() == 2
+    assert is_slug("a/b") && !is_slug("a") && !is_slug("a/b;c") && tail([" ", "x", "y "], "e") == "x / y" && tail([], " e ") == "e"
+}

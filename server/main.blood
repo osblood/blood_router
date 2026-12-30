@@ -26,10 +26,12 @@ priv fn short(full: str) -> str { let parts = full.split("/"); if parts.len() ==
 priv const UNWRITTEN: [str; 4] = ["aimodels", "deployer", "droppool", "remoting"]
 
 /// What anybody with a session may ask. All else is for this Hero itself and its admins, so a new method is closed.
-priv const OPEN: [str; 19] = [
+priv const OPEN: [str; 34] = [
     "router/router_status", "router/router_info", "router/router_whoami", "router/whoami", "router/surface_get", "router/surface_list",
     "services/service_list", "services/service_find", "services/service_brief_find", "services/service_get", "services/service_openrpc", "services/service_probe",
     "users/user_mine", "intent/intent_match", "intent/intent_coverage", "lazy/lazy_list", "lazy/lazy_events", "lazy/wake_plan", "mycelium/echo",
+    "codegen/python_client", "codegen/python_interface", "codegen/js_client", "codegen/js_interface",
+    "servicedir/catalog_get", "servicedir/catalog_page", "servicedir/entry_get", "servicedir/tag_list", "servicedir/selector_resolve", "servicedir/deployment_list", "servicedir/deployment_get", "servicedir/detail_get", "servicedir/stat_list", "servicedir/currency_list", "servicedir/core_deps_status",
 ]
 
 priv fn unwritten(domain: str) -> bool {
@@ -50,7 +52,7 @@ priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
 }
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { router.intent.Index, router.lazy.Bedroom, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
         if methods[index].reads || !short(methods[index].full).starts_with("users/") { return answer(index, who, params, vaults)? }
@@ -63,6 +65,12 @@ priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.
     fn follow(index: u64, who: rpcbin.SessionInfo, query: rpcbin.Query) -> rpcbin.Follow fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
         if short(methods[index].full) == "vault/vault_watch" { return rpcbin.Follow { topic: router.vault.CHANGES } }
+        if short(methods[index].full) == "servicedir/job_watch" {
+            who.require_admin()?
+            let id: str = rpcbin.narrow_param<str>(query, "job_id")?
+            if router.servicedir.Desk.get(id) is .None { fail store.refused("No such job") }
+            return rpcbin.Follow { topic: router.servicedir.job_topic(id) }
+        }
         rpcbin.no_stream()?
     }
 }
@@ -75,7 +83,7 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { router.intent.Index, router.lazy.Bedroom, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
     provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
@@ -102,7 +110,7 @@ priv fn open_all() needs { router.lazy.Bedroom, sql.Db, store.Place, Box, Sealer
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { router.intent.Index, router.lazy.Bedroom, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
@@ -114,15 +122,19 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>) -> u8
-    needs { router.intent.Index, router.lazy.Bedroom, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
             let around = fork { watch_vaults(vaults) }
             let sleepers = fork { router.lazy.watch() }
+            let sampler = fork { router.servicedir.sample() }
+            let hands = [fork { router.servicedir.work() } for _ in 0..router.servicedir.HANDS]
             let code = provide { App(server.methods, vaults) } { rpcbin.serve_until_told(server, bus, watch) }
             std.tasks.Task.cancel(move around)
             std.tasks.Task.cancel(move sleepers)
+            std.tasks.Task.cancel(move sampler)
+            for h in move hands { std.tasks.Task.cancel(move h) }
             router.lazy.keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("lazy: $text") }
             code
         }
@@ -192,7 +204,7 @@ priv fn keep_door(path: str, stop: std.sync.Channel<http.ServerHandle>)
 
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { router.intent.Index, router.lazy.Bedroom, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
@@ -246,9 +258,13 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
     let passes: std.sync.Mutex<Map<str, Pass>> = std.sync.Mutex.new(Map.new())
     let intents: std.sync.Mutex<Vec<router.intent.Module>> = std.sync.Mutex.new([])
     let beds: std.sync.Mutex<router.lazy.Beds> = std.sync.Mutex.new(router.lazy.Beds {})
-    let code = serve_with(known, intents, beds, sessions, lines, passes, name, file, about)
+    let drawer: std.sync.Mutex<router.servicedir.Drawer> = std.sync.Mutex.new(router.servicedir.Drawer {})
+    let due: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let code = serve_with(known, intents, beds, drawer, due, sessions, lines, passes, name, file, about)
     let _ = std.sync.Mutex.into_inner(move intents)
     let _ = std.sync.Mutex.into_inner(move beds)
+    let _ = std.sync.Mutex.into_inner(move drawer)
+    let _ = std.sync.Channel.into_vec(move due)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move sessions)
     let _ = std.sync.Mutex.into_inner(move lines)
@@ -257,7 +273,7 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 }
 
 /// A layer can only lend what came in as a param.
-priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
+priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
     needs { Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
@@ -269,7 +285,7 @@ priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mute
     }
     let server = rpcbin.Server { path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
-        provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), Box.At(sockets_of(name), facts), Interfaces.Kept(known), router.intent.Index.Kept(intents), router.lazy.Bedroom.Kept(beds), Upstream.Kept(lines, passes), router.sessions.Table.Kept(sessions) } {
+        provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), Box.At(sockets_of(name), facts), Interfaces.Kept(known), router.intent.Index.Kept(intents), router.lazy.Bedroom.Kept(beds), router.servicedir.Desk.Kept(drawer, due), Upstream.Kept(lines, passes), router.sessions.Table.Kept(sessions) } {
             store.make_tables()?
             open_all()?
             run(server)?

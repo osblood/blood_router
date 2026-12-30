@@ -123,6 +123,21 @@ is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"t
 is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
 is "a client in Python" "$(call codegen python_client '{"req":{"service":"hero_proc","domain":"jobs"}}' | python3 -c 'import json,sys; compile(json.load(sys.stdin), "client", "exec"); print("\"it compiles\"")')" "a == 'it compiles'"
 is "no client of an unknown domain" "$(call codegen js_client '{"req":{"service":"hero_proc","domain":"test_nope"}}')" "a.startswith(\"error -32602: No OpenRPC spec for 'hero_proc' domain 'test_nope' (known domains: \")"
+# A service of this test alone, which only sleeps: the jobs of the service directory start and stop it.
+NAP=test_directory_nap
+hero_proc -q service add $NAP --description "test of blood_router: make -C integration_tests clean"
+hero_proc -q service add-job $NAP nap --exec "exec sleep 600"
+dir() { call servicedir "$@"; }
+act() { local id; id=$(dir action_run "{\"request\":{\"names\":[\"$NAP\"],\"action\":\"$1\"}}"); dir job_wait "{\"req\":{\"job_id\":$id,\"timeout_ms\":20000}}"; }
+for a in start restart stop; do is "a job for $a" "$(act $a)" "(a['phase'], a['action'], a['exit_code'], a['error'], a['line_count']) == ('done', '$a', 0, '', 2)"; done
+is "it does not run" "\"$(hero_proc service status $NAP | grep -c running || true)\"" "a == '0'"
+is "a job that fails says why" "$(ID=$(dir action_run '{"request":{"names":["test_nope"],"action":"restart"}}'); dir job_wait "{\"req\":{\"job_id\":$ID,\"timeout_ms\":20000}}")" "a['phase'] == 'error' and a['error'] != ''"
+is "the jobs, the last one first" "$(dir job_list)" "[j['action'] for j in a[:4]] == ['restart', 'stop', 'restart', 'start']"
+is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[1]["job_id"]))'),\"since\":1}}")" "a == ['stop ok']"
+is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test_nope","hero_db"],"action":"stop"}}')" "'core service' in a"
+is "the farm is not asked yet" "$(dir freshness_list '{"args":{"names":["hero_db"]}}')" "'not written yet' in a"
+is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
+is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock

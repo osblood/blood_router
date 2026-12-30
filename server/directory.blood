@@ -1,0 +1,327 @@
+/// The rules of the service directory: which services can be here, which sets of them have a name, and what a name stands for.
+namespace router.servicedir
+
+pub struct Part { pub name: str, pub repo: str = "", pub tag: str = "", pub dependencies: Vec<str> = [] }
+pub struct Deployment { pub name: str, pub extends: str = "", pub services: Vec<Part> = [] }
+
+/// What hero_proc says of a service.
+pub struct Supervised { pub state: RunState, pub restarts: u32 = 0, pub error: str = "", pub pid: Option<u32> = .None }
+
+/// Why a name stands for nothing.
+pub struct NoSuch { pub why: str }
+
+priv const BUILT_IN_NAMES: [(str, str); 2] = [("base", "minimal"), ("core_stack", "core")]
+
+pub fn run_state(said: str) -> RunState {
+    match said {
+        "running" | "starting" | "retrying" | "unsupervised" => .Running,
+        "inactive" | "stopping" | "pending" | "waiting_deps" | "cancelled" | "succeeded" => .Stopped,
+        "failed" | "blocked" => .Failed,
+        _ => .Unknown,
+    }
+}
+
+priv fn full(m: router.Manifest) -> str { "${m.forge_org}/${m.forge_repo}" }
+priv fn is_called(m: router.Manifest, name: str) -> bool { m.name == name || m.forge_repo == name || m.display == name }
+
+priv fn without_slashes(x: str) -> str {
+    let out = std.text.trim(x).clone()
+    while out.starts_with("/") { out = out[1..out.len()].clone() }
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The folder of a page in var/www.
+priv fn mount_of(w: router.ManifestWidget, repo: str) -> Option<str> {
+    let path = without_slashes(w.path)
+    if !path.is_empty() { return .Some(path[0..path.find("/") ?? path.len()].clone()) }
+    let name = without_slashes(w.name)
+    if name.is_empty() { return .None }
+    if name.contains("/") { return .Some(name) }
+    if repo.is_empty() { .None } else { .Some("$repo/$name") }
+}
+
+/// The folder of the pages of a service that is only pages. Nothing: it is something else.
+pub fn pages_of(s: router.ManifestService, repo: str) -> Option<str> {
+    for w in s.dioxuswidgets {
+        // With a path, the name says whose page it is: a server also names the pages it adds to another one.
+        if !std.text.trim(w.path).is_empty() && !w.name.is_empty() && w.name != s.name { continue }
+        if mount_of(w, repo) is .Some(m) { return .Some(m) }
+    }
+    if !s.sockets.is_empty() || !s.tcp.is_empty() || !(s.purpose.contains("webui") || s.purpose.contains("adminui")) { return .None }
+    for w in s.dioxuswidgets { if !std.text.trim(w.path).is_empty() { return mount_of(w, repo) } }
+    .Some(s.name.clone())
+}
+
+/// The better one of two with the same name: of a checkout, then installed, then the first repository by name.
+priv fn better(a: DirEntry, b: DirEntry) -> bool {
+    let mine = a.source == .Local
+    let other = b.source == .Local
+    if mine != other { return mine }
+    if a.installed != b.installed { return a.installed }
+    std.text.cmp(a.repo, b.repo) == .Less
+}
+
+/// One row for each name. The repositories that lost are named in it.
+pub fn one_each(all: Vec<DirEntry>) -> Vec<DirEntry> {
+    let out: Vec<DirEntry> = []
+    for e in all {
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].name == e.name { at = .Some(i); break } }
+        let .Some(i) = at else { let one = e.clone(); one.also_declared_by = .Some([]); out.push(one); continue }
+        let had = out[i].clone()
+        let rivals: Vec<str> = if out[i].also_declared_by is .Some(x) { x.clone() } else { [] }
+        let wins = better(e, had)
+        let best = if wins { e.clone() } else { had.clone() }
+        let lost = if wins { had.repo.clone() } else { e.repo.clone() }
+        if lost != best.repo && !rivals.contains(lost) { rivals.push(lost) }
+        rivals.sort()
+        best.also_declared_by = .Some(rivals)
+        out[i] = best
+    }
+    out
+}
+
+/// The name hero_proc has for a service: one of its programs, its own name, or that with `_server`. `declared`: all programs of the catalog.
+pub fn known_as<T>(table: Map<str, T>, name: str, binaries: Vec<str>, declared: Vec<str>) -> Option<str> {
+    for b in binaries { if table.contains(b) { return .Some(b.clone()) } }
+    if table.contains(name) { return .Some(name.clone()) }
+    let server = "${name}_server"
+    if !binaries.is_empty() && !binaries.contains(server) && declared.contains(server) { return .None }
+    if table.contains(server) { .Some(server) } else { .None }
+}
+
+/// With the services of those it extends: the oldest first, and a younger one with the same name in its place.
+priv fn whole(d: Deployment, all: Vec<Deployment>) -> Deployment {
+    let chain: Vec<Deployment> = [d.clone()]
+    loop {
+        let parent: Option<Deployment> = .None
+        for x in all { if x.name == chain[chain.len() - 1].extends { parent = .Some(x.clone()) } }
+        let .Some(p) = parent else { break }
+        if chain.len() > all.len() { break }
+        chain.push(p)
+    }
+    chain.reverse()
+    let parts: Vec<Part> = []
+    for level in chain { for s in level.services {
+        let there = false
+        for i in 0..parts.len() { if parts[i].name == s.name { parts[i] = s.clone(); there = true } }
+        if !there { parts.push(s.clone()) }
+    } }
+    Deployment { name: d.name.clone(), extends: d.extends.clone(), services: parts }
+}
+
+pub fn all_deployments() -> Vec<Deployment> { let all = written(); [whole(d, all) for d in all] }
+
+pub fn find_deployment(name: str) -> Option<Deployment> {
+    let now = name.clone()
+    for (old, new) in BUILT_IN_NAMES { if name == old { now = new.clone() } }
+    for d in all_deployments() { if d.name == now { return .Some(d.clone()) } }
+    .None
+}
+
+/// False: a circle, or a need that is not in the set.
+priv fn visit(all: Vec<Part>, at: u64, mut marks: Vec<u8>, mut out: Vec<Part>) -> bool {
+    if marks[at] == 2 { return true }
+    if marks[at] == 1 { return false }
+    marks[at] = 1
+    for d in all[at].dependencies {
+        let found = false
+        for i in 0..all.len() { if all[i].name == d { found = true; if !visit(all, i, mut marks, mut out) { return false } } }
+        if !found { return false }
+    }
+    marks[at] = 2
+    out.push(all[at].clone())
+    true
+}
+
+/// What another needs comes first.
+pub fn in_order(all: Vec<Part>) -> Vec<Part> {
+    let marks: Vec<u8> = [0 for _ in all]
+    let out: Vec<Part> = []
+    for i in 0..all.len() { if !visit(all, i, mut marks, mut out) { return all.clone() } }
+    out
+}
+
+/// The services of the repository with this name, or the service itself.
+pub fn services_called(name: str, all: Vec<router.Manifest>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all { if is_called(m, name) { for s in m.services { if !out.contains(s.name) { out.push(s.name.clone()) } } } }
+    if !out.contains(name) { for m in all { for s in m.services { if s.name == name && !out.contains(name) { out.push(name.clone()) } } } }
+    out.sort()
+    out
+}
+
+pub fn entry_of(d: Deployment, all: Vec<router.Manifest>) -> DeploymentEntry {
+    let unresolved: Vec<str> = []
+    for s in d.services { let known = false; for m in all { if is_called(m, s.name) { known = true } }; if !known { unresolved.push(s.name.clone()) } }
+    DeploymentEntry {
+        name: d.name.clone(), extends: d.extends.clone(), unresolved,
+        services: [DeploymentService { name: s.name.clone(), repo: s.repo.clone(), tag: s.tag.clone(), dependencies: s.dependencies.clone(), resolves_to: .Some(services_called(s.name, all)) } for s in in_order(d.services)],
+    }
+}
+
+/// The repository a name stands for: its own name first, also without `hero_`, then that of a service, then the shortest that has it inside.
+pub fn find_repo(name: str, all: Vec<router.Manifest>) -> Option<router.Manifest> {
+    if name.is_empty() { return .None }
+    let spellings: Vec<str> = [name.clone(), "hero_$name"]
+    for x in spellings { for m in all { if is_called(m, x) { return .Some(m.clone()) } } }
+    for x in spellings { for m in all { for s in m.services { if s.name == x { return .Some(m.clone()) } } } }
+    let low = name.lower()
+    let best = ""
+    let out: Option<router.Manifest> = .None
+    for m in all {
+        let names: Vec<str> = [m.name.clone(), m.forge_repo.clone(), m.display.clone()]
+        for s in m.services { names.push(s.name.clone()) }
+        for n in names {
+            if n.is_empty() || !n.lower().contains(low) { continue }
+            if out is .None || n.len() < best.len() || (n.len() == best.len() && std.text.cmp(n, best) == .Less) { best = n.clone(); out = .Some(m.clone()) }
+        }
+    }
+    out
+}
+
+pub fn all_tags(all: Vec<router.Manifest>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all {
+        let awake = false
+        for s in m.services { if !s.dormant() { awake = true } }
+        if m.dormant() || !awake { continue }
+        for s in m.services { for t in s.tags { if !out.contains(t) { out.push(t.clone()) } } }
+    }
+    out.sort()
+    out
+}
+
+/// How many letters to change, to add or to leave out.
+priv fn distance(a: str, b: str) -> u64 {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let row: Vec<u64> = [i for i in 0..y.len() + 1]
+    for i in 0..x.len() {
+        let next: Vec<u64> = [i + 1]
+        for j in 0..y.len() { next.push(std.num.min(std.num.min(row[j] + (if x[i] == y[j] { 0 } else { 1 }), row[j + 1] + 1), next[j] + 1)) }
+        row = next
+    }
+    row[y.len()]
+}
+
+/// The names most like this one.
+priv struct Near { priv far: u64, priv name: str }
+pub fn nearest(name: str, known: Vec<str>, most: u64) -> Vec<str> {
+    let want = name.lower()
+    let bound = std.num.max(std.num.min(want.len() / 4, 3), 1)
+    let all: Vec<Near> = []
+    for k in known {
+        let have = k.lower()
+        if have.contains(want) || want.contains(have) { all.push(Near { far: std.num.max(have.len(), want.len()) - std.num.min(have.len(), want.len()), name: k.clone() }); continue }
+        let far = distance(want, have)
+        if far <= bound { all.push(Near { far: far + 100, name: k.clone() }) }
+    }
+    all.sort_by() { a, b => if a.far == b.far { std.text.cmp(a.name, b.name) } else if a.far < b.far { .Less } else { .Greater } }
+    [all[i].name.clone() for i in 0..std.num.min(most, all.len())]
+}
+
+/// The words of `lab`, so that who knows those sees the same here.
+priv fn unknown_name(name: str, all: Vec<router.Manifest>) -> str {
+    let known: Vec<str> = []
+    for m in all { if !known.contains(m.name) { known.push(m.name.clone()) } }
+    let near = nearest(name, known, 3)
+    let guess = if near.is_empty() { "" } else { "Did you mean: ${std.text.join(near, ", ")}?\n" }
+    "resolving '$name' failed: unknown service or tag `$name`.\n${guess}The registry is discovered, not built in — ${known.len()} repo manifest${if known.len() == 1 { "" } else { "s" }} found, from local\ncheckouts and the build farm's service registry cached on this box. If the\nname you wanted is simply not there, the cache may be old or missing: run\n`lab services sync` (asks the build farm, no Forge account needed), then retry.\nRun `lab services list` to see every known service.\nUse `lab service all` to operate on every service."
+}
+
+/// The services a word stands for: a named set in its order, `all`, a tag, a service or a repository.
+pub fn resolve(word: str, all: Vec<router.Manifest>) -> Vec<str> fails { NoSuch } {
+    let out: Vec<str> = []
+    if find_deployment(word) is .Some(d) {
+        for s in in_order(d.services) { for n in services_called(s.name, all) { if !out.contains(n) { out.push(n.clone()) } } }
+    } else {
+        let every = word == "all" || word == "*"
+        for m in all { for s in m.services { if (every || s.tags.contains(word)) && !out.contains(s.name) { out.push(s.name.clone()) } } }
+        if out.is_empty() { for m in all { for s in m.services { if s.name == word && out.is_empty() { out.push(word.clone()) } } } }
+        if out.is_empty() {
+            let .Some(m) = find_repo(word, all) else { fail NoSuch { why: unknown_name(word, all) } }
+            out = services_called(m.name, all)
+        }
+        out.sort()
+    }
+    if out.is_empty() { fail NoSuch { why: "'$word' covers no service in the catalog" } }
+    out
+}
+
+/// Where a checkout is against its remote, as `lab` kept it.
+@derive(std.Json) pub struct KeptBinary { pub name: str = "", pub installed_to: str = "", pub built_at: i64 = 0, pub installed_at: i64 = 0 }
+@derive(std.Json) pub struct KeptCrate { pub binaries: Vec<KeptBinary> = [] }
+@derive(std.Json) pub struct KeptStatus {
+    pub branch: str = "", pub commit: str = "", pub dirty: bool = false, pub untracked: bool = false,
+    pub ahead: i64 = 0, pub behind: i64 = 0, pub fetched: bool = false, pub updated_at: i64 = 0, pub crates: Vec<KeptCrate> = [],
+}
+
+priv fn commits(n: i64) -> str { "$n ${if n == 1 { "commit" } else { "commits" }}" }
+
+pub fn pull_of(s: KeptStatus) -> CurrencyVerdict { if !s.fetched { .Unknown } else if s.behind == 0 { .Current } else { .Behind } }
+pub fn push_of(s: KeptStatus) -> CurrencyVerdict {
+    let dirty = s.dirty || s.untracked
+    if !s.fetched { return if dirty { .Dirty } else { .Unknown } }
+    if dirty { if s.ahead == 0 { .Dirty } else { .DirtyAndAhead } } else if s.ahead == 0 { .Current } else { .Ahead }
+}
+pub fn note_of(s: KeptStatus) -> str {
+    let unknown = "position unknown (remote not fetched)"
+    let pull = if !s.fetched { unknown.clone() } else if s.behind == 0 { "up to date with origin/${s.branch}" } else { "${commits(s.behind)} behind origin/${s.branch}" }
+    let ahead = "${commits(s.ahead)} ahead of origin/${s.branch}"
+    let push = match push_of(s) { .Dirty => "uncommitted changes", .DirtyAndAhead => "uncommitted changes, $ahead", .Ahead => ahead, .Current => "nothing to push", _ => unknown }
+    if pull == push { pull } else { "$pull; $push" }
+}
+
+/// Without the colours a program writes for a terminal.
+pub fn no_colours(x: str) -> str {
+    if !x.contains("\u{1b}") { return x.clone() }
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(x)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 27 { out.push(b[i]); i += 1; continue }
+        i += 1
+        if i < b.len() && b[i] == 91 { i += 1; while i < b.len() && !(b[i] >= 64 && b[i] <= 126) { i += 1 }; i += 1 }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn row(repo: str, local: bool, installed: bool) -> DirEntry { DirEntry { name: "x", repo: repo.clone(), source: if local { .Local } else { .Registry }, installed, state: .Unknown } }
+
+test "of two with one name the checkout counts, and the other repository is named" {
+    let a = one_each([row("o/c", false, false), row("o/b", false, true), row("o/a", true, true)])
+    assert a.len() == 1 && a[0].repo == "o/a" && (a[0].also_declared_by ?? []) == ["o/b", "o/c"]
+    let b = one_each([row("o/a", true, true), row("o/a", true, true)])
+    assert b.len() == 1 && (b[0].also_declared_by ?? []).is_empty()
+    let c = one_each([row("o/b", true, true), row("o/a", true, true)])
+    assert c[0].repo == "o/a"
+}
+
+test "a set has the services of what it extends, those it needs first" {
+    let .Some(d) = find_deployment("desktop") else { assert false; return () }
+    let names = [s.name.clone() for s in in_order(d.services)]
+    assert names[0] == "hero_router" && names.contains("hero_desktop") && names.len() == d.services.len()
+    assert find_deployment("base") is .Some(_) && find_deployment("test_nope") is .None
+    for x in all_deployments() { let has = false; for s in x.services { if s.name == "hero_router" { has = true } }; assert has }
+    assert in_order([Part { name: "a", dependencies: ["b"] }, Part { name: "b", dependencies: ["a"] }]).len() == 2
+}
+
+test "what a word stands for" {
+    let all: Vec<router.Manifest> = [
+        router.Manifest { name: "hero_x", forge_org: "o", forge_repo: "hero_x", services: [router.ManifestService { name: "hero_x", tags: ["t"] }, router.ManifestService { name: "hero_x_ui" }] },
+        router.Manifest { name: "y", forge_org: "o", forge_repo: "y", services: [router.ManifestService { name: "y_server", tags: ["t"] }] },
+    ]
+    let asked: Vec<str> = ["t", "x", "y", "hero_x", "all"]
+    let said: Vec<str> = [try { std.text.join(resolve(w, all)?, " ") } catch { NoSuch { why } => why.clone() } for w in asked]
+    assert said == ["hero_x y_server", "hero_x hero_x_ui", "y_server", "hero_x", "hero_x hero_x_ui y_server"]
+    assert nearest("hero_z", ["hero_x", "y"], 3) == ["hero_x"] && all_tags(all) == ["t"]
+    assert no_colours("\u{1b}[2ma\u{1b}[0m b") == "a b" && no_colours("a\u{1b}[31") == "a" && no_colours("a\u{1b}Zb") == "aZb"
+}
+
+test "where a checkout is, in words" {
+    let s = KeptStatus { branch: "d", fetched: true, behind: 1, dirty: true }
+    assert note_of(s) == "1 commit behind origin/d; uncommitted changes" && pull_of(s) == .Behind && push_of(s) == .Dirty
+    assert note_of(KeptStatus {}) == "position unknown (remote not fetched)" && note_of(KeptStatus { branch: "d", fetched: true }) == "up to date with origin/d; nothing to push"
+}
