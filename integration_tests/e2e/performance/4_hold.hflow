@@ -1,0 +1,9 @@
+# What is left after the load: memory, open files, and whether the router still answers as before. Then its service stops
+# while calls are under way: callers get an error, not silence, and all is well when it runs again.
+flow blood_router_perf_hold "After the load, and with the service away"
+input rust: string
+input blood: string
+r = blood_router_e2e_sh(box=rust, script='measure.sh hold rust')
+b = blood_router_e2e_sh(box=blood, script='measure.sh hold blood')
+    after r
+output lines = r.stdout + '\n' + b.stdout

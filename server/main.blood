@@ -41,7 +41,8 @@ priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
     let name = short(full)
     let domain = name.split("/")[0]
     // A program asks these before it can have a session. Only programs of this Hero can open the socket.
-    if domain == "sessions" { return () }
+    // A session that came all the same, as through the door, must be that of this Hero.
+    if domain == "sessions" && (who.box || who.rpc_session.bytes == rpcbin.no_session()) { return () }
     if unwritten(domain) { rpcbin.not_made<()>(name)? }
     if who.box || who.admin { return () }
     for o in OPEN { if name == o { return () } }
@@ -98,25 +99,77 @@ priv fn open_all() needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } f
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { sql.Db, store.Place, Box, Interfaces, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
     provide { App(server.methods) } { rpcbin.serve_until_told(server, bus, watch) }
 }
 
-/// The server, with the task that brings its rows to the disk.
+/// Calls through the door that run at the same time.
+priv const DOOR_WORKERS: u64 = 32
+
+/// Takes requests until its handle, which goes into `stop`, ends it.
+priv fn listen(path: str, pool: http.WorkerPool, stop: std.sync.Channel<http.ServerHandle>)
+    needs { http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
+{
+    let config = http.ServerConfig { config: http.Config { max_body: rpcbin.MAX_CALL } }
+    provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None, std.sys.Unix.Live } {
+        let listener = std.sys.Unix.listen_with_mode(path, 1024, 0o660)?
+        let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: path.clone() }, config)
+        if stop.try_send(move handle) is .Err(back) { match move back { .Full { item } => item.release(), .Closed { item } => item.release() } }
+        try { server.run_unix()? } catch {
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+            _ => ?
+        }
+    }
+}
+
+/// The HTTP door, until the server stops. Its socket is beside that of the packed calls.
+priv fn keep_door(path: str, stop: std.sync.Channel<http.ServerHandle>)
+    needs { Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+{
+    try {
+        if std.sys.Fs.exists(path)? {
+            try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
+        }
+        let workers = std.num.min(DOOR_WORKERS, http.WorkerPool.max_workers())
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: rpcbin.MAX_ANSWER })?
+        defer pool.release()
+        provide { rpcbin.Sessions.Remote(rpcbin.Peer { r#service: "hero_router", path: socket_at(Box.sockets(), "hero_router"), session: rpcbin.no_session() }), Door, http.SseHub.None } {
+            scope {
+                let crew = fork { pool.run() }
+                let ended: Option<std.sys.IoError> = try { listen(path, pool, stop)?; .None } catch { e => .Some(e) }
+                pool.close()
+                std.tasks.Task.join_ok(move crew)
+                if ended is .Some(e) { std.sys.Stdio.eprintln("the door $path: ${e.kind}") }
+            }
+        }
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the door $path: $kind"),
+        http.WorkerLimitExceeded { limit, .. } => std.sys.Stdio.eprintln("the door $path: at most $limit workers"),
+    }
+}
+
+/// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
+    let stop: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
     let code: u8 = scope {
         let disk = fork { store.keep_on_disk() }
+        let door = fork { keep_door(server.path.replace("/rpc_bin.sock", "/rpc.sock"), stop) }
         let code = serve(server, watch)
+        if stop.recv_timeout(1000000000) is .Ok(h) { h.shutdown(); http.ServerHandle.release(move h) }
+        std.tasks.Task.join_ok(move door)
         std.tasks.Task.cancel(move disk)
         code
     }
+    std.sync.Channel.close_drain(move stop) { move h => http.ServerHandle.release(move h) }
     std.sys.Signals.close(move watch) ?? ()
     code
 }
@@ -152,14 +205,18 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 {
     let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
     let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
-    let code = serve_with(known, sessions, name, file, about)
+    let lines: std.sync.Mutex<Map<str, Vec<Line>>> = std.sync.Mutex.new(Map.new())
+    let passes: std.sync.Mutex<Map<str, Pass>> = std.sync.Mutex.new(Map.new())
+    let code = serve_with(known, sessions, lines, passes, name, file, about)
     let _ = std.sync.Mutex.into_inner(move known)
     let _ = std.sync.Mutex.into_inner(move sessions)
+    let _ = std.sync.Mutex.into_inner(move lines)
+    let _ = std.sync.Mutex.into_inner(move passes)
     code
 }
 
 /// A layer can only lend what came in as a param.
-priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, name: str, file: str, about: command_line.About) -> u8
+priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
@@ -169,7 +226,7 @@ priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mut
     }
     let server = rpcbin.Server { path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
-        provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), Box.At(sockets_of(name), facts), Interfaces.Kept(known), router.sessions.Table.Kept(sessions) } {
+        provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), Box.At(sockets_of(name), facts), Interfaces.Kept(known), Upstream.Kept(lines, passes), router.sessions.Table.Kept(sessions) } {
             store.make_tables()?
             open_all()?
             run(server)?
@@ -211,6 +268,12 @@ test "who is no admin only gets what is open, and nobody the rows without rules"
         let domain = short(m.full).split("/")[0]
         assert (try { may_call(m.full, hero)?; true } catch { rpcbin.Fault { .. } => false }) == !unwritten(domain)
     }
-    // Those, and the five of `sessions`.
-    assert open == OPEN.len() + 5
+    // Through the door everybody has a session. The five of `sessions` are for a program that has none yet, or this Hero.
+    assert open == OPEN.len()
+    let nobody = rpcbin.SessionInfo { rpc_session: rpcbin.Bin { bytes: rpcbin.no_session() }, ends_at: rpcbin.Time { secs: 0 } }
+    let first: u64 = 0
+    for m in rpc_methods(NAME) {
+        if short(m.full).starts_with("sessions/") && (try { may_call(m.full, nobody)?; true } catch { rpcbin.Fault { .. } => false }) { first += 1 }
+    }
+    assert first == 5
 }

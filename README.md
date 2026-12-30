@@ -49,7 +49,7 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 | `make check` | generated code, linter, unit tests. They need no service |
 | `make test-integration` | the program under hero_proc as `test_hero_router_blood`, asked over its socket |
 | `make test-compat` | the same questions to `hero_router` and `blood_router`, both running |
-| `make -C integration_test clean` | takes the test service and its databases away |
+| `make -C integration_tests clean` | takes the test service and its databases away |
 
 ## Layout
 

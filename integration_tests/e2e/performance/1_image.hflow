@@ -1,0 +1,6 @@
+# The base image, shared with blood_communicator.
+flow blood_router_perf_image "The base image is there"
+input image: string
+input tag: string
+made = blood_router_e2e_image(repo=image, tag=tag)
+output built_now = made.built_now

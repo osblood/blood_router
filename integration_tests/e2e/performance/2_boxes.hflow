@@ -1,0 +1,31 @@
+# Two boxes that differ in the router only. Both have the hero_proc of this machine behind it.
+flow blood_router_perf_boxes "Two boxes: one with each router"
+input image: string
+input tag: string
+input network: string
+input rust: string
+input blood: string
+input repo: string
+input bin: string
+
+old = blood_router_e2e_down(boxes=[rust, blood], network=network)
+
+net = hero_system_sal.container.network_create(req={name=network, internal=true, labels={'test': 'blood_router'}})
+    label "A network without a way out"
+    after old
+    no retry
+
+common = ['hero_proc=' + bin + '/hero_proc', 'load=' + repo + '/target/load', 'measure.sh=' + repo + '/integration_tests/e2e/performance/measure.sh']
+
+r = blood_router_e2e_box(box=rust, image=image + ':' + tag, network=network, processors='4,12', programs=common + ['hero_router=' + bin + '/hero_router'])
+    after net
+b = blood_router_e2e_box(box=blood, image=image + ':' + tag, network=network, processors='4,12', programs=common + ['hrouter=' + repo + '/target/hrouter'])
+    after net
+
+r_up = blood_router_e2e_sh(box=rust, script='measure.sh start "hero_router --server"')
+    after r
+b_up = blood_router_e2e_sh(box=blood, script='measure.sh start "hrouter --server hero_router /home/hero/router.sqlite"')
+    after b
+
+output rust_start = r_up.stdout
+output blood_start = b_up.stdout

@@ -2,7 +2,7 @@
 # The program is hrouter (server/ and bin/), the service keeps the name blood_router.
 NAME     = hrouter
 CONTRACT = hero_router
-INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_test
+INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_tests
 
 ##@ blood_router
 .PHONY: contract

@@ -11,7 +11,8 @@ pub shareable service Interfaces {
     fn keep(name: str, methods: Vec<u8>, x: json_wire.Interface, about: About)
     fn about(name: str) -> Option<About>
     fn serves(name: str, domain: str, method: str) -> bool
-    fn pack(name: str, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault }
+    /// The params are all of `doc`, or its field `params`. It is read before, so that nobody waits for that.
+    fn pack_doc(name: str, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
 }
 
@@ -38,11 +39,11 @@ priv fn place_of(r: Read, domain: str, method: str) -> (u64, u64) fails { rpcbin
     (d, m)
 }
 
-priv fn pack_in(r: Read, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault } {
+priv fn pack_in(r: Read, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault } {
     let (d, m) = place_of(r, domain, method)?
     let known: view json_wire.Domain = r.interface.domains[d]
-    let said = std.json.Doc.parse(params ?? "{}") catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "the params are not JSON" } }
-    let bytes = try { known.pack_params(known.methods[m], .Some(said.root()))? } catch {
+    let root = doc.root()
+    let bytes = try { known.pack_params(known.methods[m], if inside { root.get("params") } else { .Some(root) })? } catch {
         json_wire.BadValue { field, what } => fail rpcbin.Fault { status: 6, code: -32602, text: "invalid params for $domain.$method: ${json_wire.BadValue { field, what }.text()}" },
     }
     Packed { id: known.methods[m].id.clone(), params: bytes }
@@ -65,8 +66,8 @@ pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
     fn serves(name: str, domain: str, method: str) -> bool {
         all.with { mut m => match m.get_view(name) { .Some(r) => (try { let _ = place_of(r, domain, method)?; true } catch { rpcbin.Fault { .. } => false }), .None => false } }
     }
-    fn pack(name: str, domain: str, method: str, params: Option<str>) -> Packed fails { rpcbin.Fault } {
-        all.with { mut m => match m.get_view(name) { .Some(r) => pack_in(r, domain, method, params)?, .None => fail not_here(name) } }
+    fn pack_doc(name: str, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault } {
+        all.with { mut m => match m.get_view(name) { .Some(r) => pack_in(r, domain, method, doc, inside)?, .None => fail not_here(name) } }
     }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
         all.with { mut m => match m.get_view(name) { .Some(r) => show_in(r, domain, method, bytes)?, .None => fail not_here(name) } }
@@ -144,7 +145,8 @@ pub fn learn(path: str, name: str) -> rpcbin.ServiceInfo needs { Interfaces, std
 /// One JSON call to a service of this Hero, in a session of the router. The answer is JSON.
 pub fn call_json(path: str, name: str, session: Vec<u8>, domain: str, method: str, params: Option<str>) -> str needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
     let _ = learn(path, name)?
-    let call = Interfaces.pack(name, domain, method, params)?
+    let doc = std.json.Doc.parse(params ?? "{}") catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "the params are not JSON" } }
+    let call = Interfaces.pack_doc(name, domain, method, doc, false)?
     let m = rpcbin.call_head(rpcbin.KIND_CALL, session, call.id)
     for b in call.params { m.push(b) }
     let r = try { rpcbin.exchange(path, m)? } catch { std.sys.IoError { .. } => fail not_here(name), _ => ? }

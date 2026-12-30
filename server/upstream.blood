@@ -1,0 +1,94 @@
+/// The way to the services: open connections that are used again, and the sessions calls go out with.
+namespace router
+
+/// A service closes a connection that said nothing for 60 seconds. We stop using it well before that.
+priv const CONN_SECS: u64 = 30
+priv const MOST_IDLE: u64 = 64
+/// The router keeps a session for 10 minutes without a call; rights are looked at by each service every 30 seconds.
+priv const SESSION_SECS: u64 = 300
+priv const MOST_SESSIONS: u64 = 10000
+/// How long a service may take for one call.
+priv const CALL_MS: i64 = 120000
+
+pub struct Line { pub raw: i32, pub since: u64 }
+pub struct Pass { pub id: Vec<u8>, pub until: u64 }
+
+pub shareable service Upstream {
+    /// A connection to this socket that is free, or nothing.
+    fn take(path: str, now: u64) -> Option<i32>
+    /// Gives it back. When there are enough already it is closed: then this is false.
+    fn give(path: str, raw: i32, now: u64) -> bool
+    fn pass(who: str, now: u64) -> Option<Vec<u8>>
+    fn keep_pass(who: str, id: Vec<u8>, now: u64)
+    fn drop_pass(who: str)
+}
+
+pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>): Upstream needs { std.sys.Net } {
+    fn take(path: str, now: u64) -> Option<i32> {
+        lines.with { mut m =>
+            let left = m.remove(path) ?? []
+            let found: Option<i32> = .None
+            // The one that was used last is the one most surely still open.
+            while found is .None && left.try_pop() is .Some(l) {
+                if now < l.since + CONN_SECS { found = .Some(l.raw) } else { std.sys.Net.close_quiet(std.os.from_raw(l.raw)) }
+            }
+            let _ = m.insert(path.clone(), left)
+            found
+        }
+    }
+    fn give(path: str, raw: i32, now: u64) -> bool {
+        lines.with { mut m =>
+            let left = m.remove(path) ?? []
+            let room = left.len() < MOST_IDLE
+            if room { left.push(Line { raw, since: now }) }
+            let _ = m.insert(path.clone(), left)
+            room
+        }
+    }
+    fn pass(who: str, now: u64) -> Option<Vec<u8>> {
+        passes.with { mut m => match m.get_view(who) { .Some(p) => if p.until > now { Option.Some(p.id.clone()) } else { Option.None }, .None => Option.None } }
+    }
+    fn keep_pass(who: str, id: Vec<u8>, now: u64) {
+        passes.with { mut m =>
+            if m.len() >= MOST_SESSIONS { m.clear() }
+            let _ = m.insert(who.clone(), Pass { id: id.clone(), until: now + SESSION_SECS })
+        }
+    }
+    fn drop_pass(who: str) { passes.with { mut m => let _ = m.remove(who) } }
+}
+
+priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
+
+/// Sends on one connection. `.None`: it did not go out, so the service has not seen the call.
+priv fn try_line(raw: i32, body: Vec<u8>) -> Option<rpcbin.Reply> needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+    // Only lent: who called us closes it.
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let went = try { rpcbin.send_message(fd, body)?; true } catch { _ => false }
+    if !went { return .None }
+    let said = try { with_timeout(std.time.millis(CALL_MS)) { rpcbin.read_message(fd, rpcbin.MAX_ANSWER + 2)? } } catch {
+        std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 9, code: -32059, text: "the service did not answer in time" },
+        std.sys.IoError { .. } => fail rpcbin.Fault { status: 9, code: -32059, text: "the service closed before it answered" },
+    }
+    let .Some(m) = said else { fail rpcbin.Fault { status: 9, code: -32059, text: "the service closed before it answered" } }
+    if m.len() < 2 || m[0] != rpcbin.KIND_REPLY { fail rpcbin.Fault { status: 9, code: -32059, text: "the service does not speak this protocol" } }
+    .Some(rpcbin.Reply { status: m[1], result: m.slice(2, m.len()) })
+}
+
+priv fn drop_line(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// One message to a service and its answer, on a connection that is open already when there is one. A call is sent a
+/// second time only when it surely did not reach the service: a call that may have run is never repeated.
+pub fn send_up(path: str, body: Vec<u8>) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let now = seconds()
+    while Upstream.take(path, now) is .Some(raw) {
+        let r = try_line(raw, body) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
+        if r is .Some(reply) { if !Upstream.give(path, raw, now) { drop_line(raw) }; return reply }
+        drop_line(raw)
+    }
+    let raw = try { std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { std.sys.IoError { .. } => fail rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
+    let r = try_line(raw, body) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
+    let .Some(reply) = r else { drop_line(raw); fail rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
+    if !Upstream.give(path, raw, now) { drop_line(raw) }
+    reply
+}

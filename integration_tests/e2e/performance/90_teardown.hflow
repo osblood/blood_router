@@ -1,0 +1,7 @@
+# Take both boxes and their network away. The image stays.
+flow blood_router_perf_teardown "Take the boxes away"
+input rust: string
+input blood: string
+input network: string
+gone = blood_router_e2e_down(boxes=[rust, blood], network=network)
+output removed = gone.removed

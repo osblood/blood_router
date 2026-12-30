@@ -1,0 +1,32 @@
+# Requests per second, time per answer, processor time and memory, for each case on both routers in turns: Rust, Blood,
+# Blood, Rust, and that twice. What else the machine does then hits both alike. A wrong or missing answer fails the test.
+flow blood_router_perf_load "The same load on both routers"
+input rust: string
+input blood: string
+input seconds: string
+
+cases = ['small 1', 'small 8', 'small 64', 'small 256', 'own 1', 'own 64', 'big_answer 8', 'big_params 8', 'unknown 64']
+
+first = each cases -> case_pair(rust=rust, blood=blood, what=item, seconds=seconds)
+    label "First round"
+    parallel 1
+    max 20
+second = each cases -> case_pair(rust=rust, blood=blood, what=item, seconds=seconds)
+    label "Second round"
+    after first
+    parallel 1
+    max 20
+
+output rounds = [first, second]
+
+flow case_pair "One case on both routers"
+input rust: string
+input blood: string
+input what: string
+input seconds: string
+a = blood_router_e2e_sh(box=rust, script='measure.sh run rust ' + what + ' ' + seconds)
+b = blood_router_e2e_sh(box=blood, script='measure.sh run blood ' + what + ' ' + seconds + '; measure.sh run blood ' + what + ' ' + seconds)
+    after a
+c = blood_router_e2e_sh(box=rust, script='measure.sh run rust ' + what + ' ' + seconds)
+    after b
+output lines = a.stdout + '\n' + b.stdout + '\n' + c.stdout

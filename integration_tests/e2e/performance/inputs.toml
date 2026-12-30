@@ -1,0 +1,10 @@
+image = "localhost/test_communicator_box"
+tag = "1"
+network = "test_router_net"
+rust = "test_router_rust"
+blood = "test_router_blood"
+# hrouter, load and measure.sh are taken from this checkout; hero_proc and hero_router are those installed.
+repo = "/home/builder/hero/code/blood_router"
+bin = "/home/builder/hero/bin"
+# Seconds of one run. Each case has four for each router, in turns.
+seconds = "2"

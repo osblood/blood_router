@@ -21,7 +21,7 @@ run: ## start, every step, stop
 
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(DATA)
-	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_test clean"
+	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
 	hero_proc -q service add-job $(SERVICE) server --exec "exec $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done

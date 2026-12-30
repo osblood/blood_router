@@ -1,0 +1,156 @@
+/// The HTTP door: JSON-RPC in, a packed call out, at `/local/<service>/api/<domain>/rpc`. It listens on `rpc.sock` beside
+/// our other socket, which only programs of this account can open. There is no TCP door yet: that one has to know who
+/// calls first.
+namespace router
+
+priv const HEALTH: u32 = 1
+priv const RPC: u32 = 2
+priv const DEFINITIONS: u32 = 3
+
+/// The headers only a relay writes. A request with one of them, whatever its value, is somebody's call: never that of
+/// this Hero itself.
+priv const RELAY: [str; 11] = [
+    "x-hero-peer", "x-hero-person", "x-hero-user", "x-hero-source", "x-hero-provider", "x-hero-external-id", "x-hero-relay-seal",
+    "x-proxy-auth-method", "x-hero-claims", "x-hero-lang", "x-hero-audience",
+]
+
+/// The values of a header, each time it is there.
+pub fn values_of(lines: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines.split("\n") {
+        let at = line.find(":") ?? 0
+        if at > 0 && std.text.trim(line[0..at]).lower() == name { out.push(std.text.trim(line[at + 1..line.len()])) }
+    }
+    out
+}
+
+/// For whom the session of a call is opened. A person is only named by one readable key; anything else a relay wrote is a
+/// visitor nobody knows.
+pub fn who_sent(lines: str) -> rpcbin.LocalSession fails { rpcbin.Fault } {
+    let out = rpcbin.LocalSession { r#service: NAME }
+    let persons = values_of(lines, "x-hero-person")
+    if persons.len() == 1 && hex_key(persons[0], 40) is .Some(k) { out.user_key = .Some(k) } else {
+        for h in RELAY { if !values_of(lines, h).is_empty() { out.anonymous = true } }
+    }
+    let vids = values_of(lines, "x-vid")
+    if vids.len() > 1 { fail store.refused("X-VID is there twice") }
+    if vids.len() == 1 { out.vid = std.text.parse_u64(vids[0]) catch { _ => fail store.refused("X-VID is no vault: ${vids[0]}") } }
+    let flows = values_of(lines, "x-hero-flow")
+    if flows.len() == 1 { out.flow = flows[0].clone() }
+    let langs = values_of(lines, "accept-language")
+    if langs.len() == 1 { out.lang = .Some(langs[0].clone()) }
+    out
+}
+
+/// All that makes one session another than the next.
+priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
+
+priv fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
+    let mark = mark_of(of)
+    let now = seconds()
+    if again { Upstream.drop_pass(mark) } else if Upstream.pass(mark, now) is .Some(id) { return id }
+    let opened = rpcbin.Sessions.session_open_local(of)?
+    Upstream.keep_pass(mark, opened.rpc_session.bytes, now)
+    opened.rpc_session.bytes
+}
+
+/// The body of one JSON-RPC request, forwarded. Gives the JSON of its result.
+priv fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
+    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let root = doc.root()
+    let method: str = if root.is_object() && root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if method.is_empty() { fail rpcbin.Fault { status: 6, code: -32600, text: "missing JSON-RPC method" } }
+    if Interfaces.about(name) is .None { let _ = learn(path, name)? }
+    let call = Interfaces.pack_doc(name, domain, method, doc, true) catch { rpcbin.Fault { status, code, text, data } => {
+        // The service may be a newer build than the one we know.
+        if status != 14 || Interfaces.has(name, rpcbin.info(path)?.methods.bytes) { fail rpcbin.Fault { status, code, text, data } }
+        let _ = learn(path, name)?
+        Interfaces.pack_doc(name, domain, method, doc, true)?
+    } }
+    for again in [false, true] {
+        let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(of, again)?, call.id)
+        m.append_copy(call.params)
+        let r = send_up(path, m)?
+        if r.status == 0 { return Interfaces.show(name, domain, method, r.result)? }
+        // It says it does not know the session, so it did not run the method.
+        if r.status == 3 && !again { continue }
+        let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "$name: an error that cannot be read" } }
+        fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
+    }
+    fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
+}
+
+priv fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
+
+priv fn error_body(id: str, f: rpcbin.Fault) -> str {
+    // What a service gives as the details of an error is JSON in a text.
+    let more = if f.data is .Some(d) { ",\"data\":${if (try { let _ = std.json.Doc.parse(d)?; true } catch { _ => false }) { d } else { std.json.encode(d) }}" } else { "" }
+    "{\"error\":{\"code\":${f.code},\"message\":${std.json.encode(f.text)}$more},\"id\":$id,\"jsonrpc\":\"2.0\"}"
+}
+
+/// An address that leads nowhere.
+priv struct NoWay { priv http: u16, priv text: str }
+
+/// The socket of a service in an address, or why there is none.
+priv fn target(folder: str, node: str, name: str) -> str needs { std.sys.Fs } fails { NoWay } {
+    if node != "local" { fail NoWay { http: 404, text: "there is no Hero $node here" } }
+    if !is_name(name) { fail NoWay { http: 404, text: "there is no service with this name" } }
+    let path = socket_at(folder, name)
+    if std.sys.Fs.exists(path) ?? false { return path }
+    if std.sys.Fs.exists("$folder/local/$name") ?? false { fail NoWay { http: 503, text: "socket_absent: $name does not run" } }
+    fail NoWay { http: 404, text: "there is no service $name" }
+}
+
+priv fn header_lines(req: http.Request) -> str {
+    let at = req.head.headers
+    std.text.from_utf8(req.rx.view_of()[at.off..at.off + at.len].to_vec()) ?? "x-hero-person:"
+}
+
+pub layer Door: http.WorkerHandler needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let name = req.param(1) ?? ""
+        let domain = req.param(2) ?? ""
+        let path = target(Box.sockets(), req.param(0) ?? "", name) catch { NoWay { http, text } => return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text })) }
+        if meta.route_id == DEFINITIONS {
+            return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
+        }
+        let doc = std.json.Doc.parse_bytes(req.body_bytes()) catch { _ => return json_reply(200, error_body("null", rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" })) }
+        let root = doc.root()
+        let id: str = if root.is_object() && root.get("id") is .Some(x) { x.encode() } else { "null" }
+        try {
+            // Keys are of the domain `secrets`, which is not written: no key is a key we can trust.
+            if req.header("authorization") is .Some(_) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
+            let of = who_sent(header_lines(req))?
+            let result = forward(path, name, domain, doc, of)?
+            json_reply(200, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}")
+        } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
+    }
+}
+
+priv fn definitions(path: str, domain: str) -> str needs { std.sys.Net } fails { rpcbin.Fault } {
+    let doc = std.json.Doc.parse_bytes(rpcbin.ask_meta(path, rpcbin.META_API)?) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "its definitions are not JSON" } }
+    if doc.root().get(domain) is .Some(d) { d.encode() } else { fail rpcbin.Fault { status: 14, code: -32601, text: "there is no domain $domain" } }
+}
+
+pub layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
+        b.add_with_plan(.Post, "/{node}/{service}/api/{domain}/rpc", RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
+        b.add_with_plan(.Get, "/{node}/{service}/api/{domain}/openrpc.json", DEFINITIONS, .Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH { json_reply(200, "{\"status\":\"ok\"}") } else { http.Outcome.Reply(http.Response.status(404)) }
+    }
+}
+
+test "a relay never makes a call that of this Hero" {
+    assert !who_sent("Host: x\r\nX-Hero-Flow: f1\r\n")?.anonymous
+    for h in RELAY { assert who_sent("Host: x\r\n${h.upper()}: \r\n")?.anonymous }
+    let person = "ab".repeat(20)
+    let known = who_sent("X-Hero-Person: ${person.upper()}\r\nX-VID: 3\r\n")?
+    assert known.user_key == Option.Some(person.clone()) && !known.anonymous && known.vid == 3
+    assert who_sent("X-Hero-Person: $person\r\nX-Hero-Person: $person\r\n")?.anonymous
+    assert who_sent("X-Hero-Person: bob\r\n")?.anonymous
+    assert (try { let _ = who_sent("X-VID: -1\r\n")?; false } catch { rpcbin.Fault { .. } => true })
+}
