@@ -114,7 +114,7 @@ priv fn need_overlay(raw: str) fails { rpcbin.Fault } {
 
 priv fn peer_row(p: mycelium_node.Peer) -> MyceliumPeer {
     MyceliumPeer {
-        endpoint: if p.kind == .Inbound { "Tcp ${p.name}" } else { "Tcp ${if p.host.contains(":") { "[${p.host}]" } else { p.host.clone() }}:${p.port}" },
+        endpoint: "${if p.quic { "Quic" } else { "Tcp" }} ${if p.kind == .Inbound { p.name.clone() } else if p.host.contains(":") { "[${p.host}]:${p.port}" } else { "${p.host}:${p.port}" }}",
         peer_type: match p.kind { .Discovered => .Discovered, .Static => .Static, .Inbound => .Inbound }, state: match p.health { .Up => .Alive, .Trying => .Connecting, .Down => .Dead },
         tx_bytes: p.sent, rx_bytes: p.got, discovered_secs: p.known_secs, connected_secs: p.up_secs,
     }
@@ -165,8 +165,7 @@ priv fn check_config(c: MyceliumConfig) fails { rpcbin.Fault } {
     if c.max_body_bytes < 1024 || c.max_body_bytes > 67108864 { fail store.refused("max_body_bytes is between 1024 and 67108864: ${c.max_body_bytes}") }
     if c.tcp_port > 65535 { fail store.refused("tcp_port is not a port: ${c.tcp_port}") }
     for all in [c.peers.clone(), c.extra_peers.clone()] { for p in all {
-        if p.starts_with("quic://") { fail store.refused("this router links to others over TCP only; use tcp:// for $p") }
-        if mycelium_node.endpoint(p) is .None { fail store.refused("a peer is tcp://address:port: $p") }
+        if mycelium_node.endpoint(p) is .None { fail store.refused("a peer is tcp://address:port or quic://address:port: $p") }
     } }
 }
 

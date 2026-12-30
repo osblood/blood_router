@@ -75,7 +75,7 @@ program asks them before it has one; only programs of this Hero can open the soc
 Who a session belongs to is asked at `hero_router`, as every Blood service does. In the place of `hero_router` it looks in its
 own table instead: a router that asks its own socket can wait for itself.
 
-Between Heroes there are links over TCP only; a peer with `quic://` is left out.
+Between Heroes there are links over TCP and over QUIC: a peer is `tcp://address:port` or `quic://address:port`. The router listens for both on the same port number, TCP and UDP. QUIC is for lines that lose packets: there one lost packet does not hold up the others.
 
 ## Differences from Rust
 

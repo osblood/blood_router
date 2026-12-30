@@ -55,8 +55,8 @@ restart: ## its own restart: not together with other tests
 signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
 	@./signing.sh $(BIN) $(SERVICE)
 
-network: ## calls, pages and streams between this one, itself and hero_router in Rust
-	@./nodes.sh start $(BIN) $(SERVICE)
+network: ## calls, pages and streams between this one, itself and hero_router. The second router is linked over QUIC
+	@LINK=quic ./nodes.sh start $(BIN) $(SERVICE)
 	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 doorway: ## 60 and 200 calls at the door that wait, while pages and short calls must come through
