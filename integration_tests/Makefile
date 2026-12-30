@@ -24,7 +24,7 @@ run: ## start, every step, stop
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(DATA)
 	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
-	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) HROUTER_NODE=test_near $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) HROUTER_NODE=test_near HROUTER_NODE_KEY=$(DATA)/mycelium/priv_key.bin $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
 	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }

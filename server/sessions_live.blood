@@ -89,7 +89,7 @@ priv fn info(id: rpcbin.Bin, of: LocalSession, ends_at: i64) -> SessionInfo need
     let user = of.user_key.clone()
     if of.router_key is .Some(key) {
         admin = router.remoting.is_admin(key)?
-        if user is .None { user = router.users.user_of_key(key, router.now())? }
+        if user is .None { user = router.users.named(key, router.now())? }
     } else if user is .Some(k) && router.users.live_user(k, router.now())? is .Some(u) { admin = u.admin }
     SessionInfo {
         rpc_session: id.clone(), box, admin, router_key: of.router_key.clone(), user_key: user, anonymous: of.anonymous,

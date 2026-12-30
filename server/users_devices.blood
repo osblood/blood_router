@@ -93,7 +93,7 @@ pub fn remove(user_key: str, router_key: str) -> bool needs { sql.Db, store.Plac
 
 /// The rights of the devices follow their user.
 pub layer UsersRows.Settled: UsersRows needs { UsersRows, sql.Db, store.Place, std.sys.Clock } {
-    fn user_set(data: User) -> str fails { rpcbin.Fault } { let sid = UsersRows.user_set(data)?; settle(sid)?; sid }
+    fn user_set(data: User) -> str fails { rpcbin.Fault } { let sid = UsersRows.user_set(data)?; promote(sid)?; settle(sid)?; sid }
     fn user_delete(sid: str) -> bool fails { rpcbin.Fault } {
         if store.find<User>(sid)? is .Some(u) { for d in u.devices { drop_grant_of(d.router_key)? } }
         UsersRows.user_delete(sid)?

@@ -1,0 +1,148 @@
+/// The handshake `Noise_IKpsk1_25519_ChaChaPoly_SHA256`: two routers that know a secret, and each its own key, agree on keys
+/// for a talk. The first message says already who sends it, and only somebody with the secret can write or read it.
+namespace router
+
+priv const NOISE_NAME: str = "Noise_IKpsk1_25519_ChaChaPoly_SHA256"
+
+/// What both sides have mixed so far.
+priv struct Mixed { priv hash: Vec<u8>, priv chain: Vec<u8>, priv key: Vec<u8> = [], priv count: u64 = 0 }
+
+/// The keys after it: to them, and from them. Each is for messages with a number of their own.
+pub struct Talk { pub out_key: Vec<u8>, pub in_key: Vec<u8> }
+
+/// One that was begun here and waits for the second message.
+pub struct Begun { priv mixed: Mixed, priv own: Vec<u8>, priv once: Vec<u8> }
+
+priv fn together(a: [u8], b: [u8]) -> Vec<u8> { let out = a.to_vec(); out.append_move(b.to_vec()); out }
+
+priv fn Mixed.start(prologue: str, their_key: [u8]) -> Mixed {
+    let h = std.crypto.sha256(std.bytes.of_str(NOISE_NAME))[..].to_vec()
+    let m = Mixed { chain: h.clone(), hash: h }
+    m.add(std.bytes.of_str(prologue))
+    m.add(their_key)
+    m
+}
+priv fn Mixed.add(mut m: Mixed, x: [u8]) { m.hash = std.crypto.sha256(together(m.hash, x))[..].to_vec() }
+
+priv fn many(chain: [u8], x: [u8], n: u64) -> Vec<u8> fails { NotOpened } { std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(chain, x)[..], [], n) catch { _ => fail NotOpened {} } }
+
+priv fn Mixed.key_with(mut m: Mixed, x: [u8]) fails { NotOpened } {
+    let all = many(m.chain, x, 64)?
+    m.chain = all[0..32].to_vec()
+    m.key = all[32..64].to_vec()
+    m.count = 0
+}
+priv fn Mixed.secret(mut m: Mixed, x: [u8]) fails { NotOpened } {
+    let all = many(m.chain, x, 96)?
+    m.chain = all[0..32].to_vec()
+    m.add(all[32..64])
+    m.key = all[64..96].to_vec()
+    m.count = 0
+}
+
+/// The nonce of message number `n`.
+priv fn nonce(n: u64) -> Vec<u8> { let out: Vec<u8> = Vec.filled(4, 0u8); for i in 0u64..8 { out.push(((n >> (i * 8)) & 255).to_u8()) }; out }
+
+priv fn Mixed.close(mut m: Mixed, text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out = seal_with(m.key, nonce(m.count), m.hash, text)?
+    m.count += 1
+    m.add(out)
+    out
+}
+priv fn Mixed.open(mut m: Mixed, sealed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out = unseal_with(m.key, nonce(m.count), m.hash, sealed)?
+    m.count += 1
+    m.add(sealed)
+    out
+}
+
+/// The first message, to the router with the public key `to`. `own` is our node's secret key.
+pub fn noise_begin(own: Vec<u8>, to: Vec<u8>, secret: Vec<u8>, prologue: str) -> (Begun, Vec<u8>) needs { Sealer, std.sys.Random } fails { NotOpened, rpcbin.Fault } { begin_with(own, to, secret, prologue, random(32)?)? }
+
+priv fn begin_with(own: Vec<u8>, to: Vec<u8>, secret: Vec<u8>, prologue: str, once: Vec<u8>) -> (Begun, Vec<u8>) needs { Sealer } fails { NotOpened } {
+    let m = Mixed.start(prologue, to)
+    let e = agree_public(once)?
+    let out = e.clone()
+    m.add(e)
+    m.key_with(e)?
+    m.key_with(shared_with(once, to)?)?
+    out.append_move(m.close(agree_public(own)?)?)
+    m.key_with(shared_with(own, to)?)?
+    m.secret(secret)?
+    out.append_move(m.close([])?)
+    (Begun { mixed: m, own: own.clone(), once: once.clone() }, out)
+}
+
+/// The answer to a first message: who sent it, the second message, and the keys. It fails with another secret.
+pub fn noise_answer(own: Vec<u8>, secret: Vec<u8>, prologue: str, first: [u8]) -> (Vec<u8>, Vec<u8>, Talk) needs { Sealer, std.sys.Random } fails { NotOpened, rpcbin.Fault } { answer_with_once(own, secret, prologue, first, random(32)?)? }
+
+priv fn answer_with_once(own: Vec<u8>, secret: Vec<u8>, prologue: str, first: [u8], once: Vec<u8>) -> (Vec<u8>, Vec<u8>, Talk) needs { Sealer } fails { NotOpened } {
+    if first.len != 96 { fail NotOpened {} }
+    let m = Mixed.start(prologue, agree_public(own)?)
+    let theirs = first[0..32].to_vec()
+    m.add(theirs)
+    m.key_with(theirs)?
+    m.key_with(shared_with(own, theirs)?)?
+    let who = m.open(first[32..80])?
+    m.key_with(shared_with(own, who)?)?
+    m.secret(secret)?
+    let _ = m.open(first[80..96])?
+    let e = agree_public(once)?
+    let out = e.clone()
+    m.add(e)
+    m.key_with(e)?
+    m.key_with(shared_with(once, theirs)?)?
+    m.key_with(shared_with(once, who)?)?
+    out.append_move(m.close([])?)
+    let all = many(m.chain, [], 64)?
+    (who, out, Talk { in_key: all[0..32].to_vec(), out_key: all[32..64].to_vec() })
+}
+
+/// The keys, from the second message.
+pub fn Begun.end(b: Begun, second: [u8]) -> Talk needs { Sealer } fails { NotOpened } {
+    if second.len != 48 { fail NotOpened {} }
+    let m = Mixed { hash: b.mixed.hash.clone(), chain: b.mixed.chain.clone(), key: b.mixed.key.clone(), count: b.mixed.count }
+    let theirs = second[0..32].to_vec()
+    m.add(theirs)
+    m.key_with(theirs)?
+    m.key_with(shared_with(b.once, theirs)?)?
+    m.key_with(shared_with(b.own, theirs)?)?
+    let _ = m.open(second[32..48])?
+    let all = many(m.chain, [], 64)?
+    Talk { out_key: all[0..32].to_vec(), in_key: all[32..64].to_vec() }
+}
+
+/// The first message each way after it.
+pub fn Talk.close(t: Talk, text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } { seal_with(t.out_key, nonce(0), [], text)? }
+pub fn Talk.open(t: Talk, sealed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } { unseal_with(t.in_key, nonce(0), [], sealed)? }
+
+test "a handshake, and none with another secret" {
+    provide { router.Sealer } {
+        let (a, b, secret): (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec.filled(32, 7u8), Vec.filled(32, 9u8), Vec.filled(32, 1u8))
+        let (begun, first) = begin_with(a, agree_public(b)?, secret, "p", Vec.filled(32, 3u8))?
+        let (who, second, theirs) = answer_with_once(b, secret, "p", first, Vec.filled(32, 4u8))?
+        let ours = begun.end(second)?
+        assert who == agree_public(a)? && ours.out_key == theirs.in_key && ours.in_key == theirs.out_key
+        assert theirs.open(ours.close(std.bytes.of_str("hi"))?)? == std.bytes.of_str("hi")
+        assert (try answer_with_once(b, Vec.filled(32, 2u8), "p", first, Vec.filled(32, 4u8))) is .Err(_)
+        assert (try answer_with_once(b, secret, "q", first, Vec.filled(32, 4u8))) is .Err(_)
+    }
+}
+
+priv fn bytes_in(x: str) -> Vec<u8> { from_hex(x) ?? [] }
+
+test "the published vector of this handshake" {
+    // From the tests of the Rust library snow (cacophony.txt). Its first two messages carry a text and ours do not: that
+    // changes only the end of those, and not the keys.
+    provide { router.Sealer } {
+        let (a, b) = (bytes_in("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"), bytes_in("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"))
+        let secret = bytes_in("54686973206973206d7920417573747269616e20706572737065637469766521")
+        assert rpcbin.hex(agree_public(b)?) == "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62"
+        let (begun, first) = begin_with(a, agree_public(b)?, secret, "John Galt", bytes_in("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a"))?
+        assert rpcbin.hex(first[0..80]) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944ac58a6c31948ce200911c5b27b67f1c4d1bed490532dd94ed17164fcc5784d3730fc302b70cc0f19beedaeb56bd974c0"
+        let (_, second, theirs) = answer_with_once(b, secret, "John Galt", first, bytes_in("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b"))?
+        assert rpcbin.hex(second[0..32]) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843"
+        assert rpcbin.hex(begun.end(second)?.close(bytes_in("462e20412e20486179656b"))?) == "5d872673f64813a47a00369b15c8da92691605ad71ba019de8e718"
+        assert rpcbin.hex(theirs.close(bytes_in("4361726c204d656e676572"))?) == "2045266a750b6af2547f7eb1391058196b742d0aac4b3a1bcc1913"
+    }
+}

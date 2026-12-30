@@ -75,7 +75,9 @@ priv fn may_from_afar(key: str, full: str) needs { router.remoting.Known, router
 }
 
 /// A user and the grants of its devices are written together.
-priv fn in_one_go(name: str) -> bool { name.starts_with("users/") || name.starts_with("remoting/") || is_ai_write(name) }
+/// Not those that wait for another Hero: nobody else could write until it answers.
+priv fn in_one_go(name: str) -> bool { !asks_far(name) && (name.starts_with("users/") || name.starts_with("remoting/") || is_ai_write(name)) }
+priv fn asks_far(name: str) -> bool { match name { "users/user_connect_out" | "users/user_connect_to" | "remoting/pairing_connect" | "remoting/pairing_finish" | "remoting/access_refresh" | "remoting/connection_open" => true, _ => false } }
 priv fn is_ai_write(name: str) -> bool { for w in AI_WRITES { if name == w { break true } } else { false } }
 priv fn is_ai_wait(name: str) -> bool { for w in AI_WAITS { if name == w { break true } } else { false } }
 priv const AI_WAITS: [str; 14] = ["aimodels/ai_chat", "aimodels/ai_embed", "aimodels/ai_rerank", "aimodels/ai_transcribe", "aimodels/ai_listen_end", "aimodels/ai_speak", "aimodels/ai_image", "aimodels/ai_video_start", "aimodels/ai_video_content", "aimodels/ai_realtime_start",
@@ -83,7 +85,7 @@ priv const AI_WAITS: [str; 14] = ["aimodels/ai_chat", "aimodels/ai_embed", "aimo
 priv const AI_WRITES: [str; 6] = ["aimodels/ai_connection_set", "aimodels/ai_connection_delete", "aimodels/ai_model_set", "aimodels/ai_model_delete", "aimodels/ai_alias_set", "aimodels/ai_alias_delete"]
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         let_in(methods[index].full, who)?
         if short(methods[index].full).starts_with("signing/") {
@@ -126,7 +128,7 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
     provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.aimodels.AimodelsRows.Checked, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
@@ -147,7 +149,7 @@ priv fn flag_of(key: str) -> Option<bool> needs { sql.Db, store.Place, Sealer, B
 }
 
 /// Opens what is stored. The index of a domain is made again when the schema has other `@index` fields.
-priv fn open_all(name: str) needs { Node, router.usage.Tally, router.remoting.Known, router.aimodels.Windows, std.sys.Env, router.lazy.Bedroom, router.signing.Ring, sql.Db, store.Place, Box, Sealer, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+priv fn open_all(name: str) needs { Ports, Node, router.usage.Tally, router.remoting.Known, router.aimodels.Windows, std.sys.Env, router.lazy.Bedroom, router.signing.Ring, sql.Db, store.Place, Box, Sealer, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     router.aimodels.open_rows()?
     router.aimodels.open_calls()?
     router.deployer.open_rows()?
@@ -163,13 +165,14 @@ priv fn open_all(name: str) needs { Node, router.usage.Tally, router.remoting.Kn
     router.usage.restore()?
     let rules = router.mycelium.kept_rules(name)?
     if std.sys.Env.var("HROUTER_NODE") is .Some(at) { if is_name(at) { rules.location = at } }
+    if std.sys.Env.var("HROUTER_NODE_KEY") is .Some(path) { rules.key_file = path }
     Node.set_rules(rules)
     let named = if router.secrets.find("ADMINS")? is .Some(k) { k.value.clone() } else { "" }
     router.remoting.Known.set_admins(router.remoting.admins_in("${std.sys.Env.var("ADMINS") ?? ""},$named"))
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
@@ -188,7 +191,7 @@ priv fn hand(n: u64) needs { router.aimodels.Windows, router.servicedir.Desk, rp
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>) -> u8
-    needs { Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
@@ -199,6 +202,7 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             let keys = fork { router.signing.watch(turns) }
             let counts = fork { router.usage.watch() }
             let heroes = fork { answer_heroes() }
+            let others = fork { router.remoting.rounds() }
             let sampler = fork { router.servicedir.sample() }
             let hands = [fork { hand(n) } for n in 0..router.servicedir.HANDS + router.aimodels.HANDS]
             let code = provide { App(server.methods, vaults, turns) } { rpcbin.serve_until_told(server, bus, watch) }
@@ -206,6 +210,7 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             std.tasks.Task.cancel(move sleepers)
             std.tasks.Task.cancel(move sampler)
             std.tasks.Task.cancel(move heroes)
+            std.tasks.Task.cancel(move others)
             std.tasks.Task.cancel(move counts)
             router.usage.keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("usage: $text") }
             std.tasks.Task.cancel(move keys)
@@ -263,18 +268,22 @@ priv fn give(to: std.sync.Channel<http.ServerHandle>, move h: http.ServerHandle)
 /// Takes requests until its handle, which goes into `stop`, ends it. The server takes any listener as one of a socket,
 /// and then asks `std.sys.Unix` for each connection: there the guard stands.
 priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.ServerHandle>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
-    needs { Node, router.usage.Tally, Accounts, Gates, Taps, Box, http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
+    needs { Ports, Node, router.usage.Tally, Accounts, Gates, Taps, Box, http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
 {
     let config = http.ServerConfig { config: http.Config { max_body: rpcbin.MAX_CALL } }
     let name = way.text()
     let listener = match way { .Socket { path } => provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode(path, 1024, 0o660)? }, .Port { number, new } => listen_at(number, new)? }
     if way is .Port { .. } { Gates.opened(name) }
+    // The ports of other Heroes stand at this door too.
+    let many = way is .Port { new: false, .. }
+    if many { listener = with_ports(move listener) }
+    defer if many { Ports.end() }
     let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: name.clone() }, config)
     give(bells, handle.share())
     give(stop, move handle)
     provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } {
         try {
-            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
+            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
         } catch {
             http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
                 | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: name.clone() },
@@ -285,7 +294,7 @@ priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.Serv
 
 /// One HTTP door, until the server stops.
 priv fn keep_door(way: Way, stop: std.sync.Channel<http.ServerHandle>)
-    needs { Node, router.usage.Tally, Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    needs { Ports, Node, router.usage.Tally, Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
 {
     let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
@@ -300,7 +309,7 @@ priv fn keep_door(way: Way, stop: std.sync.Channel<http.ServerHandle>)
 
 /// A layer can only lend what came in as a param.
 priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
-    needs { Node, router.usage.Tally, Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    needs { Ports, Node, router.usage.Tally, Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
 {
     let name = way.text()
     let tcp = way is .Port { .. }
@@ -346,7 +355,7 @@ priv fn port_of(name: str) -> Option<u16> needs { std.sys.Env, std.sys.Net } {
 
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { Node, router.usage.Tally, Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Ports, Node, router.usage.Tally, Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
@@ -395,7 +404,7 @@ priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, m
 
 /// `--server`: opens the rows and serves until it is told to stop.
 priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
-    needs { Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
     let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
@@ -437,7 +446,7 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 
 /// A layer can only lend what came in as a param.
 priv fn serve_with(wires: std.sync.Mutex<NodeMemory>, counts: std.sync.Mutex<router.usage.Counts>, known: std.sync.Mutex<Map<str, Read>>, ring: std.sync.Mutex<router.signing.Held>, recent: std.sync.Mutex<router.aimodels.Recent>, errands: std.sync.Channel<router.aimodels.Errand>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, shelf: std.sync.Mutex<router.catalog.Memory>, book: std.sync.Mutex<Journal>, keeper: std.sync.Mutex<Doorkeeper>, notes: std.sync.Mutex<router.remoting.Notes>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
-    needs { Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
         name: name.clone(),
@@ -482,7 +491,7 @@ priv fn usual_file() -> str needs { std.sys.Env, std.sys.Fs } {
     "$folder/$NAME.sqlite"
 }
 
-pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer, Accounts } {
+pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer, Accounts, Ports } {
     let args = std.os.args()
     // All of services/hero_router is in this program: see gen/carried.blood.
     let about = about(carried())

@@ -20,7 +20,7 @@ node test_router_mycelium test_near mycelium 19651 "$RUST"
 node test_router_mycelium_far test_far mycelium_far 19661 19651
 mkdir -p "$HOME/hero/var/$FAR"
 hero_proc -q service add $FAR --description "second router for the test of blood_router"
-hero_proc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 HROUTER_NODE=test_far $BIN --server $FAR $HOME/hero/var/$FAR/integration_$(date +%Y%m%d_%H%M%S).sqlite" --restart on-failure --restart-delay 100
+hero_proc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 HROUTER_NODE=test_far HROUTER_NODE_KEY=$DATA/mycelium_far/priv_key.bin $BIN --server $FAR $HOME/hero/var/$FAR/integration_$(date +%Y%m%d_%H%M%S).sqlite" --restart on-failure --restart-delay 100
 hero_proc -q service restart $FAR 2>/dev/null || hero_proc -q service start $FAR
 for s in test_near/mycelium/rpc.sock test_far/mycelium/rpc.sock local/$FAR/rpc_bin.sock; do
   for _ in $(seq 100); do [ -S "$HOME/hero/var/sockets/$s" ] && break; sleep 0.1; done

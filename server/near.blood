@@ -154,7 +154,7 @@ priv fn look_at(from: str, v: std.json.Value, s: Surface, key: u64) -> http.Outc
             let page = !verdict.allowed && page_root(m.name, s.kind) is .Some(_)
             if !verdict.allowed && !(page && router.remoting.check(from, m.right, s.right(), .Some("bundle"))?.allowed) { fail Lost { http: 403, text: verdict.reason } }
         }
-        if !visitor { person = router.users.user_of_key(from, now())? ?? "" }
+        if !visitor { person = router.users.named(from, now())? ?? "" }
     } catch { rpcbin.Fault { text, .. } => fail Lost { http: 500, text }, Lost { http, text } => fail Lost { http, text } }
     let of = sent_by(from, v) catch { rpcbin.Fault { text, .. } => fail Lost { http: 400, text } }
     if of.vid != 0 && s.kind == "api" { of.vid = vault_of("", "", of.vid) catch { rpcbin.Fault { text, .. } => fail Lost { http: 400, text } } }

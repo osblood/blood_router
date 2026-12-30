@@ -1,16 +1,8 @@
-/// What the domain `remoting` does: which other Heroes this one knows, and what each may do here. There is no node of the
-/// network Mycelium in Blood yet. So this router has no key of its own, no other Hero can reach it, and pairing is refused
-/// as hero_router refuses it without a key. What is stored and decided here does not need the network.
+/// What the domain `remoting` does: which other Heroes this one knows, and what each may do here. Without a node of the network
+/// (see node.blood) this router has no key, and what needs one is refused as hero_router refuses it.
 namespace router.remoting
 
-priv const NO_KEY: str = "this router has no node key"
-priv const NO_NETWORK: str = "the mycelium transport is disabled on this router"
-
-/// So many pairing passwords are in the history.
-priv const PAIRINGS: u64 = 20
-
 priv fn missing(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }
-priv fn no_pairing() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: "pairing refused" } }
 
 priv fn profile() -> RouterProfile needs { sql.Db, store.Place } fails { rpcbin.Fault } {
     for p in store.all<RouterProfile>()? { return p.clone() }
@@ -20,12 +12,12 @@ priv fn profile() -> RouterProfile needs { sql.Db, store.Place } fails { rpcbin.
 priv fn text_of(x: Option<str>) -> Option<str> { if x is .Some(t) { let s = std.text.trim(t).clone(); if s.is_empty() { .None } else { .Some(s) } } else { .None } }
 
 /// The keys of `ADMINS` first, then those with an admin's grant.
-priv fn info() -> RouterInfo needs { sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn info() -> RouterInfo needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks, sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
     let admins = Known.admins()
     let more = [g.subject.clone() for g in grants(router.now())? if g.admin]
     more.sort()
     for k in more { if !admins.contains(k) { admins.push(k.clone()) } }
-    RouterInfo { pubkey: "", profile: profile()?, admins }
+    RouterInfo { pubkey: if router.node_here() is .Some(f) { f.key } else { "" }, profile: profile()?, admins }
 }
 
 /// The pairing passwords, the newest first.
@@ -73,18 +65,74 @@ priv fn check_invite(r: AdminInviteNew, all: Vec<AdminInvite>, now: i64) fails {
     if open >= 16 { fail store.refused("16 invites are open already; revoke or delete one first") }
 }
 
-pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } {
+/// Serves this Hero at its port, if it is not yet.
+pub fn serve_at(row: RemoteRouter, port: u16) -> Connection needs { router.Ports, router.Node } {
+    let why = router.open_port(port)
+    if why.is_empty() { router.Node.put_behind(port.to_u64(), row.pubkey) }
+    Connection { name: row.name.clone(), pubkey: row.pubkey.clone(), port, url: "http://127.0.0.1:$port/local/", listening: why.is_empty(), error: if why.is_empty() { .None } else { .Some(why) } }
+}
+
+/// The port of a Hero: the one it had, or the first that is free. It is kept, so that it is the same after a start.
+priv fn open_for(row: RemoteRouter) -> Connection needs { router.Ports, router.Node, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let state = state_kept(row.pubkey)? ?? RemoteState { pubkey: row.pubkey.clone() }
+    if state.port is .Some(port) { return serve_at(row, port) }
+    let taken: Vec<u16> = []
+    for r in store.all<RemoteRouter>()? { if state_kept(r.pubkey)? is .Some(s) { if s.port is .Some(p) { taken.push(p) } } }
+    for i in 0..router.MOST_PORTS {
+        let port = router.FIRST_PORT + i
+        if taken.contains(port) { continue }
+        let c = serve_at(row, port)
+        if !c.listening { if (c.error ?? "").contains("in use") { continue }; return c }
+        state.port = .Some(port)
+        router.keep_as("remote_state", row.pubkey, std.json.encode(state))?
+        return c
+    }
+    fail store.refused("no free local port from ${router.FIRST_PORT} to ${router.FIRST_PORT + router.MOST_PORTS - 1}")
+}
+
+/// Opens the ports that were open before, and closes those of a Hero that is not known any more.
+pub fn tend_ports() needs { router.Ports, router.Node, sql.Db, store.Place } fails { rpcbin.Fault } {
+    let good: Vec<u64> = []
+    for row in store.all<RemoteRouter>()? { if state_kept(row.pubkey)? is .Some(s) { if s.port is .Some(port) { good.push(port.to_u64()); let _ = serve_at(row, port) } } }
+    for (port, _) in router.Node.doors() { if !good.contains(port) { router.close_port(port.to_u16()); router.Node.nobody_behind(port) } }
+}
+
+pub layer RemotingApi.Live: RemotingApi needs { router.Ports, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, std.sys.Random, std.sys.Fs, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } {
     fn info_get() -> RouterInfo fails { rpcbin.Fault } { info()? }
     fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } {
         let sid = router.remoting.profile()?.sid
         let _ = store.set<RouterProfile>(RouterProfile { name: text_of(profile.name), description: text_of(profile.description), location: text_of(profile.location), sid })?
         info()?
     }
-    fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { fail no_pairing() }
-    fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } { fail no_pairing() }
-    fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } { fail store.refused(NO_KEY) }
-    fn pairing_code_new() -> PairingCode fails { rpcbin.Fault } { fail store.refused(NO_KEY) }
-    fn pairing_code_show() -> PairingCode fails { rpcbin.Fault } { PairingCode {} }
+    fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { if rpcbin.Caller.who().router_key is .Some(k) { begin(k, req)? } else { fail no_pairing() } }
+    fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } {
+        let .Some(k) = rpcbin.Caller.who().router_key else { fail no_pairing() }
+        // One transaction, which a refusal must not take back: the link is used up.
+        let f = sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { finish(k, req)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+        if !f.refused.is_empty() { fail rpcbin.Fault { status: 1, code: -32001, text: f.refused.clone() } }
+        f.answer
+    }
+    fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } {
+        let .Some(f) = router.node_here() else { fail store.refused(NO_KEY) }
+        let key = router.router_key(req.pubkey)?
+        if key == f.key { fail store.refused("that is this router's own key; use `local` instead") }
+        if std.text.trim(req.secret).is_empty() { fail store.refused("a pairing secret is required") }
+        let given = std.text.trim(req.name ?? "").lower()
+        let about = std.text.trim(req.description ?? "").clone()
+        let row = RemoteRouter { pubkey: key.clone(), name: if given.is_empty() { "hero-${key[0..8]}" } else { given }, description: if about.is_empty() { .None } else { .Some(about) }, ui_source_local: false }
+        let fresh = row_of(key)? is .None
+        if fresh { check_row(row, store.all<RemoteRouter>()?)? }
+        pair_with(req, text_of(profile()?.name))?
+        if fresh && row_of(key)? is .None { let _ = store.set<RemoteRouter>(row)? }
+        let _ = asked_now(key)?
+        let .Some(kept) = row_of(key)? else { fail rpcbin.Fault { status: 1, code: -32603, text: "paired remote router view is missing" } }
+        view_of(kept)?
+    }
+    fn pairing_code_new() -> PairingCode fails { rpcbin.Fault } {
+        if router.node_secret() is .None { fail store.refused(NO_KEY) }
+        code_for_half_an_hour(writer())?
+    }
+    fn pairing_code_show() -> PairingCode fails { rpcbin.Fault } { shown_code()? }
     fn pairing_last() -> PairingLast fails { rpcbin.Fault } {
         let last = PairingLast {}
         for i in pairings()? {
@@ -105,7 +153,9 @@ pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.cat
     fn admin_invite_new(req: AdminInviteNew) -> AdminInviteMade fails { rpcbin.Fault } {
         check_invite(req, store.all<AdminInvite>()?, router.now())?
         // The secret of an invite is bound to the key of this router.
-        fail store.refused(NO_KEY)
+        if router.node_secret() is .None { fail store.refused(NO_KEY) }
+        let .Some(f) = router.node_here() else { fail store.refused(NO_KEY) }
+        new_invite(req, writer(), router.from_hex(f.key) ?? [])?
     }
     fn admin_invite_revoke(sid: str) -> AdminInvite fails { rpcbin.Fault } {
         let id = std.text.trim(sid).clone()
@@ -114,6 +164,7 @@ pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.cat
         let closed = i.clone()
         if i.revoked_at is .None { closed.revoked_at = .Some(rpcbin.Time { secs: now }) }
         closed.state = state_of(closed, now)
+        forget_invite_key(id)?
         store.put<AdminInvite>(closed)?
     }
     fn access_list() -> std.Vec<AccessGrant> fails { rpcbin.Fault } {
@@ -147,10 +198,14 @@ pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.cat
     }
     fn connection_open(name: str) -> Connection fails { rpcbin.Fault } {
         let wanted = std.text.trim(name).clone()
-        if store.having<RemoteRouter>([store.word_cell("name", wanted)])?.is_empty() { fail store.refused("`$wanted` is not a remote router here: add it with a name first") }
-        fail store.refused(NO_NETWORK)
+        for row in store.having<RemoteRouter>([store.word_cell("name", wanted)])? { return open_for(row)? }
+        fail store.refused("`$wanted` is not a remote router here: add it with a name first")
     }
-    fn connection_list() -> std.Vec<Connection> fails { rpcbin.Fault } { [] }
+    fn connection_list() -> std.Vec<Connection> fails { rpcbin.Fault } {
+        let out: Vec<Connection> = []
+        for row in store.all<RemoteRouter>()? { if state_kept(row.pubkey)? is .Some(s) { if s.port is .Some(port) { out.push(serve_at(row, port)) } } }
+        out
+    }
     fn access_check(req: AccessCheck) -> AccessVerdict fails { rpcbin.Fault } { check(router.router_key(req.pubkey)?, req.r#service, req.domain, req.method)? }
     fn access_mine() -> AccessMine fails { rpcbin.Fault } {
         let who = rpcbin.Caller.who()
@@ -173,14 +228,7 @@ pub layer RemotingApi.Live: RemotingApi needs { rpcbin.Caller, Known, router.cat
     fn access_refresh(pubkey: str) -> RemoteState fails { rpcbin.Fault } {
         let key = router.router_key(pubkey)?
         if row_of(key)? is .None { fail missing("${short_key(key)} has no row here: add it with a name first") }
-        let now = rpcbin.Time { secs: router.now() }
-        let was = state_kept(key)? ?? RemoteState { pubkey: key.clone() }
-        let state = RemoteState {
-            pubkey: key.clone(), checked_at: .Some(now), reachable: false, error: .Some(NO_NETWORK), granted: was.granted.clone(), port: was.port,
-            unreachable_since: if was.checked_at is .None || was.reachable { .Some(now) } else if was.unreachable_since is .Some(t) { .Some(t) } else { was.checked_at },
-        }
-        router.keep_as("remote_state", key, std.json.encode(state))?
-        state
+        asked_now(key)?
     }
 }
 

@@ -35,16 +35,28 @@ priv fn is_call_id(x: str) -> bool {
 }
 
 priv fn mine(key: str) -> UserMine needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
-    let user = user_of_key(key, router.now())?
+    let user = named(key, router.now())?
     UserMine { router_key: .Some(key.clone()), connected: user is .Some(_), user_key: user }
 }
 
 priv fn view_of(u: User, now: i64) -> UserView { UserView { user: User { devices: [d.clone() for d in u.devices if device_live(d, now)], ..u.clone() } } }
 
-pub layer UsersApi.Live: UsersApi needs { sql.Db, store.Place, rpcbin.Caller, router.remoting.Known, std.sys.Clock, std.sys.Random } {
-    fn user_connect(req: UserConnect) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect")? }
-    fn user_connect_out(name: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_out")? }
-    fn user_connect_to(router_key: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_to")? }
+pub layer UsersApi.Live: UsersApi needs { router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, sql.Db, store.Place, rpcbin.Caller, router.remoting.Known, std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    fn user_connect(req: UserConnect) -> UserConnected fails { rpcbin.Fault } {
+        let .Some(key) = rpcbin.Caller.who().router_key else { fail store.refused("user_connect is for a device calling over the bus: this call carries no router key to connect") }
+        let .Some(f) = router.node_here() else { fail forbidden("this router has no node key") }
+        connect(key, f.key, req)?
+    }
+    fn user_connect_out(name: str) -> UserConnected fails { rpcbin.Fault } {
+        let n = std.text.trim(name).clone()
+        for r in store.having<router.remoting.RemoteRouter>([store.word_cell("name", n)])? { return connect_out(r.pubkey)? }
+        fail rpcbin.Fault { status: 1, code: -32002, text: "no remote is named `$n` here: add it by its router key first" }
+    }
+    fn user_connect_to(router_key: str) -> UserConnected fails { rpcbin.Fault } {
+        let key = router.router_key(router_key)?
+        if router.node_here() is .Some(f) { if f.key == key { fail rpcbin.Fault { status: 1, code: -32000, text: "that is this Hero's own router key" } } }
+        connect_out(key)?
+    }
     fn user_device_remove(req: UserDeviceRemove) -> bool fails { rpcbin.Fault } {
         let user = router.user_key(req.user_key)?
         let device = router.router_key(req.router_key)?
@@ -63,7 +75,7 @@ pub layer UsersApi.Live: UsersApi needs { sql.Db, store.Place, rpcbin.Caller, ro
         services_only()?
         let .Some(x) = router.remoting.Known.take("${std.text.trim(req.flow)} ${std.text.trim(req.r#service)}", router.now()) else { return CallerInfo {} }
         let .Some(key) = x.router_key else { return CallerInfo { known: true, admin: true, user_key: x.user_key.clone() } }
-        CallerInfo { known: true, admin: router.remoting.is_admin(key)?, router_key: .Some(key.clone()), user_key: if x.user_key is .Some(u) { .Some(u.clone()) } else { user_of_key(key, router.now())? } }
+        CallerInfo { known: true, admin: router.remoting.is_admin(key)?, router_key: .Some(key.clone()), user_key: if x.user_key is .Some(u) { .Some(u.clone()) } else { named(key, router.now())? } }
     }
     fn user_caller_set(req: CallerSet) -> bool fails { rpcbin.Fault } {
         services_only()?

@@ -225,6 +225,15 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Node, router.usage.Tally, 
         let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
         let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
         if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }
+        let gone: Option<(FarHero, bool)> = if tcp { at_its_port(asked) } else { .None }
+        if gone is .Some((h, known)) {
+            if !known { return http.Outcome.Reply(plain_reply(404, "the Hero of this port is not known here any more")) }
+            match there(asked.path, asked.query, h.name, req.head.method == .Get) {
+                .Go(to) => return http.Outcome.Reply(go_to(303, to)),
+                .Here(path) => return as_there(at_other(meta, mut req, h, Asked { path, query: asked.query.clone(), lines: asked.lines.clone() }, mount_of(asked.path)), h.name),
+                .Same => (),
+            }
+        }
         let lines = counted_lines(tcp, name == Box.facts().name, asked)
         if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
         if meta.route_id >= VISIT && meta.route_id <= VISIT_UNLOCK {
@@ -281,6 +290,18 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Node, router.usage.Tally, 
             json_reply(200, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}")
         } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
     }
+}
+
+/// A request at the port of another Hero, whose address says its name by now.
+priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str) -> http.Outcome
+    needs { Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let rest = a.path[h.name.len() + 1..a.path.len()].clone()
+    let lines = counted_lines(true, false, a)
+    if meta.route_id == RPC { return http.Outcome.Reply(call_at(h, req.param(1) ?? "", req.param(2) ?? "", lines, req.body_bytes())) }
+    if meta.route_id >= MCP { if meta.route_id < V1_MODELS || rest.ends_with("/mcp") { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) } }
+    let more = if mount.is_empty() || a.has("x-forwarded-prefix") { "" } else { "x-forwarded-prefix: $mount\r\n" }
+    visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, Asked { path: a.path.clone(), query: a.query.clone(), lines: "$lines$more" }, connection(meta))
 }
 
 priv fn definitions(path: str, domain: str) -> str needs { std.sys.Net } fails { rpcbin.Fault } {

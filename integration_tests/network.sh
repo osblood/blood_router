@@ -84,10 +84,87 @@ is "by the hour" "$(call usage usage_detail "{\"q\":{\"direction\":\"in\",\"pubk
 is "the refused ones" "$(call usage usage_events '{"q":{"denied_only":true}}')" "len(a) >= 4 and all(e['status'] in (401, 403) for e in a) and sum('reason' in e for e in a) >= 3"
 is "who called" "$(call usage caller_list)" "any(c['id'] == '$THEM' and c['label'] == 'test-rust-$MARK' and c['allowed'] >= 1 and c['top_targets'] for c in a)"
 
-call remoting access_grant_delete "{\"sid\":\"$GRANT\"}" >/dev/null
+# A port of this machine for the other one: under /local there stands what it has.
+PORT=$(call remoting connection_open "{\"name\":\"test-far-$MARK\"}" | python3 -c 'import json,sys; a=json.load(sys.stdin); print(a["port"] if a["listening"] and a["url"] == "http://127.0.0.1:%d/local/" % a["port"] else a)')
+at() { curl -sS -m 60 "$@" 2>&1 || true; }
+is "a port for another Hero" "$PORT" "19000 <= a < 19900"
+is "the same one again" "$(call remoting connection_open "{\"name\":\"test-far-$MARK\"}")" "a['port'] == $PORT and a['listening']"
+is "and in the list" "$(call remoting connection_list)" "any(c['port'] == $PORT and c['pubkey'] == '$FAR' and c['listening'] for c in a)"
+is "a call through it" "$(at http://127.0.0.1:$PORT/local/hero_proc/api/system/rpc -H 'content-type: application/json' -d "$(q ping)")" "a['id'] == 7 and 'result' in a"
+is "it is them who say what we may" "$(at http://127.0.0.1:$PORT/local/hero_router/api/router/rpc -H 'content-type: application/json' -d "$(q router_status)")" "a['status'] == 403"
+is "who am I, there" "[$(at http://127.0.0.1:$PORT/auth/whoami),$(get http://localhost$O/auth/whoami)]" "a[0] == a[1]"
+is "a browser goes to its pages" "$(at -o /dev/null -w '["%{http_code}","%{redirect_url}"]' http://127.0.0.1:$PORT/)" "a == ['303', 'http://127.0.0.1:$PORT/local/hero_router/ui/']"
+is "and from a name to the page of it" "$(at -o /dev/null -w '["%{http_code}","%{redirect_url}"]' "http://127.0.0.1:$PORT/local/hero_proc?a=1")" "a == ['303', 'http://127.0.0.1:$PORT/local/hero_proc/ui/?a=1']"
+is "the page knows where it stands" "$(at http://127.0.0.1:$PORT/local/hero_router/ui/ | grep -c "/test-far-$MARK" || true)" "a == 0"
+is "our own port stays ours" "$(at http://127.0.0.1:19988/health)" "a['service'] == '$SERVICE'"
+is "a name that is no address of this machine" "$(at -o /dev/null -w '%{http_code}' -H "host: example.com:$PORT" http://127.0.0.1:$PORT/local/hero_proc/api/system/rpc -d "$(q ping)")" "a == 403"
+
 far remoting access_grant_delete "{\"sid\":\"$OWN\"}" >/dev/null
+
+# Pairing. We become an admin of the other one with a password of it, with an invite, and as the person who owns this Hero.
+text() { python3 -c 'import json,sys
+v = json.load(sys.stdin)
+for k in sys.argv[1:]: v = v[int(k)] if isinstance(v, list) else v[k]
+print(v)' "$@"; }
+con() { call remoting pairing_connect "{\"req\":{\"pubkey\":\"$1\",\"secret\":\"$2\",\"device\":\"test device\"}}"; }
+mine() { rpc $O/hero_router/api/remoting/rpc "$(q access_mine)"; }
+is "nothing to pair with before a password" "$(far remoting pairing_code_show)$(con "$FAR" 0123456789ABCDEFGHJKMNPQRSTVWXYZ)" "'code' not in a.split('}')[0].replace('null','') .replace('\"code\"','') and 'pairing refused: check that the pairing secret is valid' in a"
+is "not with ourselves" "$(con "$US" x)" "'own key; use \`local\` instead' in a"
+is "the router in Rust reads our words and refuses" "$(con "$THEM" 0123456789ABCDEFGHJKMNPQRSTVWXYZ)" "'pairing refused: check that the pairing secret is valid' in a"
+CODE=$(far remoting pairing_code_new | text code)
+is "a wrong password" "$(con "$FAR" "0${CODE:1}x")" "'pairing refused' in a"
+is "a password makes us an admin there" "$(con "$FAR" "${CODE:0:9}-${CODE:9}")" "a['remote']['name'] == 'test-far-$MARK' and a['state']['reachable'] and a['state']['granted']['role'] == 'admin'"
+is "and only once" "$(con "$FAR" "$CODE")" "'pairing refused' in a"
+is "what it noted" "$(far remoting pairing_history)" "a[0]['outcome'] == 'used' and a[0]['device'] == 'test device'"
+is "the right of it" "$(far remoting access_list)" "any(g['subject'] == '$US' and g['admin'] and g['granted_by'] == 'router' and g['note'] == 'paired test device' and g.get('expires_at') is None for g in a)"
+is "an admin may ask it" "$(rpc $O/hero_router/api/router/rpc "$(q router_info)")" "a['result']['pid'] > 1"
+drop() { local g; g=$(far remoting access_list | python3 -c "import json,sys; print(next(g['sid'] for g in json.load(sys.stdin) if g['subject'] == '$US'))"); far remoting access_grant_delete "{\"sid\":\"$g\"}" >/dev/null; }
+drop
+is "and may not when that is taken" "$(mine)" "a['result']['role'] != 'admin'"
+# A key may try five times at once, and then once a second.
+sleep 6
+INVITE=$(far remoting admin_invite_new "{\"req\":{\"name\":\"test-$MARK\",\"ttl_secs\":600,\"max_uses\":1,\"grant_ttl_secs\":3600}}")
+is "an invite" "$INVITE" "a['invite']['state'] == 'open' and len(a['secret']) == 27"
+is "lets us in" "$(con "$FAR" "$(printf %s "$INVITE" | text secret)")" "a['state']['granted']['role'] == 'admin'"
+is "for an hour" "$(far remoting access_list)" "any(g['subject'] == '$US' and g['admin'] and g.get('expires_at') and g['invite_sid'] == '$(printf %s "$INVITE" | text invite sid)' for g in a)"
+is "and nobody after that" "$(con "$FAR" "$(printf %s "$INVITE" | text secret)")" "'pairing refused' in a"
+is "it is used up" "$(far remoting admin_invite_get "{\"sid\":\"$(printf %s "$INVITE" | text invite sid)\"}")" "a['state'] == 'used_up' and a['uses'] == 1 and a['last_key'] == '$US'"
+far remoting admin_invite_delete "{\"sid\":\"$(printf %s "$INVITE" | text invite sid)\"}" >/dev/null
+drop
+
+sleep 4
+# A person: a master and a working key here, its user as admin here, and as a user there.
+is "nobody owns this Hero yet" "$(call users user_connect_to "{\"router_key\":\"$FAR\"}")" "'this Hero has no admin user' in a"
+M=$(call signing master_create "{\"req\":{\"label\":\"test_n_$MARK\",\"user_ids\":[\"Test Person <test@example.com>\"],\"passphrase\":\"test pass\",\"kdf\":{\"kdf_memory_kib\":1024,\"kdf_iterations\":1,\"kdf_parallelism\":1}}}" | tr -d '"')
+PERSON=$(call signing master_get "{\"id\":\"$M\"}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public_fingerprint"].lower())')
+OWNER=$(call users user_set "{\"data\":{\"user_key\":\"$PERSON\",\"name\":\"test person\",\"admin\":true}}" | tr -d '"')
+is "without a working key it cannot sign" "$(call users user_connect_to "{\"router_key\":\"$FAR\"}")" "'holds no working key of an admin user' in a"
+call signing master_unlock "{\"req\":{\"id\":\"$M\",\"passphrase\":\"test pass\"}}" >/dev/null
+call signing working_create "{\"req\":{\"master_id\":\"$M\",\"purpose\":\"sign\",\"provider\":\"software_vault\",\"label\":\"test_n_$MARK\"}}" >/dev/null
+ENR=$(call signing working_enrollment_list "{\"master_id\":\"$M\"}" | text 0 id)
+is "a working key" "$(call signing working_approve "{\"req\":{\"enrollment_id\":\"$ENR\",\"confirm\":true}}")" "a is True"
+is "known there by name only" "$(call users user_connect_to "{\"router_key\":\"$FAR\"}")" "a['user_key'] == '$PERSON' and a['admitted'] is False and a['admin'] is False"
+is "it is no admin there" "$(mine)" "a['result']['role'] != 'admin'"
+THERE=$(far users user_set "{\"data\":{\"user_key\":\"$PERSON\",\"name\":\"test person\",\"admin\":true}}" | tr -d '"')
+is "its device is theirs when they become a user" "$(far users user_view_get "{\"user_key\":\"$PERSON\"}")" "'$US' in str(a)"
+is "and is an admin" "$(mine)" "a['result']['role'] == 'admin'"
+is "to connect again is good" "$(call users user_connect_out "{\"name\":\"test-far-$MARK\"}")" "a['admitted'] and a['admin'] and a['user_key'] == '$PERSON'"
+is "a device that was removed" "$(far users user_device_remove "{\"req\":{\"user_key\":\"$PERSON\",\"router_key\":\"$US\"}}")$(call users user_connect_to "{\"router_key\":\"$FAR\"}")" "'this device was removed from this person; pair it again' in a"
+is "no connecting without a key of a router" "$(call users user_connect '{"req":{"certificate":"x","statement":"x","signature":"x"}}')" "'carries no router key to connect' in a"
+is "words of nobody" "$(rpc $O/hero_router/api/users/rpc "$(q user_connect '{"req":{"certificate":"x","statement":"hero-connect v1\nmycelium=1","signature":"x"}}')")" "a['error']['code'] == -32001"
+CODE=$(far remoting pairing_code_new | text code)
+is "a new password lets it in again" "$(con "$FAR" "$CODE" >/dev/null; call users user_connect_to "{\"router_key\":\"$FAR\"}")" "a['admitted'] and a['admin']"
+far users user_delete "{\"sid\":\"$THERE\"}" >/dev/null
+call users user_delete "{\"sid\":\"$OWNER\"}" >/dev/null
+far remoting access_list | python3 -c "
+import json, sys
+for g in json.load(sys.stdin):
+    if g['subject'] == '$US' and g.get('sid'): print(g['sid'])" | while read -r g; do far remoting access_grant_delete "{\"sid\":\"$g\"}" >/dev/null; done
+
+call remoting access_grant_delete "{\"sid\":\"$GRANT\"}" >/dev/null
 for r in "$ROW" "$SELF"; do call remoting remote_router_delete "{\"sid\":\"$r\"}" >/dev/null; done
 sleep 3.2
+is "its port is shut" "$(at http://127.0.0.1:$PORT/health)" "'connect' in str(a).lower()"
 is "a name that is gone" "$(get -o /dev/null -w '%{http_code}' http://localhost$O/hero_proc/ui/)" "a == 404"
 is "and the right too" "$(from_rust router_info)" "'has no access' in str(a)"
 is "the node is not used any more" "$(call mycelium node_disable)$(call mycelium net_test "{\"req\":{\"destination\":\"$THEM\",\"payload_bytes\":10}}")" "'mycelium transport is disabled' in a and '\"enabled\":false' in a.replace(' ', '')"

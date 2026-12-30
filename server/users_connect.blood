@@ -1,0 +1,207 @@
+/// A device of a person connects to this Hero: it shows the certificate of the person and signs, with a working key that the
+/// person approved, that the key of its node acts for them. And this Hero does the same at others, as the person who owns it.
+namespace router.users
+
+priv const FRESH_SECS: u64 = 600
+/// A name that came with a proof, of a person who is no user here, is known for so long.
+priv const PROOF_SECS: i64 = 86400
+priv const HEAD: str = "hero-connect v1"
+priv const REMOVED: str = "this device was removed from this person; pair it again with a new pairing password"
+
+priv fn barred(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: text.clone() } }
+priv fn failed(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32000, text: text.clone() } }
+
+/// What a device signs.
+pub fn statement(node: str, to: str, at: u64) -> str { "$HEAD\nmycelium=${std.text.trim(node).lower()}\nrouter=${std.text.trim(to).lower()}\ntime=$at\n" }
+
+priv fn line(l: str, name: str) -> str fails { rpcbin.Fault } { l.strip_prefix("$name=") catch { std.NotFound { .. } => fail barred("the statement has no `$name=` line where it belongs") } }
+
+/// The node, the router and the time in a statement.
+priv fn read(text: str) -> (str, str, u64) fails { rpcbin.Fault } {
+    let l = text.split("\n")
+    if l[0] != HEAD { fail barred("the statement does not begin with `$HEAD`") }
+    if l.len() < 4 { fail barred("the statement has no `${if l.len() < 2 { "mycelium" } else if l.len() < 3 { "router" } else { "time" }}=` line where it belongs") }
+    let (node, to, time) = (line(l[1], "mycelium")?, line(l[2], "router")?, line(l[3], "time")?)
+    if l.len() != 5 || !l[4].is_empty() { fail barred("the statement carries more than its four lines") }
+    let .Some(n) = router.hex_key(node, 64) else { fail barred("mycelium: not a 64-hex key") }
+    let .Some(r) = router.hex_key(to, 64) else { fail barred("router: not a 64-hex key") }
+    (n, r, std.text.parse_u64(time) catch { _ => fail barred("time: not unix seconds") })
+}
+
+/// What a good proof says.
+pub struct Proven { pub user_key: str, pub working_key: str, pub until: Option<rpcbin.Time>, pub guest: bool }
+
+/// Checks a proof as of `then`, and the working key also as of now.
+pub fn proven(req: UserConnect, from: str, own: str, then: u64) -> Proven needs { router.Sealer } fails { rpcbin.Fault } {
+    let (node, to, at) = read(req.statement)?
+    if node != from { fail barred("the statement names another mycelium key than the one that called") }
+    if to != own { fail barred("the statement is for another Hero's router") }
+    if (if at > then { at - then } else { then - at }) > FRESH_SECS { fail barred("the statement was signed more than 10 minutes from now") }
+    let c = router.pgp.parse_cert(req.certificate) catch { router.pgp.Bad { why } => fail barred("the certificate does not parse: $why") }
+    let g = router.pgp.parse_sig(req.signature) catch { router.pgp.Bad { why } => fail barred("the signature does not parse: $why") }
+    if (g.note(router.pgp.PURPOSE_MARK) ?? "") != "connect" { fail barred("the signature was not made to connect") }
+    let .Some(f) = router.pgp.facts(g, std.bytes.of_str(req.statement), c, then, false) else { fail barred("the signature is not this certificate's: certificate ${c.key.id} does not contain the signing key ${g.issuer() ?? ""}") }
+    if !f.holds { fail barred("the signature does not verify") }
+    if !f.identity { fail barred("the certificate is not valid") }
+    if !f.subkey { fail barred("the signing key is not bound to the master") }
+    if !f.standing { fail barred("the key or its certificate is revoked") }
+    if !f.in_time { fail barred("the working key has expired") }
+    if !f.short_enough { fail barred("a guest key approved for longer than one hour, or with no end, does not hold") }
+    let id = g.issuer() ?? ""
+    match router.pgp.signing_key(c, id, then) {
+        .Err(why) => fail barred(why),
+        .Ok(b) => Proven { user_key: c.key.id.lower(), working_key: id.lower(), until: if b.until is .Some(t) { .Some(rpcbin.Time { secs: t.to_i64() }) } else { .None }, guest: b.guest },
+    }
+}
+
+pub fn admins() -> Vec<str> needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } { let now = router.now(); let out = [u.user_key.clone() for u in store.all<User>()? if u.admin && is_live(u, now)]; out.sort(); out }
+pub fn has_admin() -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } { !admins()?.is_empty() }
+
+priv fn is_removed(person: str, device: str, working: str) -> bool needs { sql.Db } fails { rpcbin.Fault } {
+    for r in router.all_kept("device_revocation")? {
+        let .Ok(x) = (try std.json.decode<DeviceRevocation>(r.value)) else { continue }
+        if x.user_key == person && (x.router_key == device || x.working_key == std.Option.Some(working.clone())) { return true }
+    }
+    false
+}
+
+/// A new pairing password lets a removed device back in.
+pub fn readmit(key: str) needs { sql.Db } fails { rpcbin.Fault } { for r in router.all_kept("device_revocation")? { if r.key.ends_with("/$key") { router.drop_kept("device_revocation", r.key)? } } }
+
+/// The proof of a key whose person is no user here, while it still names them.
+priv fn proof_of(key: str, now: i64) -> Option<DeviceProof> needs { sql.Db } fails { rpcbin.Fault } {
+    let .Some(text) = router.kept("device_proof", key)? else { return .None }
+    let .Ok(p) = (try std.json.decode<DeviceProof>(text)) else { return .None }
+    if now < p.presented_at + PROOF_SECS && (if p.until is .Some(t) { t > now } else { true }) { .Some(p) } else { .None }
+}
+
+/// The person behind a key: whose device it is, or who it proved to be.
+pub fn named(key: str, now: i64) -> Option<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    if user_of_key(key, now)? is .Some(u) { return .Some(u) }
+    if device_of(key, now)? is .Some(_) { return .None }
+    let .Some(p) = proof_of(key, now)? else { return .None }
+    // A guest's key never stands for an admin.
+    let guest = is_guest_proof(p)
+    if guest && (if live_user(p.user_key, now)? is .Some(u) { u.admin } else { false }) { .None } else { .Some(p.user_key) }
+}
+priv fn is_guest_proof(p: DeviceProof) -> bool {
+    let c = router.pgp.parse_cert(p.certificate) catch { router.pgp.Bad { .. } => return true }
+    for b in c.branches { if b.key.id == p.working_key { for g in b.sigs { if g.is_guest() { return true } } } }
+    false
+}
+
+priv fn device_from(p: DeviceProof, key: str) -> UserDevice { UserDevice { router_key: key.clone(), working_key: p.working_key.clone(), until: if p.until is .Some(t) { .Some(rpcbin.Time { secs: t }) } else { .None }, certificate: .Some(std.text.trim(p.certificate).clone()), guest: is_guest_proof(p) } }
+
+/// Those who showed a proof before their person became a user here are its devices now.
+pub fn promote(sid: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(u) = store.find<User>(sid)? else { return () }
+    let now = router.now()
+    if !is_live(u, now) { return () }
+    let devices = u.devices.clone()
+    for r in router.all_kept("device_proof")? {
+        let .Some(p) = proof_of(r.key, now)? else { continue }
+        let d = device_from(p, r.key)
+        if p.user_key != u.user_key || d.guest && !u.guests { continue }
+        router.drop_kept("device_proof", r.key)?
+        if !(for x in devices { if x.router_key == r.key { break true } } else { false }) { devices.push(d) }
+    }
+    if devices.len() != u.devices.len() { let _ = store.set<User>(User { devices, ..u.clone() })? }
+}
+
+/// The person of a claim link becomes the owner, when this Hero has none.
+priv fn claim_for(key: str, person: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    if !router.remoting.is_claim(key)? || has_admin()? { return () }
+    let sid = ""
+    for u in store.having<User>([store.word_cell("user_key", person)])? { sid = store.set<User>(User { admin: true, ..u.clone() })? }
+    if sid.is_empty() { sid = store.set<User>(User { user_key: person.clone(), admin: true, note: .Some("the owner: made theirs with a claim link") })? }
+    promote(sid)?
+    settle(sid)?
+}
+pub fn claim_owner(key: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } { if proof_of(key, router.now())? is .Some(p) { if !is_guest_proof(p) { claim_for(key, p.user_key)? } } }
+
+/// A device connects. With a user here it gets that user's rights; without, it is only known by name.
+pub fn connect(key: str, own: str, req: UserConnect) -> UserConnected needs { router.Sealer, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    let p = proven(req, key, own, now.to_u64())?
+    if is_removed(p.user_key, key, p.working_key)? { fail barred(REMOVED) }
+    if !p.guest { claim_for(key, p.user_key)? }
+    router.drop_kept("device_proof", key)?
+    // A device has one person: it leaves the one it had.
+    if device_of(key, now)? is .Some((u, _)) { if u.user_key != p.user_key { drop_device(key)? } }
+    let row = live_user(p.user_key, now)?
+    let lets = if row is .Some(u) { !p.guest || u.guests } else { false }
+    let d = UserDevice { router_key: key.clone(), working_key: p.working_key.clone(), until: p.until, certificate: .Some(std.text.trim(req.certificate).clone()), guest: p.guest }
+    if lets && row is .Some(u) {
+        let devices = [x.clone() for x in u.devices if x.router_key != key]
+        devices.push(d)
+        settle(store.set<User>(User { devices, ..u.clone() })?)?
+        return UserConnected { user_key: p.user_key, admitted: true, admin: u.admin && !p.guest, until: p.until ?? rpcbin.Time { secs: 0 }, guest: p.guest }
+    }
+    drop_device(key)?
+    let proof = DeviceProof { user_key: p.user_key.clone(), working_key: p.working_key.clone(), until: if p.until is .Some(t) { .Some(t.secs) } else { .None }, certificate: req.certificate.clone(), statement: req.statement.clone(), signature: req.signature.clone(), presented_at: now }
+    router.keep_as("device_proof", key, std.json.encode(proof))?
+    UserConnected { user_key: p.user_key, until: rpcbin.Time { secs: 0 }, guest: p.guest }
+}
+
+/// Proofs from before the start are checked again, and what ran out goes.
+pub fn check_proofs(own: str) needs { router.Sealer, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    for r in router.all_kept("device_proof")? {
+        let good = try {
+            let .Some(p) = proof_of(r.key, now)? else { fail failed("ran out") }
+            let req = UserConnect { certificate: p.certificate.clone(), statement: p.statement.clone(), signature: p.signature.clone() }
+            let x = proven(req, r.key, own, p.presented_at.to_u64())?
+            let c = router.pgp.parse_cert(p.certificate) catch { router.pgp.Bad { why } => fail failed(why) }
+            if router.pgp.signing_key(c, p.working_key, now.to_u64()) is .Err(why) { fail failed(why) }
+            x.user_key == p.user_key && x.working_key == p.working_key && !is_removed(p.user_key, r.key, p.working_key)? && device_of(r.key, now)? is .None
+        } catch { rpcbin.Fault { .. } => false }
+        if !good { router.drop_kept("device_proof", r.key)? }
+    }
+}
+
+/// Devices whose approval ran out leave their person.
+pub fn sweep() needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    for u in store.all<User>()? { if !(for d in u.devices { if !is_live(u, now) || !device_live(d, now) || (d.guest && !u.guests) { break true } } else { false }) { continue }; settle(u.sid ?? "")? }
+    for r in router.all_kept("device_proof")? { if proof_of(r.key, now)? is .None { router.drop_kept("device_proof", r.key)? } }
+}
+
+/// The certificate of a person who owns this Hero, and a working key of it that is here and signs now.
+priv fn own_key(person: str) -> (str, str) needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let text = ""
+    for m in router.signing.pinned()? { if m.fingerprint.lower() == person { text = m.certificate.clone() } }
+    if text.is_empty() {
+        let .Some(m) = router.signing.master_named(person) else { fail failed("this Hero does not hold that admin user's certificate: their working key was never approved here") }
+        text = router.signing.cert_text(m.id)?
+    }
+    let c = router.pgp.parse_cert(text) catch { router.pgp.Bad { why } => fail failed(why) }
+    let now = router.now().to_u64()
+    for w in router.signing.all_working() { if w.status == "active" && router.pgp.signing_key(c, w.subkey_fingerprint, now) is .Ok(_) { return (text, w.subkey_fingerprint.clone()) } }
+    fail failed("this Hero holds no working key of an admin user that their master approved and that still serves")
+}
+
+/// Shows another Hero who owns this one.
+pub fn connect_out(key: str) -> UserConnected
+    needs { router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let people = admins()?
+    if people.is_empty() { fail failed("this Hero has no admin user: make the person an admin user first (user_set, and a working key their master approved)") }
+    let .Some(f) = router.node_here() else { fail failed("the mycelium transport is disabled on this router") }
+    let why = ""
+    for p in people {
+        let (certificate, working) = own_key(p) catch { rpcbin.Fault { text, .. } => { why = text; continue } }
+        let text = statement(f.key, key, router.now().to_u64())
+        let by = router.signing.Asker { id: "req-connect-${rpcbin.hex(router.random(4)?)}" }
+        let made = router.signing.sign(by, "", working, "connect", std.bytes.of_str(text), "this Hero connects to a remote as its admin user") catch { rpcbin.Fault { text: t, .. } => fail failed("this Hero's working key did not sign the connect: $t") }
+        let params = "{\"req\":{\"certificate\":${router.json_text(certificate)},\"statement\":${router.json_text(text)},\"signature\":${router.json_text(made.text)}}}"
+        let (v, _) = router.remoting.ask_router(key, "users", "user_connect", params) catch { router.remoting.Asked { why: no, .. } => fail failed(match no { .TooOld => "that router is too old to take a connect (no users.user_connect)", .Refused(t) => t, .Away(t) => t }) }
+        return std.json.decode<UserConnected>(v.encode()) catch { e => fail failed("unreadable user_connect answer: $e") }
+    }
+    fail failed(why)
+}
+
+test "what a device signs" {
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32))
+    assert read(statement(a.upper(), b, 12))? == (a.clone(), b.clone(), 12)
+    for bad in ["x", "$HEAD\n", "${statement(a, b, 1)}more", "$HEAD\nrouter=$b\nmycelium=$a\ntime=1\n", "$HEAD\nmycelium=$a\nrouter=12\ntime=1\n"] { assert (try read(bad)) is .Err(_) }
+}

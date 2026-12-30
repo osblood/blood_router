@@ -1,0 +1,270 @@
+/// Pairing: a Hero that knows a one-time password, or the secret of an invite, becomes an admin here under its own key. The
+/// secret itself never goes over the network: it is part of the handshake in noise.blood.
+namespace router.remoting
+
+priv const PROLOGUE: str = "hero.pairing.v1"
+priv const SALT: str = "hero.pairing.v1.psk"
+priv const REFUSED: str = "pairing refused"
+priv const HAS_OWNER: str = "this Hero has an owner already: a claim link cannot make it yours"
+priv const CLAIM: str = "claim"
+pub const NO_KEY: str = "this router has no node key"
+priv const NEW_SECS: i64 = 1800
+priv const DIGITS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+/// So many pairing passwords are in the history.
+pub const PAIRINGS: u64 = 20
+
+pub fn no_pairing() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: REFUSED } }
+
+/// 16 bytes as 26 letters and digits that are not easily mistaken, and one to check them.
+pub fn code_of(bytes: [u8]) -> str {
+    let digits = std.bytes.of_str(DIGITS)
+    let out: Vec<u8> = []
+    let (acc, bits, sum): (u64, u64, u64) = (0, 0, 0)
+    for b in bytes {
+        acc = (acc << 8) | b.to_u64()
+        bits += 8
+        while bits >= 5 { bits -= 5; let v = (acc >> bits) & 31; sum = (sum * 37 + v) % 32; out.push(digits[v]) }
+        acc = acc & ((1 << bits) - 1)
+    }
+    let v = acc << (5 - bits)
+    sum = (sum * 37 + v) % 32
+    out.push(digits[v])
+    out.push(digits[sum])
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The bytes of a password that somebody typed. `.None`: mistyped, or no such password.
+pub fn code_bytes(text: str) -> Option<Vec<u8>> {
+    let digits = std.bytes.of_str(DIGITS)
+    let values: Vec<u64> = []
+    for given in std.bytes.of_str(text.upper()) {
+        if given == 32 || given == 45 { continue }
+        let c: u8 = if given == 79 { 48 } else if given == 73 || given == 76 { 49 } else { given }
+        let at: Option<u64> = .None
+        for i in 0..digits.len() { if digits[i] == c { at = .Some(i) } }
+        let .Some(v) = at else { return .None }
+        values.push(v)
+    }
+    if values.len() != 27 { return .None }
+    let sum: u64 = 0
+    for i in 0..26u64 { sum = (sum * 37 + values[i]) % 32 }
+    if sum != values[26] { return .None }
+    let out: Vec<u8> = []
+    let (acc, bits): (u64, u64) = (0, 0)
+    for i in 0..26u64 {
+        acc = (acc << 5) | values[i]
+        bits += 5
+        if bits >= 8 { bits -= 8; out.push(((acc >> bits) & 255).to_u8()); acc = acc & ((1 << bits) - 1) }
+    }
+    .Some(out)
+}
+
+/// The secret as the handshake takes it, for the router with this public key and no other.
+pub fn key_for(secret: str, router_key: [u8]) -> Vec<u8> fails { rpcbin.Fault } {
+    let words = if code_bytes(secret) is .Some(b) { b } else { std.bytes.of_str(std.text.trim(secret)) }
+    std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(std.bytes.of_str(SALT), words)[..], router_key, 32) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no key can be made of that secret" } }
+}
+
+/// The name a device gives itself, without letters that hide or move text.
+pub fn clean_device(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in name.chars() {
+        let bad = c < 32 || (c >= 127 && c < 160) || c == 0x61C || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB)
+        if !bad && n < 64 { out.push_char(c); n += 1 }
+    }
+    let t = std.text.trim(out).clone()
+    if t.is_empty() { "unknown device" } else { t }
+}
+
+// The password.
+
+priv fn live_code() -> Option<PairingSession> needs { sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(text) = router.kept("pairing", "live")? else { return .None }
+    let s = std.json.decode<PairingSession>(text) catch { _ => { router.drop_kept("pairing", "live")?; return .None } }
+    if s.expires_at > router.now() { .Some(s) } else { .None }
+}
+
+pub fn shown_code() -> PairingCode needs { sql.Db, std.sys.Clock } fails { rpcbin.Fault } { if live_code()? is .Some(s) { PairingCode { code: .Some(s.code), expires_at: .Some(rpcbin.Time { secs: s.expires_at }) } } else { PairingCode {} } }
+
+/// A new password, which takes the place of the one before. With `claim` the first person who uses it owns this Hero.
+pub fn new_code(by: str, secs: i64, claim: bool) -> PairingCode needs { sql.Db, store.Place, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let at = router.now()
+    let s = PairingSession { id: rpcbin.hex(router.random(8)?), code: code_of(router.random(16)?), created_at: at, expires_at: at + secs, minted_by: by.clone(), claim: if claim { .Some(true) } else { .None } }
+    router.keep_as("pairing", "live", std.json.encode(s))?
+    for i in store.all<AdminInvite>()? { if i.kind == .Pairing && state_of(i, at) == .Open { let _ = store.put<AdminInvite>(AdminInvite { revoked_at: .Some(rpcbin.Time { secs: at }), state: .Replaced, ..i.clone() })? } }
+    let note: Option<str> = if claim { .Some("claim link: its first person becomes the owner") } else { .None }
+    let _ = store.set<AdminInvite>(AdminInvite { name: "pairing-${s.id}", kind: .Pairing, note, made_by: by.clone(), ttl_secs: secs.to_u64(), expires_at: rpcbin.Time { secs: s.expires_at }, max_uses: .Some(1), state: .Open })?
+    let old = [i.clone() for i in store.all<AdminInvite>()? if i.kind == .Pairing]
+    old.sort_by() { a, b => b.expires_at.secs.cmp(a.expires_at.secs) }
+    for i in PAIRINGS..std.num.max(old.len(), PAIRINGS) { let _ = store.delete<AdminInvite>(old[i].sid ?? "")? }
+    PairingCode { code: .Some(s.code), expires_at: .Some(rpcbin.Time { secs: s.expires_at }) }
+}
+pub fn code_for_half_an_hour(by: str) -> PairingCode needs { sql.Db, store.Place, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } { new_code(by, NEW_SECS, false)? }
+
+// Invites.
+
+pub fn new_invite(r: AdminInviteNew, by: str, own: Vec<u8>) -> AdminInviteMade needs { sql.Db, store.Place, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let secret = if r.secret is .Some(s) { s.clone() } else { code_of(router.random(16)?) }
+    let note = std.text.trim(r.note ?? "").clone()
+    let i = store.put<AdminInvite>(AdminInvite {
+        name: std.text.trim(r.name).clone(), kind: .Invite, note: if note.is_empty() { .None } else { .Some(note) }, made_by: by.clone(), ttl_secs: r.ttl_secs,
+        expires_at: rpcbin.Time { secs: router.now() + r.ttl_secs.to_i64() }, max_uses: r.max_uses, grant_ttl_secs: r.grant_ttl_secs, state: .Open,
+    })?
+    router.keep_as("invite_key", i.sid ?? "", rpcbin.hex(key_for(secret, own)?))?
+    AdminInviteMade { invite: i, secret }
+}
+
+pub fn forget_invite_key(sid: str) needs { sql.Db } fails { rpcbin.Fault } { router.drop_kept("invite_key", sid)? }
+
+/// Notes that a key proved it knows this secret, when it is still open.
+priv fn use_invite(i: AdminInvite, key: str, device: str) -> AdminInvite needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let at = router.now()
+    if state_of(i, at) != .Open { fail no_pairing() }
+    let used = AdminInvite { uses: i.uses + 1, last_used_at: .Some(rpcbin.Time { secs: at }), last_key: .Some(key.clone()), last_device: .Some(device.clone()), ..i.clone() }
+    used.state = state_of(used, at)
+    if used.state != .Open { forget_invite_key(i.sid ?? "")? }
+    store.put<AdminInvite>(used)?
+}
+
+// The handshake, when another Hero begins it.
+
+priv fn unpacked(x: str) -> Vec<u8> fails { rpcbin.Fault } { if x.len() > 1024 { fail no_pairing() }; if router.from_base64(x) is .Some(b) { b } else { fail no_pairing() } }
+
+priv fn may_try(who: str) -> bool needs { router.Node, std.sys.Clock } { let at = router.signing.clock_ms(); router.Node.may("pairing", 50, 50, at) && router.Node.may("pairing $who", 1000, 5, at) }
+
+pub fn begin(from: str, r: PairingBeginReq) -> PairingBegun needs { router.Node, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if r.v != 1 || !may_try(from) { fail no_pairing() }
+    let .Some(own) = router.node_secret() else { fail no_pairing() }
+    let public = router.agree_public(own) catch { router.NotOpened {} => fail no_pairing() }
+    let first = unpacked(r.m1)?
+    // The password, and every open invite.
+    let tries: Vec<(str, Option<str>, Vec<u8>)> = []
+    if live_code()? is .Some(s) { tries.push((s.id.clone(), .None, key_for(s.code, public)?)) }
+    let at = router.now()
+    for i in store.all<AdminInvite>()? { if i.kind == .Invite && state_of(i, at) == .Open { if router.kept("invite_key", i.sid ?? "")? is .Some(k) { tries.push(("", i.sid.clone(), router.from_hex(k) ?? [])) } } }
+    for (code, invite, key) in tries {
+        let (who, second, talk) = router.noise_answer(own, key, PROLOGUE, first) catch { router.NotOpened {} => continue, rpcbin.Fault { .. } => fail no_pairing() }
+        if rpcbin.hex(who) != from { fail no_pairing() }
+        let id = rpcbin.hex(router.random(16)?)
+        if !router.Node.begin_talk(id, router.Waiter { talk, peer: from.clone(), at, invite: invite.clone(), code: code.clone() }) { fail no_pairing() }
+        return PairingBegun { v: 1, sid: id, m2: router.base64(second) }
+    }
+    fail no_pairing()
+}
+
+/// The grant of a key that proved a secret. A grant that is for ever stays; one with an end gets the later one.
+priv fn admit(key: str, device: str, invite: Option<str>, until: Option<rpcbin.Time>) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = router.now()
+    let old = stored_grant(key)?
+    let g = AccessGrant { subject: key.clone(), expires_at: until }
+    if old is .Some(o) {
+        let holds = o.admin && is_live(o, now)
+        if holds && o.expires_at is .None { return () }
+        g = o.clone()
+        let before: Option<rpcbin.Time> = if holds { o.expires_at } else { .None }
+        g.expires_at = match (before, until) { (.Some(a), .Some(b)) => .Some(rpcbin.Time { secs: std.num.max(a.secs, b.secs) }), (_, b) => b }
+    }
+    let _ = put_grant(AccessGrant { admin: true, note: .Some(if invite is .None { "paired $device" } else { "joined $device with an admin invite" }), invite_sid: invite.clone(), device: .Some(device.clone()), granted_by: .Some("router"), ..g })?
+}
+
+/// Whether a key may become the owner's: it came with a claim link.
+pub fn is_claim(key: str) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } { if grant_of(key, router.now())? is .Some(g) { g.admin && g.granted_by == std.Option.Some(CLAIM) } else { false } }
+
+/// The claim link was good, but this Hero has an owner: it is used up all the same, so this must be kept while the call fails.
+pub struct Finished { pub answer: PairingFinished, pub refused: str = "" }
+
+pub fn finish(from: str, r: PairingFinishReq) -> Finished needs { router.Node, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if r.v != 1 || !may_try(from) { fail no_pairing() }
+    let third = unpacked(r.m3)?
+    let .Some(w) = router.Node.take_talk(std.text.trim(r.sid).clone(), from, router.now()) else { fail no_pairing() }
+    let said = std.text.from_utf8(w.talk.open(third) catch { router.NotOpened {} => fail no_pairing() }) ?? ""
+    let want = std.json.Value.parse(said) ?? std.json.Value.Null
+    if router.raw_text(want, "want") != "admin" { fail no_pairing() }
+    let device = clean_device(router.raw_text(want, "device"))
+    let own = if router.node_here() is .Some(f) { f.key } else { fail no_pairing() }
+    let claimed = false
+    if w.invite is .Some(sid) {
+        let .Some(i) = store.find<AdminInvite>(sid)? else { fail no_pairing() }
+        let used = use_invite(i, from, device)?
+        admit(from, device, .Some(sid), if used.grant_ttl_secs is .Some(t) { .Some(rpcbin.Time { secs: router.now() + t.to_i64() }) } else { .None })?
+    } else {
+        let .Some(s) = live_code()? else { fail no_pairing() }
+        if s.id != w.code { fail no_pairing() }
+        claimed = s.claim == std.Option.Some(true)
+        router.drop_kept("pairing", "live")?
+        if claimed && router.users.has_admin()? { return Finished { answer: PairingFinished {}, refused: HAS_OWNER } }
+        if claimed {
+            let sid: Option<str> = if stored_grant(from)? is .Some(g) { g.sid.clone() } else { .None }
+            let _ = put_grant(AccessGrant { sid, subject: from.clone(), admin: true, device: .Some(device.clone()), granted_by: .Some(CLAIM), note: .Some("paired $device with a claim link: its person becomes this Hero's owner") })?
+        } else { admit(from, device, .None, .None)? }
+        for i in store.having<AdminInvite>([store.word_cell("name", "pairing-${s.id}")])? { let _ = use_invite(i, from, device)? }
+        // It was removed once, and was let in again by somebody with a new password.
+        router.users.readmit(from)?
+    }
+    let answer = w.talk.close(std.bytes.of_str("{\"granted\":\"admin\",\"key\":\"$from\",\"router\":\"$own\"}")) catch { router.NotOpened {} => fail no_pairing() }
+    if claimed { router.users.claim_owner(from)? }
+    Finished { answer: PairingFinished { v: 1, m4: router.base64(answer) } }
+}
+
+// The same, begun here.
+
+/// A call to `remoting` of another router did not bring a result.
+pub enum No { TooOld, Refused(str), Away(str) }
+pub struct Asked { pub why: No, pub ms: u64 = 0 }
+
+/// Asks a domain of the router of another Hero: the result, and how long it took.
+pub fn ask_router(key: str, domain: str, method: str, params: str) -> (std.json.Value, u64) needs { router.Node, router.usage.Tally, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Asked } {
+    if router.node_here() is .None { fail Asked { why: .Away("the mycelium transport is disabled on this router") } }
+    let from = router.signing.clock_ms()
+    let body = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}") ?? std.json.Value.Null
+    let r = router.call_far(key, router.CONTRACT, domain, "", body)
+    let ms = (router.signing.clock_ms() - from).to_u64()
+    let v = std.json.Value.parse(std.text.from_utf8(router.body_bytes(r.body)) ?? "") ?? std.json.Value.Null
+    if r.status != 200 { let why = router.raw_text(v, "error"); fail Asked { why: if r.status == 401 || r.status == 403 { .Refused(why) } else { .Away(why) }, ms } }
+    if v.get_view("error") is .Some(e) {
+        let code = if e.get_view("code") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+        let why = router.raw_text(e.to_owned(), "message")
+        fail Asked { why: if code == -32601 { .TooOld } else if code == -32001 || code == -32054 { .Refused(why) } else { .Away(if why.is_empty() { "the remote answered with an error" } else { why }) }, ms }
+    }
+    let .Some(result) = v.get_view("result") else { fail Asked { why: .Away("the reply has no result"), ms } }
+    (result.to_owned(), ms)
+}
+
+priv fn not_paired(e: Asked) -> rpcbin.Fault {
+    match e.why {
+        .TooOld => rpcbin.Fault { status: 1, code: -32000, text: "that remote router is too old to support Noise pairing (no pairing_begin)" },
+        .Refused(why) => rpcbin.Fault { status: 1, code: -32001, text: if why.contains(HAS_OWNER) { why.clone() } else { "$why: check that the pairing secret is valid and has not expired" } },
+        .Away(why) => rpcbin.Fault { status: 1, code: -32000, text: why.clone() },
+    }
+}
+
+/// Makes this Hero an admin of another, with a password or an invite of that one.
+pub fn pair_with(r: PairingConnectReq, name: Option<str>) needs { router.Node, router.usage.Tally, router.Box, router.Sealer, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(own) = router.node_secret() else { fail store.refused(NO_KEY) }
+    let key = router.router_key(r.pubkey)?
+    let to = router.from_hex(key) ?? []
+    let given = std.text.trim(r.device ?? "").clone()
+    let device = clean_device(if given.is_empty() { name.clone() ?? "Hero Navigator" } else { given })
+    let refused = rpcbin.Fault { status: 1, code: -32001, text: REFUSED }
+    let (begun, first) = router.noise_begin(own, to, key_for(std.text.trim(r.secret), to)?, PROLOGUE) catch { router.NotOpened {} => fail store.refused("cannot start pairing handshake"), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+    let (second, _) = ask_router(key, "remoting", "pairing_begin", "{\"req\":{\"v\":1,\"m1\":\"${router.base64(first)}\"}}") catch { Asked { why, ms } => fail not_paired(Asked { why, ms }) }
+    let talk = begun.end(router.from_base64(router.raw_text(second, "m2")) ?? []) catch { router.NotOpened {} => fail refused.clone() }
+    let third = talk.close(std.bytes.of_str("{\"want\":\"admin\",\"device\":${router.json_text(device)}}")) catch { router.NotOpened {} => fail refused.clone() }
+    let (last, _) = ask_router(key, "remoting", "pairing_finish", "{\"req\":{\"v\":1,\"sid\":${router.json_text(router.raw_text(second, "sid"))},\"m3\":\"${router.base64(third)}\"}}") catch { Asked { why, ms } => fail not_paired(Asked { why, ms }) }
+    let said = std.json.Value.parse(std.text.from_utf8(talk.open(router.from_base64(router.raw_text(last, "m4")) ?? []) catch { router.NotOpened {} => fail refused.clone() }) ?? "") ?? std.json.Value.Null
+    if router.raw_text(said, "granted") != "admin" { fail rpcbin.Fault { status: 1, code: -32001, text: "the remote router did not grant admin" } }
+    let theirs = router.raw_text(said, "router")
+    if !theirs.is_empty() && theirs.lower() != key { fail rpcbin.Fault { status: 1, code: -32001, text: "pairing confirmation came from a different router key" } }
+}
+
+test "a password as one types it" {
+    // The same vector as in the tests of hero_router.
+    assert rpcbin.hex(key_for(code_of(std.bytes.of_str("0123456789abcdef")), Vec.filled(32, 7u8))?) == "4760ed456fbea67486ede5ae2e2fbcd85665d3b26304fcf269bc76b9d68c5888"
+    let bytes: Vec<u8> = [(i * 13 + 5).to_u8() for i in 0u64..16]
+    let code = code_of(bytes)
+    assert code.len() == 27 && code_bytes(code) == std.Option.Some(bytes.clone()) && code_bytes("${code[0..5].lower()} ${code[5..20]}-${code[20..27]}") == std.Option.Some(bytes)
+    assert code_bytes("${code[0..26]}${if code[26..27] == "0" { "1" } else { "0" }}") is .None && code_bytes("short") is .None
+    assert code_of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "0".repeat(27)
+    assert clean_device(" a\u{200B}b\n ") == "ab" && clean_device("\t") == "unknown device"
+}

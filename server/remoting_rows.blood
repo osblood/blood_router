@@ -138,7 +138,7 @@ pub layer RemotingRows.Checked: RemotingRows needs { RemotingRows, rpcbin.Caller
     fn access_grant_find(params: std.Option<AccessGrantFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.access_grant_find(params)? }
     fn access_grant_page(req: std.Option<AccessGrantPageReq>) -> SidPage fails { rpcbin.Fault } { RemotingRows.access_grant_page(req)? }
     fn access_grant_page_full(req: std.Option<AccessGrantPageReq>) -> AccessGrantPageResult fails { rpcbin.Fault } { RemotingRows.access_grant_page_full(req)? }
-    fn admin_invite_delete(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.admin_invite_delete(sid)? }
+    fn admin_invite_delete(sid: str) -> bool fails { rpcbin.Fault } { forget_invite_key(sid)?; RemotingRows.admin_invite_delete(sid)? }
     fn admin_invite_list() -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.admin_invite_list()? }
     fn admin_invite_exists(sid: str) -> bool fails { rpcbin.Fault } { RemotingRows.admin_invite_exists(sid)? }
     fn admin_invite_find(params: std.Option<AdminInviteFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { RemotingRows.admin_invite_find(params)? }

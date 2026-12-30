@@ -1,0 +1,97 @@
+/// A port of this machine for another Hero: what stands there under `/local` is what stands here under its name. It is no way
+/// of its own to that Hero, only another address for a program or a browser that knows one Hero only.
+namespace router
+
+/// The ports at the door, in ports.c.
+pub shareable extern service Ports {
+    priv fn begin(listener: i32) -> i32 = "hero_ports_begin"
+    priv fn accept_any() -> i32 = "hero_ports_accept"
+    priv fn open(port: i32) -> i32 = "hero_ports_open"
+    priv fn close(port: i32) = "hero_ports_close"
+    fn end() = "hero_ports_end"
+}
+
+pub const FIRST_PORT: u16 = 19000
+pub const MOST_PORTS: u16 = 900
+priv const AGAIN: i32 = -11
+
+/// The listener for a door that also takes these ports.
+pub fn with_ports(move listener: std.os.Fd) -> std.os.Fd needs { Ports } {
+    let raw = std.os.into_raw(move listener)
+    let all = Ports.begin(raw)
+    std.os.from_raw(if all >= 0 { all } else { raw })
+}
+
+/// The sockets of a server whose listener is all of them.
+pub layer AnyPort: std.sys.Unix needs { std.sys.Unix, Ports } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = Ports.accept_any()
+        if fd >= 0 { std.os.from_raw(fd) } else { fail std.sys.IoError { kind: if fd == AGAIN { .WouldBlock } else { .Other { code: 0 - fd } }, path: "" } }
+    }
+    ..
+}
+
+/// Opens it. Otherwise says why it is not open.
+pub fn open_port(port: u16) -> str needs { Ports } {
+    match Ports.open(port.to_i32()) {
+        0 => "",
+        107 => "this router serves no HTTP surface",
+        98 => "port $port cannot be listened on: Address already in use (os error 98)",
+        n => "port $port cannot be listened on: os error $n",
+    }
+}
+pub fn close_port(port: u16) needs { Ports } { Ports.close(port.to_i32()) }
+
+/// The Hero at whose port a request came in. `.None`: it came in at the port of this router.
+pub fn at_its_port(a: Asked) -> Option<(FarHero, bool)> needs { Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let host = std.text.trim(a.first("host"))
+    let parts = host.split(":")
+    let n = std.text.parse_u64(parts[parts.len() - 1]) ?? 0
+    if n < FIRST_PORT.to_u64() || n >= (FIRST_PORT + MOST_PORTS).to_u64() { return .None }
+    let .Some(key) = Node.behind_port(n) else { return .None }
+    let .Some(h) = far_hero(key) else { return .Some((FarHero {}, false)) }
+    h.ui_source_local = false
+    .Some((h, true))
+}
+
+/// What a path at that port is here, or where to go in its place.
+pub enum There { Go(str), Here(str), Same }
+
+pub fn there(path: str, query: str, name: str, get: bool) -> There {
+    if path == "/" || path == "/local" || path == "/local/" { return .Go("/local/$CONTRACT/ui/") }
+    if path == "/auth/whoami" { return .Here("/$name$path") }
+    if !path.starts_with("/local/") { return .Same }
+    let rest = path["/local/".len()..path.len()].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let own = match rest { "" | "api" | "docs" | "js" | "python" | "mcp" => true, _ => false }
+    if get && !own && !rest.contains("/") && !rest.starts_with(".") { return .Go("/local/$rest/ui/${if query.is_empty() { "" } else { "?$query" }}") }
+    .Here("/$name${path["/local".len()..path.len()]}")
+}
+
+/// Where its pages stand for a browser. An address that a program calls is no page.
+pub fn mount_of(path: str) -> str {
+    let s = [x.clone() for x in path.split("/") if !x.is_empty()]
+    if s.len() < 3 || s[0] != "local" || s[2] == "api" { "" } else { "/local/${s[1]}/${s[2]}" }
+}
+
+/// An answer that sends a browser on, with the address at that port.
+pub fn as_there(move out: http.Outcome, name: str) -> http.Outcome {
+    match move out {
+        .Reply(r) => {
+            let to = r.header("location") ?? ""
+            let cut = "/$name".len()
+            let ours = to == "/$name" || to.starts_with("/$name/") || to.starts_with("/$name?")
+            http.Outcome.Reply(if ours { http.Response { headers: r.headers.replace(to, "/local${to[cut..to.len()]}"), ..r } } else { r })
+        },
+        other => other,
+    }
+}
+
+priv fn way_told(p: str, get: bool) -> str { match there(p, "a=1", "far", get) { .Go(x) => "> $x", .Here(x) => x.clone(), .Same => "=" } }
+
+test "an address at the port of another Hero" {
+    assert way_told("/local/x/api/d/rpc", false) == "/far/x/api/d/rpc" && way_told("/auth/whoami", true) == "/far/auth/whoami"
+    assert way_told("/", true) == "> /local/$CONTRACT/ui/" && way_told("/local/x", true) == "> /local/x/ui/?a=1" && way_told("/local/mcp", true) == "/far/mcp"
+    assert way_told("/localx", true) == "=" && way_told("/api/x/rpc", false) == "=" && way_told("/local/x", false) == "/far/x"
+    assert mount_of("/local/x/ui/a.js") == "/local/x/ui" && mount_of("/local/x/api/d/y") == ""
+}

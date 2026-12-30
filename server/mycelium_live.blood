@@ -85,7 +85,9 @@ priv fn check_config(c: MyceliumConfig) fails { rpcbin.Fault } {
 priv fn keep_config(c: KeptConfig, name: str) needs { sql.Db, router.Node } fails { rpcbin.Fault } {
     router.keep_as(TABLE, "config", std.json.encode(c))?
     let r = kept_rules(name)?
-    r.location = router.Node.rules().location
+    let was = router.Node.rules()
+    r.location = was.location.clone()
+    r.key_file = was.key_file.clone()
     router.Node.set_rules(r)
 }
 

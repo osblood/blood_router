@@ -15,8 +15,13 @@ pub const NODE_OFF: str = "the mycelium transport is disabled on this router —
 pub struct NodeFacts { pub key: str = "", pub ip: str = "", pub subnet: str = "", pub at: i64 = 0 }
 
 /// How the network is used here: whether at all, and the limits.
-@derive(std.Json) pub struct NodeRules { pub on: bool = false, pub location: str = "local", pub answer_secs: u64 = 600, pub push_secs: u64 = 60, pub most_bytes: u64 = 2097152 }
-pub struct NodeMemory { pub rules: NodeRules = NodeRules {}, pub facts: NodeFacts = NodeFacts {}, pub heroes: Vec<FarHero> = [], pub heroes_at: i64 = 0 }
+@derive(std.Json) pub struct NodeRules { pub on: bool = false, pub location: str = "local", pub key_file: str = "", pub answer_secs: u64 = 600, pub push_secs: u64 = 60, pub most_bytes: u64 = 2097152 }
+pub struct NodeMemory { pub rules: NodeRules = NodeRules {}, pub facts: NodeFacts = NodeFacts {}, pub heroes: Vec<FarHero> = [], pub heroes_at: i64 = 0, pub talks: Map<str, Waiter> = Map.new(), pub taken: Map<str, i64> = Map.new(), pub doors: Map<u64, str> = Map.new() }
+
+/// Another Hero that began to pair, until it proves the rest: the keys of the talk, and which secret it knew.
+pub struct Waiter { pub talk: Talk, pub peer: str, pub at: i64, pub invite: Option<str> = .None, pub code: str = "" }
+priv const TALK_SECS: i64 = 60
+priv const MOST_TALKS: u64 = 64
 
 pub shareable service Node {
     fn rules() -> NodeRules
@@ -27,6 +32,16 @@ pub shareable service Node {
     /// The other Heroes with a name here, unless they were asked for before `from`.
     fn heroes(from: i64) -> Option<Vec<FarHero>>
     fn know(heroes: Vec<FarHero>, at: i64)
+    /// One for each Hero, and not more than there is room for.
+    fn begin_talk(id: str, w: Waiter) -> bool
+    fn take_talk(id: str, peer: str, at: i64) -> Option<Waiter>
+    /// Whether `who` may do something that is limited to one in `gap_ms`, with `most` at once.
+    fn may(who: str, gap_ms: i64, most: i64, at_ms: i64) -> bool
+    /// Which Hero is behind a port of this machine: see ports.blood.
+    fn behind_port(port: u64) -> Option<str>
+    fn put_behind(port: u64, key: str)
+    fn nobody_behind(port: u64)
+    fn doors() -> Vec<(u64, str)>
 }
 
 pub layer Node.Kept(all: std.sync.Mutex<NodeMemory>): Node {
@@ -36,6 +51,35 @@ pub layer Node.Kept(all: std.sync.Mutex<NodeMemory>): Node {
     fn keep(f: NodeFacts) { all.with { mut m => m.facts = f.clone() } }
     fn heroes(from: i64) -> Option<Vec<FarHero>> { all.with { mut m => if m.heroes_at < from { let none: Option<Vec<FarHero>> = .None; none } else { .Some(m.heroes.clone()) } } }
     fn know(heroes: Vec<FarHero>, at: i64) { all.with { mut m => m.heroes = heroes.clone(); m.heroes_at = at } }
+    fn behind_port(port: u64) -> Option<str> { all.with { mut m => m.doors.lookup(port) } }
+    fn put_behind(port: u64, key: str) { all.with { mut m => let _ = m.doors.insert(port, key.clone()) } }
+    fn nobody_behind(port: u64) { all.with { mut m => let _ = m.doors.remove(port) } }
+    fn doors() -> Vec<(u64, str)> { all.with { mut m => [(p, k.clone()) for (p, k) in m.doors.entries()] } }
+    fn begin_talk(id: str, w: Waiter) -> bool {
+        all.with { mut m =>
+            for k in [k.clone() for (k, x) in m.talks.entries() if x.at + TALK_SECS <= w.at || x.peer == w.peer] { let _ = m.talks.remove(k) }
+            let room = m.talks.len() < MOST_TALKS
+            if room { let _ = m.talks.insert(id.clone(), Waiter { talk: Talk { out_key: w.talk.out_key.clone(), in_key: w.talk.in_key.clone() }, peer: w.peer.clone(), at: w.at, invite: w.invite.clone(), code: w.code.clone() }) }
+            room
+        }
+    }
+    fn take_talk(id: str, peer: str, at: i64) -> Option<Waiter> {
+        all.with { mut m =>
+            let good = match m.talks.get_view(id) { .Some(x) => x.peer == peer && x.at + TALK_SECS > at, .None => false }
+            let out: Option<Waiter> = if good { m.talks.remove(id) } else { .None }
+            out
+        }
+    }
+    fn may(who: str, gap_ms: i64, most: i64, at_ms: i64) -> bool {
+        all.with { mut m =>
+            if m.taken.len() > 10000 { for k in [k.clone() for (k, t) in m.taken.entries() if t <= at_ms] { let _ = m.taken.remove(k) } }
+            // Each use moves the time until which this one is busy; so far ahead is how much was used at once.
+            let busy = std.num.max(m.taken.get(who) ?? 0, at_ms)
+            let good = busy - at_ms <= gap_ms * (most - 1)
+            if good { let _ = m.taken.insert(who.clone(), busy + gap_ms) }
+            good
+        }
+    }
 }
 
 /// A message that did not get there, or got no answer: what HTTP says of it, and why.
@@ -66,6 +110,17 @@ pub fn node_here() -> Option<NodeFacts> needs { Node, Box, std.sys.Net, std.sys.
     let f = NodeFacts { key, ip: raw_text(v, "node_ip"), subnet: raw_text(v, "node_subnet"), at }
     Node.keep(f)
     .Some(f)
+}
+
+/// The secret key of the node, which it keeps in a file. Only pairing needs it: what goes through the network is signed by
+/// the node itself. `.None` when the file is not of the node that runs.
+pub fn node_secret() -> Option<Vec<u8>> needs { Node, Box, Sealer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(f) = node_here() else { return .None }
+    let given = Node.rules().key_file
+    let sockets = Box.sockets()
+    let path = if given.is_empty() { "${sockets.strip_suffix("/sockets") ?? sockets}/$NODE/priv_key.bin" } else { given }
+    let seed = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    if seed.len() == 32 && rpcbin.hex(agree_public(seed) ?? []) == f.key { .Some(seed) } else { .None }
 }
 
 priv fn b64(x: str) -> str { base64(std.bytes.of_str(x)) }

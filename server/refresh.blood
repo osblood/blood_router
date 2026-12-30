@@ -1,0 +1,66 @@
+/// What other Heroes let us do: asked when a Hero gets a name here, every quarter of an hour, and when somebody wants to know.
+/// It is for people to see. The other Hero decides each call itself.
+namespace router.remoting
+
+priv const ROUND_SECS: i64 = 900
+priv const FIRST_SECS: i64 = 20
+priv const TOO_OLD: str = "remote router too old to report access"
+
+/// Asks one now. What it said is kept, also that it did not answer.
+pub fn asked_now(key: str) -> RemoteState needs { router.Node, router.usage.Tally, router.Box, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let was = state_kept(key)?
+    let at = rpcbin.Time { secs: router.now() }
+    let state = RemoteState { pubkey: key.clone(), checked_at: .Some(at), port: if was is .Some(w) { w.port } else { .None } }
+    try {
+        let (v, ms) = ask_router(key, "remoting", "access_mine", "{}")?
+        state.reachable = true
+        state.rtt_ms = ms
+        state.granted = .Some(std.json.decode<AccessMine>(v.encode()) catch { e => fail Asked { why: .Away("unreadable access_mine answer: $e") } })
+    } catch { Asked { why: .TooOld, ms } => { state.reachable = true; state.rtt_ms = ms; state.error = .Some(TOO_OLD) }, Asked { why, .. } => {
+        state.reachable = false
+        state.rtt_ms = 0
+        state.error = .Some(match why { .Refused(t) => t, .Away(t) => t, .TooOld => TOO_OLD })
+        state.unreachable_since = .Some(at)
+        if was is .Some(w) {
+            state.granted = w.granted.clone()
+            if !w.reachable && w.checked_at is .Some(_) { state.unreachable_since = if w.unreachable_since is .Some(t) { .Some(t) } else { w.checked_at }; state.unreachable_told = w.unreachable_told }
+        }
+    } }
+    // Somebody may have opened a port meanwhile.
+    if state_kept(key)? is .Some(now_) { state.port = now_.port }
+    router.keep_as("remote_state", key, std.json.encode(state))?
+    state
+}
+
+/// A new Hero here is asked at once; all of them, and what ran out, every quarter of an hour.
+pub fn rounds() needs {
+    router.Ports, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, Known, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let known: Vec<str> = []
+    let next = router.now() + FIRST_SECS
+    let owners: Vec<str> = []
+    let checked = false
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(3000000000) {
+            try {
+                tend_ports()?
+                let keys = [r.pubkey.clone() for r in store.all<RemoteRouter>()?]
+                let admins = router.users.admins()?
+                let all = router.now() >= next || admins != owners && router.now() >= next - ROUND_SECS + FIRST_SECS
+                if all { sweep()?; router.users.sweep()?; next = router.now() + ROUND_SECS; owners = admins.clone() }
+                if router.node_here() is .Some(f) {
+                    if !checked { router.users.check_proofs(f.key)?; checked = true }
+                    for k in keys {
+                        if until.is_cancelled() { break }
+                        if !all && known.contains(k) { continue }
+                        // As the person who owns this Hero first, so that what it may do there is asked after that.
+                        if !admins.is_empty() { let _ = router.users.connect_out(k) catch { rpcbin.Fault { .. } => router.users.UserConnected { user_key: "", until: rpcbin.Time { secs: 0 } } } }
+                        let _ = asked_now(k)?
+                    }
+                    known = keys
+                }
+            } catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("other Heroes: $text") }
+        }
+    }
+}
