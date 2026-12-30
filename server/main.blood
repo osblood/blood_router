@@ -89,7 +89,13 @@ priv const AI_WAITS: [str; 14] = ["aimodels/ai_chat", "aimodels/ai_embed", "aimo
 priv const AI_WRITES: [str; 6] = ["aimodels/ai_connection_set", "aimodels/ai_connection_delete", "aimodels/ai_model_set", "aimodels/ai_model_delete", "aimodels/ai_alias_set", "aimodels/ai_alias_delete"]
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
+/// Whether the sessions of this Hero are in our own table: in the place of hero_router. `HROUTER_OWN_SESSIONS=1` says it for a test.
+priv fn knows_sessions() -> bool needs { Box } { Box.facts().name == CONTRACT || Box.facts().own_sessions }
+
 priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { router.frames.Lines, router.messages.Post, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
+    fn own_session(session: Vec<u8>) -> Option<rpcbin.SessionInfo> fails { rpcbin.Fault } {
+        if knows_sessions() { .Some(router.sessions.own(session)?) } else { .None }
+    }
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         let_in(methods[index].full, who)?
         if short(methods[index].full).starts_with("signing/") {
@@ -513,6 +519,7 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
     needs { router.mesh.Wires, std.sys.Dns, Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
+        own_sessions: (std.sys.Env.var("HROUTER_OWN_SESSIONS") ?? "") == "1",
         name: name.clone(), stands_in: std.sys.Env.var("HROUTER_STANDS_IN") is .Some("1"),
         home: std.sys.Env.var("HOME") ?? "",
         user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: own_program(), pid: std.sys.Process.pid(),

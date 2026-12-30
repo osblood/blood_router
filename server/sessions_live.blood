@@ -136,6 +136,17 @@ pub layer SessionsApi.Live: SessionsApi needs { Table, router.frames.Lines, rout
     fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { need_id(rpc_session)?; Table.close(rpc_session.bytes) }
 }
 
+/// Who is behind a session, for this program in the place of hero_router: from our own table, and not over our own socket.
+/// There each call would take a second worker, and with all of them waiting for one nothing would move any more.
+pub fn own(session: Vec<u8>) -> rpcbin.SessionInfo needs { Table, router.remoting.Known, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let id = rpcbin.Bin { bytes: session.clone() }
+    let s = found(id)?
+    as_said(info(id, s.of, s.ends_at)?)?
+}
+
+/// The same bytes: both types are made from one definition.
+priv fn as_said(s: SessionInfo) -> rpcbin.SessionInfo fails { rpcbin.Fault } { rpcbin.unpack<rpcbin.SessionInfo>(rpcbin.pack(s)) catch { rpcbin.Malformed { .. } => fail store.refused("this session cannot be read") } }
+
 test "a session ends when nobody uses it, and after a day" {
     let s = Open { of: LocalSession {}, made: 1000, used: 1000, ends_at: 0 }
     assert !is_over(s, 1599) && is_over(s, 1600)
@@ -161,4 +172,13 @@ test "only a session for nobody else is this Hero, and keys are checked" {
         LocalSession { hero: .Some("") }, LocalSession { hero: .Some("../escape") },
     ]
     for w in wrong { assert (try { let _ = checked(w)?; false } catch { rpcbin.Fault { .. } => true }) }
+}
+
+test "a session is the same for a service and for this program" {
+    let s = SessionInfo { rpc_session: rpcbin.Bin { bytes: Vec.filled(16, 7) }, box: true, admin: true, user_key: .Some("ab"), vid: 5, flow: "f", lang: .Some("nl"), ends_at: rpcbin.Time { secs: 99 } }
+    let o = as_said(s)?
+    assert o.rpc_session.bytes == s.rpc_session.bytes && o.box && o.admin && !o.anonymous && o.user_key == s.user_key && o.vid == 5 && o.flow == "f" && o.lang == s.lang && o.ends_at.secs == 99
+    let l = LocalSession { r#service: "x", hero: .Some("h"), flow: "f", vid: 3, router_key: .Some("k"), anonymous: true }
+    let b = rpcbin.unpack<LocalSession>(rpcbin.pack(rpcbin.LocalSession { r#service: "x", hero: .Some("h"), flow: "f", vid: 3, router_key: .Some("k"), anonymous: true }))?
+    assert b.r#service == l.r#service && b.hero == l.hero && b.vid == 3 && b.router_key == l.router_key && b.anonymous && b.user_key is .None
 }
