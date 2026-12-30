@@ -1,0 +1,256 @@
+/// What a connection offers: every model that its `/models` lists, fetched on demand and kept. OpenRouter says much of each, a
+/// plain list only its id. And which provider of OpenRouter a route goes to first: the one that answered last, since that one
+/// has the start of the prompt in its cache.
+namespace router.aimodels
+
+priv const LISTS: str = "ai_catalog"
+priv const STICKY: str = "ai_sticky"
+priv const ENDPOINTS: str = "ai_endpoints"
+priv const DAY: i64 = 86400
+
+/// The header with the key of a connection. A secret may hold several keys with a comma between: they take turns.
+pub fn key_header(c: AiConnection) -> Option<(str, str, str)> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if c.key_name.is_empty() { return .None }
+    let kept = if router.secrets.find(c.key_name)? is .Some(k) { k.value.clone() } else { "" }
+    let pool: Vec<str> = []
+    for k in kept.split(",") { let one = k.trim().clone(); if !one.is_empty() && !pool.contains(one) { pool.push(one) } }
+    if pool.is_empty() { fail store.refused("secret `${c.key_name}` is not set") }
+    let one = pool[Windows.turn(c.key_name, pool.len())].clone()
+    .Some(if c.protocol == AiConnectionType.Anthropic { ("x-api-key", "", one) } else { ("Authorization", "Bearer ", one) })
+}
+
+/// JSON from below the address of a connection. A list is often public, so no key is no failure.
+priv fn fetch_json(c: AiConnection, path: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let url = "${address_of(c)}/$path"
+    let headers: Vec<(str, str)> = if c.protocol == AiConnectionType.Anthropic { [("anthropic-version", "2023-06-01")] } else { [] }
+    let a = router.web(router.WebAsk { address: url.clone(), headers, key: key_header(c) catch { rpcbin.Fault { .. } => .None }, secs }) catch { router.NoWeb { why, late, .. } => fail broke(if late { "$url: timed out" } else { "$url: $why" }) }
+    let text = a.text()
+    if a.status < 200 || a.status >= 300 { fail broke("$url: HTTP ${a.status}: ${text[0..std.num.min(text.len(), text.floor_char_boundary(300))]}") }
+    std.json.Value.parse(text) catch { _ => fail broke("$url: not JSON") }
+}
+
+priv fn number_in(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) { .Some(x) => if x.as_str() is .Some(s) { std.num.parse_f64(s) ?? 0.0 } else { x.as_f64() ?? 0.0 }, .None => 0.0 }
+}
+
+/// The entries of a list, by id. Prices are for a million tokens.
+pub fn parse_models(v: std.json.Value) -> Vec<AiCatalogModel> {
+    let all = if v.get_view("data") is .Some(d) { if d.is_array() { router.elements(d) } else { router.elements(v) } } else { router.elements(v) }
+    let out: Vec<AiCatalogModel> = []
+    for m in all {
+        let id = router.raw_text(m, "id")
+        if id.is_empty() { continue }
+        let (about, price) = (router.sub(m, "architecture"), router.sub(m, "pricing"))
+        let modality = router.raw_text(about, "modality")
+        let (kind, usable) = kind_from(id, modality)
+        out.push(AiCatalogModel { id, label: router.raw_text(m, "name"), modality, kind, usable, context_length: small((m.get("context_length") ?? std.json.Value.Null).as_u64() ?? 0),
+            price_prompt: (number_in(price, "prompt") * 1000000000.0).round() / 1000.0, price_output: (number_in(price, "completion") * 1000000000.0).round() / 1000.0, caps: caps_of(m) })
+    }
+    out.sort_by() { a, b => std.text.cmp(a.id, b.id) }
+    let once: Vec<AiCatalogModel> = []
+    for m in out { if once.is_empty() || once[once.len() - 1].id != m.id { once.push(m.clone()) } }
+    once
+}
+
+/// What an entry says the model can do; nothing when it says nothing, which is not "can do nothing".
+priv fn caps_of(m: std.json.Value) -> Option<AiModelCaps> {
+    if m.get_view("architecture") is .None && m.get_view("supported_parameters") is .None && m.get_view("reasoning") is .None { return .None }
+    let about = router.sub(m, "architecture")
+    let modality = router.raw_text(about, "modality")
+    let cut = modality.find("->") ?? modality.len()
+    let (into, from) = (modality[0..cut].clone(), modality[std.num.min(cut + 2, modality.len())..modality.len()].clone())
+    let (takes, gives) = (router.texts(router.sub(about, "input_modalities")), router.texts(router.sub(about, "output_modalities")))
+    let can = router.texts(router.sub(m, "supported_parameters"))
+    let think = router.sub(m, "reasoning")
+    let must = router.is_yes(think, "mandatory")
+    .Some(AiModelCaps {
+        tools: if can.is_empty() { modality.contains("text->text") } else { can.contains("tools") || can.contains("parallel_tool_calls") },
+        reasoning: must || router.raw_text(about, "tokenizer").contains("thinking") || router.is_yes(think, "default_enabled") || can.contains("reasoning") || can.contains("include_reasoning"),
+        reasoning_mandatory: must,
+        image_in: if takes.is_empty() { into.contains("image") } else { takes.contains("image") },
+        image_out: if gives.is_empty() { from.contains("image") } else { gives.contains("image") },
+        video_in: if takes.is_empty() { into.contains("video") } else { takes.contains("video") },
+        audio_in: if takes.is_empty() { into.contains("audio") } else { takes.contains("audio") },
+        json_mode: can.contains("response_format"), json_schema: can.contains("structured_outputs"),
+    })
+}
+
+priv const EMBEDDERS: [str; 12] = ["bge-", "bge_", "gte-", "gte_", "e5-", "e5_", "multilingual-e5", "minilm", "mpnet", "nomic-", "jina-", "snowflake-arctic"]
+
+priv fn last_part(id: str) -> str { let parts = id.split("/"); parts[parts.len() - 1].clone() }
+
+/// The kind of a model from what goes in and comes out, else from its id; and whether this router can call it.
+pub fn kind_from(id: str, modality: str) -> (AiModelType, bool) {
+    let low = id.lower()
+    if modality.is_empty() {
+        if low.contains("rerank") { return (.Rerank, true) }
+        let base = last_part(low)
+        let embeds = low.contains("embed") || base.contains("all-minilm") || (for p in EMBEDDERS { if base.starts_with(p) || base.contains("-$p") { break true } } else { false })
+        return (if embeds { .Embedding } else { .Completion }, true)
+    }
+    let cut = modality.find("->") ?? modality.len()
+    let (i, o) = if cut == modality.len() { ("text", "text") } else { (modality[0..cut].clone(), modality[cut + 2..modality.len()].clone()) }
+    if o.contains("embedding") { (.Embedding, i.contains("text")) }
+    else if low.contains("rerank") { (.Rerank, true) }
+    else if o.contains("video") { (.Video, true) }
+    else if o.contains("image") && !o.contains("text") { (.Image, true) }
+    else if i.contains("audio") && o.contains("audio") && low.contains("realtime") { (.Realtime, true) }
+    else if i.contains("audio") && !i.contains("text") && o.contains("text") { (.Stt, true) }
+    else if o.contains("audio") && !o.contains("text") { (.Tts, true) }
+    else if o.contains("image") { (.Image, true) }
+    else { (.Completion, i.contains("text") && o.contains("text")) }
+}
+
+/// A name for the profile of an id: its last part, with only the signs a name may have.
+priv fn name_from(id: str) -> str {
+    let out = ""
+    for c in last_part(id).lower().chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if good || (!out.is_empty() && (c == '_' || c == '.' || c == '-')) { out.push_char(c) } else if !out.is_empty() { out.push("-") }
+    }
+    if out.is_empty() { "model" } else { out }
+}
+
+priv fn kept_list(connection: str) -> Option<AiCatalog> needs { sql.Db } fails { rpcbin.Fault } {
+    let text = router.kept(LISTS, connection)? ?? { return .None }
+    let all = std.json.decode<Vec<AiCatalog>>("[$text]") ?? []
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// With the profile that uses each model, and today's idea of its kind.
+priv fn marked(c: AiCatalog) -> AiCatalog needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let models = store.all<AiModel>()?
+    let out = c.clone()
+    for i in 0..out.models.len() {
+        let (kind, usable) = kind_from(out.models[i].id, out.models[i].modality)
+        out.models[i].kind = kind
+        out.models[i].usable = usable
+        for m in models { if m.connection == c.connection && m.model == out.models[i].id { out.models[i].profile = m.name.clone() } }
+    }
+    out
+}
+
+/// Whether a kept list says that a model always reasons. Nothing is fetched for it.
+pub fn must_reason(connection: str, model: str) -> bool needs { sql.Db } fails { rpcbin.Fault } {
+    if kept_list(connection)? is .Some(c) { for m in c.models { if m.id == model && m.caps is .Some(k) { return k.reasoning_mandatory } } }
+    false
+}
+
+/// Fetches the list now. When that fails, the last good one stays and `error` says why.
+pub fn fetch_list(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(c) = named(store.all<AiConnection>()?, connection) else { fail missing("connection", connection) }
+    let list = kept_list(connection)? ?? AiCatalog { connection: connection.clone() }
+    if c.protocol == AiConnectionType.HeroVoice { fail store.refused("connection `${c.name}` speaks hero_voice, not a provider API") }
+    try {
+        list.models = parse_models(fetch_json(c, "models", 30)?)
+        list.fetched_at = .Some(rpcbin.Time { secs: router.now() })
+        list.error = if list.models.is_empty() { "the endpoint listed no models" } else { "" }
+    } catch { rpcbin.Fault { text, .. } => list.error = text }
+    router.keep_as(LISTS, connection, std.json.encode(list))?
+    marked(list)?
+}
+
+pub fn catalog_of(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    if named(store.all<AiConnection>()?, connection) is .None { fail missing("connection", connection) }
+    if kept_list(connection)? is .Some(c) && c.fetched_at is .Some(t) && t.secs > 0 { return marked(c)? }
+    fetch_list(connection)?
+}
+
+/// A model of the list as a profile. When there is one already, that one.
+pub fn add_from_list(req: AiCatalogAddArgs) -> AiModel needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let list = catalog_of(req.connection)?
+    let found: Option<AiCatalogModel> = .None
+    for m in list.models { if m.id == req.id { found = .Some(m.clone()) } }
+    let .Some(m) = found else { fail store.refused("connection `${req.connection}` does not list model `${req.id}`") }
+    let all = setup()?
+    if !m.profile.is_empty() { return named(all.models, m.profile) ?? { fail missing("model", m.profile) } }
+    if !m.usable { fail store.refused("model `${m.id}` is ${m.modality}: not a kind the router can call") }
+    let name = req.name.trim().clone()
+    if name.is_empty() {
+        let base = name_from(m.id)
+        name = base.clone()
+        let i = 1u64
+        while named(all.models, name) is .Some(_) || named(all.aliases, name) is .Some(_) { name = if i == 1 { "$base-${req.connection}" } else { "$base-${req.connection}-$i" }; i += 1 }
+    }
+    let sid = set_model(AiModel { name, kind: m.kind, model: m.id.clone(), connection: req.connection.clone() })?
+    store.get<AiModel>(sid)?
+}
+
+// Which provider first.
+
+/// `"Google AI Studio"` is `google-ai-studio`.
+priv fn slug(name: str) -> str {
+    let out = ""
+    for c in name.trim().lower().chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn kept_sticky(route: str) -> Option<AiSticky> needs { sql.Db } fails { rpcbin.Fault } {
+    let text = router.kept(STICKY, route)? ?? { return .None }
+    let all = std.json.decode<Vec<AiSticky>>("[$text]") ?? []
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// The provider that a route without a pinned one goes to first; "" when there is none, or its cache is cold by now.
+pub fn sticky_of(route: str) -> str needs { sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    if kept_sticky(route)? is .Some(s) && router.now() - s.at <= DAY { s.tag.clone() } else { "" }
+}
+
+/// `upstream` answered on this route.
+pub fn learn(route: str, upstream: str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let (model, pinned) = split_route(route)
+    if upstream.is_empty() || !pinned.is_empty() { return () }
+    let all = setup()?
+    let .Some(m) = named(all.models, model) else { return () }
+    let .Some(c) = named(all.connections, m.connection) else { return () }
+    if c.protocol != AiConnectionType.Openrouter { return () }
+    let now = router.now()
+    if kept_sticky(route)? is .Some(s) && s.upstream == upstream {
+        // The same again: its time is written at most once a minute.
+        if now - s.at >= 60 { router.keep_as(STICKY, route, std.json.encode(AiSticky { at: now, ..s.clone() }))? }
+        return ()
+    }
+    let tag = tag_of(c, m.model, upstream)?
+    router.keep_as(STICKY, route, std.json.encode(AiSticky { tag, upstream: upstream.clone(), at: now }))?
+}
+
+priv fn tag_in(all: Vec<AiEndpointTag>, upstream: str) -> str { for e in all { if e.name.lower() == upstream.lower() { return e.tag.clone() } }; "" }
+
+/// By what OpenRouter calls a provider. The list of a model is kept for a day, and a failed fetch is not tried again for an hour.
+priv fn tag_of(c: AiConnection, model: str, upstream: str) -> str needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let (key, now) = ("${c.name}/$model", router.now())
+    let have: AiEndpoints = std.json.decode<AiEndpoints>(router.kept(ENDPOINTS, key)? ?? "") ?? AiEndpoints { fetched_at: 0, list: [] }
+    let known = tag_in(have.list, upstream)
+    if now - have.fetched_at <= DAY && !known.is_empty() { return known }
+    if have.list.is_empty() && now - have.fetched_at < 3600 { return slug(upstream) }
+    let list: Vec<AiEndpointTag> = []
+    let v = fetch_json(c, "models/$model/endpoints", 5) catch { rpcbin.Fault { .. } => std.json.Value.Null }
+    for e in router.elements(router.sub(router.sub(v, "data"), "endpoints")) {
+        let name = router.raw_text(e, "provider_name")
+        if name.is_empty() { continue }
+        let tag = router.raw_text(e, "tag")
+        list.push(AiEndpointTag { tag: if tag.is_empty() { slug(name) } else { tag }, name })
+    }
+    if !list.is_empty() || have.list.is_empty() { router.keep_as(ENDPOINTS, key, std.json.encode(AiEndpoints { fetched_at: now, list: list.clone() }))? }
+    let tag = tag_in(list, upstream)
+    if tag.is_empty() { slug(upstream) } else { tag }
+}
+
+test "a list of models" {
+    let v = std.json.Value.parse("{\"data\":[{\"id\":\"b/embed-q5\",\"name\":\"E\",\"context_length\":1024,\"pricing\":{\"prompt\":\"0\"},\"architecture\":{\"modality\":\"text->embeddings\"}},{\"id\":\"a-mini\",\"pricing\":{\"prompt\":\"0.00000075\",\"completion\":\"0.0000045\"},\"architecture\":{\"modality\":\"text+image->text\"},\"supported_parameters\":[\"tools\"],\"reasoning\":{\"mandatory\":true}},{\"id\":\"plain\"}]}")?
+    let l = parse_models(v)
+    assert l.len() == 3 && l[0].id == "a-mini" && l[0].price_prompt == 0.75 && l[0].price_output == 4.5 && l[1].context_length == 1024 && l[1].kind == AiModelType.Embedding
+    assert l[0].caps is .Some(c) && c.tools && c.reasoning_mandatory && c.reasoning && c.image_in && !c.image_out
+    assert l[2].caps is .None && l[2].usable
+}
+
+test "a kind from what goes in and out" {
+    for (id, m, k) in [("tts-1", "text->audio", AiModelType.Tts), ("gemini-image", "text+image->text+image", AiModelType.Image), ("flux", "text->image", AiModelType.Image), ("sora-2", "text->video", AiModelType.Video),
+        ("gpt-realtime", "text+audio->text+audio", AiModelType.Realtime), ("bge-reranker-base", "", AiModelType.Rerank), ("bge-base-q3", "", AiModelType.Embedding), ("gte-multilingual-base", "", AiModelType.Embedding), ("qwen36", "", AiModelType.Completion)] {
+        assert kind_from(id, m).0 == k
+    }
+    assert name_from("Qwen/Qwen3 32B") == "qwen3-32b" && name_from("~openai/gpt") == "gpt" && slug("Google AI Studio") == "google-ai-studio"
+}

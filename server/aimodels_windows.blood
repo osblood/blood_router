@@ -1,0 +1,112 @@
+/// How each route did in its recent real calls. A window is the last 20 attempts of a route that are younger than 15 minutes,
+/// and a measure takes only the calls that can show it: the time to the first token a call with a small prompt, the speed of
+/// reading one with a big prompt, the speed of writing one with a long enough answer. It is in memory, and filled again from
+/// the call log at a start. A route that just failed is `down` for a while: it is tried last, never left out.
+namespace router.aimodels
+
+pub const WINDOW_CALLS: u64 = 20
+pub const WINDOW_SECS: i64 = 900
+/// Fewer than these, and the benchmark speaks.
+pub const MIN_SAMPLES: u32 = 3
+priv const BIG_PROMPT: u64 = 1000
+priv const MIN_OUTPUT: u64 = 32
+/// So many failures in a row make a route bad, whatever its speed.
+pub const FAILING_STREAK: u64 = 3
+
+pub struct Sample { pub at: i64, pub ok: bool = false, pub input: u64 = 0, pub output: u64 = 0, pub ttft_ms: u64 = 0, pub total_ms: u64 = 0, pub error: str = "" }
+
+pub fn Sample.latency(s: Sample) -> u64 { if s.ok && s.input < BIG_PROMPT { s.ttft_ms } else { 0 } }
+pub fn Sample.prompt_speed(s: Sample) -> u64 { if s.ok && s.input >= BIG_PROMPT && s.ttft_ms > 0 { s.input * 1000 / s.ttft_ms } else { 0 } }
+pub fn Sample.output_speed(s: Sample) -> u64 {
+    if !s.ok || s.output < MIN_OUTPUT || s.total_ms <= s.ttft_ms { return 0 }
+    s.output * 1000 / (s.total_ms - s.ttft_ms)
+}
+
+pub struct LiveView { pub stats: AiModelLive, pub failing: u64 = 0, pub last_error: str = "" }
+
+priv struct Down { priv route: str, priv until: i64 }
+pub struct Recent { priv windows: Map<str, Vec<Sample>> = Map.new(), priv downs: Vec<Down> = [], priv calls: u64 = 0, priv turns: Map<str, u64> = Map.new() }
+
+/// A call that was started and not waited for: what it is, and the request as JSON.
+pub struct Errand { pub kind: str, pub call_id: str, pub caller: str, pub asked: str }
+
+pub shareable service Windows {
+    fn note(route: str, s: Sample)
+    fn view(route: str, now: i64) -> LiveView
+    /// Every route that was tried.
+    fn routes() -> Vec<str>
+    fn mark_down(route: str, until: i64)
+    fn is_up(route: str)
+    fn is_down(route: str, now: i64) -> bool
+    /// Counts the calls since the start: for their names, and for when the log is cut.
+    fn next_call() -> u64
+    /// Whose turn it is among `n` keys of one secret.
+    fn turn(key: str, n: u64) -> u64
+    /// Work for later, that somebody follows by the id of its call.
+    fn hand_out(e: Errand)
+    fn take_errand(ns: u64) -> Option<Errand>
+}
+
+pub layer Windows.Kept(all: std.sync.Mutex<Recent>, due: std.sync.Channel<Errand>): Windows {
+    fn note(route: str, s: Sample) {
+        all.with { mut r =>
+            let q = r.windows.remove(route) ?? []
+            q.push(s.clone())
+            if q.len() > WINDOW_CALLS { q = q[q.len() - WINDOW_CALLS..q.len()].to_vec() }
+            r.windows.insert(route.clone(), q)
+        }
+    }
+    fn view(route: str, now: i64) -> LiveView {
+        let q = all.with { mut r => if r.windows.get_view(route) is .Some(q) { q.to_owned() } else { [] } }
+        summary(route, [s.clone() for s in q if now - s.at <= WINDOW_SECS])
+    }
+    fn routes() -> Vec<str> { all.with { mut r => [k.clone() for (k, _) in r.windows.entries()] } }
+    fn mark_down(route: str, until: i64) { all.with { mut r => r.downs = [d.clone() for d in r.downs if d.route != route]; r.downs.push(Down { route: route.clone(), until }) } }
+    fn is_up(route: str) { all.with { mut r => r.downs = [d.clone() for d in r.downs if d.route != route] } }
+    fn is_down(route: str, now: i64) -> bool { all.with { mut r => for d in r.downs { if d.route == route && d.until > now { break true } } else { false } } }
+    fn next_call() -> u64 { all.with { mut r => r.calls += 1; r.calls } }
+    fn turn(key: str, n: u64) -> u64 { all.with { mut r => let t = r.turns.get(key) ?? 0; r.turns.insert(key.clone(), t + 1); t % std.num.max(n, 1) } }
+    fn hand_out(e: Errand) { let _ = due.try_send(e.clone()) }
+    fn take_errand(ns: u64) -> Option<Errand> { if due.recv_timeout(ns) is .Ok(e) { .Some(e) } else { .None } }
+}
+
+/// The one in the middle, as Rust takes it.
+pub fn median(all: Vec<u64>) -> u64 {
+    if all.is_empty() { return 0 }
+    let v = all.clone()
+    v.sort()
+    v[v.len() / 2]
+}
+
+pub fn small(n: u64) -> u32 { std.num.min(n, 4294967295).to_u32() }
+
+pub fn summary(route: str, all: Vec<Sample>) -> LiveView {
+    let (model, provider) = split_route(route)
+    let lat = [s.latency() for s in all if s.latency() > 0]
+    let pro = [s.prompt_speed() for s in all if s.ok && s.input >= BIG_PROMPT && s.ttft_ms > 0]
+    let out = [s.output_speed() for s in all if s.ok && s.output >= MIN_OUTPUT && s.total_ms > s.ttft_ms]
+    let bad = [s.at for s in all if !s.ok]
+    let v = LiveView { stats: AiModelLive { route: route.clone(), model, provider, calls: small(all.len()), failures: small(bad.len()), latency_samples: small(lat.len()), latency_ms: small(median(lat)),
+        prompt_samples: small(pro.len()), throughput_prompt: small(median(pro)), output_samples: small(out.len()), throughput_output: small(median(out)) } }
+    let last: i64 = 0
+    for s in all { last = std.num.max(last, s.at) }
+    if !all.is_empty() { v.stats.last_call_at = .Some(rpcbin.Time { secs: last }) }
+    let i = all.len()
+    while i > 0 && !all[i - 1].ok {
+        if v.failing == 0 { v.last_error = all[i - 1].error.clone() }
+        v.failing += 1
+        i -= 1
+    }
+    v
+}
+
+test "a measure takes only the calls that show it" {
+    let a = Sample { at: 100, ok: true, input: 200, output: 10, ttft_ms: 500, total_ms: 600 }
+    let b = Sample { at: 101, ok: true, input: 4000, output: 400, ttft_ms: 2000, total_ms: 7000 }
+    assert a.latency() == 500 && a.prompt_speed() == 0 && a.output_speed() == 0
+    assert b.latency() == 0 && b.prompt_speed() == 2000 && b.output_speed() == 80
+    let v = summary("m@p/x", [Sample { at: 1, error: "old" }, a, Sample { at: 103, error: "a" }, Sample { at: 104, error: "b" }])
+    assert v.failing == 2 && v.last_error == "b" && v.stats.calls == 4 && v.stats.failures == 3 && v.stats.latency_samples == 1 && v.stats.provider == "p/x"
+}
+
+pub fn nothing_yet() -> Recent { Recent {} }

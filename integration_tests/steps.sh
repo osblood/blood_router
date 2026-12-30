@@ -16,6 +16,10 @@ except ValueError: pass
 sys.exit(0 if ($3) else 1)"; then good=$((good + 1)); echo "ok    $1"; else echo "WRONG $1: ${2:0:400}"; exit 1; fi
 }
 
+# What is published for every Hero is merged in at the start: its models, and plain settings such as where the farm is.
+for _ in $(seq 40); do [ "$(call aimodels ai_alias_list)" = "[]" ] || break; sleep 0.5; done
+sleep 0.5
+
 is "every service that answers has our method ids" "$("$BIN" services | grep -c 'OTHER IDS' || true)" "a == 0"
 is "its state" "$(call router router_status)" "a['services_healthy'] >= 3 and a['services_total'] == a['services_healthy'] + a['services_inactive']"
 is "itself" "$(call router router_info)" "a['version'] == '0.1.0' and a['pid'] > 1 and a['db_bytes'] > 0"
@@ -307,7 +311,7 @@ is "a stream that is not there" "$(at /local/hero_proc/api/logs/nope)" "str(a).s
 
 # The build farm, which hero_router can reach. Nothing is installed or built: hero_router is never installed by such a job, and
 # for a repository that is not there the farm is not asked to build.
-is "it knows no farm at first" "$(call servicedir freshness_list '{"args":{"names":["hero_router"]}}')" "a[0]['verdict'] == 'unknown' and 'HERO_BUILD_FARM' in a[0]['note'] and a[0]['installed']"
+is "it knows the farm that is published" "$(call servicedir freshness_list '{"args":{"names":["hero_router"]}}')" "a[0]['verdict'] != 'unknown' and a[0]['installed']"
 FARM=$(lab secrets get HERO_BUILD_FARM)
 call secrets secret_set "{\"data\":{\"key\":\"HERO_BUILD_FARM\",\"value\":\"$FARM\"}}" >/dev/null
 NAMES='{"args":{"names":["hero_router","hero_db","hero_proc","blood_planner","hero_navigator_server","lhumina_code/hero_planner","test_nope","test_nope/test_nope"]}}'
@@ -319,5 +323,28 @@ is "the same again is the same job" "$(call servicedir ensure_run '{"req":{"name
 is "one is good and one is not" "$(call servicedir ensure_wait "{\"req\":{\"job_id\":\"$E\",\"timeout_ms\":25000}}")" "a['phase'] == 'error' and a['total'] == 2 and a['done'] == 1 and a['failed'] == 1 and a['items'][0]['step'] in ('done', 'skipped') and 'build_missing is off' in a['items'][1]['detail']"
 is "with its lines" "$(call servicedir job_lines "{\"cursor\":{\"job_id\":\"$E\",\"since\":0}}")" "a[0].startswith('-- ensure hero_router, test_nope/test_nope on ') and a[-1] == '-- ensure finished: 1 of 2 ready, 1 failed'"
 is "no such job" "$(call servicedir ensure_get '{"job_id":"test_nope"}')" "'No such ensure job' in a"
+
+# The models. What is published is merged in at the start and has made the first rows; ours start with test_ and go again.
+ai() { call aimodels "$@"; }
+row() { ai "$1" "{\"data\":$2}" | tr -d '"'; }
+is "the published setup is there" "{\"c\":$(ai ai_connection_list_full),\"m\":$(ai ai_model_list_full),\"r\":$(ai ai_role_list)}" "len(a['c']) > 1 and len(a['m']) > 3 and len(a['r']) > 3 and all(m['connection'] in [c['name'] for c in a['c']] for m in a['m'])"
+is "nothing differs from it" "$(ai ai_defaults_plan)" "a['changes'] == []"
+C=$(row ai_connection_set '{"name":"test_none","endpoint":"http://127.0.0.1:9/v1","protocol":"openai","key_name":"TEST_NO_KEY"}')
+is "a connection, by its name too" "$(ai ai_connection_get '{"sid":"test_none"}')" "a['sid'] == '$C' and a['endpoint'] == 'http://127.0.0.1:9/v1'"
+is "a name that is none" "$(row ai_connection_set '{"name":"Test None","endpoint":"http://x","protocol":"openai"}')" "a.startswith('error -32602') and 'must match' in a"
+is "a model needs its connection" "$(row ai_model_set '{"name":"test_m","kind":"completion","model":"x","connection":"test_nope"}')" "a.startswith('error -32002')"
+M=$(row ai_model_set '{"name":"test_m","kind":"completion","model":"x/y","connection":"test_none"}')
+A=$(row ai_alias_set '{"name":"test_role","models":["test_m"],"latency_max":500}')
+is "a role that nobody measured" "$(ai ai_resolve '{"req":{"name":"test_role"}}')" "a['alias'] and a['chain'] == ['test_m'] and a['candidates'][0]['verdict'] == 'untested'"
+is "what is unknown has no route" "$(ai ai_resolve '{"req":{"name":"test_nope"}}')" "a == 'error -32002: no alias or model named \`test_nope\`'"
+for ms in 900 900 900; do ai ai_call_report "{\"req\":{\"route\":\"test_m\",\"ok\":true,\"input_tokens\":10,\"output_tokens\":100,\"ttft_ms\":$ms,\"total_ms\":2000}}" >/dev/null; done
+is "its last calls judge it" "$(ai ai_resolve '{"req":{"name":"test_role"}}')" "a['candidates'][0]['verdict'] == 'fail' and a['candidates'][0]['reason'] == 'latency 900 ms > 500 ms (live)' and a['candidates'][0]['source'] == 'live'"
+is "and are in its window" "$(ai ai_model_live '{"model":"test_m"}')" "len(a) == 1 and a[0]['calls'] == 3 and a[0]['latency_ms'] == 900"
+is "the health of a role" "$(ai ai_roles_health)" "[r['state'] for r in a if r['role'] == 'test_role'] == ['answering']"
+is "a list that does not come says why" "$(ai ai_catalog_get '{"connection":"test_none"}')" "a['models'] == [] and 'http://127.0.0.1:9/v1/models' in a['error']"
+is "a connection in use stays" "$(ai ai_connection_delete "{\"sid\":\"$C\"}")" "a.startswith('error -32602') and 'test_m' in a"
+is "a model in use too" "$(ai ai_model_delete "{\"sid\":\"$M\"}")" "a.startswith('error -32602') and 'test_role' in a"
+is "in order they go" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(ai ai_model_delete "{\"sid\":\"$M\"}") $(ai ai_connection_delete "{\"sid\":\"$C\"}")" "a == 'true true true'"
+is "no call was made" "$(ai ai_call_count '{"req":{}}') $(ai ai_call_totals '{"req":{}}')" "a.startswith('0 ') and '\"calls\": 0' in a.replace(':0', ': 0').replace(':  ', ': ')"
 
 echo "$good steps are good"

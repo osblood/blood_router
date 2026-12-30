@@ -1,0 +1,176 @@
+/// Requests to the web, by the `curl` of the system: it has the TLS that others have looked at, which Blood's own has not.
+/// A key goes to it in the environment of the child, never on its command line, where everybody on this machine can read it;
+/// the body goes over its standard input. An address `unix://<socket>.sock/<path>` is a service of this Hero.
+namespace router
+
+pub struct WebAsk {
+    pub address: str,
+    /// "" is GET without a body, POST with one.
+    pub verb: str = "",
+    pub headers: Vec<(str, str)> = [],
+    /// The header with a key in it: its name, what stands before the key, and the key.
+    pub key: Option<(str, str, str)> = .None,
+    pub body: Vec<u8> = [],
+    pub body_kind: str = "application/json",
+    pub secs: u64 = 30,
+    pub follow: bool = false,
+}
+
+pub struct WebAnswer { pub status: u64 = 0, pub head: str = "", pub body: Vec<u8> = [] }
+/// `connected`: something was at the other end.
+pub struct NoWeb { pub why: str, pub connected: bool = false, pub late: bool = false }
+
+pub fn WebAnswer.text(a: WebAnswer) -> str { std.text.from_utf8_lossy(a.body) }
+
+/// The first value of a header of an answer.
+pub fn header_in(head: str, name: str) -> str {
+    let want = name.lower()
+    for line in head.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if at > 0 && line[0..at].lower() == want { return line[at + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// The socket and the address behind it, of `unix://`.
+priv fn behind(address: str) -> Option<(str, str)> {
+    if !address.starts_with("unix://") { return .None }
+    let rest = address[7..address.len()]
+    let at = rest.find(".sock") catch { std.NotFound => return .None }
+    .Some((rest[0..at + 5].clone(), rest[at + 5..rest.len()].clone()))
+}
+
+priv fn command_of(q: WebAsk) -> std.sys.Command {
+    let args: Vec<str> = ["-q", "-g", "-sS", "-i", "-N", "--proto", "=http,https", "--suppress-connect-headers", "--connect-timeout", "10", "--max-time", "${q.secs}"]
+    if q.follow { args.append_move(["-L", "--max-redirs", "5"]) }
+    let env: Vec<str> = []
+    if !q.verb.is_empty() { args.append_move(["-X", q.verb.clone()]) }
+    for (k, v) in q.headers { args.append_move(["-H", "$k: $v"]) }
+    if q.key is .Some(k) {
+        args.append_move(["--variable", "%HERO_KEY", "--expand-header", "${k.0}: ${k.1}{{HERO_KEY}}"])
+        env.push("HERO_KEY=${k.2}")
+    }
+    // An `Expect` would only cost a round trip.
+    if !q.body.is_empty() { args.append_move(["-H", "Content-Type: ${q.body_kind}", "-H", "Expect:", "--data-binary", "@-"]) }
+    if behind(q.address) is .Some(b) { args.append_move(["--unix-socket", b.0.clone(), "--url", "http://localhost${b.1}"]) } else { args.append_move(["--url", q.address.clone()]) }
+    std.sys.Command { args, env: .Some(env), ..std.sys.command("curl") }
+}
+
+/// An answer that is still coming.
+pub struct Wire { priv child: std.sys.PipeChild, priv rx: std.bytes.Bytes, pub status: u64, pub head: str }
+
+/// Sends it, and waits for the head of the answer.
+pub fn open_wire(q: WebAsk, first_ns: u64) -> Wire needs { std.sys.Process, std.sys.Clock } fails { NoWeb } {
+    let child = std.sys.spawn_stdin(command_of(q)) catch { std.sys.IoError { kind, .. } => fail NoWeb { why: "curl: $kind" } }
+    // One that closes early says why in its answer.
+    std.sys.PipeChild.write_all(mut child, q.body) ?? ()
+    std.sys.PipeChild.close_stdin(mut child)
+    let w = Wire { child: move child, rx: std.bytes.Bytes.new(), status: 0, head: "" }
+    let until = std.sys.Clock.wall().ns + first_ns.to_i64()
+    loop {
+        // An answer that only announces another (100, or one that is followed) goes.
+        let at = head_end(w.rx.view_of(), 0)
+        if at > 0 {
+            let head = std.text.from_utf8_lossy(w.rx.view_of()[0..at].to_vec())
+            let status = status_of(head)
+            let rest = w.rx.view_of()[at..w.rx.len()].to_vec()
+            w.rx = std.bytes.Bytes.new()
+            w.rx.push_bytes(rest)
+            if status < 200 || (q.follow && status >= 300 && status < 400 && !header_in(head, "location").is_empty()) { continue }
+            w.status = status
+            w.head = head
+            return move w
+        }
+        let left = until - std.sys.Clock.wall().ns
+        let n: Option<u64> = if left <= 0 { .None } else { more(mut w, left.to_u64()) }
+        match n {
+            .None => { std.sys.PipeChild.abort(move w.child); fail NoWeb { why: "no answer in ${first_ns / 1000000000} s", connected: true, late: true } },
+            .Some(k) => if k == 0 { fail end_of(move w) },
+        }
+    }
+}
+
+priv fn head_end(b: [u8], from: u64) -> u64 {
+    for i in from..b.len() { if b[i] == 10 && i >= 3 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return i + 1 } }
+    0
+}
+
+priv fn status_of(head: str) -> u64 {
+    let first = head.split("\r\n")[0].split(" ")
+    if first.len() < 2 { 0 } else { std.text.parse_u64(first[1]) ?? 0 }
+}
+
+/// Reads what comes, at most so long: nothing when it takes longer, 0 at the end.
+priv fn more(mut w: Wire, ns: u64) -> Option<u64> needs { std.sys.Process } {
+    try { .Some(std.sys.PipeChild.read_within(mut w.child, mut w.rx, ns)?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+}
+
+/// What `curl` says of it when it is over: nothing when all came.
+priv fn end_of(move w: Wire) -> NoWeb needs { std.sys.Process } {
+    let out = std.sys.PipeChild.close(move w.child) catch { std.sys.IoError { kind, .. } => return NoWeb { why: "curl: $kind", connected: true } }
+    let code = if out.status is .Code(c) { c } else { 1 }
+    let said = out.stderr.trim()
+    let at = said.find(") ") ?? 0
+    let why = if at > 0 { said[at + 2..said.len()].clone() } else { said.clone() }
+    // 5 and 6: no such name; 7: nobody there; 35, 60: no secure line.
+    let nobody: Vec<i64> = [5, 6, 7, 35, 60]
+    NoWeb { why: if code == 0 { "" } else { why }, connected: !nobody.contains(code.to_i64()), late: code == 28 }
+}
+
+/// The next line of the body, without its end; nothing at the end of the answer.
+pub fn next_line(mut w: Wire, gap_ns: u64) -> Option<str> needs { std.sys.Process } fails { NoWeb } {
+    let from: u64 = 0
+    loop {
+        let b = w.rx.view_of()
+        for i in from..b.len() {
+            if b[i] != 10 { continue }
+            let line = std.text.from_utf8_lossy(b[0..if i > 0 && b[i - 1] == 13 { i - 1 } else { i }].to_vec())
+            let rest = b[i + 1..b.len()].to_vec()
+            w.rx = std.bytes.Bytes.new()
+            w.rx.push_bytes(rest)
+            return .Some(line)
+        }
+        from = w.rx.len()
+        match more(mut w, gap_ns) {
+            .None => fail NoWeb { why: "nothing came for ${gap_ns / 1000000000} s", connected: true, late: true },
+            .Some(n) => if n == 0 {
+                if w.rx.is_empty() { return .None }
+                let last = std.text.from_utf8_lossy(w.rx.view_of().to_vec())
+                w.rx = std.bytes.Bytes.new()
+                return .Some(last)
+            },
+        }
+    }
+}
+
+/// Stops it, wherever it is.
+pub fn end_wire(move w: Wire) needs { std.sys.Process } { std.sys.PipeChild.abort(move w.child) }
+
+/// All that is left of the body.
+pub fn rest_of(move w: Wire, most: u64) -> Vec<u8> needs { std.sys.Process } fails { NoWeb } {
+    loop {
+        if w.rx.len() > most { end_wire(move w); fail NoWeb { why: "the answer is longer than $most bytes", connected: true } }
+        match more(mut w, 3600000000000) { .None => break, .Some(n) => if n == 0 { break } }
+    }
+    let all = w.rx.view_of().to_vec()
+    let e = end_of(move w)
+    if !e.why.is_empty() { fail e }
+    all
+}
+
+priv const WEB_MOST: u64 = 268435456
+
+/// The whole answer, whatever its status.
+pub fn web(q: WebAsk) -> WebAnswer needs { std.sys.Process, std.sys.Clock } fails { NoWeb } {
+    let w = open_wire(q, (q.secs + 1) * 1000000000)?
+    let (status, head) = (w.status, w.head.clone())
+    WebAnswer { status, head, body: rest_of(move w, WEB_MOST)? }
+}
+
+test "what curl is told, without the key" {
+    let c = command_of(WebAsk { address: "unix:///x/rest.sock/v1/models?a=1", key: .Some(("Authorization", "Bearer ", "test-key")), body: [1u8] })
+    let line = std.text.join(c.args, " ")
+    assert !line.contains("test-key") && line.contains("Bearer {{HERO_KEY}}") && line.ends_with("--unix-socket /x/rest.sock --url http://localhost/v1/models?a=1")
+    assert c.env == Option.Some(["HERO_KEY=test-key"])
+    assert header_in("HTTP/1.1 200 OK\r\nX-Y:  z \r\n\r\n", "x-y") == "z" && status_of("HTTP/2 404\r\n") == 404
+}

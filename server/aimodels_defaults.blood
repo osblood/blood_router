@@ -1,0 +1,225 @@
+/// The published setup, and how it meets ours. It is a merge of three: what was published when we last looked (`base`) tells
+/// a record that follows the forge from one that somebody here changed. Nothing marks a record as local: being other is the
+/// mark. `ai_defaults_reset` takes every published record back.
+namespace router.aimodels
+
+pub const DEFAULTS: str = "https://forge.ourworld.tf/api/v1/repos/coopcloud/coopcloud_configs/raw/router/defaults.toml?ref=development"
+
+pub struct Changes { pub added: Vec<str> = [], pub updated: Vec<str> = [], pub removed: Vec<str> = [], pub kept: Vec<str> = [] }
+
+/// A plain value that every Hero gets as a secret when it has none of that name. The file is public, so it is never a credential.
+@derive(std.Json) pub struct GivenSecret { pub name: str = "", pub value: str = "", pub description: str = "" }
+@derive(std.Json) priv struct Given { priv secrets: Vec<GivenSecret> = [] }
+
+pub fn parse_setup(text: str) -> AiConfig fails { rpcbin.Fault } {
+    let json = store.toml_as_json(text) catch { store.BadToml { line, what } => fail broke("$DEFAULTS: not an AI setup: line ${line + 1}: $what") }
+    let s: AiConfig = std.json.decode<AiConfig>(json) catch { e => fail broke("$DEFAULTS: not an AI setup: $e") }
+    s
+}
+
+pub fn parse_given(text: str) -> Vec<GivenSecret> fails { rpcbin.Fault } {
+    let all = (std.json.decode<Given>(store.toml_as_json(text) ?? "") ?? Given {}).secrets
+    for i in 0..all.len() {
+        let n = all[i].name
+        let good = !n.is_empty() && n.byte(0) >= 'A' && n.byte(0) <= 'Z'
+        for j in 0..n.len() { let c = n.byte(j); if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { good = false } }
+        if !good { fail broke("$DEFAULTS: [[secrets]]: secret `$n`: the name must be UPPER_SNAKE_CASE ([A-Z][A-Z0-9_]*)") }
+        for j in 0..i { if all[j].name == n { fail broke("$DEFAULTS: [[secrets]]: secret `$n` is listed twice") } }
+    }
+    all
+}
+
+/// One kind. `reset`: every published record comes back. Gives what followed the forge and is not there any more, and what is new.
+priv fn merge_kind<T: Profile + std.Json + std.Clone>(ours: Vec<T>, theirs: Vec<T>, base: Vec<T>, reset: bool, mut out: Changes) -> (Vec<T>, Vec<T>, Vec<str>) {
+    let next: Vec<T> = []
+    let gone: Vec<T> = []
+    let new: Vec<str> = []
+    for r in ours {
+        let n = Profile.name(r)
+        let t = named(theirs, n)
+        let follows = if reset && t is .Some(_) { true } else if named(base, n) is .Some(b) { same(r, b) } else { false }
+        match t {
+            .Some(x) => {
+                if follows { if !same(r, x) { out.updated.push(n) }; next.push(x.clone()) }
+                else { if !same(r, x) { out.kept.push(n) }; next.push(r.clone()) }
+            },
+            .None => if follows { gone.push(r.clone()) } else { next.push(r.clone()) },
+        }
+    }
+    for t in theirs {
+        let n = Profile.name(t)
+        if !reset && named(base, n) is .Some(_) { continue }
+        if named(next, n) is .None { next.push(t.clone()); new.push(n) }
+    }
+    (next, gone, new)
+}
+
+/// A record that the forge dropped stays while one that stays uses it. Models and aliases share their names: a sync adds
+/// nothing over a name of ours, a reset takes ours away.
+pub fn merge(ours: AiConfig, theirs: AiConfig, base: AiConfig, reset: bool) -> (AiConfig, Changes) {
+    let out = Changes {}
+    let (connections, gone_c, new_c) = merge_kind(ours.connections, theirs.connections, base.connections, reset, mut out)
+    let (models, gone_m, new_m) = merge_kind(ours.models, theirs.models, base.models, reset, mut out)
+    let (aliases, gone_a, new_a) = merge_kind(ours.aliases, theirs.aliases, base.aliases, reset, mut out)
+    if reset {
+        let dropped = [m.name.clone() for m in models if named(theirs.aliases, m.name) is .Some(_)]
+        models = [m.clone() for m in models if !dropped.contains(m.name)]
+        let left: Vec<AiAlias> = []
+        out.removed = dropped.clone()
+        for a in aliases {
+            let still = [n.clone() for n in a.models if !dropped.contains(n)]
+            if named(theirs.models, a.name) is .Some(_) || still.is_empty() { out.removed.push(a.name.clone()) } else { left.push(AiAlias { models: still, ..a.clone() }) }
+        }
+        aliases = left
+    } else {
+        let clash_m = [n.clone() for n in new_m if named(aliases, n) is .Some(_)]
+        let clash_a = [n.clone() for n in new_a if named(models, n) is .Some(_) && !clash_m.contains(n)]
+        models = [m.clone() for m in models if !clash_m.contains(m.name)]
+        aliases = [a.clone() for a in aliases if !clash_a.contains(a.name)]
+        new_m = [n.clone() for n in new_m if !clash_m.contains(n)]
+        new_a = [n.clone() for n in new_a if !clash_a.contains(n)]
+        out.kept.append_move(clash_m.clone())
+        out.kept.append_move(clash_a.clone())
+    }
+    for a in gone_a { out.removed.push(a.name.clone()) }
+    for m in gone_m {
+        if (for a in aliases { if a.models.contains(m.name) { break true } } else { false }) { out.kept.push(m.name.clone()); models.push(m.clone()) } else { out.removed.push(m.name.clone()) }
+    }
+    for c in gone_c {
+        if (for m in models { if m.connection == c.name { break true } } else { false }) { out.kept.push(c.name.clone()); connections.push(c.clone()) } else { out.removed.push(c.name.clone()) }
+    }
+    out.added = new_c
+    out.added.append_move(new_m.clone())
+    out.added.append_move(new_a.clone())
+    (AiConfig { connections, models, aliases }, out)
+}
+
+// What a reset would do.
+
+priv fn field_word(k: str) -> str {
+    match k { "endpoint" => "address", "disabled" => "switched on or off", "secret" | "api_key_secret" | "key_secret" => "key secret", "model" => "model id", _ => k.clone() }
+}
+
+priv fn names_in(v: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(x) = v else { return .None }
+    if !x.is_array() { return .None }
+    let names = router.texts(x)
+    if names.len() == x.len() { .Some(names) } else { .None }
+}
+
+/// The fields that differ, in words; of a list, what came and went.
+priv fn differs<T: std.Json>(a: T, b: T) -> str {
+    let (x, y) = (bare(a), bare(b))
+    let keys = [m.key.clone() for m in x]
+    for m in y { if !keys.contains(m.key) { keys.push(m.key.clone()) } }
+    keys.sort()
+    let out: Vec<str> = []
+    for k in keys {
+        let (va, vb) = (field_of(x, k), field_of(y, k))
+        if (if va is .Some(v) { std.json.encode(v) } else { "" }) == (if vb is .Some(v) { std.json.encode(v) } else { "" }) { continue }
+        if names_in(va) is .Some(na) && names_in(vb) is .Some(nb) {
+            let parts = ["$n added" for n in nb if !na.contains(n)]
+            for n in na { if !nb.contains(n) { parts.push("$n taken out") } }
+            if parts.is_empty() { parts.push("${field_word(k)} in another order") }
+            out.append_move(parts.clone())
+        } else { out.push(field_word(k)) }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn field_of(all: Vec<router.Named>, key: str) -> Option<std.json.Value> { for m in all { if m.key == key { return .Some(m.node.clone()) } }; .None }
+
+priv fn plan_kind<T: Profile + std.Json + std.Clone>(kind: AiDefaultsRecord, was: Vec<T>, next: Vec<T>, theirs: Vec<T>, mut out: AiDefaultsPlan) {
+    for n in next {
+        let name = Profile.name(n)
+        match named(was, name) {
+            .None => out.changes.push(AiDefaultsChange { kind, name, change: .Added }),
+            .Some(c) => {
+                if !same(c, n) { out.changes.push(AiDefaultsChange { kind, name, change: .Changed, detail: differs(c, n) }) }
+                else if named(theirs, name) is .Some(_) { out.unchanged += 1 }
+                else { out.changes.push(AiDefaultsChange { kind, name, change: .Stays, detail: "not in the defaults" }) }
+            },
+        }
+    }
+    for c in was { if named(next, Profile.name(c)) is .None { out.changes.push(AiDefaultsChange { kind, name: Profile.name(c), change: .Removed }) } }
+}
+
+pub fn plan_of(was: AiConfig, next: AiConfig, theirs: AiConfig) -> AiDefaultsPlan {
+    let out = AiDefaultsPlan { source: DEFAULTS }
+    plan_kind(.Connection, was.connections, next.connections, theirs.connections, mut out)
+    plan_kind(.Model, was.models, next.models, theirs.models, mut out)
+    plan_kind(.Alias, was.aliases, next.aliases, theirs.aliases, mut out)
+    let sorted: Vec<AiDefaultsChange> = []
+    for a in [AiDefaultsAction.Changed, AiDefaultsAction.Added, AiDefaultsAction.Removed, AiDefaultsAction.Stays] { for c in out.changes { if c.change == a { sorted.push(c.clone()) } } }
+    out.changes = sorted
+    out
+}
+
+priv const BASE: str = "ai_defaults"
+
+priv fn base_setup() -> AiConfig needs { sql.Db } fails { rpcbin.Fault } { std.json.decode<AiConfig>(router.kept(BASE, "base")? ?? "{}") ?? AiConfig {} }
+
+/// Merges what was published into the rows. All or nothing: a setup that is not good stays out.
+pub fn take_defaults(text: str, reset: bool) -> Changes needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let theirs = parse_setup(text)?
+    check_setup(theirs) catch { rpcbin.Fault { text: why, .. } => fail broke("$DEFAULTS: $why; none of it loaded") }
+    let (next, out) = merge(setup()?, theirs, base_setup()?, reset)
+    check_setup(next) catch { rpcbin.Fault { text: why, .. } => fail broke("$DEFAULTS merged into the AI setup: $why; none of it loaded") }
+    if out.added.len() + out.updated.len() + out.removed.len() > 0 { replace_setup(next)? }
+    router.keep_as(BASE, "base", std.json.encode(theirs))?
+    out
+}
+
+pub fn planned(text: str) -> AiDefaultsPlan needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let theirs = parse_setup(text)?
+    check_setup(theirs) catch { rpcbin.Fault { text: why, .. } => fail broke("$DEFAULTS: $why") }
+    let was = setup()?
+    let (next, _) = merge(was, theirs, base_setup()?, true)
+    plan_of(was, next, theirs)
+}
+
+/// What stands at the address, as it is.
+priv fn published() -> str needs { std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let a = router.web(router.WebAsk { address: DEFAULTS, follow: true }) catch { router.NoWeb { why, .. } => fail broke("$DEFAULTS: $why") }
+    if a.status != 200 { fail broke("$DEFAULTS: HTTP ${a.status}") }
+    a.text()
+}
+
+/// The merge as one write.
+priv fn take_in_one(text: str, reset: bool) -> Changes needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { take_defaults(text, reset)? } }? } catch {
+        rpcbin.Fault { status, code, text: why, data } => fail rpcbin.Fault { status, code, text: why, data },
+        e => fail store.broken(e),
+    }
+}
+
+/// Fetches what is published and merges it. A secret that this Hero has already is never written over.
+pub fn sync_defaults(reset: bool) -> Changes needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    let text = published()?
+    let given = parse_given(text)?
+    let out = take_in_one(text, reset)?
+    for g in given {
+        if g.value.trim().is_empty() || router.secrets.find(g.name)? is .Some(_) { continue }
+        let _ = router.secrets.write([router.secrets.Kept { key: g.name.clone(), value: g.value.clone(), description: g.description.clone(), created_at: router.secrets.now_ms(), updated_at: router.secrets.now_ms(), version: 1 }])?
+        std.sys.Stdio.eprintln("AI defaults: secret ${g.name} set from the published defaults")
+    }
+    out
+}
+
+pub fn planned_now() -> AiDefaultsPlan needs { sql.Db, store.Place, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } { planned(published()?)? }
+
+priv const SYNC_EVERY: u64 = 3600000000000
+
+/// At the start and every hour.
+pub fn follow_defaults() needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        loop {
+            try {
+                let c = sync_defaults(false)?
+                if c.added.len() + c.updated.len() + c.removed.len() > 0 { std.sys.Stdio.eprintln("AI defaults: ${c.added.len()} added, ${c.updated.len()} updated, ${c.removed.len()} removed, ${c.kept.len()} kept as they were changed here") }
+            } catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("AI defaults: $text") }
+            if until.wait_timeout(SYNC_EVERY) { break }
+        }
+    }
+}

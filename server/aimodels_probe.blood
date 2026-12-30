@@ -1,0 +1,4 @@
+/// The test of a model.
+namespace router.aimodels
+
+pub fn test_route(m: AiModel, pinned: str, req: AiModelTestArgs) -> AiModelBenchmark fails { rpcbin.Fault } { rpcbin.not_made("ai_model_test")? }

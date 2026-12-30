@@ -1,0 +1,112 @@
+/// The log of the calls: what was measured, never what was said. The newest 5000 stay.
+namespace router.aimodels
+
+priv const KEEP_CALLS: u64 = 5000
+
+priv const CALL_TABLE: str = "
+CREATE TABLE IF NOT EXISTS router_ai_call (
+    call_id    TEXT PRIMARY KEY,
+    started_at INTEGER NOT NULL,
+    said       TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS router_ai_call_time ON router_ai_call (started_at);
+CREATE TABLE IF NOT EXISTS router_ai_bench (
+    model     TEXT NOT NULL,
+    provider  TEXT NOT NULL,
+    tested_at INTEGER NOT NULL,
+    took      INTEGER NOT NULL,
+    said      TEXT NOT NULL,
+    PRIMARY KEY (model, provider, tested_at, took)
+) WITHOUT ROWID;
+"
+
+@derive(sql.Row) priv struct Told { priv said: str }
+
+/// Makes the tables, cuts the log, and fills the windows from the calls that are young enough.
+pub fn open_calls() needs { Windows, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    sql.exec_script(CALL_TABLE) catch { e => fail store.broken(e) }
+    cut_log()?
+    let since = router.now() - WINDOW_SECS
+    let young = sql"SELECT said FROM router_ai_call WHERE started_at >= $since ORDER BY started_at".query_as<Told>() catch { e => fail store.broken(e) }
+    for c in read_calls(young) {
+        for a in c.attempts {
+            let answered = a.error.is_empty() && a.model == c.model && a.provider == c.provider
+            Windows.note(route_of(a.model, a.provider), Sample { at: c.started_at.secs, ok: a.error.is_empty(), input: if answered { c.input_tokens.to_u64() } else { 0 }, output: if answered { c.output_tokens.to_u64() } else { 0 },
+                ttft_ms: a.ttft_ms.to_u64(), total_ms: a.total_ms.to_u64(), error: a.error.clone() })
+        }
+    }
+}
+
+priv fn read_calls(rows: Vec<Told>) -> Vec<AiCallRecord> {
+    let out: Vec<AiCallRecord> = []
+    for r in rows { let c: Vec<AiCallRecord> = std.json.decode<Vec<AiCallRecord>>("[${r.said}]") ?? []; out.append_move(move c) }
+    out
+}
+
+pub fn keep_call(c: AiCallRecord) needs { sql.Db } fails { rpcbin.Fault } {
+    let (id, at, said) = (c.call_id.clone(), c.started_at.secs, std.json.encode(c))
+    let _ = sql"INSERT INTO router_ai_call (call_id, started_at, said) VALUES ($id, $at, $said) ON CONFLICT (call_id) DO UPDATE SET started_at = excluded.started_at, said = excluded.said".exec() catch { e => fail store.broken(e) }
+}
+
+pub fn cut_log() needs { sql.Db } fails { rpcbin.Fault } {
+    let _ = sql"DELETE FROM router_ai_call WHERE call_id IN (SELECT call_id FROM router_ai_call ORDER BY started_at DESC, call_id DESC LIMIT -1 OFFSET $KEEP_CALLS)".exec() catch { e => fail store.broken(e) }
+}
+
+pub fn call_of(id: str) -> AiCallRecord needs { sql.Db } fails { rpcbin.Fault } {
+    let rows = sql"SELECT said FROM router_ai_call WHERE call_id = $id".query_as<Told>() catch { e => fail store.broken(e) }
+    let all = read_calls(rows)
+    if all.is_empty() { fail missing("call", id) }
+    all[0].clone()
+}
+
+/// Those that the filters let through, the newest first.
+pub fn calls_like(r: AiCallListArgs) -> Vec<AiCallRecord> needs { sql.Db } fails { rpcbin.Fault } {
+    let since = if r.since is .Some(t) { t.secs } else { -1 }
+    let rows = sql"SELECT said FROM router_ai_call WHERE started_at >= $since ORDER BY started_at DESC, call_id DESC".query_as<Told>() catch { e => fail store.broken(e) }
+    let who = r.caller ?? ""
+    [c.clone() for c in read_calls(rows) if (r.name.is_empty() || c.name == r.name) && (r.model.is_empty() || c.model == r.model || route_of(c.model, c.provider) == r.model)
+        && (who.is_empty() || c.caller == who) && (if r.status is .Some(s) { c.status == s } else { true })]
+}
+
+pub fn totals_of(all: Vec<AiCallRecord>) -> AiCallTotals {
+    let t = AiCallTotals { calls: all.len() }
+    let shares: Vec<AiCostShare> = []
+    let (first, whole): (Vec<u64>, Vec<u64>) = ([], [])
+    for c in all {
+        if c.status == AiCallStatus.Failed { t.failed += 1 }
+        t.input_tokens += c.input_tokens.to_u64()
+        t.output_tokens += c.output_tokens.to_u64()
+        t.cached_tokens += c.cached_tokens.to_u64()
+        t.cost_usd += c.cost_usd
+        if c.error.is_empty() && c.total_ms > 0 { first.push(c.ttft_ms.to_u64()); whole.push(c.total_ms.to_u64()) }
+        let known: Option<u64> = for i in 0..shares.len() { if shares[i].name == c.name { break .Some(i) } } else { .None }
+        if known is .Some(i) { shares[i].cost_usd += c.cost_usd } else { shares.push(AiCostShare { name: c.name.clone(), cost_usd: c.cost_usd }) }
+    }
+    t.ttft_median_ms = small(median(first))
+    t.total_median_ms = small(median(whole))
+    shares.sort_by() { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { std.text.cmp(a.name, b.name) } }
+    t.top_cost = [s.clone() for s in shares[0..std.num.min(shares.len(), 2)] if s.cost_usd > 0.0]
+    t
+}
+
+// Benchmarks.
+
+pub fn keep_benchmark(b: AiModelBenchmark) needs { sql.Db } fails { rpcbin.Fault } {
+    let (model, provider, at, took, said) = (b.model.clone(), b.provider.clone(), b.tested_at.secs, b.duration_ms.to_i64(), std.json.encode(b))
+    let _ = sql"INSERT OR REPLACE INTO router_ai_bench (model, provider, tested_at, took, said) VALUES ($model, $provider, $at, $took, $said)".exec() catch { e => fail store.broken(e) }
+}
+
+/// The newest first; of every model when it is "".
+pub fn benchmarks_of(model: str) -> Vec<AiModelBenchmark> needs { sql.Db } fails { rpcbin.Fault } {
+    let rows = sql"SELECT said FROM router_ai_bench WHERE $model = '' OR model = $model ORDER BY tested_at DESC, model, provider".query_as<Told>() catch { e => fail store.broken(e) }
+    let out: Vec<AiModelBenchmark> = []
+    for r in rows { let b: Vec<AiModelBenchmark> = std.json.decode<Vec<AiModelBenchmark>>("[${r.said}]") ?? []; out.append_move(move b) }
+    out
+}
+
+/// Those of routes that are still there stay.
+pub fn drop_benchmarks(model: str, keep: Vec<str>) needs { sql.Db } fails { rpcbin.Fault } {
+    let gone: Vec<str> = []
+    for b in benchmarks_of(model)? { if !keep.contains(b.provider) && !gone.contains(b.provider) { gone.push(b.provider.clone()) } }
+    for p in gone { let _ = sql"DELETE FROM router_ai_bench WHERE model = $model AND provider = $p".exec() catch { e => fail store.broken(e) } }
+}

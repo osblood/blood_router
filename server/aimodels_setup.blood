@@ -1,0 +1,415 @@
+/// The setup of AI: connections, model profiles and aliases, with what must be true of them. They are rows, and every write
+/// is one transaction (`in_one_go` in main.blood), so what one write checks another cannot break.
+namespace router.aimodels
+
+pub const SERVICE_SCHEME: str = "service:"
+pub const PEER_SCHEME: str = "peer:"
+/// The AI broker of a Hero: where a connection without an endpoint goes.
+priv const BROKER: str = "hero_broker_ai"
+
+/// What all three kinds have.
+pub trait Profile {
+    fn word() -> str
+    fn name(x: Self) -> str
+    fn sid(x: Self) -> str
+    fn with_sid(x: Self, sid: Option<str>, made: Option<str>) -> Self
+    fn made(x: Self) -> Option<str>
+}
+
+impl Profile for AiConnection {
+    fn word() -> str { "connection" }
+    fn name(x: Self) -> str { x.name.clone() }
+    fn sid(x: Self) -> str { x.sid.clone() ?? "" }
+    fn with_sid(x: Self, sid: Option<str>, made: Option<str>) -> Self { AiConnection { sid: sid.clone(), created_at: made.clone(), ..x.clone() } }
+    fn made(x: Self) -> Option<str> { x.created_at.clone() }
+}
+impl Profile for AiModel {
+    fn word() -> str { "model" }
+    fn name(x: Self) -> str { x.name.clone() }
+    fn sid(x: Self) -> str { x.sid.clone() ?? "" }
+    fn with_sid(x: Self, sid: Option<str>, made: Option<str>) -> Self { AiModel { sid: sid.clone(), created_at: made.clone(), ..x.clone() } }
+    fn made(x: Self) -> Option<str> { x.created_at.clone() }
+}
+impl Profile for AiAlias {
+    fn word() -> str { "alias" }
+    fn name(x: Self) -> str { x.name.clone() }
+    fn sid(x: Self) -> str { x.sid.clone() ?? "" }
+    fn with_sid(x: Self, sid: Option<str>, made: Option<str>) -> Self { AiAlias { sid: sid.clone(), created_at: made.clone(), ..x.clone() } }
+    fn made(x: Self) -> Option<str> { x.created_at.clone() }
+}
+
+pub fn missing(kind: str, name: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: "no $kind named `$name`" } }
+pub fn broke(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: text.clone() } }
+
+/// The word of a kind as it goes over the wire.
+pub fn word_of<T: std.Json>(x: T) -> str { let s = std.json.encode(x); s[1..s.len() - 1].clone() }
+
+/// All of it, by name.
+pub fn setup() -> AiConfig needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let c = AiConfig { connections: store.all<AiConnection>()?, models: store.all<AiModel>()?, aliases: store.all<AiAlias>()? }
+    c.connections.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    c.models.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    c.aliases.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    c
+}
+
+pub fn named<T: Profile + std.Clone>(all: Vec<T>, name: str) -> Option<T> { for x in all { if Profile.name(x) == name { return .Some(x.clone()) } }; .None }
+priv fn by_id<T: Profile + std.Clone>(all: Vec<T>, id: str) -> Option<T> {
+    for x in all { if !id.is_empty() && Profile.sid(x) == id { return .Some(x.clone()) } }
+    named(all, id)
+}
+
+// The rules.
+
+priv fn is_good_name(n: str) -> bool {
+    for i in 0..n.len() { let c = n.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '_' || c == '.' || c == '-'))) { return false } }
+    !n.is_empty()
+}
+
+pub fn need_name(kind: str, n: str) fails { rpcbin.Fault } { if !is_good_name(n) { fail store.refused("$kind name `$n` must match [a-z0-9][a-z0-9_.-]*") } }
+
+priv const PEER_FORM: str = "must be peer:<64-hex router key>/<service>/<socket>"
+
+/// Key, service and socket of `peer:<key>/<service>/<socket>`.
+pub fn peer_of(endpoint: str) -> (str, str, str) fails { rpcbin.Fault } {
+    if !endpoint.starts_with(PEER_SCHEME) { fail store.refused(PEER_FORM) }
+    let rest = endpoint[PEER_SCHEME.len()..endpoint.len()].clone()
+    let parts: Vec<str> = [p.clone() for p in rest.split("/")]
+    if parts.len() != 3 { fail store.refused(PEER_FORM) }
+    if (router.router_key(parts[0]) ?? "") != parts[0] { fail store.refused("`${parts[0]}` is not a router key (64 lowercase hex); $PEER_FORM") }
+    need_name("service", parts[1])?
+    need_name("socket", parts[2])?
+    (parts[0].clone(), parts[1].clone(), parts[2].clone())
+}
+
+/// Service and socket of `service:<name>/<socket>`.
+priv fn service_of(endpoint: str) -> Option<(str, str)> {
+    if !endpoint.starts_with(SERVICE_SCHEME) { return .None }
+    let rest = endpoint[SERVICE_SCHEME.len()..endpoint.len()]
+    let at = rest.find("/") catch { std.NotFound => return .None }
+    let (name, socket) = (rest[0..at].clone(), rest[at + 1..rest.len()].clone())
+    if is_good_name(name) && is_good_name(socket) { .Some((name, socket)) } else { .None }
+}
+
+pub fn check_connection(c: AiConnection) fails { rpcbin.Fault } {
+    need_name("connection", c.name)?
+    if c.endpoint.starts_with(PEER_SCHEME) {
+        let _ = peer_of(c.endpoint) catch { rpcbin.Fault { text, .. } => fail store.refused("connection `${c.name}`: endpoint `${c.endpoint}`: $text") }
+    } else if !(c.endpoint.is_empty() || c.endpoint.starts_with("https://") || c.endpoint.starts_with("http://") || c.endpoint.starts_with("unix://") || service_of(c.endpoint) is .Some(_)) {
+        fail store.refused("connection `${c.name}`: endpoint must be an http(s) or unix:// URL, service:<name>/<socket>, peer:<64-hex router key>/<service>/<socket>, or \"\" ($BROKER, or hero_voice for a hero_voice connection), got `${c.endpoint}`")
+    }
+    for i in 0..c.key_name.len() {
+        let b = c.key_name.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { fail store.refused("connection `${c.name}`: key_name `${c.key_name}` must be a secret name ([A-Z0-9_]*)") }
+    }
+}
+
+/// Which protocols can do which kinds.
+pub fn serves(p: AiConnectionType, k: AiModelType) -> bool {
+    match k {
+        .Completion => p != AiConnectionType.HeroVoice,
+        .Decision => p == AiConnectionType.Openrouter,
+        .Stt | .Tts => p != AiConnectionType.Anthropic,
+        _ => p == AiConnectionType.Openai || p == AiConnectionType.Openrouter,
+    }
+}
+
+priv fn need_provider(tag: str) fails { rpcbin.Fault } {
+    let slashes = 0u64
+    let good = !tag.is_empty() && !tag.starts_with("/") && !tag.ends_with("/")
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
+        if c == '/' { slashes += 1 }
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/') { good = false }
+    }
+    if !good || slashes > 1 { fail store.refused("provider `$tag` is not an OpenRouter provider tag like `makora/fp8` or `deepseek`") }
+}
+
+pub fn check_model(m: AiModel, c: AiConnection) fails { rpcbin.Fault } {
+    need_name("model", m.name)?
+    if m.model.trim().is_empty() { fail store.refused("model `${m.name}`: model id is empty") }
+    if !serves(c.protocol, m.kind) { fail store.refused("model `${m.name}`: the ${word_of(c.protocol)} connection cannot serve a ${word_of(m.kind)} model") }
+    if !m.providers.is_empty() && c.protocol != AiConnectionType.Openrouter { fail store.refused("model `${m.name}`: providers can only be pinned on an openrouter connection") }
+    if !m.providers.is_empty() && m.kind != AiModelType.Completion { fail store.refused("model `${m.name}`: providers can only be pinned for completion models") }
+    for i in 0..m.providers.len() {
+        need_provider(m.providers[i])?
+        for j in 0..i { if m.providers[j] == m.providers[i] { fail store.refused("model `${m.name}` lists provider `${m.providers[i]}` twice") } }
+    }
+}
+
+pub fn check_alias(a: AiAlias, models: Vec<AiModel>) fails { rpcbin.Fault } {
+    need_name("alias", a.name)?
+    if a.models.is_empty() { fail store.refused("alias `${a.name}` lists no models") }
+    let t = a.thinking ?? ""
+    let efforts: Vec<str> = ["", "off", "low", "medium", "high"]
+    if !efforts.contains(t) { fail store.refused("alias `${a.name}`: thinking `$t` is not off, low, medium or high") }
+    if named(models, a.name) is .Some(_) { fail store.refused("`${a.name}` is already a model profile; an alias needs another name") }
+    for i in 0..a.models.len() { for j in 0..i { if a.models[j] == a.models[i] { fail store.refused("alias `${a.name}` lists `${a.models[i]}` twice") } } }
+}
+
+/// A role has one kind: who asks `embed` for vectors never lands on a chat model.
+pub fn check_kinds(a: AiAlias, models: Vec<AiModel>) fails { rpcbin.Fault } {
+    let first: Option<AiModel> = .None
+    for n in a.models {
+        let .Some(m) = named(models, n) else { continue }
+        if first is .Some(f) { if f.kind != m.kind { fail store.refused("alias `${a.name}` mixes kinds: `${f.name}` is ${word_of(f.kind)}, `${m.name}` is ${word_of(m.kind)}; a role holds one kind") } } else { first = .Some(m) }
+    }
+}
+
+/// The kind of an alias; none when its models are gone or of more than one.
+pub fn kind_of_alias(a: AiAlias, models: Vec<AiModel>) -> Option<AiModelType> {
+    let kind: Option<AiModelType> = .None
+    for n in a.models { if named(models, n) is .Some(m) { if kind is .Some(k) { if k != m.kind { return .None } } else { kind = .Some(m.kind) } } }
+    kind
+}
+
+/// A setup as a whole.
+pub fn check_setup(s: AiConfig) fails { rpcbin.Fault } {
+    once(s.connections)?
+    once(s.models)?
+    once(s.aliases)?
+    for c in s.connections { check_connection(c)? }
+    for m in s.models {
+        let .Some(c) = named(s.connections, m.connection) else { fail store.refused("model `${m.name}`: no connection named `${m.connection}`") }
+        check_model(m, c)?
+    }
+    for a in s.aliases {
+        check_alias(a, s.models)?
+        check_kinds(a, s.models)?
+        for n in a.models { if named(s.models, n) is .None { fail store.refused("alias `${a.name}`: no model named `$n`") } }
+    }
+}
+
+priv fn once<T: Profile>(all: Vec<T>) fails { rpcbin.Fault } {
+    for i in 0..all.len() { for j in 0..i { if Profile.name(all[i]) == Profile.name(all[j]) { fail store.refused("${Profile.word<T>()} `${Profile.name(all[i])}` is listed twice") } } }
+}
+
+// Writing.
+
+/// The row that `x` replaces: that of its sid, else that of its name. A name that another row has is refused.
+priv fn before<T: Profile + std.Clone>(all: Vec<T>, x: T, what: str) -> Option<T> fails { rpcbin.Fault } {
+    let sid = Profile.sid(x)
+    if sid.is_empty() { return named(all, Profile.name(x)) }
+    let old: Option<T> = .None
+    for o in all { if Profile.sid(o) == sid { old = .Some(o.clone()) } }
+    if old is .None { fail missing(Profile.word<T>(), sid) }
+    if named(all, Profile.name(x)) is .Some(o) { if Profile.sid(o) != sid { fail store.refused("another $what is already named `${Profile.name(x)}`") } }
+    old
+}
+
+priv fn at_row<T: Profile + std.Clone>(x: T, old: Option<T>) -> T { if old is .Some(o) { Profile.with_sid(x, .Some(Profile.sid(o)), Profile.made(o)) } else { Profile.with_sid(x, .None, .None) } }
+
+pub fn set_connection(c: AiConnection) -> str needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    check_connection(c)?
+    let all = setup()?
+    let old = before(all.connections, c, "connection")?
+    if old is .Some(p) { if p.name != c.name { for m in all.models { if m.connection == p.name { fail store.refused("connection `${p.name}` is used by model `${m.name}`; it cannot be renamed") } } } }
+    for m in all.models {
+        if m.connection != c.name { continue }
+        if !m.providers.is_empty() && c.protocol != AiConnectionType.Openrouter { fail store.refused("connection `${c.name}`: model `${m.name}` pins providers, which only an openrouter connection can do") }
+        if !serves(c.protocol, m.kind) { fail store.refused("connection `${c.name}`: model `${m.name}` is a ${word_of(m.kind)} model, which a ${word_of(c.protocol)} connection cannot serve") }
+    }
+    store.set<AiConnection>(at_row(c, old))?
+}
+
+pub fn set_model(m: AiModel) -> str needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let all = setup()?
+    if named(all.aliases, m.name) is .Some(_) { fail store.refused("`${m.name}` is already an alias; a model profile needs another name") }
+    let .Some(c) = named(all.connections, m.connection) else { fail missing("connection", m.connection) }
+    check_model(m, c)?
+    let old = before(all.models, m, "model profile")?
+    if old is .Some(p) { if p.name != m.name { for a in all.aliases { if a.models.contains(p.name) { fail store.refused("model `${p.name}` is listed by alias `${a.name}`; it cannot be renamed") } } } }
+    let next = [o.clone() for o in all.models if o.name != m.name]
+    next.push(m.clone())
+    for a in all.aliases { if a.models.contains(m.name) { check_kinds(a, next)? } }
+    // A measurement is of one model at one connection over one route.
+    if old is .Some(o) {
+        let keep = if o.model != m.model || o.connection != m.connection || o.kind != m.kind { [] } else { providers_of(m) }
+        drop_benchmarks(o.name, keep)?
+    }
+    store.set<AiModel>(at_row(m, old))?
+}
+
+pub fn set_alias(a: AiAlias) -> str needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let all = setup()?
+    check_alias(a, all.models)?
+    for n in a.models { if named(all.models, n) is .None { fail missing("model", n) } }
+    check_kinds(a, all.models)?
+    let old = before(all.aliases, a, "alias")?
+    store.set<AiAlias>(at_row(a, old))?
+}
+
+priv fn drop_connection(id: str) -> bool needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let all = setup()?
+    let .Some(c) = by_id(all.connections, id) else { return false }
+    let users = [m.name.clone() for m in all.models if m.connection == c.name]
+    if !users.is_empty() { fail store.refused("connection `${c.name}` is used by model(s) ${std.text.join(users, ", ")}") }
+    store.delete<AiConnection>(Profile.sid(c))?
+}
+
+priv fn drop_model(id: str) -> bool needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let all = setup()?
+    let .Some(m) = by_id(all.models, id) else { return false }
+    let users = [a.name.clone() for a in all.aliases if a.models.contains(m.name)]
+    if !users.is_empty() { fail store.refused("model `${m.name}` is listed by alias(es) ${std.text.join(users, ", ")}") }
+    drop_benchmarks(m.name, [])?
+    store.delete<AiModel>(Profile.sid(m))?
+}
+
+priv fn drop_alias(id: str) -> bool needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let .Some(a) = by_id(store.all<AiAlias>()?, id) else { return false }
+    store.delete<AiAlias>(Profile.sid(a))?
+}
+
+/// Makes the rows hold `next`. Aliases go first and connections last, so nothing points at a row that is gone.
+pub fn replace_setup(next: AiConfig) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let was = setup()?
+    write_all(was.connections, next.connections)?
+    write_all(was.models, next.models)?
+    write_all(was.aliases, next.aliases)?
+    drop_all(was.aliases, next.aliases)?
+    drop_all(was.models, next.models)?
+    drop_all(was.connections, next.connections)?
+}
+
+priv fn write_all<T: Profile + store.Row + store.Rules + store.Obin + std.Json + std.Clone + std.Storable>(was: Vec<T>, next: Vec<T>) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    for x in next {
+        let old = named(was, Profile.name(x))
+        if old is .Some(o) { if same(o, x) { continue } }
+        let _ = store.set<T>(at_row(x, old))?
+    }
+}
+
+priv fn drop_all<T: Profile + store.Row + std.Clone>(was: Vec<T>, next: Vec<T>) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for x in was { if named(next, Profile.name(x)) is .None { let _ = store.delete<T>(Profile.sid(x))? } }
+}
+
+/// What a record says, without what its row adds: by the name of the field.
+pub fn bare<T: std.Json>(x: T) -> Vec<router.Named> { [m.clone() for m in router.members(std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null) if m.key != "sid" && m.key != "created_at" && m.key != "updated_at" && !(m.node is .Null)] }
+
+pub fn same<T: std.Json>(a: T, b: T) -> bool {
+    let (x, y) = (bare(a), bare(b))
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].key != y[i].key || std.json.encode(x[i].node) != std.json.encode(y[i].node) { return false } }
+    true
+}
+
+// Routes.
+
+/// `<model>`, or `<model>@<provider>` when a profile pins one.
+pub fn route_of(model: str, provider: str) -> str { if provider.is_empty() { model.clone() } else { "$model@$provider" } }
+pub fn split_route(route: str) -> (str, str) { let at = route.find("@") catch { std.NotFound => return (route.clone(), "") }; (route[0..at].clone(), route[at + 1..route.len()].clone()) }
+/// `[""]`: none is pinned, and OpenRouter chooses.
+pub fn providers_of(m: AiModel) -> Vec<str> { if m.providers.is_empty() { [""] } else { m.providers.clone() } }
+
+/// Where a connection is: an address of the web, or `unix://<socket>/<path>`. Another Hero is reached through hero_router, since
+/// this router has no network of its own.
+pub fn address_of(c: AiConnection) -> str needs { router.Box } {
+    if c.endpoint.is_empty() { return "unix://${router.Box.sockets()}/$BROKER/rest.sock/v1" }
+    let (key, name, socket) = peer_of(c.endpoint) catch { rpcbin.Fault { .. } => ("", "", "") }
+    if !key.is_empty() { return "unix://${router.Box.sockets()}/hero_router/rpc.sock/$key/$name/$socket/v1" }
+    if service_of(c.endpoint) is .Some(s) { return "unix://${router.Box.sockets()}/${s.0}/${s.1}.sock/v1" }
+    let out = c.endpoint.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+// Every field can be asked for, not only one with an index: there are few rows.
+
+priv fn text_fits(f: Option<rpcbin.TextFilter>, x: str) -> bool { if f is .Some(q) { q.passes(x) } else { true } }
+priv fn one_fits(f: Option<rpcbin.TextFilter>, all: Vec<str>) -> bool { if f is .Some(q) { for x in all { if q.passes(x) { break true } } else { false } } else { true } }
+priv fn word_fits(f: Option<rpcbin.WordFilter>, x: str) -> bool { if f is .Some(q) { q.passes(x) } else { true } }
+priv fn number_fits(f: Option<rpcbin.NumFilter>, x: u32) -> bool { if f is .Some(q) { q.passes(x.to_f64()) } else { true } }
+
+priv fn connection_like(params: Option<AiConnectionFindParams>) -> Vec<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let f = params ?? AiConnectionFindParams {}
+    [Profile.sid(c) for c in setup()?.connections if text_fits(f.name, c.name) && text_fits(f.endpoint, c.endpoint) && word_fits(f.protocol, word_of(c.protocol)) && text_fits(f.key_name, c.key_name)
+        && text_fits(f.description, c.description) && (if f.disabled is .Some(q) { q.passes(c.disabled) } else { true })]
+}
+priv fn model_like(params: Option<AiModelFindParams>) -> Vec<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let f = params ?? AiModelFindParams {}
+    [Profile.sid(m) for m in setup()?.models if text_fits(f.name, m.name) && word_fits(f.kind, word_of(m.kind)) && text_fits(f.model, m.model) && text_fits(f.connection, m.connection) && one_fits(f.providers, m.providers)]
+}
+priv fn alias_like(params: Option<AiAliasFindParams>) -> Vec<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let f = params ?? AiAliasFindParams {}
+    [Profile.sid(a) for a in setup()?.aliases if text_fits(f.name, a.name) && one_fits(f.models, a.models) && number_fits(f.latency_max, a.latency_max) && number_fits(f.throughput_min_prompt, a.throughput_min_prompt)
+        && number_fits(f.throughput_min_output, a.throughput_min_output) && text_fits(f.thinking, a.thinking ?? "")]
+}
+
+/// The rows, with the rules around every write. A record is found by its sid or by its name.
+pub layer AimodelsRows.Checked: AimodelsRows needs { AimodelsRows, sql.Db, store.Place, std.sys.Clock, std.sys.Fs } {
+    fn ai_connection_set(data: AiConnection) -> str fails { rpcbin.Fault } { set_connection(data)? }
+    fn ai_connection_get(sid: str) -> AiConnection fails { rpcbin.Fault } { by_id(setup()?.connections, sid) ?? { fail missing("connection", sid) } }
+    fn ai_connection_delete(sid: str) -> bool fails { rpcbin.Fault } { drop_connection(sid)? }
+    fn ai_connection_list() -> std.Vec<str> fails { rpcbin.Fault } { [Profile.sid(c) for c in setup()?.connections] }
+    fn ai_connection_list_full() -> std.Vec<AiConnection> fails { rpcbin.Fault } { setup()?.connections.clone() }
+    fn ai_connection_exists(sid: str) -> bool fails { rpcbin.Fault } { by_id(setup()?.connections, sid) is .Some(_) }
+    fn ai_connection_find(params: std.Option<AiConnectionFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { connection_like(params)? }
+    fn ai_connection_page(req: std.Option<AiConnectionPageReq>) -> SidPage fails { rpcbin.Fault } {
+        let r = req ?? AiConnectionPageReq {}
+        let w = store.window(connection_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_MOST)?
+        SidPage { sids: w.sids.clone(), total: .Some(w.total), next_offset: w.next }
+    }
+    fn ai_connection_page_full(req: std.Option<AiConnectionPageReq>) -> AiConnectionPageResult fails { rpcbin.Fault } {
+        let r = req ?? AiConnectionPageReq {}
+        let w = store.window(connection_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_FULL_MOST)?
+        let all = setup()?.connections
+        let items: std.Vec<AiConnection> = []
+        for sid in w.sids { if by_id(all, sid) is .Some(x) { items.push(x) } }
+        AiConnectionPageResult { items, total: .Some(w.total), next_offset: w.next }
+    }
+
+    fn ai_model_set(data: AiModel) -> str fails { rpcbin.Fault } { set_model(data)? }
+    fn ai_model_get(sid: str) -> AiModel fails { rpcbin.Fault } { by_id(setup()?.models, sid) ?? { fail missing("model", sid) } }
+    fn ai_model_delete(sid: str) -> bool fails { rpcbin.Fault } { drop_model(sid)? }
+    fn ai_model_list() -> std.Vec<str> fails { rpcbin.Fault } { [Profile.sid(m) for m in setup()?.models] }
+    fn ai_model_list_full() -> std.Vec<AiModel> fails { rpcbin.Fault } { setup()?.models.clone() }
+    fn ai_model_exists(sid: str) -> bool fails { rpcbin.Fault } { by_id(setup()?.models, sid) is .Some(_) }
+    fn ai_model_find(params: std.Option<AiModelFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { model_like(params)? }
+    fn ai_model_page(req: std.Option<AiModelPageReq>) -> SidPage fails { rpcbin.Fault } {
+        let r = req ?? AiModelPageReq {}
+        let w = store.window(model_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_MOST)?
+        SidPage { sids: w.sids.clone(), total: .Some(w.total), next_offset: w.next }
+    }
+    fn ai_model_page_full(req: std.Option<AiModelPageReq>) -> AiModelPageResult fails { rpcbin.Fault } {
+        let r = req ?? AiModelPageReq {}
+        let w = store.window(model_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_FULL_MOST)?
+        let all = setup()?.models
+        let items: std.Vec<AiModel> = []
+        for sid in w.sids { if by_id(all, sid) is .Some(x) { items.push(x) } }
+        AiModelPageResult { items, total: .Some(w.total), next_offset: w.next }
+    }
+
+    fn ai_alias_set(data: AiAlias) -> str fails { rpcbin.Fault } { set_alias(data)? }
+    fn ai_alias_get(sid: str) -> AiAlias fails { rpcbin.Fault } { by_id(setup()?.aliases, sid) ?? { fail missing("alias", sid) } }
+    fn ai_alias_delete(sid: str) -> bool fails { rpcbin.Fault } { drop_alias(sid)? }
+    fn ai_alias_list() -> std.Vec<str> fails { rpcbin.Fault } { [Profile.sid(a) for a in setup()?.aliases] }
+    fn ai_alias_list_full() -> std.Vec<AiAlias> fails { rpcbin.Fault } { setup()?.aliases.clone() }
+    fn ai_alias_exists(sid: str) -> bool fails { rpcbin.Fault } { by_id(setup()?.aliases, sid) is .Some(_) }
+    fn ai_alias_find(params: std.Option<AiAliasFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { alias_like(params)? }
+    fn ai_alias_page(req: std.Option<AiAliasPageReq>) -> SidPage fails { rpcbin.Fault } {
+        let r = req ?? AiAliasPageReq {}
+        let w = store.window(alias_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_MOST)?
+        SidPage { sids: w.sids.clone(), total: .Some(w.total), next_offset: w.next }
+    }
+    fn ai_alias_page_full(req: std.Option<AiAliasPageReq>) -> AiAliasPageResult fails { rpcbin.Fault } {
+        let r = req ?? AiAliasPageReq {}
+        let w = store.window(alias_like(r.filter)?, r.offset, r.limit, r.order == std.Option.Some(PageOrder.SidDesc), store.PAGE_FULL_MOST)?
+        let all = setup()?.aliases
+        let items: std.Vec<AiAlias> = []
+        for sid in w.sids { if by_id(all, sid) is .Some(x) { items.push(x) } }
+        AiAliasPageResult { items, total: .Some(w.total), next_offset: w.next }
+    }
+
+    fn export(dir: str) -> i64 fails { rpcbin.Fault } { AimodelsRows.export(dir)? }
+    /// As in hero_router: connections first, so a model finds its own.
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } {
+        let n = 0
+        for (_, r) in store.folder_rows<AiConnection>(dir) { if r is .Ok(c) { n += try { let _ = set_connection(AiConnection { sid: .None, ..c.clone() })?; 1 } catch { rpcbin.Fault { .. } => 0 } } }
+        for (_, r) in store.folder_rows<AiModel>(dir) { if r is .Ok(m) { n += try { let _ = set_model(AiModel { sid: .None, ..m.clone() })?; 1 } catch { rpcbin.Fault { .. } => 0 } } }
+        for (_, r) in store.folder_rows<AiAlias>(dir) { if r is .Ok(a) { n += try { let _ = set_alias(AiAlias { sid: .None, ..a.clone() })?; 1 } catch { rpcbin.Fault { .. } => 0 } } }
+        n
+    }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { fail router.secrets.no_diff("apply") }
+    fn plan(dir: str) -> i64 fails { rpcbin.Fault } { fail router.secrets.no_diff("plan") }
+}

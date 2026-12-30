@@ -1,0 +1,149 @@
+/// Which route a call takes. Every route of an alias gets a verdict: from its recent real calls when there are enough of them,
+/// else from its last benchmark when that is fresh. The order is: good, not known, slow, broken; a route that is down goes last.
+namespace router.aimodels
+
+pub struct Judged { pub verdict: AiCandidateVerdict = .Pass, pub reason: str = "", pub source: Option<AiVerdictSource> = .None, pub latency: u32 = 0, pub prompt: u32 = 0, pub output: u32 = 0 }
+
+/// A measure, where it is from, and whether there is one.
+@derive(Copy) priv struct Measure { priv known: bool = false, priv live: bool = false, priv v: u32 = 0 }
+priv fn Measure.from(m: Measure) -> str { if m.live { "live" } else { "benchmark" } }
+priv fn measure(samples: u32, live: u32, bench: Option<u32>) -> Measure {
+    if samples >= MIN_SAMPLES { Measure { known: true, live: true, v: live } } else if bench is .Some(v) { Measure { known: true, v } } else { Measure {} }
+}
+
+/// One route against what an alias asks. What nobody measured is not judged.
+pub fn judge(a: AiAlias, kind: AiModelType, live: LiveView, bench: Option<AiModelBenchmark>, now: i64, max_age: i64) -> Judged {
+    if live.failing >= FAILING_STREAK { return Judged { verdict: .Error, reason: "last ${live.failing} calls failed: ${live.last_error}", source: .Some(.Live) } }
+    let fresh: Option<AiModelBenchmark> = if bench is .Some(b) { if b.ok && now - b.tested_at.secs <= max_age { .Some(b.clone()) } else { .None } } else { .None }
+    let s = live.stats
+    let lat = measure(s.latency_samples, s.latency_ms, if fresh is .Some(b) { .Some(b.latency_ms) } else { .None })
+    let pro = measure(s.prompt_samples, s.throughput_prompt, if fresh is .Some(b) { .Some(b.throughput_prompt) } else { .None })
+    let out = if kind == AiModelType.Completion { measure(s.output_samples, s.throughput_output, if fresh is .Some(b) { .Some(b.throughput_output) } else { .None }) } else { Measure {} }
+    if !lat.known && !pro.known && !out.known {
+        let .Some(b) = bench else { return Judged { verdict: .Untested, reason: "no benchmark and no recent calls: run ai_model_test" } }
+        return if b.ok { Judged { verdict: .Stale, reason: "benchmark is ${now - b.tested_at.secs} s old (max $max_age s)" } } else { Judged { verdict: .Error, reason: "last test failed: ${b.error}" } }
+    }
+    let real = (lat.known && lat.live) || (pro.known && pro.live) || (out.known && out.live)
+    let tested = (lat.known && !lat.live) || (pro.known && !pro.live) || (out.known && !out.live)
+    let j = Judged { source: .Some(if real && tested { .Mixed } else if real { .Live } else { .Benchmark }), latency: lat.v, prompt: pro.v, output: out.v }
+    if lat.known && a.latency_max > 0 && lat.v > a.latency_max { j.verdict = .Fail; j.reason = "latency ${lat.v} ms > ${a.latency_max} ms (${lat.from()})" }
+    else if pro.known && a.throughput_min_prompt > 0 && pro.v < a.throughput_min_prompt { j.verdict = .Fail; j.reason = "prompt ${pro.v} tok/s < ${a.throughput_min_prompt} tok/s (${pro.from()})" }
+    else if out.known && a.throughput_min_output > 0 && out.v < a.throughput_min_output { j.verdict = .Fail; j.reason = "output ${out.v} tok/s < ${a.throughput_min_output} tok/s (${out.from()})" }
+    j
+}
+
+priv fn rank(v: AiCandidateVerdict) -> u64 { match v { .Pass => 0, .Untested | .Stale => 1, .Fail => 2, .Error => 3 } }
+
+/// The order to call them in. In a rank the order of the alias stays.
+pub fn order_of_calls(all: Vec<AiCandidate>, skip: Vec<str>, down: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for late in [false, true] { for r in 0..4 { for c in all { if down.contains(c.route) == late && rank(c.verdict) == r && !skip.contains(c.route) { out.push(c.route.clone()) } } } }
+    out
+}
+
+/// `test`: a route with nothing fresh to go on is measured first, which costs money and time.
+pub fn resolve(req: AiResolveArgs) -> AiResolution needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let max_age = if req.max_age_s > 0 { req.max_age_s.to_i64() } else { 86400 }
+    let all = setup()?
+    let known = named(all.aliases, req.name)
+    if known is .None && named(all.models, req.name) is .None { fail missing("alias or model", req.name) }
+    let is_alias = known is .Some(_)
+    let a = known ?? AiAlias { name: req.name.clone(), models: [req.name.clone()] }
+    let out = AiResolution { name: req.name.clone(), alias: is_alias }
+    let skip: Vec<str> = []
+    let down: Vec<str> = []
+    for name in a.models {
+        let .Some(m) = named(all.models, name) else {
+            out.candidates.push(AiCandidate { route: name.clone(), model: name.clone(), verdict: .Error, reason: "model profile is gone" })
+            continue
+        }
+        let off = if named(all.connections, m.connection) is .Some(c) { c.disabled } else { false }
+        for pinned in providers_of(m) {
+            let route = route_of(name, pinned)
+            if off {
+                skip.push(route.clone())
+                out.candidates.push(AiCandidate { route, model: name.clone(), provider: pinned.clone(), verdict: .Error, reason: "connection `${m.connection}` is switched off" })
+                continue
+            }
+            let last: Option<AiModelBenchmark> = .None
+            for b in benchmarks_of(name)? { if last is .None && b.provider == pinned { last = .Some(b.clone()) } }
+            let now = router.now()
+            let live = Windows.view(route, now)
+            let j = judge(a, m.kind, live, last, now, max_age)
+            if req.test && (j.verdict == AiCandidateVerdict.Untested || j.verdict == AiCandidateVerdict.Stale || j.verdict == AiCandidateVerdict.Error) {
+                last = .Some(test_route(m, pinned, AiModelTestArgs { model: name.clone(), provider: pinned.clone() })?)
+                j = judge(a, m.kind, live, last, router.now(), max_age)
+            }
+            if Windows.is_down(route, now) { down.push(route.clone()) }
+            out.candidates.push(AiCandidate { sticky: if pinned.is_empty() { sticky_of(route)? } else { "" }, route, model: name.clone(), provider: pinned.clone(), verdict: j.verdict, reason: j.reason.clone(), source: j.source,
+                benchmark_at: if last is .Some(b) { .Some(b.tested_at) } else { .None }, latency_ms: j.latency, throughput_prompt: j.prompt, throughput_output: j.output })
+        }
+    }
+    out.chain = order_of_calls(out.candidates, skip, down)
+    out
+}
+
+/// Every alias with the kind of its models.
+pub fn roles() -> Vec<AiRole> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let all = setup()?
+    let out: Vec<AiRole> = []
+    for a in all.aliases { if kind_of_alias(a, all.models) is .Some(kind) { out.push(AiRole { name: a.name.clone(), kind, models: a.models.clone() }) } }
+    out
+}
+
+/// How the first model of every role does in its window. No model is called.
+pub fn health() -> Vec<AiRoleHealth> needs { Windows, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let all = setup()?
+    let out: Vec<AiRoleHealth> = []
+    for r in roles()? {
+        let first = if r.models.is_empty() { "" } else { r.models[0].clone() }
+        let h = AiRoleHealth { role: r.name.clone(), kind: r.kind, first_model: first.clone(), state: .Off, last_call_at: rpcbin.Time { secs: 0 } }
+        let .Some(m) = named(all.models, first) else { h.reason = if first.is_empty() { "the role lists no model" } else { "model profile `$first` is gone" }; out.push(h); continue }
+        if named(all.connections, m.connection) is .Some(c) && c.disabled { h.reason = "connection `${m.connection}` is switched off"; out.push(h); continue }
+        for p in providers_of(m) {
+            let s = Windows.view(route_of(first, p), router.now()).stats
+            h.calls += s.calls
+            h.failures += s.failures
+            if s.last_call_at is .Some(t) { h.last_call_at = rpcbin.Time { secs: std.num.max(h.last_call_at.secs, t.secs) } }
+        }
+        if h.calls == 0 { h.state = .Untried; h.reason = "no call in the live window" }
+        else if h.failures >= h.calls { h.state = .Failing; h.reason = "all ${h.calls} recent calls failed" }
+        else if h.failures * 2 > h.calls { h.state = .Degraded; h.reason = "${h.failures} of ${h.calls} recent calls failed" }
+        else { h.state = .Answering }
+        out.push(h)
+    }
+    out
+}
+
+/// The windows of a model, of one route, or of all.
+pub fn lives(model: str) -> Vec<AiModelLive> needs { Windows, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let routes = Windows.routes()
+    for m in store.all<AiModel>()? { for p in providers_of(m) { let r = route_of(m.name, p); if !routes.contains(r) { routes.push(r) } } }
+    routes.sort()
+    let now = router.now()
+    [Windows.view(r, now).stats.clone() for r in routes if model.is_empty() || r == model || split_route(r).0 == model]
+}
+
+/// What a caller measured itself, on a route that is in the setup.
+pub fn reported(r: AiCallReportArgs) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+    let (model, pinned) = split_route(r.route)
+    let .Some(m) = named(store.all<AiModel>()?, model) else { fail missing("model", model) }
+    if !providers_of(m).contains(pinned) { fail store.refused("model `$model` has no route `${r.route}`") }
+    Windows.note(r.route, Sample { at: router.now(), ok: r.ok, input: r.input_tokens.to_u64(), output: r.output_tokens.to_u64(), ttft_ms: r.ttft_ms.to_u64(), total_ms: r.total_ms.to_u64(), error: if r.ok { "" } else { r.error.clone() } })
+    if r.ok { learn(r.route, r.upstream)? }
+}
+
+test "a verdict" {
+    let a = AiAlias { name: "fast", models: ["m"], latency_max: 1000, throughput_min_output: 50 }
+    let none = summary("m", [])
+    assert judge(a, .Completion, none, .None, 100, 60).verdict == AiCandidateVerdict.Untested
+    let b = AiModelBenchmark { model: "m", model_id: "x", kind: .Completion, tested_at: rpcbin.Time { secs: 90 }, ok: true, latency_ms: 500, throughput_prompt: 900, throughput_output: 40 }
+    let j = judge(a, .Completion, none, .Some(b.clone()), 100, 60)
+    assert j.verdict == AiCandidateVerdict.Fail && j.reason == "output 40 tok/s < 50 tok/s (benchmark)" && j.source == Option.Some(AiVerdictSource.Benchmark)
+    assert judge(a, .Completion, none, .Some(b.clone()), 1000, 60).reason == "benchmark is 910 s old (max 60 s)"
+    let slow = summary("m", [Sample { at: 99, ok: true, input: 10, output: 5, ttft_ms: 2000, total_ms: 2100 } for _ in 0..3])
+    let k = judge(a, .Completion, slow, .Some(b.clone()), 100, 60)
+    assert k.reason == "latency 2000 ms > 1000 ms (live)" && k.source == Option.Some(AiVerdictSource.Mixed)
+    let c: Vec<AiCandidate> = [AiCandidate { route: "a", verdict: .Fail }, AiCandidate { route: "b", verdict: .Stale }, AiCandidate { route: "c", verdict: .Pass }, AiCandidate { route: "d", verdict: .Untested }]
+    assert order_of_calls(c, [], []) == ["c", "b", "d", "a"] && order_of_calls(c, ["b"], ["c"]) == ["d", "a", "c"]
+}
