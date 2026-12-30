@@ -116,6 +116,15 @@ pub fn destination(h: Head) -> Option<str> {
     let slash = rest.find("/") ?? rest.len()
     .Some(if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() })
 }
+/// Whether a header with versions names this one.
+pub fn names(h: Head, header: str, etag: str) -> bool {
+    for line in h.lines {
+        if line.0.lower() != header { continue }
+        for v in line.1.split(",") { let t = without_quotes(std.text.trim(v).strip_prefix("W/") ?? std.text.trim(v)); if t == etag || t == "*" { return true } }
+    }
+    false
+}
+
 /// Which part of a file a `Range` asks for.
 @derive(Copy) pub enum Piece { Whole, Part { r#from: u64, to: u64 }, Nowhere }
 pub fn piece_of(h: Head, size: u64) -> Piece {
@@ -179,5 +188,7 @@ test "addresses, parts and locks" {
         match piece_of(asked, 10) { .Part { r#from: a, to: b } => { assert a == from && b == to }, _ => { assert false } }
     }
     assert piece_of(Head { method: "GET", path: "/", lines: [("range", "bytes=10-")] }, 10) is .Nowhere
+    let has = Head { method: "GET", path: "/", lines: [("if-none-match", "\"v0\", W/\"v1\"")] }
+    assert names(has, "if-none-match", "v1") && !names(has, "if-none-match", "v2") && !names(has, "if-range", "v1")
     assert piece_of(Head { method: "GET", path: "/", lines: [("range", "bytes=1-2,4-5")] }, 10) is .Whole
 }

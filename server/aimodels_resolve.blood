@@ -87,28 +87,71 @@ pub fn roles() -> Vec<AiRole> needs { sql.Db, store.Place } fails { rpcbin.Fault
     out
 }
 
-/// How the first model of every role does in its window. No model is called.
+/// How one model of a role stands: why it cannot be called at all, or its calls of late.
+struct Stand { name: str, off: str = "", calls: u32 = 0, failures: u32 = 0, last: i64 = 0 }
+
+/// Which model of every role answers now, by its window. No model is called.
 pub fn health() -> Vec<AiRoleHealth> needs { Windows, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
     let all = setup()?
     let out: Vec<AiRoleHealth> = []
     for r in roles()? {
-        let first = if r.models.is_empty() { "" } else { r.models[0].clone() }
-        let h = AiRoleHealth { role: r.name.clone(), kind: r.kind, first_model: first.clone(), state: .Off, last_call_at: rpcbin.Time { secs: 0 } }
-        let .Some(m) = named(all.models, first) else { h.reason = if first.is_empty() { "the role lists no model" } else { "model profile `$first` is gone" }; out.push(h); continue }
-        if named(all.connections, m.connection) is .Some(c) && c.disabled { h.reason = "connection `${m.connection}` is switched off"; out.push(h); continue }
-        for p in providers_of(m) {
-            let s = Windows.view(route_of(first, p), router.now()).stats
-            h.calls += s.calls
-            h.failures += s.failures
-            if s.last_call_at is .Some(t) { h.last_call_at = rpcbin.Time { secs: std.num.max(h.last_call_at.secs, t.secs) } }
+        let stands: Vec<Stand> = []
+        for name in r.models {
+            let s = Stand { name: name.clone() }
+            if named(all.models, name) is .Some(m) {
+                if named(all.connections, m.connection) is .Some(c) && c.disabled { s.off = "connection `${m.connection}` is switched off" } else {
+                    for p in providers_of(m) {
+                        let v = Windows.view(route_of(name, p), router.now()).stats
+                        s.calls += v.calls
+                        s.failures += v.failures
+                        if v.last_call_at is .Some(t) { s.last = std.num.max(s.last, t.secs) }
+                    }
+                }
+            } else { s.off = "model profile `$name` is gone" }
+            stands.push(s)
         }
-        if h.calls == 0 { h.state = .Untried; h.reason = "no call in the live window" }
-        else if h.failures >= h.calls { h.state = .Failing; h.reason = "all ${h.calls} recent calls failed" }
-        else if h.failures * 2 > h.calls { h.state = .Degraded; h.reason = "${h.failures} of ${h.calls} recent calls failed" }
-        else { h.state = .Answering }
-        out.push(h)
+        out.push(health_of(r.name, r.kind, stands))
     }
     out
+}
+
+/// A call goes on to the next model when one fails. So a role is failing only when none of its models can answer, and
+/// degraded when a later one than its first does.
+priv fn health_of(role: str, kind: AiModelType, all: Vec<Stand>) -> AiRoleHealth {
+    let h = AiRoleHealth { role: role.clone(), kind, first_model: if all.is_empty() { "" } else { all[0].name.clone() }, state: .Off, last_call_at: rpcbin.Time { secs: 0 } }
+    let any_on = false
+    for m in all {
+        h.calls += m.calls
+        h.failures += m.failures
+        h.last_call_at = rpcbin.Time { secs: std.num.max(h.last_call_at.secs, m.last) }
+        if m.off.is_empty() { any_on = true }
+    }
+    if all.is_empty() { h.reason = "the role lists no model"; return h }
+    // Why each model before the one that answers does not.
+    let before: Vec<str> = []
+    for m in all {
+        if !m.off.is_empty() { before.push(m.off.clone()); continue }
+        if m.calls > 0 && m.failures >= m.calls { before.push("all ${m.calls} recent calls of `${m.name}` failed"); continue }
+        h.first_model = m.name.clone()
+        h.state = if m.calls == 0 { .Untried } else if m.failures * 2 > m.calls || !before.is_empty() { .Degraded } else { .Answering }
+        if m.calls == 0 { before.push("no recent call of `${m.name}`") } else if m.failures * 2 > m.calls { before.push("${m.failures} of ${m.calls} recent calls of `${m.name}` failed") }
+        h.reason = std.text.join(before, "; ")
+        return h
+    }
+    if any_on { h.state = .Failing }
+    h.reason = std.text.join(before, "; ")
+    h
+}
+
+test "a role answers with a later model when its first fails" {
+    let good = Stand { name: "b", calls: 4, failures: 1, last: 9 }
+    let bad = Stand { name: "a", calls: 2, failures: 2, last: 5 }
+    let off = Stand { name: "c", off: "gone" }
+    assert health_of("r", .Completion, [good.clone()]).state == .Answering && health_of("r", .Completion, [good.clone()]).reason.is_empty() && health_of("r", .Completion, []).state == .Off
+    let h = health_of("r", .Completion, [bad.clone(), good.clone()])
+    assert h.state == .Degraded && h.first_model == "b" && h.calls == 6 && h.failures == 3 && h.last_call_at.secs == 9 && h.reason == "all 2 recent calls of `a` failed"
+    assert health_of("r", .Completion, [off.clone(), bad.clone()]).state == .Failing && health_of("r", .Completion, [off.clone()]).state == .Off && health_of("r", .Completion, [off.clone(), bad.clone()]).first_model == "c"
+    assert health_of("r", .Completion, [off, Stand { name: "n" }]).reason == "gone; no recent call of `n`" && health_of("r", .Completion, [bad, Stand { name: "n" }]).state == .Untried
 }
 
 /// The windows of a model, of one route, or of all.

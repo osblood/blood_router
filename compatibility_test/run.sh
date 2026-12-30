@@ -14,7 +14,8 @@ def ask(svc, domain, method, params=None, again=True):
         # hero_router now and then takes much longer for what it otherwise says at once. We may not.
         if again and svc == 'hero_router': return ask(svc, domain, method, params, False)
         return f'{svc} gives no answer'
-    return json.loads(r.stdout) if r.returncode == 0 else r.stderr.strip()
+    # Each router names itself in the vaults: that is the one difference that has to be.
+    return json.loads(r.stdout.replace(own[svc], 'OWN') if own.get(svc) else r.stdout) if r.returncode == 0 else r.stderr.strip()
 bad = same = 0
 def compare(what, a, b):
     global bad, same
@@ -22,6 +23,8 @@ def compare(what, a, b):
     else: bad += 1; print(f'WRONG {what}\n  rust  {str(a)[:300]}\n  blood {str(b)[:300]}')
 # Questions that change nothing go eight at a time, and are compared at the end.
 crew, asked = ThreadPoolExecutor(8), []
+own = {}
+own = {s: ask(s, 'mycelium', 'node_status').get('node_pubkey', '') for s in ('hero_router', ours)}
 def both(what, d, m, p=None, pick=lambda x: x): asked.append((what, pick, crew.submit(ask, 'hero_router', d, m, p), crew.submit(ask, ours, d, m, p)))
 # Not the title and description: Rust takes those from a checkout, we from what the service carries.
 fields = ['service_id', 'version', 'domains', 'methods_count', 'status', 'source_kind', 'protocols', 'sse_count']

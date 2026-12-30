@@ -212,16 +212,18 @@ AiRole = {
 }
 
 # off=missing model or disabled connection
+# answering=its first model | degraded=a later model, or more than half fails | failing=none of its models
+# untried=the next to be called has no recent call | off=no model can be called
 AiRoleHealthState = "answering" | "degraded" | "failing" | "untried" | "off"
 
 # Health of an alias derived from the live window
 AiRoleHealth = {
   role:         str
   kind:         AiModelType
-  first_model:  str    # ""=none
+  first_model:  str    # the model that is called now: the first not off or failing, else the first; ""=none
   state:        AiRoleHealthState
-  calls:        u32    # in live window
-  failures:     u32    # in live window
+  calls:        u32    # of all its models, in live window
+  failures:     u32    # of all its models, in live window
   last_call_at: otime  # 0=none
   reason:       str    # ""=answering
 }

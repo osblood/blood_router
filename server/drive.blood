@@ -244,7 +244,7 @@ priv fn Coming.all(mut c: Coming, fd: std.os.Fd, most: u64) -> Option<Vec<u8>> n
 }
 
 priv fn word_of(status: u16) -> str {
-    match status { 200 => "OK", 201 => "Created", 204 => "No Content", 206 => "Partial Content", 207 => "Multi-Status", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 412 => "Precondition Failed", 416 => "Range Not Satisfiable", 423 => "Locked", 501 => "Not Implemented", 507 => "Insufficient Storage", _ => "Answer" }
+    match status { 200 => "OK", 201 => "Created", 204 => "No Content", 206 => "Partial Content", 207 => "Multi-Status", 304 => "Not Modified", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 412 => "Precondition Failed", 416 => "Range Not Satisfiable", 423 => "Locked", 501 => "Not Implemented", 507 => "Insufficient Storage", _ => "Answer" }
 }
 priv fn first_lines(a: Answer, size: u64) -> Vec<u8> {
     let out = "HTTP/1.1 ${a.status} ${word_of(a.status)}\r\nconnection: close\r\n"
@@ -415,8 +415,12 @@ priv fn found_at(f: Files, path: str, h: Head) -> Answer needs { router.Box, rou
 priv fn read(f: Files, path: str, h: Head) -> Out needs { router.Box, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Stop } {
     let e = f.entry(path)?
     if e.kind == .Dir { return .Said(plain(405)) }
-    let a = Answer { status: 200, lines: [("etag", "\"${e.etag}\""), ("accept-ranges", "bytes")] }
-    let (start, end) = match piece_of(h, e.size) {
+    let a = Answer { status: 200, lines: [("etag", "\"${e.etag}\""), ("last-modified", web_time(e.modified.secs)), ("accept-ranges", "bytes")] }
+    if names(h, "if-none-match", e.etag) { a.status = 304; return .Said(a) }
+    // A part of another version is no part of this one: then all of it.
+    let same = h.get("if-range") is .None || names(h, "if-range", e.etag)
+    let part: Piece = if same { piece_of(h, e.size) } else { .Whole }
+    let (start, end) = match part {
         .Whole => (0u64, e.size),
         .Part { r#from: x, to } => { a.status = 206; a.lines.push(("content-range", "bytes $x-${to - 1}/${e.size}")); (x, to) },
         .Nowhere => { a.status = 416; a.lines.push(("content-range", "bytes */${e.size}")); (0u64, 0u64) },
