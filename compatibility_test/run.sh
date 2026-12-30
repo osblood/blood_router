@@ -74,5 +74,28 @@ for ip in ['10.0.0.1', '2001:db8::1', 'x', '']: both(f'address {ip}', 'mycelium'
 def beds(x): return x if isinstance(x, str) else (x['never_sleep'], [{k: v for k, v in s.items() if k not in ('last_request', 'in_flight', 'sleeps_in_secs')} for s in x['services']])
 both('who may sleep', 'lazy', 'lazy_list', None, beds)
 for s in ['hero_planner', 'hero_db', 'hero_code', 'hero_browser', 'hero_agent_coder', 'nope']: both(f'wake plan of {s}', 'lazy', 'wake_plan', {'service': s})
+# hero_router keeps a client on its disk and does not look whether the service is another build since. The mark in the client
+# says of which definitions it is: only when those are of today the two must be the same. Its mark is of the definitions
+# written anew with sorted names, so ours is another. One of its remarks may end in a quote too many, which we escape.
+import re
+def client(x): return re.sub(r'(hash: )[0-9a-f]{16}', r'\1', x).replace('\\""""', '""""')
+def fnv(x):
+    h = 0xcbf29ce484222325
+    for b in x.encode(): h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return f'{h:016x}'
+import os
+def definitions(s, d): return subprocess.run(['curl', '-sS', '-m', '10', '--unix-socket', os.path.expanduser(f'~/hero/var/sockets/local/{ours}/rpc.sock'), f'http://localhost/local/{s}/api/{d}/openrpc.json'], capture_output=True, text=True, check=True).stdout
+stale_clients = []
+for s in sorted(ours_too):
+    text = ''
+    for d in ask(ours, 'services', 'service_get', {'service_id': s})['domains']:
+        text += json.dumps(json.loads(definitions(s, d)), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    today = fnv(text)
+    for tongue in ['python', 'js']:
+        if today not in ask('hero_router', 'codegen', f'{tongue}_client', {'req': {'service': s}}): stale_clients.append(f'{s} ({tongue})'); continue
+        for m in [f'{tongue}_client', f'{tongue}_interface']: both(f'{m} of {s}', 'codegen', m, {'req': {'service': s}}, client)
+print(f'hero_router has an older client of {stale_clients}: not compared')
+for m in ['python_client', 'js_interface']:
+    for q in [{'service': 'hero_proc', 'domain': 'jobs'}, {'service': 'hero_db', 'domain': 'nope'}, {'service': 'nope'}, {'service': 'nope', 'domain': 'x'}]: both(f'{m} {q}', 'codegen', m, {'req': q}, client)
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

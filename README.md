@@ -28,7 +28,8 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `sshkeys` | all. Only the router with the name `hero_router` keeps `~/.ssh/authorized_keys`; any other refuses, because it would write back a key that was taken away in the first |
 | `mycelium`, `messages`, `usage`, `uicache` | they answer as `hero_router` does with its network off: there is no node of the network in Blood, so nobody calls from elsewhere and nothing is copied from there. `node_enable` and `config_set` are not written |
 | `lazy` | all: idle services are stopped, and the next request through the door starts them again, with what they need first. Only the router with the name `hero_router` stops and starts services. The table and the wake plans are compared with `hero_router`; a real sleep and wake was not tried yet |
-| `catalog`, `codegen`, `servicedir`, `signing` | not written: every method says so |
+| `codegen` | the clients and interfaces in Python and JavaScript, made anew for each call. `hero_router` keeps them on its disk and gives an old one after a service changed. The files for hflow, jsflow and pyflow are not written |
+| `catalog`, `servicedir`, `signing` | not written: every method says so |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
 | The TCP door, pages, MCP, live streams | not written |
 

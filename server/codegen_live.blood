@@ -1,11 +1,33 @@
-/// What the domain `codegen` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `codegen` does: clients and guides, from what a service says of itself. Nothing is written to the disk.
 namespace router.codegen
 
-pub layer CodegenApi.Live: CodegenApi {
-    fn python_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("python_client")? }
-    fn python_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("python_interface")? }
-    fn js_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("js_client")? }
-    fn js_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("js_interface")? }
+/// The definitions of the service, of one domain or of all of them. `nobody`: what to say when it does not run.
+priv fn texts_of(req: CodegenArgs, move nobody: rpcbin.Fault) -> Vec<DomainText> needs { router.Box, std.sys.Net, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = router.socket_at(router.Box.sockets(), req.r#service)
+    let api = if router.is_name(req.r#service) && (std.sys.Fs.exists(path) ?? false) { rpcbin.ask_meta(path, rpcbin.META_API) ?? [] } else { [] }
+    if api.is_empty() { fail nobody }
+    let doc = std.json.Doc.parse_bytes(api) catch { _ => fail nobody }
+    let root = doc.root()
+    let all: Vec<DomainText> = []
+    let each = root.fields()
+    while each.next(root) is .Some(f) { all.push(DomainText { name: f.key_str(), text: std.text.from_utf8(f.value.raw_bytes().to_vec()) ?? "" }) }
+    let wanted = req.domain ?? ""
+    if wanted.is_empty() { return all }
+    let out = [d.clone() for d in all if d.name == wanted]
+    if out.is_empty() { fail store.refused("No OpenRPC spec for '${req.r#service}' domain '$wanted' (known domains: ${std.text.join([d.name.clone() for d in all], ", ")})") }
+    out
+}
+
+/// hero_router gives two different answers for a service that does not run.
+priv fn nobody(req: CodegenArgs) -> rpcbin.Fault {
+    if (req.domain ?? "").is_empty() { rpcbin.Fault { status: 1, code: -32603, text: "No OpenRPC spec for '${req.r#service}'" } } else { store.refused("Service not found") }
+}
+
+pub layer CodegenApi.Live: CodegenApi needs { router.Box, std.sys.Net, std.sys.Fs } {
+    fn python_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { client_of(req.r#service, texts_of(req, move nobody(req))?, .Python)? }
+    fn python_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { interface_of(req.r#service, texts_of(req, move nobody(req))?, .Python)? }
+    fn js_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { client_of(req.r#service, texts_of(req, move nobody(req))?, .Js)? }
+    fn js_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { interface_of(req.r#service, texts_of(req, move nobody(req))?, .Js)? }
     fn hflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_interface")? }
     fn hflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions")? }
     fn hflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions_naked")? }

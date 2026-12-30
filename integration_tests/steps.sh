@@ -121,6 +121,8 @@ is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_p
 is "no manifest, no plan" "$(call lazy wake_plan '{"service":"test_nope"}')" "a == \"error -32602: no manifest routes a service named 'test_nope'\""
 is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"test_nope"}')$(call lazy lazy_wake '{"service":"test_nope"}')" "a.count('error -32001') == 2"
 is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
+is "a client in Python" "$(call codegen python_client '{"req":{"service":"hero_proc","domain":"jobs"}}' | python3 -c 'import json,sys; compile(json.load(sys.stdin), "client", "exec"); print("\"it compiles\"")')" "a == 'it compiles'"
+is "no client of an unknown domain" "$(call codegen js_client '{"req":{"service":"hero_proc","domain":"test_nope"}}')" "a.startswith(\"error -32602: No OpenRPC spec for 'hero_proc' domain 'test_nope' (known domains: \")"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock

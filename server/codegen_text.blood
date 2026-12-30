@@ -1,0 +1,141 @@
+/// The parts of a generated client that are the same for each service. `%name%` is filled in.
+namespace router.codegen
+
+/// After the first remark of a Python client.
+pub const PY_IMPORTS: [str; 10] = [
+    "from __future__ import annotations",
+    "",
+    "from typing import Any",
+    "",
+    "import json",
+    "import os",
+    "import socket",
+    "import http.client",
+    "",
+    "",
+]
+
+/// The connection of a Python client.
+pub const PY_LINE: [str; 13] = [
+    "class _UnixHTTPConnection(http.client.HTTPConnection):",
+    "    \"\"\"HTTP connection over a Unix domain socket.\"\"\"",
+    "",
+    "    def __init__(self, socket_path, timeout=30):",
+    "        super().__init__(\"localhost\", timeout=timeout)",
+    "        self.socket_path = socket_path",
+    "",
+    "    def connect(self):",
+    "        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "        self.sock.settimeout(self.timeout)",
+    "        self.sock.connect(self.socket_path)",
+    "",
+    "",
+]
+
+/// The client, up to its domains.
+pub const PY_CLASS_HEAD: [str; 9] = [
+    "class %class_name%Client:",
+    "    \"\"\"Multi-domain RPC client. Access a domain via its attribute,",
+    "    e.g. client.<domain>.<method>(...).\"\"\"",
+    "",
+    "    def __init__(self, socket_path: str = None):",
+    "        self.socket_path = socket_path or os.path.expanduser(",
+    "            \"%socket_default%\"",
+    "        )",
+    "        self._id = 0",
+]
+
+/// The rest of it.
+pub const PY_CLASS_CALL: [str; 28] = [
+    "    def _call(self, domain: str, method: str, params: dict = None) -> dict:",
+    "        \"\"\"Send a JSON-RPC 2.0 request to one domain over Unix socket.\"\"\"",
+    "        self._id += 1",
+    "        payload = {",
+    "            \"jsonrpc\": \"2.0\",",
+    "            \"method\": method,",
+    "            \"params\": params or {},",
+    "            \"id\": self._id,",
+    "        }",
+    "        body = json.dumps(payload).encode(\"utf-8\")",
+    "        conn = _UnixHTTPConnection(self.socket_path)",
+    "        try:",
+    "            conn.request(\"POST\", f\"/api/{domain}/rpc\", body=body, headers={",
+    "                \"Content-Type\": \"application/json\",",
+    "                \"Content-Length\": str(len(body)),",
+    "            })",
+    "            resp = conn.getresponse()",
+    "            data = json.loads(resp.read().decode(\"utf-8\"))",
+    "        finally:",
+    "            conn.close()",
+    "        if \"error\" in data:",
+    "            err = data[\"error\"]",
+    "            raise RuntimeError(",
+    "                f\"RPC error {err.get('code', '?')}: {err.get('message', 'unknown')}\"",
+    "            )",
+    "        return data.get(\"result\")",
+    "",
+    "",
+]
+
+/// The client, up to its domains.
+pub const JS_CLASS_HEAD: [str; 12] = [
+    "export class %class_name%Client {",
+    "    /**",
+    "     * @param {object} [options]",
+    "     * @param {string} [options.baseUrl=\"%default_base%\"] - API base, e.g. \"%default_base%\" via hero_router. Each domain posts to `$${baseUrl}/<domain>/rpc`.",
+    "     * @param {typeof fetch} [options.fetch] - Custom fetch implementation.",
+    "     * @param {object} [options.headers] - Extra headers merged into every request.",
+    "     */",
+    "    constructor(options = {}) {",
+    "        this.baseUrl = (options.baseUrl || options.rpcUrl || \"%default_base%\").replace(/\\/+$$/, \"\");",
+    "        this.fetch = options.fetch || (typeof fetch === \"function\" ? fetch.bind(globalThis) : null);",
+    "        this.headers = options.headers || {};",
+    "        this._id = 0;",
+]
+
+/// The rest of it.
+pub const JS_CLASS_CALL: [str; 37] = [
+    "    }",
+    "",
+    "    /**",
+    "     * Dispatch a JSON-RPC 2.0 request to one domain.",
+    "     * @param {string} domain",
+    "     * @param {string} method",
+    "     * @param {object} [params]",
+    "     * @returns {Promise<*>}",
+    "     */",
+    "    async _call(domain, method, params) {",
+    "        if (!this.fetch) {",
+    "            throw new Error(\"No fetch implementation available\");",
+    "        }",
+    "        this._id += 1;",
+    "        const body = JSON.stringify({",
+    "            jsonrpc: \"2.0\",",
+    "            id: this._id,",
+    "            method,",
+    "            params: params || {},",
+    "        });",
+    "        const resp = await this.fetch(`$${this.baseUrl}/$${domain}/rpc`, {",
+    "            method: \"POST\",",
+    "            headers: { \"content-type\": \"application/json\", ...this.headers },",
+    "            body,",
+    "        });",
+    "        const data = await resp.json();",
+    "        if (data && data.error) {",
+    "            const err = data.error;",
+    "            const e = new Error(`RPC error $${err.code ?? \"?\"}: $${err.message ?? \"unknown\"}`);",
+    "            e.code = err.code;",
+    "            e.data = err.data;",
+    "            throw e;",
+    "        }",
+    "        return data ? data.result : undefined;",
+    "    }",
+    "}",
+    "",
+]
+
+/// No name can be one of these.
+pub const PY_WORDS: [str; 38] = ["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case", "type"]
+
+/// No name can be one of these.
+pub const JS_WORDS: [str; 48] = ["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "async", "constructor"]
