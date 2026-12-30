@@ -770,6 +770,19 @@ text = "what I may call myself"
 see  = "hero_router.remoting.access_mine"
 
 [[method]]
+name    = "introduce"
+summary = "Two routers that know each other exchange their profiles"
+purposes = [
+  "tell another router who we are",
+  "exchange profiles with a remote router",
+  "say who runs this router to the Hero it connects to",
+]
+
+[[method.not_for]]
+text = "set my own profile"
+see  = "hero_router.remoting.info_set"
+
+[[method]]
 name    = "access_mine"
 summary = "Open to any caller"
 purposes = [

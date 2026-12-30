@@ -15,8 +15,8 @@ priv const ADMIN_DOMAINS: [str; 11] = ["remoting", "sshkeys", "mycelium", "deplo
 priv const SECRETS_FROM_AFAR: [str; 4] = ["secret_key_list", "secret_give", "secret_take_back", "setting_get"]
 
 /// Open to every key, whatever its grant says.
-priv const OPEN_CALLS: [str; 31] = [
-    "hero_router/remoting/access_mine", "hero_router/remoting/pairing_begin", "hero_router/remoting/pairing_finish", "hero_router/router/whoami",
+priv const OPEN_CALLS: [str; 32] = [
+    "hero_router/remoting/access_mine", "hero_router/remoting/introduce", "hero_router/remoting/pairing_begin", "hero_router/remoting/pairing_finish", "hero_router/router/whoami",
     "hero_router/users/user_connect", "hero_router/users/user_mine", "hero_router/users/user_device_remove",
     "hero_ledger/dns/dns_is_available", "hero_ledger/dns/dns_register_signed", "hero_cloud_marketplace/names/name_register_signed",
     "hero_router/services/service_list", "hero_router/catalog/catalog_service_list", "hero_router/catalog/catalog_domain_openrpc",

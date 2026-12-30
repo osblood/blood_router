@@ -17,7 +17,10 @@ priv const OWN: str = "
 "
 
 /// `COMMIT` is in `stamp.blood`, which `make` writes.
-priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.About { name: NAME, version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
+/// In the place of hero_router its program has that name too, and it is that service.
+priv fn own_name() -> str needs { std.sys.Process } { if (std.sys.Process.self_path() ?? "").ends_with("/$CONTRACT") { CONTRACT } else { NAME } }
+
+priv fn about(carried: rpcbin.Carried) -> command_line.About needs { std.sys.Process } { command_line.About { name: own_name(), version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
 
 /// `<domain>/<method>`, whatever name the service runs under.
 priv fn short(full: str) -> str { let parts = full.split("/"); if parts.len() == 3 { "${parts[1]}/${parts[2]}" } else { "" } }
@@ -27,10 +30,10 @@ priv fn short(full: str) -> str { let parts = full.split("/"); if parts.len() ==
 priv const UNWRITTEN: [str; 0] = []
 
 /// What anybody with a session may ask. All else is for this Hero itself and its admins, so a new method is closed.
-priv const OPEN: [str; 111] = [
+priv const OPEN: [str; 112] = [
     "router/router_status", "router/router_info", "router/router_whoami", "router/whoami", "router/surface_get", "router/surface_list",
     "services/service_list", "services/service_find", "services/service_brief_find", "services/service_get", "services/service_openrpc", "services/service_probe",
-    "users/user_mine", "users/user_device_remove", "remoting/access_mine", "remoting/pairing_begin", "remoting/pairing_finish", "intent/intent_match", "intent/intent_coverage", "lazy/lazy_list", "lazy/lazy_events", "lazy/wake_plan", "mycelium/echo",
+    "users/user_mine", "users/user_device_remove", "remoting/access_mine", "remoting/introduce", "remoting/pairing_begin", "remoting/pairing_finish", "intent/intent_match", "intent/intent_coverage", "lazy/lazy_list", "lazy/lazy_events", "lazy/wake_plan", "mycelium/echo",
     "codegen/python_client", "codegen/python_interface", "codegen/js_client", "codegen/js_interface",
     "servicedir/catalog_get", "servicedir/catalog_page", "servicedir/entry_get", "servicedir/tag_list", "servicedir/selector_resolve", "servicedir/deployment_list", "servicedir/deployment_get", "servicedir/detail_get", "servicedir/stat_list", "servicedir/currency_list", "servicedir/core_deps_status",
     "catalog/location_list", "catalog/location_get", "catalog/location_check", "catalog/catalog_service_list", "catalog/catalog_service_list_all", "catalog/catalog_service_get", "catalog/catalog_service_wait",
@@ -198,7 +201,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 }
 
 /// One that does what was handed out: the first ones for `servicedir`, others for `aimodels`, others for the network drive, others for calls to other Heroes, others for the pools of drops, the last for the deployer.
-priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) needs { router.lazy.Bedroom, router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) needs { std.sys.Poll, router.lazy.Bedroom, router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let others = router.servicedir.HANDS + router.aimodels.HANDS + router.drive.HANDS + router.frames.HANDS
     if n >= others + router.droppool.TASKS { router.deployer.work_yard(); return () }
     if n >= others { router.droppool.run_task(n - others); return () }
@@ -261,7 +264,7 @@ priv fn share_secrets(vaults: std.sync.Mutex<router.vault.Memory>) needs { route
 priv const DOOR_WORKERS: u64 = 24
 /// At the door of the newer address: hardly anybody comes that way.
 priv const FEW_WORKERS: u64 = 8
-priv const CALL_WORKERS: u64 = 64
+priv const CALL_WORKERS: u64 = 48
 
 /// Where a door is: beside the socket of the packed calls, or at a port of this machine itself.
 priv enum Way { Socket { path: str }, Port { number: u16, new: bool } }
@@ -537,10 +540,17 @@ priv fn catalog_file(file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sy
 }
 
 /// The usual database. Its folder is made when it is not there.
-priv fn usual_file() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn usual_file(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let folder = "${std.sys.Env.var("PATH_VAR") ?? "${std.sys.Env.var("HOME") ?? ""}/hero/var"}/$NAME"
     std.sys.Fs.make_dir_all(folder) ?? ()
-    "$folder/$NAME.sqlite"
+    "$folder/$name.sqlite"
+}
+
+/// Where hero_router in Rust has its store. In its place, we begin with what is in there, and never with nothing.
+priv fn not_taken_over(name: str, file: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let old = "${std.sys.Env.var("PATH_VAR") ?? "${std.sys.Env.var("HOME") ?? ""}/hero/var"}/osis/$CONTRACT.sqlite"
+    if name != CONTRACT || (std.sys.Fs.exists(file) ?? false) || !(std.sys.Fs.exists(old) ?? false) { return .None }
+    .Some("$file is not there, and $old is not taken over yet: see make take-over in the repository of this program")
 }
 
 priv fn show_ids(name: str) -> u8 needs { std.sys.Host } {
@@ -557,11 +567,16 @@ pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator
     // First the standard commands: none of them makes a file.
     if command_line.standard(about, args) is .Some(code) { return code }
     if args.len() == 1 && args[0] == "services" { return if check_all(sockets_of(NAME)) == 0 { 0 } else { 1 } }
+    if args.len() == 3 && args[0] == "take_over" { return take_over(args[1], args[2], Facts { name: CONTRACT, home: std.sys.Env.var("HOME") ?? "" }) }
     if args.len() == 2 && args[0] == "services" { return show_ids(args[1]) }
     if (args.len() == 4 || args.len() == 5) && args[0] == "call" { return call_once(args[1], args[2], args[3], if args.len() == 5 { .Some(args[4].clone()) } else { .None }) }
     if args[0] != "--server" || args.len() == 2 || args.len() > 3 { return command_line.wrong_command(NAME) }
     keep_little()
-    if args.len() == 3 { serve_as(args[1], args[2], about) } else { serve_as(NAME, usual_file(), about) }
+    if args.len() == 3 { serve_as(args[1], args[2], about) } else {
+        let (name, file) = (own_name(), usual_file(own_name()))
+        if not_taken_over(name, file) is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
+        serve_as(name, file, about)
+    }
 }
 
 test "who is no admin only gets what is open, and nobody the rows without rules" {

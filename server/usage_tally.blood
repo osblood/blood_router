@@ -137,6 +137,14 @@ pub fn keep() needs { Tally, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
     for r in router.all_kept(TABLE)? { if std.text.cmp(r.key, first) == .Less { router.drop_kept(TABLE, r.key)? } }
 }
 
+/// An hour as hero_router in Rust kept it: `<hour>/<in or out>/<key>`. When in the hour it was, it did not say.
+pub fn take_bucket(name: str, move targets: Map<str, UsageSums>) needs { sql.Db } fails { rpcbin.Fault } {
+    let p = name.split("/")
+    if p.len() != 3 { return () }
+    let hour = std.text.parse_u64(p[0]) ?? 0
+    router.keep_as(TABLE, name, std.json.encode(KeptBucket { hour: hour.to_i64(), direction: if p[1] == "out" { .Out } else { .In }, key: p[2].clone(), first: hour.to_i64(), last: hour.to_i64() + 3599, targets: copy_of(Bucket { hour: 0, direction: .In, key: "", targets }).targets }))?
+}
+
 pub fn restore() needs { Tally, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
     let from = window_start(router.now())
     for r in router.all_kept(TABLE)? {

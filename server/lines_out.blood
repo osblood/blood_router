@@ -4,7 +4,11 @@
 namespace router.frames
 
 /// Those that pass calls on. A call takes one of them until its answer is there.
-pub const HANDS: u64 = 5
+pub const HANDS: u64 = 20
+/// So many of them at most work for one Hero, so that no Hero takes them all.
+priv const FOR_ONE: u64 = 14
+/// So many at most work for all Heroes together that did not answer the last time: each may wait long for nothing.
+priv const FOR_SILENT: u64 = 5
 priv const OPEN_SECS: u64 = 10
 priv const PIECE_SECS: u64 = 45
 priv const PIECE_TRIES: u64 = 5
@@ -26,7 +30,9 @@ priv fn session_there(hero: str, name: str, of: rpcbin.LocalSession, mark: str) 
     let why = try {
         let .Some(own) = router.node_here() else { fail router.Lost { http: 503, text: router.NODE_OFF } }
         let asked = Opening { peer_router_key: own.key.lower(), user_key: of.user_key.clone(), services: if name.is_empty() { [] } else { [name.clone()] }, anonymous: of.anonymous, vid: of.vid.to_i64(), lang: of.lang.clone(), flow: of.flow.clone() }
-        let r = get_opened(router.send_far(hero, router.CALLS, put_opening(asked), OPEN_SECS)?)?
+        let said = router.send_far(hero, router.CALLS, put_opening(asked), OPEN_SECS) catch { router.Lost { http, text } => { Lines.heard(hero, false); fail router.Lost { http, text } } }
+        Lines.heard(hero, true)
+        let r = get_opened(said)?
         if r.refused is .Some(text) { text } else {
             let there = name.is_empty()
             for e in r.entries { if e.r#service == name { there = true } }
@@ -45,9 +51,10 @@ priv fn session_there(hero: str, name: str, of: rpcbin.LocalSession, mark: str) 
 }
 
 /// One message to the other router, and its answer.
-priv fn one_way(hero: str, m: Mine, method: Vec<u8>, params: Vec<u8>, secs: u64) -> rpcbin.Reply needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Silent } {
+priv fn one_way(hero: str, m: Mine, method: Vec<u8>, params: Vec<u8>, secs: u64) -> rpcbin.Reply needs { Lines, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Silent } {
     let id = CallId { session: m.session.clone(), method: method.clone(), seq: m.seq }
-    let got = router.send_far(hero, router.CALLS, put_call(Call { id: id.clone(), params: params.clone() }, m.view_id), secs) catch { router.Lost { text, .. } => fail Silent { why: .NoAnswer { why: text } } }
+    let got = router.send_far(hero, router.CALLS, put_call(Call { id: id.clone(), params: params.clone() }, m.view_id), secs) catch { router.Lost { text, .. } => { Lines.heard(hero, false); fail Silent { why: .NoAnswer { why: text } } } }
+    Lines.heard(hero, true)
     get_reply(got, m.view_id, id) catch { Damaged { what } => {
         // They do not have the view of a session they do not know.
         if (try get_reply(got, no_view(), id)) is .Ok(r) { if r.status == 5 { return r } }
@@ -172,13 +179,25 @@ pub fn mount(node: str, name: str) needs { Lines, sql.Db, store.Place, router.Bo
 /// A connection of a program here to a service there.
 pub struct Talk { pub conn: u64, pub raw: i32, pub hero: str, pub name: str }
 
+/// Whether the program at the other end is gone.
+priv fn is_gone(raw: i32) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut p) ?? () }
+    let seen: Vec<std.sys.PollEvent> = []
+    try { watch(mut p, 1, raw)?; let _ = std.sys.Poll.wait(mut p, mut seen, .Some(0))? } catch { std.sys.IoError { .. } => return false }
+    for e in seen { if e.hangup { return true } }
+    false
+}
+
 /// Answers one message. `false`: the connection is over.
-priv fn answer_one(t: Talk) -> bool needs { Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+priv fn answer_one(t: Talk) -> bool needs { std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let fd = std.os.from_raw(t.raw)
     // Only lent: who listens closes it.
     defer { let _ = std.os.into_raw(move fd) }
     try {
         let .Some(m) = rpcbin.read_message_within(fd, rpcbin.MAX_LOCAL_CALL + 64, 60000)? else { return false }
+        // Who only wanted to know something and did not wait for it: nobody is to be asked. A call is made all the same.
+        if m[0] != rpcbin.KIND_CALL && is_gone(t.raw) { return false }
         let r = reply_to(t, m)
         let out: Vec<u8> = [rpcbin.KIND_REPLY, r.status]
         out.append_copy(r.result)
@@ -202,7 +221,7 @@ priv fn reply_to(t: Talk, m: Vec<u8>) -> rpcbin.Reply needs { Lines, router.sess
 }
 
 /// Does what the connections ask, one message after the other.
-pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let t = todo.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let more = answer_one(t)
@@ -231,6 +250,9 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
     let links: Map<u64, Link> = Map.new()
     defer { for (_, l) in links.entries() { std.sys.Net.close_quiet(std.os.from_raw(l.raw)) } }
     let last: u64 = 1000000
+    // Connections that said something, in that order, and for which Hero each worker is at work.
+    let waiting: Vec<u64> = []
+    let at_work: Map<u64, str> = Map.new()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     while !until.is_cancelled() {
         for raw in Lines.dropped() { if doors.remove(raw.to_u64()) is .Some(_) { std.sys.Poll.deregister(mut p, raw) ?? () }; std.sys.Net.close_quiet(std.os.from_raw(raw)) }
@@ -238,6 +260,7 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
         let _ = std.sys.Poll.wait(mut p, mut events, .Some(20000000))?
         let at = router.now()
         while done.try_recv() is .Ok((conn, more)) {
+            let _ = at_work.remove(conn)
             let .Some(l) = links.remove(conn) else { continue }
             if !more { std.sys.Net.close_quiet(std.os.from_raw(l.raw)); continue }
             watch(mut p, conn, l.raw)?
@@ -259,13 +282,53 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
             let .Some(l) = links.remove(id) else { continue }
             if !l.busy {
                 std.sys.Poll.deregister(mut p, l.raw)?
-                let _ = todo.try_send(Talk { conn: id, raw: l.raw, hero: l.hero.clone(), name: l.name.clone() })
+                waiting.push(id)
             }
             let _ = links.insert(id, Link { busy: true, ..l })
+        }
+        if !waiting.is_empty() {
+            let later: Vec<u64> = []
+            for id in waiting {
+                let .Some(l) = links.get_view(id) else { continue }
+                if may_start(l.hero, [h.clone() for (_, h) in at_work.entries()]) {
+                    let _ = at_work.insert(id, l.hero.clone())
+                    let _ = todo.try_send(Talk { conn: id, raw: l.raw, hero: l.hero.clone(), name: l.name.clone() })
+                } else { later.push(id) }
+            }
+            waiting = later
         }
         for k in [k for (k, l) in links.entries() if !l.busy && at - l.since >= QUIET_SECS] {
             if links.remove(k) is .Some(l) { std.sys.Poll.deregister(mut p, l.raw) ?? (); std.sys.Net.close_quiet(std.os.from_raw(l.raw)) }
         }
     }
 }
+
+/// Whether a worker may begin for this Hero, while others work for `now_`.
+priv fn may_start(hero: str, now_: Vec<str>) -> bool needs { Lines } {
+    let (same, silent) = (0u64, 0u64)
+    for h in now_ { if h == hero { same += 1 }; if !Lines.is_awake(h) { silent += 1 } }
+    if now_.len() >= HANDS { return false }
+    if Lines.is_awake(hero) { same < FOR_ONE } else { silent < FOR_SILENT }
+}
+
+priv fn room_with(book: std.sync.Mutex<Book>) {
+    provide { Lines.Kept(book) } {
+        Lines.heard("good", true)
+        assert may_start("good", ["dead" for _ in 0..FOR_SILENT]) && !may_start("dead2", ["dead" for _ in 0..FOR_SILENT])
+        assert may_start("good", ["good" for _ in 0..FOR_ONE - 1]) && !may_start("good", ["good" for _ in 0..FOR_ONE])
+        assert may_start("dead", ["good" for _ in 0..FOR_ONE])
+        Lines.heard("good", false)
+        assert !may_start("good", ["dead" for _ in 0..FOR_SILENT])
+        Lines.keep_silent("m", "why", 100)
+        assert Lines.silent("m", 104) is .Some(_) && Lines.silent("m", 105) is .None
+        Lines.keep_silent("m", "why", 105)
+        assert Lines.silent("m", 114) is .Some(_) && Lines.silent("m", 115) is .None
+    }
+}
+test "a Hero that does not answer leaves room for the others" {
+    let book = std.sync.Mutex.new(Book {})
+    room_with(book)
+    let _ = std.sync.Mutex.into_inner(move book)
+}
+
 priv fn watch(mut p: std.sys.Poller, id: u64, raw: i32) needs { std.sys.Poll } fails { std.sys.IoError } { std.sys.Poll.register(mut p, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))? }

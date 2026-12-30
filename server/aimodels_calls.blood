@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS router_ai_bench (
 
 @derive(sql.Row) priv struct Told { priv said: str }
 
+pub fn make_call_tables() needs { sql.Db } fails { rpcbin.Fault } { sql.exec_script(CALL_TABLE) catch { e => fail store.broken(e) } }
+
 /// Makes the tables, cuts the log, and fills the windows from the calls that are young enough.
 pub fn open_calls() needs { Windows, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
     sql.exec_script(CALL_TABLE) catch { e => fail store.broken(e) }

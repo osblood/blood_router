@@ -40,6 +40,7 @@ RemoteView = {
   remote:     RemoteRouter         # grant-only/ADMINS keys get stub with name=""
   grant?:     AccessGrant          # inbound grant of the same key
   state?:     RemoteState          # observed state
+  about?:     RemoteAbout          # what it said of itself
   admin:      bool                 # in ADMINS or grant.admin
   from_env:   bool                 # in ADMINS (undeletable over RPC)
   last_seen?: otime                # last inbound call (48h)

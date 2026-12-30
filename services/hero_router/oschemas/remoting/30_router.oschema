@@ -6,6 +6,19 @@ RouterProfile = {
   name?:        str  # display name
   description?: str  # free text
   location?:    str  # free text, e.g. city
+  person?:      str  # who runs it
+  contact?:     str  # how to reach that person, e.g. e-mail
+}
+
+# What another router says of itself. Only its key is proven: the texts are its own words.
+RemoteAbout = {
+  pubkey:       str    # 64-hex (lowercase)
+  name?:        str    # as in RouterProfile, max 200 characters each
+  description?: str
+  location?:    str
+  person?:      str
+  contact?:     str
+  heard_at:     otime
 }
 
 # This router's key, profile and admin keys

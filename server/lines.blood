@@ -19,6 +19,10 @@ priv const STRANGER_FRAME: u64 = 65536
 priv const MOST_FRAME: u64 = rpcbin.MAX_CALL + 64
 priv const CALL_SECS: u64 = 600
 priv const STRANGER_SECS: u64 = 60
+/// A Hero that said no or did not answer is asked again after this. Short: a router that restarts says no for a moment.
+/// Each further time it is twice as long, up to the most.
+priv const SILENT_SECS: i64 = 5
+priv const MOST_SILENT_SECS: i64 = 60
 priv const KEPT_REPLIES: u64 = 16384
 priv const LARGE_EACH: u64 = 4
 
@@ -37,7 +41,7 @@ pub struct Once { pub peer: str, pub at: i64, pub answer: Option<Vec<u8>> }
 
 /// A session of ours with another Hero.
 pub struct Mine { pub session: Vec<u8>, pub view_id: Vec<u8>, pub seq: u64, pub used: i64 }
-pub struct NoLine { pub at: i64, pub why: str }
+pub struct NoLine { pub at: i64, pub why: str, pub secs: i64 }
 
 /// A service of another Hero with a socket here.
 @derive(Eq) pub struct Mount { pub hero: str, pub name: str, pub path: str, pub raw: i32 }
@@ -45,6 +49,7 @@ pub struct NoLine { pub at: i64, pub why: str }
 pub struct Book {
     pub guests: Map<Vec<u8>, Guest> = Map.new(), pub onces: Map<str, Once> = Map.new(), pub held: Map<Vec<u8>, Held> = Map.new(), pub strangers: u64 = 0,
     pub mine: Map<str, Mine> = Map.new(), pub silent: Map<str, NoLine> = Map.new(), pub mounts: Map<str, Mount> = Map.new(), pub dropped: Vec<i32> = [],
+    pub awake: Map<str, bool> = Map.new(),
 }
 
 /// What is known of all sessions with other Heroes. It is in memory: after a new start they are opened again.
@@ -66,6 +71,9 @@ pub shareable service Lines {
     fn forget(mark: str, session: Vec<u8>)
     fn silent(mark: str, at: i64) -> Option<str>
     fn keep_silent(mark: str, why: str, at: i64)
+    /// Whether the last message to this Hero had an answer.
+    fn heard(hero: str, yes: bool)
+    fn is_awake(hero: str) -> bool
     fn mount(m: Mount)
     fn unmount(path: str)
     fn mounts() -> Vec<Mount>
@@ -168,8 +176,13 @@ pub layer Lines.Kept(all: std.sync.Mutex<Book>): Lines {
     }
     fn keep_mine(mark: str, m: Mine) { all.with { mut b => let _ = b.silent.remove(mark); let _ = b.mine.insert(mark.clone(), Mine { session: m.session.clone(), view_id: m.view_id.clone(), seq: m.seq, used: m.used }) } }
     fn forget(mark: str, session: Vec<u8>) { all.with { mut b => let same = match b.mine.get_view(mark) { .Some(m) => m.session == session, .None => false }; if same { let _ = b.mine.remove(mark) } } }
-    fn silent(mark: str, at: i64) -> Option<str> { all.with { mut b => match b.silent.get_view(mark) { .Some(n) => if at - n.at < 60 { Option.Some(n.why.clone()) } else { Option.None }, .None => Option.None } } }
-    fn keep_silent(mark: str, why: str, at: i64) { all.with { mut b => let _ = b.silent.insert(mark.clone(), NoLine { at, why: why.clone() }) } }
+    fn silent(mark: str, at: i64) -> Option<str> { all.with { mut b => match b.silent.get_view(mark) { .Some(n) => if at - n.at < n.secs { Option.Some(n.why.clone()) } else { Option.None }, .None => Option.None } } }
+    fn keep_silent(mark: str, why: str, at: i64) { all.with { mut b =>
+        let secs = match b.silent.get_view(mark) { .Some(n) => std.num.min(n.secs * 2, MOST_SILENT_SECS), .None => SILENT_SECS }
+        let _ = b.silent.insert(mark.clone(), NoLine { at, why: why.clone(), secs })
+    } }
+    fn heard(hero: str, yes: bool) { all.with { mut b => let _ = b.awake.insert(hero.clone(), yes) } }
+    fn is_awake(hero: str) -> bool { all.with { mut b => b.awake.get_cloned(hero) ?? false } }
     fn mount(m: Mount) { all.with { mut b => if b.mounts.remove(m.path) is .Some(old) { b.dropped.push(old.raw) }; let _ = b.mounts.insert(m.path.clone(), m.clone()) } }
     fn unmount(path: str) { all.with { mut b => if b.mounts.remove(path) is .Some(old) { b.dropped.push(old.raw) } } }
     fn mounts() -> Vec<Mount> { all.with { mut b => [m.clone() for (_, m) in b.mounts.entries()] } }

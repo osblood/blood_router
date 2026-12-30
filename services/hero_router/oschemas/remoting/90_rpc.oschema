@@ -30,5 +30,6 @@ service Remoting {
 
   access_check(req: AccessCheck)           -> AccessVerdict  # dry-run gate check
   access_mine()                            -> AccessMine     # open to any caller
+  introduce(profile: RouterProfile)        -> RouterProfile  # open to bus callers with a grant or a row here; keeps theirs, answers ours
   access_refresh(pubkey: str)              -> RemoteState    # SLOW; queries remote access_mine
 }

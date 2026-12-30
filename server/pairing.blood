@@ -67,14 +67,19 @@ pub fn key_for(secret: str, router_key: [u8]) -> Vec<u8> fails { rpcbin.Fault } 
 
 /// The name a device gives itself, without letters that hide or move text.
 pub fn clean_device(name: str) -> str {
+    let t = std.text.trim(plain_text(name, 64)).clone()
+    if t.is_empty() { "unknown device" } else { t }
+}
+
+/// So many letters of a text, without those that hide or move text.
+pub fn plain_text(name: str, most: u64) -> str {
     let out = ""
     let n: u64 = 0
     for c in name.chars() {
         let bad = c < 32 || (c >= 127 && c < 160) || c == 0x61C || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB)
-        if !bad && n < 64 { out.push_char(c); n += 1 }
+        if !bad && n < most { out.push_char(c); n += 1 }
     }
-    let t = std.text.trim(out).clone()
-    if t.is_empty() { "unknown device" } else { t }
+    out
 }
 
 // The password.

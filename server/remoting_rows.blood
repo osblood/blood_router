@@ -121,6 +121,7 @@ pub layer RemotingRows.Checked: RemotingRows needs { router.deployer.Yard, Remot
         if store.find<RemoteRouter>(sid)? is .Some(row) {
             if Known.admins().contains(row.pubkey) { fail store.refused("${short_key(row.pubkey)} is set by ADMINS at start; remove it from ADMINS and restart the router") }
             router.drop_kept("remote_state", row.pubkey)?
+            forget_about(row.pubkey)?
             if stored_grant(row.pubkey)? is .Some(g) { drop_grant(AccessGrant { device: .Some(if std.text.trim(row.label ?? "").is_empty() { row.name.clone() } else { row.label ?? "" }), ..g.clone() }, writer())? }
         }
         RemotingRows.remote_router_delete(sid)?

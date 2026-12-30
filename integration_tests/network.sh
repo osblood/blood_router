@@ -62,9 +62,17 @@ GRANT=$(call remoting access_grant_set "{\"data\":{\"subject\":\"$THEM\",\"acces
 is "with the right it gets our answer" "$(from_rust router_info)" "a['id'] == 7 and a['result']['pid'] > 1"
 is "and no other method" "$(from_rust router_status)" "'has no access to hero_router/router/router_status' in str(a)"
 
+# Who is behind a key: the other side says it itself. Only what the network proved is believed: the key.
+is "the router in Rust introduces itself" "$(curl -sS -m 60 --unix-socket "$RUST" http://localhost/local/hero_router/api/remoting/rpc -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":7,\"destination\":\"$US\",\"method\":\"introduce\",\"params\":{\"profile\":{\"name\":\" test rust \",\"person\":\"test\\u202eperson\",\"location\":\"$(printf 'x%.0s' $(seq 300))\"}}}")" "a['id'] == 7 and isinstance(a['result'], dict)"
+is "and that is with its row" "$(call remoting remote_view_get "{\"pubkey\":\"$THEM\"}")" "a['about']['name'] == 'test rust' and a['about']['person'] == 'testperson' and len(a['about']['location']) == 200 and a['remote']['name'] == 'test-rust-$MARK'"
+is "nobody introduces this Hero to itself" "$(call remoting introduce '{"profile":{"name":"x"}}')" "'this is for other routers' in str(a)"
+
 # The other one of ours, which may give rights.
 is "nor may we, without a right" "$(rpc $O/hero_proc/api/system/rpc "$(q ping)")" "a['status'] == 403"
 OWN=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"access\":[{\"service\":\"hero_proc\",\"domain\":\"*\",\"method\":\"*\"},{\"service\":\"hero_router\",\"domain\":\"router\",\"method\":\"*_get\"},{\"service\":\"hero_router\",\"domain\":\"aimodels\",\"method\":\"*\"},{\"service\":\"hero_router\",\"domain\":\"ui\",\"method\":\"bundle\"}]}}" | tr -d '"')
+is "we say who we are" "$(call remoting info_set '{"profile":{"name":"test near","person":"test person","contact":"test contact '"$MARK"'"}}')" "a['profile']['person'] == 'test person'"
+for _ in $(seq 40); do HEARD=$(far remoting remote_view_get "{\"pubkey\":\"$US\"}"); case $HEARD in *"test contact $MARK"*) break;; esac; sleep 0.5; done
+is "and the other one of ours hears it" "$HEARD" "a['about']['name'] == 'test near' and a['about']['person'] == 'test person' and a['about']['contact'] == 'test contact $MARK'"
 is "a call goes and comes" "$(rpc $O/hero_proc/api/system/rpc "$(q ping)")" "a['id'] == 7 and 'result' in a"
 is "more calls in one" "$(rpc $O/hero_proc/api/system/rpc "[$(q ping),$(q nope)]")" "len(a) == 2 and 'result' in a[0] and 'error' in a[1]"
 is "a call without a method" "$(rpc $O/hero_proc/api/system/rpc '{"id":1}')" "a['status'] == 400 and a['error'] == 'a JSON-RPC call names its method'"
@@ -94,6 +102,20 @@ AT=$SOCKETS/test-far-$MARK/hero_proc/rpc_bin.sock
 is "what its socket says" "$(packed "$AT" info)" "a['status'] == 0 and a['bytes'] > 9"
 is "a packed call goes and comes" "$(packed "$AT" call "$S1" "$PING")" "a['status'] == 0"
 is "a hundred, one after the other" "$(packed "$AT" call "$S1" "$PING" "" 100)" "a['status'] == 0 and a['times'] == 100"
+# A Hero that is not there, and many programs that ask about it and leave: that must not hold up the others.
+DEAD=$(call remoting remote_router_set "{\"data\":{\"pubkey\":\"$(printf '7d%.0s' $(seq 32))\",\"name\":\"test-dead-$MARK\",\"ui_source_local\":false}}" | tr -d '"')
+SD=$(sess "{\"service\":\"test\",\"hero\":\"test-dead-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}]}")
+python3 - "$SOCKETS/test-dead-$MARK/hero_proc/rpc_bin.sock" "$SD" "$PING" <<'P'
+import socket, struct, sys
+def ask(body):
+    s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(struct.pack("<I", len(body)) + body); s.close()
+for _ in range(60): ask(b"\x26\x01")
+for _ in range(30): ask(b"\x22" + bytes.fromhex(sys.argv[2]) + bytes.fromhex(sys.argv[3]) + b"\x01")
+P
+T0=$(date +%s%N)
+is "a Hero that is not there holds up nobody" "$(packed "$AT" call "$S1" "$PING" "" 20)" "a['status'] == 0 and a['times'] == 20"
+is "and that was quick" "$(( ($(date +%s%N) - T0) / 1000000 ))" "a < 5000"
+call remoting remote_router_delete "{\"sid\":\"$DEAD\"}" > /dev/null
 is "an error of the service" "$(packed "$AT" call "$S1" "$SECRET" test_nobody_has_this)" "a['status'] != 0 and a['text']"
 is "one of 5 MB, in pieces" "$(packed "$AT" call "$S1" "$SECRET" @5000000)" "a['status'] == 1 and a['text'] and 'large' not in a['text'] and 'piece' not in a['text']"
 is "a method that is none" "$(packed "$AT" call "$S1" 0011223344556677)" "a['status'] == 14"

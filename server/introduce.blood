@@ -1,0 +1,64 @@
+/// Who is behind a router key: two routers that know each other tell each other their profile: name, description, place,
+/// person, contact. Ours is told after every look at another Hero that it answered, and to all when it changed. The other
+/// answers with its own, so one call informs both.
+///
+/// Only the key is proven, by the network. The texts are the other side's own words: they are shown, and nothing is ever
+/// decided by them. A key without a grant and without a row here learns nothing and leaves nothing.
+namespace router.remoting
+
+/// So many letters of each text are kept.
+priv const MOST: u64 = 200
+priv const ABOUT: str = "remote_about"
+
+/// A text of another router as it is kept: without letters that hide or move text.
+priv fn shown_text(x: Option<str>) -> Option<str> {
+    let .Some(t) = x else { return .None }
+    let s = std.text.trim(plain_text(t, MOST)).clone()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn about_from(key: str, p: RouterProfile, at: i64) -> RemoteAbout {
+    RemoteAbout { pubkey: key.lower(), name: shown_text(p.name), description: shown_text(p.description), location: shown_text(p.location), person: shown_text(p.person), contact: shown_text(p.contact), heard_at: rpcbin.Time { secs: at } }
+}
+
+/// Ours as others get it, without the number of our row.
+priv fn ours() -> RouterProfile needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let p = profile()?
+    RouterProfile { name: p.name, description: p.description, location: p.location, person: p.person, contact: p.contact }
+}
+
+/// What the router with this key said of itself.
+pub fn about_of(key: str) -> Option<RemoteAbout> needs { sql.Db } fails { rpcbin.Fault } {
+    let .Some(text) = router.kept(ABOUT, key.lower())? else { return .None }
+    (try std.json.decode<RemoteAbout>(text)).ok()
+}
+pub fn forget_about(key: str) needs { sql.Db } fails { rpcbin.Fault } { router.drop_kept(ABOUT, key.lower())? }
+
+/// Another router introduces itself: that is kept, and it hears who we are.
+priv fn heard(key: str, p: RouterProfile) -> RouterProfile needs { sql.Db, store.Place, Known, std.sys.Clock } fails { rpcbin.Fault } {
+    if !is_admin(key)? && grant_of(key, router.now())? is .None && row_of(key)? is .None { fail rpcbin.Fault { status: 1, code: -32001, text: "this router does not know you" } }
+    router.keep_as(ABOUT, key.lower(), std.json.encode(about_from(key, p, router.now())))?
+    ours()?
+}
+
+/// Tells another router who we are, and keeps what it answers. One that is too old, does not know us or does not answer
+/// changes nothing.
+priv fn introduce_to(key: str) needs { router.Node, router.usage.Tally, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let said = ours()?
+    let answer = try ask_router(key, "remoting", "introduce", "{\"profile\":${std.json.encode(said)}}")
+    if answer is .Ok((v, _)) { if (try std.json.decode<RouterProfile>(v.encode())) is .Ok(p) { router.keep_as(ABOUT, key.lower(), std.json.encode(about_from(key, p, router.now())))? } }
+}
+
+/// After a change of our profile: those that know us hear it now, and not only at the next round.
+priv fn introduce_to_all(keys: Vec<str>) needs { router.Node, router.usage.Tally, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    for k in keys { if state_kept(k)? is .Some(s) { if s.reachable { introduce_to(k)? } } }
+}
+
+test "a text is cut and loses what cannot be seen" {
+    assert shown_text(.Some(" a\u{7}b\r\n ")) == std.Option.Some("ab")
+    assert shown_text(.Some("\u{202e}")) is .None
+    assert shown_text(.None) is .None
+    let n: u64 = 0
+    for _ in (shown_text(.Some("é".repeat(MOST + 50))) ?? "").chars() { n += 1 }
+    assert n == MOST
+}

@@ -31,7 +31,7 @@ priv fn view_of(row: RemoteRouter) -> RemoteView needs { sql.Db, store.Place, Kn
     let grant = grant_of(row.pubkey, router.now())?
     let from_env = Known.admins().contains(row.pubkey)
     let admin = from_env || (if grant is .Some(g) { g.admin } else { false })
-    RemoteView { remote: row.clone(), grant, state: state_kept(row.pubkey)?, admin, from_env }
+    RemoteView { remote: row.clone(), grant, state: state_kept(row.pubkey)?, about: about_of(row.pubkey)?, admin, from_env }
 }
 
 /// Admins first, then by name and key.
@@ -101,8 +101,13 @@ pub layer RemotingApi.Live: RemotingApi needs { router.deployer.Yard, router.Por
     fn info_get() -> RouterInfo fails { rpcbin.Fault } { info()? }
     fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } {
         let sid = router.remoting.profile()?.sid
-        let _ = store.set<RouterProfile>(RouterProfile { name: text_of(profile.name), description: text_of(profile.description), location: text_of(profile.location), sid })?
+        let _ = store.set<RouterProfile>(RouterProfile { name: text_of(profile.name), description: text_of(profile.description), location: text_of(profile.location), person: text_of(profile.person), contact: text_of(profile.contact), sid })?
+        // The rounds see that it changed, and tell the others.
         info()?
+    }
+    fn introduce(profile: RouterProfile) -> RouterProfile fails { rpcbin.Fault } {
+        // The key is the one the network proved. This Hero itself has none to keep it under.
+        if rpcbin.Caller.who().router_key is .Some(k) { heard(k, profile)? } else { fail rpcbin.Fault { status: 1, code: -32001, text: "this is for other routers" } }
     }
     fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { if rpcbin.Caller.who().router_key is .Some(k) { begin(k, req)? } else { fail no_pairing() } }
     fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } {

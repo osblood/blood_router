@@ -144,7 +144,10 @@ compare('names of the deployments', sorted(a), sorted(b))
 older = [k for k in a if k in b and {s['name'] for s in a[k]['services']} != {s['name'] for s in b[k]['services']}]
 for k in a:
     if k in b and k not in older: compare(f'deployment {k}', a[k], b[k])
-print(f'built with other lists of {older}: not compared'); assert len(older) < len(a) / 2
+print(f'built with other lists of {older}: not compared')
+# A newer list only leaves services out: those that moved to a repository of their own.
+for k in older: assert {s['name'] for s in b[k]['services']} < {s['name'] for s in a[k]['services']}, k
+assert len(older) < len(a)
 for s in ['core', 'base', 'test_nope']: both(f'deployment {s}', 'servicedir', 'deployment_get', {'name': s})
 for s in ['hero_db', 'test_nope']: both(f'entry {s}', 'servicedir', 'entry_get', {'name': s})
 a, b = (ask(s, 'servicedir', 'catalog_get') for s in ('hero_router', ours))

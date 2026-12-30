@@ -46,6 +46,8 @@ priv fn builder(asked: str) -> str needs { router.Node, router.Box, router.Inter
 
 priv fn upgrade(req: UpgradeRequest) -> UpgradeRun needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let repos = upgrade_repos(if req.services.is_empty() { [router.CONTRACT.clone()].to_vec() } else { req.services.clone() })?
+    // The build farm has the one in Rust under this name.
+    if router.Box.facts().name == router.CONTRACT && repos.contains("lhumina_code/${router.CONTRACT}") { fail store.refused("the router of this Hero is written in Blood, and the build farm would put the one in Rust in its place: `make take-over` in blood_router brings a new version") }
     let asked = std.text.trim(req.branch ?? "").clone()
     let branch = if asked.is_empty() { "development" } else { asked }
     let platform = if router.Box.facts().machine == "aarch64" { "linux-musl-arm64" } else { "linux-musl-x86_64" }

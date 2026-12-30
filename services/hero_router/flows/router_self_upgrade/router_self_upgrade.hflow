@@ -17,20 +17,20 @@ input platform: string = 'linux-musl-x86_64'
 input force: bool = false
 
 # Contact the remote build farm: reuses an existing done build or starts one.
-started = hero_build_orchestration.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
+started = hero_build_master.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
     node build_farm
     timeout 60s
 
 build_sid: string = started.filter(b, has(b.sid)).map(b, b.sid).join('')
 
 # Wait until the build is ready in the drop pool.
-current = hero_build_orchestration.build.build_status(sid=build_sid)
+current = hero_build_master.build.build_status(sid=build_sid)
     node build_farm
 
 loop
     max 360
     delay 5s
-current = hero_build_orchestration.build.build_status(sid=build_sid)
+current = hero_build_master.build.build_status(sid=build_sid)
     node build_farm
 until current.state == 'done' or current.state == 'failed' or current.state == 'cancelled'
 

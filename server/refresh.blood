@@ -24,7 +24,7 @@ priv fn reach_news(was: Option<RemoteState>, mut now: RemoteState, quiet: bool) 
 }
 
 /// Asks one now. What it said is kept, also that it did not answer.
-pub fn asked_now(key: str) -> RemoteState needs { router.deployer.Yard, router.Node, router.usage.Tally, router.Box, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn asked_now(key: str) -> RemoteState needs { router.deployer.Yard, router.Node, router.usage.Tally, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let was = state_kept(key)?
     let at = rpcbin.Time { secs: router.now() }
     let state = RemoteState { pubkey: key.clone(), checked_at: .Some(at), port: if was is .Some(w) { w.port } else { .None } }
@@ -43,6 +43,7 @@ pub fn asked_now(key: str) -> RemoteState needs { router.deployer.Yard, router.N
             if !w.reachable && w.checked_at is .Some(_) { state.unreachable_since = if w.unreachable_since is .Some(t) { .Some(t) } else { w.checked_at }; state.unreachable_told = w.unreachable_told }
         }
     } }
+    if state.reachable && state.error is .None { introduce_to(key)? }
     // Somebody may have opened a port meanwhile.
     if state_kept(key)? is .Some(now_) { state.port = now_.port }
     if reach_news(was, mut state, router.deployer.is_young()) is .Some((back, when)) { router.notices.tell_about(key, .Reach { back, at: when }) }
@@ -59,6 +60,7 @@ pub fn rounds() needs { router.deployer.Yard,
     let next = router.now() + FIRST_SECS
     let owners: Vec<str> = []
     let checked = false
+    let told = ""
     scope {
         let until = std.tasks.scope_token()
         while !until.wait_timeout(3000000000) {
@@ -77,6 +79,9 @@ pub fn rounds() needs { router.deployer.Yard,
                         if !admins.is_empty() { let _ = router.users.connect_out(k) catch { rpcbin.Fault { .. } => router.users.UserConnected { user_key: "", until: rpcbin.Time { secs: 0 } } } }
                         let _ = asked_now(k)?
                     }
+                    let now_ = std.json.encode(ours()?)
+                    if !told.is_empty() && told != now_ && !all { introduce_to_all(keys)? }
+                    told = now_
                     known = keys
                 }
             } catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("other Heroes: $text") }

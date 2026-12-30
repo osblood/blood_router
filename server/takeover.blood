@@ -1,0 +1,195 @@
+/// `hrouter take_over FROM TO`: the store of hero_router in Rust becomes one of this router. FROM is a snapshot of it, which is
+/// only read: one of a router that runs shows beforehand that everything opens. TO must be new. Nothing that is said here holds a value.
+///
+/// Both keep the rows of the schemas in the same way, so those stay as they are. The small tables of the router itself have
+/// another form here, and secrets another key: the box key that hero_signing_lib keeps is opened, as only this account can,
+/// and what was sealed with it is sealed with the key of the new store.
+namespace router
+
+/// The tables of the Rust router are `osiskv:hero_router:<domain>:<table>:<key>`.
+priv const OLD: str = "osiskv:${CONTRACT}:"
+priv const BOX_ABOUT: str = "hero-box-key/v1"
+/// Its rows of these are the same here.
+priv const SAME: str = "droppool:"
+
+@derive(sql.Row) priv struct OldRow { priv name: str, priv value: Vec<u8> }
+@derive(sql.Row, Copy) priv struct Count { priv n: i64 }
+
+@derive(std.Json) priv struct BoxRecord { priv version: u32 = 0, priv provider: str = "", priv sealed: str = "" }
+@derive(std.Json) priv struct SecretRow {
+    priv id: u32, priv key: str, priv description: str = "", priv tags: Vec<str> = [], priv shared: bool = false, priv version: u32 = 0, priv created_at: u64 = 0, priv updated_at: u64 = 0, priv sealed: str = "",
+}
+@derive(std.Json) priv struct AuditRow { priv at: u64, priv action: str = "", priv actor: str = "", priv keys: Vec<str> = [], priv outcome: str = "", priv detail: str = "", priv bundle_id: str = "" }
+/// In the order of `SshKeyAlgorithm`: a row holds the number.
+@derive(store.Obin, std.Json, std.Copy) @std.Json(rename_all: "snake_case") priv enum OldAlgorithm {
+    @store.Obin(word: "ssh-ed25519") @std.Json(rename: "ssh-ed25519") SshEd25519, @store.Obin(word: "ssh-ed448") @std.Json(rename: "ssh-ed448") SshEd448, @store.Obin(word: "ssh-rsa") @std.Json(rename: "ssh-rsa") SshRsa, @store.Obin(word: "ssh-dss") @std.Json(rename: "ssh-dss") SshDss,
+    @store.Obin(word: "ecdsa-sha2-nistp256") @std.Json(rename: "ecdsa-sha2-nistp256") EcdsaSha2Nistp256, @store.Obin(word: "ecdsa-sha2-nistp384") @std.Json(rename: "ecdsa-sha2-nistp384") EcdsaSha2Nistp384, @store.Obin(word: "ecdsa-sha2-nistp521") @std.Json(rename: "ecdsa-sha2-nistp521") EcdsaSha2Nistp521, Other,
+}
+@derive(store.Obin) priv struct OldSshKey { priv id: str, priv algorithm: OldAlgorithm, priv fingerprint: str = "", priv comment: str = "", priv line: str = "" }
+@derive(store.Obin) priv struct OldPassKey { priv secret: str, priv created_at: i64 = 0 }
+
+priv fn stop_at(what: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: what.clone() } }
+
+priv fn old_rows(table: str) -> Vec<OldRow> needs { sql.Db } fails { rpcbin.Fault } {
+    let (from, upto) = ("$OLD$table:", "$OLD$table;")
+    let out = sql"SELECT key AS name, value FROM osis_kv WHERE db = 0 AND key >= $from AND key < $upto ORDER BY key".query_as<OldRow>() catch { e => fail store.broken(e) }
+    [OldRow { name: r.name[from.len()..r.name.len()].clone(), value: r.value.clone() } for r in out]
+}
+priv fn read_old<T: store.Obin>(table: str, r: OldRow) -> T fails { rpcbin.Fault } { store.row_of<T>(r.value) catch { rpcbin.Malformed { what } => fail stop_at("$table ${r.name}: $what") } }
+
+/// Rows that are the same thing in both, only written in another way: so many were moved.
+priv fn move_all<T: store.Obin + std.Json>(table: str, to: str, mut said: Vec<str>) needs { sql.Db } fails { rpcbin.Fault } {
+    let rows = old_rows(table)?
+    for r in rows { keep_as(to, r.name, std.json.encode(read_old<T>(table, r)?))? }
+    say_moved(table, rows.len(), mut said)
+}
+priv fn say_moved(table: str, n: u64, mut said: Vec<str>) { if n > 0 { said.push("$table $n") } }
+
+/// The box key of hero_signing_lib. Never a new one: what is sealed with it would be lost.
+priv fn old_box_key() -> Vec<u8> needs { Box, Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let path = "${router.signing.root()}/box/key.json"
+    let text = std.text.from_utf8(std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail stop_at("$path: $kind") }) ?? ""
+    let r = std.json.decode<BoxRecord>(text) catch { _ => fail stop_at("$path cannot be read") }
+    if r.version != 1 { fail stop_at("$path has version ${r.version}; this reads 1") }
+    if !r.provider.is_empty() { fail stop_at("the box key opens only with ${r.provider} of this machine, which this router does not use") }
+    let machine = "${router.signing.root()}/box.key"
+    if !(std.sys.Fs.exists(machine) ?? false) { fail stop_at("$machine is missing, and the box key opens only with it") }
+    let b = from_base64(r.sealed) ?? []
+    // HDCK, version 1, mode 2: under the secret of this machine.
+    if b.len() < 6 + LONG_NONCE_BYTES || b[0..6].to_vec() != [72, 68, 67, 75, 1, 2] { fail stop_at("$path holds no key that this reads") }
+    let key = router.signing.chain_vault_key()?
+    defer Sealer.wipe(mut key)
+    let plain = unseal_long(key, b[6..6 + LONG_NONCE_BYTES], std.bytes.of_str(BOX_ABOUT), b[6 + LONG_NONCE_BYTES..b.len()]) catch { NotOpened {} => fail stop_at("the box key does not open with $machine") }
+    // The seed, and then the words of a key for a chain, which this is not.
+    if plain.len() < KEY_BYTES { fail stop_at("the box key is not whole") }
+    let out = plain[0..KEY_BYTES].to_vec()
+    Sealer.wipe(mut plain)
+    out
+}
+
+/// What the box key sealed: a version, a nonce, and the text.
+priv fn unseal_old(box: Vec<u8>, about: str, text: str) -> Vec<u8> needs { Sealer } fails { rpcbin.Fault } {
+    let b = from_base64(text) ?? []
+    if b.len() < 1 + LONG_NONCE_BYTES || b[0] != 1 { fail stop_at("$about is damaged") }
+    unseal_long(box, b[1..1 + LONG_NONCE_BYTES], std.bytes.of_str(about), b[1 + LONG_NONCE_BYTES..b.len()]) catch { NotOpened {} => fail stop_at("$about does not open with the box key") }
+}
+
+priv fn move_secrets(mut said: Vec<str>) needs { sql.Db, Box, Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let rows = old_rows("secrets:secret")?
+    let meta = old_rows("secrets:meta")?
+    let box: Vec<u8> = if rows.is_empty() && meta.is_empty() { [] } else { old_box_key()? }
+    defer Sealer.wipe(mut box)
+    let highest: u32 = 0
+    for r in rows {
+        let x = std.json.decode<SecretRow>(read_old<str>("secrets:secret", r)?) catch { _ => fail stop_at("secret ${r.name} cannot be read") }
+        let plain: Vec<u8> = if x.sealed.is_empty() { [] } else { unseal_old(box, "secret/v1/${x.id}/${x.version}/${x.key}", x.sealed)? }
+        let value = std.text.from_utf8(plain) catch { std.Malformed { .. } => fail stop_at("secret ${x.key} is no text") }
+        router.secrets.put_in(router.secrets.Kept { id: x.id, key: x.key.clone(), value, description: x.description.clone(), created_at: x.created_at, updated_at: x.updated_at, tags: x.tags.clone(), shared: x.shared, version: x.version })?
+        highest = std.num.max(highest, x.id)
+    }
+    for m in meta {
+        let text = read_old<str>("secrets:meta", m)?
+        if m.name == "last_id" { highest = std.num.max(highest, (std.text.parse_u64(text) ?? 0).to_u32()) }
+        if m.name == "share" { router.secrets.bring_group(std.text.from_utf8(unseal_old(box, router.secrets.SHARE_ABOUT, text)?) ?? "")? }
+    }
+    keep_as("secrets", "last_id", "$highest")?
+    say_moved("secrets:secret", rows.len(), mut said)
+    let events = old_rows("secrets:audit")?
+    for r in events {
+        let x = std.json.decode<AuditRow>(read_old<str>("secrets:audit", r)?) catch { _ => fail stop_at("an event of the secrets cannot be read") }
+        router.secrets.note_at(x.at.to_i64(), x.action, x.actor, x.keys, x.outcome, x.detail, x.bundle_id)?
+    }
+    say_moved("secrets:audit", events.len(), mut said)
+}
+
+/// Everything, or nothing: the caller has a transaction.
+priv fn move_tables() -> Vec<str> needs { sql.Db, Box, Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let said: Vec<str> = []
+    move_secrets(mut said)?
+    for r in old_rows("mycelium:node")? {
+        if r.name == "key" { router.mycelium.take_node(from_hex(read_old<router.mycelium.MyceliumNodeKey>("mycelium:node", r)?.secret) ?? [])?; said.push("mycelium:node key") }
+    }
+    for r in old_rows("mycelium:node")? { if r.name == "state" { router.mycelium.take_port(read_old<router.mycelium.MyceliumNodeState>("mycelium:node", r)?.bus_port)? } }
+    move_all<router.mycelium.MyceliumConfig>("mycelium:config", "mycelium", mut said)?
+    move_all<router.aimodels.AiConfig>("aimodels:defaults", "ai_defaults", mut said)?
+    move_all<router.aimodels.AiSticky>("aimodels:sticky", "ai_sticky", mut said)?
+    move_all<router.aimodels.AiEndpoints>("aimodels:endpoints", "ai_endpoints", mut said)?
+    move_all<router.aimodels.AiCatalog>("aimodels:catalog", "ai_catalog", mut said)?
+    let calls = old_rows("aimodels:call")?
+    for r in calls { router.aimodels.keep_call(read_old<router.aimodels.AiCallRecord>("aimodels:call", r)?)? }
+    say_moved("aimodels:call", calls.len(), mut said)
+    move_all<router.lazy.LazyState>("lazy:state", "lazy.state", mut said)?
+    move_all<router.lazy.NodeActivity>("lazy:activity", "lazy.activity", mut said)?
+    let slept = [read_old<router.lazy.LazyEvent>("lazy:event", r)? for r in old_rows("lazy:event")?]
+    if !slept.is_empty() { slept.reverse(); keep_as("lazy.event", "all", std.json.encode(slept))? }
+    say_moved("lazy:event", slept.len(), mut said)
+    move_all<router.remoting.RemoteState>("remoting:state", "remote_state", mut said)?
+    move_all<router.remoting.RemoteAbout>("remoting:about", "remote_about", mut said)?
+    move_all<router.remoting.PairingSession>("remoting:pairing", "pairing", mut said)?
+    let invites = old_rows("remoting:invite_key")?
+    for r in invites { keep_as("invite_key", r.name, read_old<router.remoting.AdminInviteKey>("remoting:invite_key", r)?.psk)? }
+    say_moved("remoting:invite_key", invites.len(), mut said)
+    move_all<router.router.RouterDrive>("router:drive", "router", mut said)?
+    let logins = old_rows("sshkeys:key")?
+    for r in logins {
+        let k = read_old<OldSshKey>("sshkeys:key", r)?
+        let algorithm = std.json.decode<router.sshkeys.SshKeyAlgorithm>(std.json.encode(k.algorithm)) ?? router.sshkeys.SshKeyAlgorithm.Other
+        keep_as("sshkeys", r.name, std.json.encode(router.sshkeys.SshKey { id: k.id.clone(), algorithm, fingerprint: k.fingerprint.clone(), comment: k.comment.clone(), line: k.line.clone() }))?
+    }
+    say_moved("sshkeys:key", logins.len(), mut said)
+    let hours = old_rows("usage:bucket")?
+    for r in hours { router.usage.take_bucket(r.name, move read_old<router.usage.UsageBucketSums>("usage:bucket", r)?.targets)? }
+    say_moved("usage:bucket", hours.len(), mut said)
+    move_all<router.users.DeviceProof>("users:device_proof", "device_proof", mut said)?
+    move_all<router.users.DeviceRevocation>("users:device_revocation", "device_revocation", mut said)?
+    for r in old_rows("users:guest_pass_key")? { keep_as("guest_pass_key", r.name, read_old<OldPassKey>("users:guest_pass_key", r)?.secret)?; said.push("users:guest_pass_key 1") }
+    // The drops stand as they were. What is left is read again from the services, or is of one request.
+    let (from, upto, same) = (OLD, "osiskv:${CONTRACT};", "$OLD$SAME%")
+    let _ = sql"DELETE FROM osis_kv WHERE db = 0 AND key >= $from AND key < $upto AND key NOT LIKE $same".exec() catch { e => fail store.broken(e) }
+    said
+}
+
+/// How many rows of the schemas there are.
+priv fn count_rows() -> i64 needs { sql.Db } fails { rpcbin.Fault } { (sql"SELECT count(*) AS n FROM osis_kv WHERE key LIKE 'osis:%' OR key LIKE 'osiskv:hero_router:droppool:%'".query_as<Count>() catch { e => fail store.broken(e) })[0].n }
+
+/// A plain copy, for this account alone from its first byte. A file that a router still writes to has a journal beside it.
+priv fn copy_store(from: str, to: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if std.sys.Fs.exists("$from-wal") ?? true { fail stop_at("a router works on $from: give a snapshot of it (scripts/snapshot.py)") }
+    try {
+        let bytes = std.sys.Fs.read(from)?
+        let file = std.sys.Fs.open(to, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail stop_at("$to: $kind") }
+}
+
+pub fn take_over(from: str, to: str, facts: Facts) -> u8 needs { Sealer, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if !(std.sys.Fs.exists(from) ?? false) { fail stop_at("$from is not there") }
+        if (std.sys.Fs.exists(to) ?? true) || (std.sys.Fs.exists("$to.key") ?? true) { fail stop_at("$to is there already: a store is taken over into a new file") }
+        copy_store(from, to)?
+        provide { Box.At("", Facts { database: to.clone(), ..facts.clone() }) } {
+            try {
+                provide { sql.sqlite.Open(to, readers: 1), store.Place.Is(CONTRACT, 0) } {
+                    let before = count_rows()?
+                    store.make_tables()?
+                    open_kept()?
+                    router.aimodels.make_call_tables()?
+                    router.secrets.make_secret_tables()?
+                    make_box_key()?
+                    let said = sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { move_tables()? } }?
+                    let after = count_rows()?
+                    if before > after { fail stop_at("$before rows of the schemas before, and $after after") }
+                    // Every secret opens with the new key.
+                    let all = router.secrets.list("", [])?
+                    command_line.say("rows of the schemas: $after")
+                    for s in said { command_line.say(s) }
+                    command_line.say("secrets that open: ${all.len()}")
+                }
+            } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail stop_at("$to: $e") }
+        }
+        0
+    } catch { rpcbin.Fault { text, .. } => { std.sys.Stdio.eprintln(text); 1 } }
+}

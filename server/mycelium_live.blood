@@ -33,12 +33,27 @@ priv fn node_seed() -> Vec<u8> needs { sql.Db, router.Sealer, router.Box, std.sy
     }
     if !router.has_box_key()? { router.make_box_key()? }
     let seed = router.random(32)?
+    keep_seed(seed)?
+    seed
+}
+/// The key that this Hero had in another store: it stays the same Hero to all others.
+pub fn take_node(seed: Vec<u8>) needs { sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    if seed.len() != 32 { fail broken("its key is not whole") }
+    keep_seed(seed)?
+}
+pub fn take_port(port: u16) needs { sql.Db } fails { rpcbin.Fault } {
+    let .Some(t) = router.kept(TABLE, "node")? else { return () }
+    let k = std.json.decode<KeptNode>(t) catch { _ => fail broken("its row cannot be read") }
+    k.port = port
+    router.keep_as(TABLE, "node", std.json.encode(k))?
+}
+priv fn keep_seed(seed: Vec<u8>) needs { sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let about = std.bytes.of_str(KEY_ABOUT)
     let nonce = router.random(router.NONCE_BYTES)?
     let box = router.box_key()?
     let sealed = router.seal_with(box, nonce, about, seed) catch { router.NotOpened {} => fail broken("its key could not be sealed") }
     nonce.append_move(sealed)
     router.keep_as(TABLE, "node", std.json.encode(KeptNode { key: router.base64(nonce) }))?
-    seed
 }
 priv fn kept_port() -> u16 needs { sql.Db } fails { rpcbin.Fault } { if router.kept(TABLE, "node")? is .Some(t) { (std.json.decode<KeptNode>(t) ?? KeptNode {}).port } else { 0 } }
 

@@ -45,20 +45,20 @@ input platform: string
 input force: bool
 
 # build_remote reuses an existing done build for branch HEAD unless force=true.
-started = hero_build_orchestration.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
+started = hero_build_master.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
     node build_farm
     timeout 60s
 
 build_sid: string = started.filter(b, has(b.sid)).map(b, b.sid).join('')
 
 # Poll the remote build until it finishes (immediate exit when already reused/done).
-current = hero_build_orchestration.build.build_status(sid=build_sid)
+current = hero_build_master.build.build_status(sid=build_sid)
     node build_farm
 
 loop
     max 360
     delay 5s
-current = hero_build_orchestration.build.build_status(sid=build_sid)
+current = hero_build_master.build.build_status(sid=build_sid)
     node build_farm
 until current.state == 'done' or current.state == 'failed' or current.state == 'cancelled'
 
