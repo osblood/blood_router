@@ -1,11 +1,15 @@
-/// The HTTP door: JSON-RPC in, a packed call out, at `/local/<service>/api/<domain>/rpc`. It listens on `rpc.sock` beside
-/// our other socket, which only programs of this account can open. There is no TCP door yet: that one has to know who
-/// calls first.
+/// The HTTP door: JSON-RPC in, a packed call out, at `/local/<service>/api/<domain>/rpc`, and pages (see visits.blood).
+/// It listens on `rpc.sock` beside our other socket, which only programs of this account can open, and on a TCP port,
+/// where guard.blood looks who comes.
 namespace router
 
 priv const HEALTH: u32 = 1
 priv const RPC: u32 = 2
 priv const DEFINITIONS: u32 = 3
+priv const OWN_RPC: u32 = 4
+priv const UNLOCK: u32 = 5
+priv const VISIT: u32 = 6
+priv const VISIT_HEAD: u32 = 7
 /// From here the addresses of MCP. Every address must have a number of its own.
 priv const MCP: u32 = 10
 priv const MCP_LEAVE: u32 = 20
@@ -175,23 +179,61 @@ priv fn header_lines(req: http.Request) -> str {
     std.text.from_utf8(req.rx.view_of()[at.off..at.off + at.len].to_vec()) ?? "x-hero-person:"
 }
 
-pub layer Door: http.WorkerHandler needs { Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// What a request is told that comes over TCP and may not go on. A browser is a program of this account too, and any page
+/// in it can send requests here.
+priv fn stopped(meta: http.RequestMeta, method: http.Method, a: Asked, body: [u8]) -> Option<http.Response>
+    needs { Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let host = a.first("host")
+    if !host.is_empty() && !host_is_ours(host, "") && !host_is_ours(host, look_here().1) { return .Some(plain_reply(403, NO_SUCH_HOST)) }
+    if is_other_site(method, a) { return .Some(plain_reply(403, OTHER_SITE)) }
+    if !is_for_secrets(a.path) { return .None }
+    if a.path == "/api/secrets/unlock" { return .Some(if meta.route_id == UNLOCK { unlock_with(body) } else { unlock_page() }) }
+    if has_opened(a) { return .None }
+    .Some(plain_reply(403, "the secrets of this Hero are locked for programs and browsers on port 9988. Ask for a code with `lab secrets unlock` and give it to the console"))
+}
+
+/// The header lines as they count here. Over TCP nobody can say to be a relay: who tries is a visitor nobody knows, but
+/// for the page of the router itself on this machine.
+priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
+    if !tcp { return a.lines.clone() }
+    let (left, named) = without_relay(a.lines)
+    let host = a.first("host").lower()
+    let here = host == "localhost" || host.starts_with("localhost:")
+    if named && !(own && here) { "${left}x-hero-person:\n" } else { left }
+}
+
+/// One request that a worker answers. `tcp`: it came through the port.
+pub layer Door(tcp: bool): http.WorkerHandler needs { Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let name = running_name(Box.sockets(), req.param(1) ?? "")
-        let domain = req.param(2) ?? ""
-        if meta.route_id >= MCP_LEAVE { for s in values_of(header_lines(req), SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
-        if meta.route_id == MCP { return mcp_reply(mut req, "", "") }
-        let counted = (meta.route_id == RPC || meta.route_id > MCP) && (req.param(0) ?? "") == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
+        let own_call = meta.route_id == OWN_RPC
+        let node = if own_call { "local" } else { req.param(0) ?? "" }
+        let name = if own_call { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
+        let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
+        let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
+        if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }
+        let lines = counted_lines(tcp, name == Box.facts().name, asked)
+        if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
+        if meta.route_id == VISIT || meta.route_id == VISIT_HEAD {
+            if asked.has("authorization") && asked.path.contains("/api/") { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
+            let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
+            // A page needs no vault, and one that is not there is no reason to show none.
+            if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
+            return visit(Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, of, connection(meta))
+        }
+        if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
+        if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
+        let counted = (meta.route_id == RPC || meta.route_id > MCP) && node == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
         defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
         if counted && router.lazy.manages() && router.lazy.Bedroom.rest(name).phase != .Awake {
             let problem: str = try { let _ = router.lazy.wake(name, .Request)?; "" } catch { rpcbin.Fault { text, .. } => text, std.tasks.Cancelled { .. } => "the router stops" }
             if !problem.is_empty() { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) }
         }
-        let path = target(Box.sockets(), req.param(0) ?? "", name) catch { NoWay { http, text } => {
-            if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/${req.param(0) ?? ""}/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
+        let path = target(Box.sockets(), node, name) catch { NoWay { http, text } => {
+            if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/$node/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
             return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))
         } }
-        if meta.route_id > MCP { return mcp_reply(mut req, name, domain) }
+        if meta.route_id > MCP { return mcp_reply(mut req, lines, name, domain) }
         if meta.route_id == DEFINITIONS {
             return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
         }
@@ -201,9 +243,8 @@ pub layer Door: http.WorkerHandler needs { Diary, std.sys.Random, router.lazy.Be
         try {
             // Keys are of the domain `secrets`, which is not written: no key is a key we can trust.
             if req.header("authorization") is .Some(_) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
-            let lines = header_lines(req)
             let of = who_sent(lines)?
-            of.vid = vault_of(std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines, of.vid)?
+            of.vid = vault_of(asked.query, lines, of.vid)?
             let result = forward(path, name, domain, doc, of)?
             json_reply(200, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}")
         } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
@@ -215,19 +256,28 @@ priv fn definitions(path: str, domain: str) -> str needs { std.sys.Net } fails {
     if doc.root().get(domain) is .Some(d) { d.encode() } else { fail rpcbin.Fault { status: 14, code: -32601, text: "there is no domain $domain" } }
 }
 
-pub layer Routes: http.Exchange {
+/// The number of a connection. One with a stream ends with it, so it has never two.
+priv fn connection(meta: http.RequestMeta) -> u64 { (meta.conn_id.slot.to_u64() << 32) | meta.conn_id.gen.to_u64() }
+
+pub layer Routes: http.Exchange needs { Taps, Box } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         b.add_with_plan(.Post, "/{node}/{service}/api/{domain}/rpc", RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
+        b.add_with_plan(.Post, "/api/{domain}/rpc", OWN_RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
+        b.add_with_plan(.Post, "/api/secrets/unlock", UNLOCK, .Worker { max_bytes: .Some(1024) })?
         b.add_with_plan(.Get, "/{node}/{service}/api/{domain}/openrpc.json", DEFINITIONS, .Worker {})?
+        b.add_with_plan(.Get, "/*rest", VISIT, .Worker {})?
+        b.add_with_plan(.Head, "/*rest", VISIT_HEAD, .Worker {})?
         for i in 0..MCP_AT.len() {
             b.add_with_plan(.Post, MCP_AT[i], MCP + i.to_u32(), .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
             b.add_with_plan(.Delete, MCP_AT[i], MCP_LEAVE + i.to_u32(), .Worker {})?
         }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == HEALTH { json_reply(200, "{\"status\":\"ok\"}") } else { http.Outcome.Reply(http.Response.status(404)) }
+        if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(http.Response.status(if req.match_status == 405 { 405 } else { 404 })) }
     }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Taps.drink(flight.raw(), mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == VISIT { Taps.leave(connection(meta)) } }
 }
 
 test "a relay never makes a call that of this Hero" {

@@ -59,7 +59,7 @@ priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
 priv fn in_one_go(name: str) -> bool { name.starts_with("users/") || name.starts_with("remoting/") }
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { Gates, Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
         if methods[index].reads || !in_one_go(short(methods[index].full)) { return answer(index, who, params, vaults)? }
@@ -90,7 +90,7 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Gates, Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } fails { rpcbin.Fault, rpcbin.Malformed } {
     provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
@@ -120,7 +120,7 @@ priv fn open_all() needs { router.remoting.Known, std.sys.Env, router.lazy.Bedro
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Gates, Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
@@ -132,7 +132,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>) -> u8
-    needs { Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Gates, Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
@@ -166,65 +166,130 @@ priv fn watch_vaults(vaults: std.sync.Mutex<router.vault.Memory>) needs { Box, I
 /// Calls through the door that run at the same time.
 priv const DOOR_WORKERS: u64 = 32
 
-/// Takes requests until its handle, which goes into `stop`, ends it.
-priv fn listen(path: str, pool: http.WorkerPool, stop: std.sync.Channel<http.ServerHandle>)
-    needs { http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
+/// Where a door is: beside the socket of the packed calls, or at a port of this machine itself.
+priv enum Way { Socket { path: str }, Port { number: u16, new: bool } }
+
+priv fn Way.text(w: Way) -> str { match w { .Socket { path } => path.clone(), .Port { number, new } => "${if new { "[::1]" } else { "127.0.0.1" }}:$number" } }
+
+/// Ports that are tried after the first: another Hero on this machine may have that one.
+priv const PORTS: u16 = 20
+priv const USUAL_PORT: u16 = 9988
+
+/// The first port from `first` on that is free at both addresses of this machine, or `.None`.
+priv fn free_port(first: u16) -> Option<u16> needs { std.sys.Net } {
+    for i in 0..PORTS {
+        let good = try { for new in [false, true] { std.sys.Net.close_quiet(listen_at(first + i, new)?) }; true } catch { std.sys.IoError { .. } => false }
+        if good { return .Some(first + i) }
+    }
+    .None
+}
+
+priv fn listen_at(number: u16, new: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = if new { std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: number } } else { std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: number } }
+    std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024, v6_only: if new { .Some(true) } else { .None } })?
+}
+
+priv fn give(to: std.sync.Channel<http.ServerHandle>, move h: http.ServerHandle) { if to.try_send(move h) is .Err(back) { match move back { .Full { item } => item.release(), .Closed { item } => item.release() } } }
+
+/// Takes requests until its handle, which goes into `stop`, ends it. The server takes any listener as one of a socket,
+/// and then asks `std.sys.Unix` for each connection: there the guard stands.
+priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.ServerHandle>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
+    needs { Accounts, Taps, Box, http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
 {
     let config = http.ServerConfig { config: http.Config { max_body: rpcbin.MAX_CALL } }
-    provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None, std.sys.Unix.Live } {
-        let listener = std.sys.Unix.listen_with_mode(path, 1024, 0o660)?
-        let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: path.clone() }, config)
-        if stop.try_send(move handle) is .Err(back) { match move back { .Full { item } => item.release(), .Closed { item } => item.release() } }
-        try { server.run_unix()? } catch {
+    let name = way.text()
+    let listener = match way { .Socket { path } => provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode(path, 1024, 0o660)? }, .Port { number, new } => listen_at(number, new)? }
+    let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: name.clone() }, config)
+    give(bells, handle.share())
+    give(stop, move handle)
+    provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } {
+        try {
+            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
+        } catch {
             http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+                | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: name.clone() },
             _ => ?
         }
     }
 }
 
-/// The HTTP door, until the server stops. Its socket is beside that of the packed calls.
-priv fn keep_door(path: str, stop: std.sync.Channel<http.ServerHandle>)
-    needs { Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+/// One HTTP door, until the server stops.
+priv fn keep_door(way: Way, stop: std.sync.Channel<http.ServerHandle>)
+    needs { Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
 {
+    let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let bells: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+    let strangers: std.sync.Channel<Stranger> = std.sync.Channel.new(64)
+    keep_door_with(way, stop, water, bell, bells, strangers)
+    let _ = std.sync.Mutex.into_inner(move water)
+    let _ = std.sync.Channel.into_vec(move bell)
+    std.sync.Channel.close_drain(move bells) { move h => http.ServerHandle.release(move h) }
+    for s in std.sync.Channel.into_vec(move strangers) { std.sys.Net.close_quiet(std.os.from_raw(s.raw)) }
+}
+
+/// A layer can only lend what came in as a param.
+priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
+    needs { Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+{
+    let name = way.text()
+    let tcp = way is .Port { .. }
     try {
-        // On a new Hero the folder is not there yet, and the server of the packed calls starts at the same time as this.
-        std.sys.Fs.make_dir_all(path[0..path.len() - "/rpc.sock".len()])?
-        if std.sys.Fs.exists(path)? {
-            try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
+        if way is .Socket { path } {
+            // On a new Hero the folder is not there yet, and the server of the packed calls starts at the same time as this.
+            std.sys.Fs.make_dir_all(path[0..path.len() - "/rpc.sock".len()])?
+            if std.sys.Fs.exists(path)? {
+                try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
+            }
         }
         let workers = std.num.min(DOOR_WORKERS, http.WorkerPool.max_workers())
         let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: rpcbin.MAX_ANSWER })?
         defer pool.release()
-        provide { rpcbin.Sessions.Remote(rpcbin.Peer { r#service: "hero_router", path: socket_at(Box.sockets(), "hero_router"), session: rpcbin.no_session() }), Door, http.SseHub.None } {
-            scope {
-                let crew = fork { pool.run() }
-                let ended: Option<std.sys.IoError> = try { listen(path, pool, stop)?; .None } catch { e => .Some(e) }
-                pool.close()
-                std.tasks.Task.join_ok(move crew)
-                if ended is .Some(e) { std.sys.Stdio.eprintln("the door $path: ${e.kind}") }
+        provide { rpcbin.Sessions.Remote(rpcbin.Peer { r#service: "hero_router", path: socket_at(Box.sockets(), "hero_router"), session: rpcbin.no_session() }), Taps.Kept(water, bell), http.SseHub.None } {
+            provide { Door(tcp) } {
+                scope {
+                    let crew = fork { pool.run() }
+                    let streams = fork { listen_to_all(bells) }
+                    let refuser = fork { turn_away(strangers, Box.facts().name) }
+                    let ended: Option<std.sys.IoError> = try { listen(way, pool, stop, bells, strangers)?; .None } catch { e => .Some(e) }
+                    pool.close()
+                    std.tasks.Task.join_ok(move crew)
+                    std.tasks.Task.cancel(move streams)
+                    std.tasks.Task.cancel(move refuser)
+                    if ended is .Some(e) { std.sys.Stdio.eprintln("the door $name: ${e.kind}") }
+                }
             }
         }
-        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        if way is .Socket { path } { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
     } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the door $path: $kind"),
-        http.WorkerLimitExceeded { limit, .. } => std.sys.Stdio.eprintln("the door $path: at most $limit workers"),
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the door $name: $kind"),
+        http.WorkerLimitExceeded { limit, .. } => std.sys.Stdio.eprintln("the door $name: at most $limit workers"),
     }
+}
+
+/// The port of this router. One that is not the router of the Hero, such as one for a test, has a port only when
+/// `HROUTER_PORT` gives it one.
+priv fn port_of(name: str) -> Option<u16> needs { std.sys.Env, std.sys.Net } {
+    if std.sys.Env.var("HROUTER_PORT") is .Some(p) { let n = std.text.parse_u64(p) ?? 0; return if n > 0 && n < 65500 { free_port(n.to_u16()) } else { .None } }
+    if name == NAME || name == CONTRACT { free_port(USUAL_PORT) } else { .None }
 }
 
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.lazy.Bedroom, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
-    let stop: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+    let stop: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(3)
+    let ways: Vec<Way> = [.Socket { path: server.path.replace("/rpc_bin.sock", "/rpc.sock") }]
+    if port_of(server.r#service) is .Some(number) { for new in [false, true] { ways.push(.Port { number, new }) } }
+    let count = ways.len()
     let code: u8 = scope {
         let disk = fork { store.keep_on_disk() }
-        let door = fork { keep_door(server.path.replace("/rpc_bin.sock", "/rpc.sock"), stop) }
+        let doors = [fork { keep_door(ways[i], stop) } for i in 0..count]
         let code = serve(server, watch)
-        if stop.recv_timeout(1000000000) is .Ok(h) { h.shutdown(); http.ServerHandle.release(move h) }
-        std.tasks.Task.join_ok(move door)
+        for _ in 0..count { if stop.recv_timeout(1000000000) is .Ok(h) { h.shutdown(); http.ServerHandle.release(move h) } }
+        for d in move doors { std.tasks.Task.join_ok(move d) }
         std.tasks.Task.cancel(move disk)
         code
     }
@@ -260,7 +325,7 @@ priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, m
 
 /// `--server`: opens the rows and serves until it is told to stop.
 priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
-    needs { Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
     let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
@@ -272,11 +337,13 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
     let due: std.sync.Channel<str> = std.sync.Channel.unbounded()
     let notes: std.sync.Mutex<router.remoting.Notes> = std.sync.Mutex.new(router.remoting.Notes { told: Map.new() })
     let book: std.sync.Mutex<Journal> = std.sync.Mutex.new(Journal {})
+    let keeper: std.sync.Mutex<Doorkeeper> = std.sync.Mutex.new(Doorkeeper {})
     let shelf: std.sync.Mutex<router.catalog.Memory> = std.sync.Mutex.new(router.catalog.Memory {})
-    let code = serve_with(known, intents, beds, drawer, due, shelf, book, notes, sessions, lines, passes, name, file, about)
+    let code = serve_with(known, intents, beds, drawer, due, shelf, book, keeper, notes, sessions, lines, passes, name, file, about)
     let _ = std.sync.Mutex.into_inner(move intents)
     let _ = std.sync.Mutex.into_inner(move shelf)
     let _ = std.sync.Mutex.into_inner(move book)
+    let _ = std.sync.Mutex.into_inner(move keeper)
     let _ = std.sync.Mutex.into_inner(move notes)
     let _ = std.sync.Mutex.into_inner(move beds)
     let _ = std.sync.Mutex.into_inner(move drawer)
@@ -289,8 +356,8 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 }
 
 /// A layer can only lend what came in as a param.
-priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, shelf: std.sync.Mutex<router.catalog.Memory>, book: std.sync.Mutex<Journal>, notes: std.sync.Mutex<router.remoting.Notes>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
-    needs { Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, shelf: std.sync.Mutex<router.catalog.Memory>, book: std.sync.Mutex<Journal>, keeper: std.sync.Mutex<Doorkeeper>, notes: std.sync.Mutex<router.remoting.Notes>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
+    needs { Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
         name: name.clone(),
@@ -302,7 +369,7 @@ priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, intents: std.sync.Mute
     let server = rpcbin.Server { path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
         let catalog = catalog_file(file)?
-        provide { Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {
+        provide { Gates.Kept(keeper), Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {
             provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), router.intent.Index.Kept(intents), router.lazy.Bedroom.Kept(beds), router.servicedir.Desk.Kept(drawer, due), Upstream.Kept(lines, passes), router.sessions.Table.Kept(sessions), router.remoting.Known.Kept(notes) } {
                 store.make_tables()?
                 open_all()?
@@ -335,7 +402,7 @@ priv fn usual_file() -> str needs { std.sys.Env, std.sys.Fs } {
     "$folder/$NAME.sqlite"
 }
 
-pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer } {
+pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer, Accounts } {
     let args = std.os.args()
     // All of services/hero_router is in this program: see gen/carried.blood.
     let about = about(carried())

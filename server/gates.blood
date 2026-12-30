@@ -52,7 +52,7 @@ pub fn new_code() -> (str, i64) needs { Gates, std.sys.Random, std.sys.Clock } f
     let code: Vec<u8> = []
     while code.len() < CODE_LEN {
         // Above the last whole turn of the letters some would come more often.
-        for b in std.sys.Random.bytes(32) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } { if code.len() < CODE_LEN && b.to_u64() < 256 / letters.len() * letters.len() { code.push(letters[b.to_u64() % letters.len()]) } }
+        for b in std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } { if code.len() < CODE_LEN && b.to_u64() < 256 / letters.len() * letters.len() { code.push(letters[b.to_u64() % letters.len()]) } }
     }
     let text = std.text.from_utf8(code) ?? ""
     let until = now() + CODE_SECS
@@ -62,7 +62,7 @@ pub fn new_code() -> (str, i64) needs { Gates, std.sys.Random, std.sys.Clock } f
 
 /// The cookie of a request that opened the secrets.
 pub fn has_opened(a: Asked) -> bool needs { Gates, std.sys.Clock } {
-    for line in values_of(a.lines, "cookie") { for c in line.split(";") { let one = std.text.trim(c); if one.starts_with("$COOKIE=") && Gates.is_open(one[COOKIE.len() + 1..one.len()], now()) { return true } } }
+    for line in values_of(a.lines, "cookie") { for c in line.split(";") { let one = std.text.trim(c); if one.starts_with("$COOKIE=") && Gates.is_open(one[COOKIE.len() + 1..one.len()].clone(), now()) { return true } } }
     false
 }
 
@@ -78,7 +78,7 @@ pub fn unlock_with(body: [u8]) -> http.Response needs { Gates, std.sys.Random, s
     let sent = std.json.decode<CodeSent>(std.text.from_utf8(body.to_vec()) ?? "") ?? CodeSent {}
     let code: Vec<u8> = []
     for b in std.bytes.of_str(sent.code.upper()) { if b >= 48 && b <= 57 || b >= 65 && b <= 90 { code.push(b) } }
-    let cookie = rpcbin.hex(std.sys.Random.bytes(32) catch { _ => return plain_reply(500, "no random numbers") })
+    let cookie = rpcbin.hex(std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return plain_reply(500, "no random numbers") })
     if !Gates.trade(std.text.from_utf8(code) ?? "", cookie, now()) { return plain_reply(403, "this code is wrong or too old") }
     empty_reply(204).with_header("set-cookie", "$COOKIE=$cookie; Path=/; HttpOnly; SameSite=Strict; Max-Age=$OPEN_SECS")
 }

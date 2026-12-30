@@ -50,8 +50,7 @@ priv fn filled(lines: [str], names: Vec<(str, str)>) -> str {
         let parts = lines[i].split("%")
         for p in 0..parts.len() {
             if p % 2 == 1 && p + 1 < parts.len() {
-                let found = false
-                for (name, value) in names { if parts[p] == name { out.push_str(value); found = true; break } }
+                let found = for (name, value) in names { if parts[p] == name { out.push_str(value); break true } } else { false }
                 if found { continue }
             }
             // Not a name: its two signs stay.
@@ -142,7 +141,7 @@ pub fn www_of(folder: str) -> str {
 }
 
 priv fn file_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    let s = std.sys.Fs.stat(path) catch { _ => return .None }
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
     if s.kind == .File { .Some(s) } else { .None }
 }
 
@@ -236,7 +235,7 @@ priv fn names_icon(page: str) -> bool {
     false
 }
 
-priv enum Slice { All, Some { from: u64, to: u64 }, Nowhere }
+@derive(Copy) priv enum Slice { All, Some { from: u64, to: u64 }, Nowhere }
 
 /// The part of a file that `Range` asks for. What is not understood gets all of it.
 priv fn part_of(a: Asked, len: u64, tag: str) -> Slice {
@@ -251,12 +250,12 @@ priv fn part_of(a: Asked, len: u64, tag: str) -> Slice {
     if from.is_empty() && to.is_empty() { return .All }
     if len == 0 { return .Nowhere }
     if from.is_empty() {
-        let n = std.text.parse_u64(to) catch { _ => return .All }
+        let n = std.text.parse_u64(to) catch { std.Malformed { .. } | std.Overflow { .. } => return .All }
         if n == 0 { return .Nowhere }
         return .Some { from: len - std.num.min(n, len), to: len - 1 }
     }
-    let start = std.text.parse_u64(from) catch { _ => return .All }
-    let end = if to.is_empty() { len - 1 } else { std.text.parse_u64(to) catch { _ => return .All } }
+    let start = std.text.parse_u64(from) catch { std.Malformed { .. } | std.Overflow { .. } => return .All }
+    let end = if to.is_empty() { len - 1 } else { std.text.parse_u64(to) catch { std.Malformed { .. } | std.Overflow { .. } => return .All } }
     if start >= len || start > end { return .Nowhere }
     .Some { from: start, to: std.num.min(end, len - 1) }
 }
@@ -309,14 +308,14 @@ pub fn app_file(root: str, mount: str, rest: str, name: str, a: Asked, look: str
     let bytes: Vec<u8> = []
     let head = ""
     if page {
-        bytes = std.sys.Fs.read("$root/$wanted") catch { _ => return no_bundle(name).reply(a) }
+        bytes = std.sys.Fs.read("$root/$wanted") catch { std.sys.IoError { .. } => return no_bundle(name).reply(a) }
         let parts = wanted.split("/")
         let inner = wanted[0..wanted.len() - parts[parts.len() - 1].len()]
         let base = if a.has("x-forwarded-prefix") { base_of(a) } else { "$mount/" }
         head = "<base href=\"$base$inner\">${if hashed { "" } else { look }}"
         if inner.is_empty() {
             let (icon, more) = head_of(root)
-            if !names_icon(std.text.from_utf8(bytes.clone()) ?? "") { head.push(icon) }
+            if !names_icon(std.text.from_utf8(bytes) ?? "") { head.push(icon) }
             head.push(more)
         }
     }
@@ -329,11 +328,11 @@ pub fn app_file(root: str, mount: str, rest: str, name: str, a: Asked, look: str
         if one == "*" || one.replace("W/", "") == tag { return with_care(empty_reply(304), tag, hashed, packs, turned) }
     }
     if page {
-        let text = std.text.from_utf8(bytes.clone()) ?? ""
+        let text = std.text.from_utf8(bytes) ?? ""
         let at = text.find("<head>") ?? text.len()
         if at < text.len() { bytes = std.bytes.of_str("${text[0..at + 6]}$head${text[at + 6..text.len()]}") }
     } else {
-        bytes = std.sys.Fs.read(if way.is_empty() { "$root/$wanted" } else { "$root/$wanted.$way" }) catch { _ => return plain_reply(404, "not found") }
+        bytes = std.sys.Fs.read(if way.is_empty() { "$root/$wanted" } else { "$root/$wanted.$way" }) catch { std.sys.IoError { .. } => return plain_reply(404, "not found") }
     }
     let total = bytes.len()
     let r = match part_of(a, total, tag) {

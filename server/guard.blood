@@ -14,7 +14,7 @@ pub const NO_SUCH_HOST: str = "this router answers only requests addressed to an
 pub const OTHER_SITE: str = "this router does not serve requests a web page of another site sends"
 
 /// Somebody who may not come in, and what to say.
-pub struct Stranger { pub raw: i32, pub away: bool }
+@derive(Copy) pub struct Stranger { pub raw: i32, pub away: bool }
 
 /// The sockets of the server, where a stranger never gets to the server: `strangers` takes them.
 pub layer Guarded(strangers: std.sync.Channel<Stranger>): std.sys.Unix needs { std.sys.Unix, std.sys.Net, Accounts } {
@@ -36,10 +36,11 @@ pub fn turn_away(strangers: std.sync.Channel<Stranger>, own: str) needs { std.sy
         let s = strangers.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let fd = std.os.from_raw(s.raw)
         defer std.sys.Net.close_quiet(move fd)
-        let line: str = try { with_timeout(std.time.millis(1000)) { first_line_from(fd)? } } catch { _ => "" }
+        let said: Option<str> = try { with_timeout(std.time.millis(1000)) { first_line_from(fd)? } }
+        let line = said ?? ""
         let open = line.starts_with("GET /health ") || line.starts_with("GET /health.json ")
         let (status, kind, text) = if open { ("200 OK", "application/json", health_text(own)) } else { ("403 Forbidden", "text/plain; charset=utf-8", if s.away { NOT_FROM_THERE.clone() } else { NOT_YOURS.clone() }) }
-        try { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"))? } catch { std.sys.IoError { .. } => () }
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")) ?? ()
     }
 }
 

@@ -1,0 +1,264 @@
+/// Live streams through a door: a service sends its events packed, a browser gets them as text (server-sent events).
+/// Opening one takes a worker, following it does not: one task of each door listens to all of them.
+namespace router
+
+priv const MOST_TAPS: u64 = 256
+/// What a reader may leave lying before its stream ends.
+priv const MOST_WAITING: u64 = 4194304
+priv const QUIET_SECS: i64 = 15
+priv const MOST_ALONE: u64 = 600
+priv const TURN_NS: u64 = 100000000
+priv const START_MS: u64 = 10000
+
+/// One stream: `raw` is its connection to the service.
+pub struct Tap { pub raw: i32, pub name: str, pub text: Vec<u8> = [], pub ended: bool = false, pub said: i64 = 0,
+    /// Turns since the server last asked for its text. It asks in each turn, so many mean that the reader never came.
+    pub alone: u64 = 0,
+}
+/// One that is over: its connection, and its service.
+@derive(std.Eq) pub struct Gone { pub id: u64, pub raw: i32, pub name: str }
+pub struct Water { pub taps: Map<u64, Tap> = Map.new(), pub fresh: Vec<u64> = [], pub left: Vec<Gone> = [] }
+
+pub shareable service Taps {
+    /// Follows a stream that is open, for the connection `id`. `false`: there are too many.
+    fn open(id: u64, raw: i32, name: str, at: i64) -> bool
+    /// Those that are new, and those whose reader has gone, since the last time.
+    fn news() -> (Vec<(u64, i32)>, Vec<Gone>)
+    /// Waits for the first one. `false`: the door closes.
+    fn wait() -> bool
+    fn pour(id: u64, text: str, at: i64)
+    fn end(id: u64)
+    /// Something for those that heard nothing for some time, so that a break shows.
+    fn soothe(at: i64)
+    fn drink(id: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    /// Its reader has gone.
+    fn leave(id: u64)
+}
+
+priv fn Water.leave(mut w: Water, id: u64) { if w.taps.remove(id) is .Some(t) { w.left.push(Gone { id, raw: t.raw, name: t.name.clone() }) } }
+
+priv fn Water.pour(mut w: Water, id: u64, text: str, at: i64) {
+    if w.taps.remove(id) is .Some(t) {
+        t.text.append_copy(std.bytes.of_str(text))
+        t.said = at
+        if t.text.len() > MOST_WAITING { t.ended = true }
+        let _ = w.taps.insert(id, t)
+    }
+}
+
+pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): Taps {
+    fn open(id: u64, raw: i32, name: str, at: i64) -> bool {
+        let good = all.with { mut w =>
+            let room = w.taps.len() < MOST_TAPS
+            if room {
+                w.leave(id)
+                let _ = w.taps.insert(id, Tap { raw, name: name.clone(), said: at })
+                w.fresh.push(id)
+            }
+            room
+        }
+        if good { let _ = bell.try_send(true) }
+        good
+    }
+    fn news() -> (Vec<(u64, i32)>, Vec<Gone>) {
+        all.with { mut w =>
+            let fresh: Vec<(u64, i32)> = []
+            for id in w.fresh { if w.taps.get_view(id) is .Some(t) { fresh.push((id, t.raw)) } }
+            w.fresh = []
+            let left = std.mem.take(mut w.left)
+            (fresh, left)
+        }
+    }
+    fn wait() -> bool { try { bell.recv()? } catch { std.sync.ChannelClosed { .. } => false } }
+    fn pour(id: u64, text: str, at: i64) { all.with { mut w => w.pour(id, text, at) } }
+    fn end(id: u64) { all.with { mut w => if w.taps.remove(id) is .Some(t) { t.ended = true; let _ = w.taps.insert(id, t) } } }
+    fn soothe(at: i64) {
+        all.with { mut w => 
+            for id in [id for (id, _) in w.taps.entries()] { if w.taps.remove(id) is .Some(t) { t.alone += 1; let _ = w.taps.insert(id, t) } }
+            for id in [id for (id, t) in w.taps.entries() if t.alone > MOST_ALONE] { w.leave(id) }
+            for id in [id for (id, t) in w.taps.entries() if at - t.said >= QUIET_SECS && !t.ended] { w.pour(id, ":\n\n", at) }
+        }
+    }
+    fn drink(id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        all.with { mut w =>
+            let .Some(t) = w.taps.remove(id) else { return .Done }
+            let had = !t.text.is_empty()
+            out.push_bytes(t.text)
+            let ended = t.ended
+            let _ = w.taps.insert(id, Tap { raw: t.raw, name: t.name.clone(), ended, said: t.said })
+            if ended { .Done } else if had { .More } else { .Wait }
+        }
+    }
+    fn leave(id: u64) {
+        let was = all.with { mut w => let had = w.taps.get_view(id) is .Some(_); w.leave(id); had }
+        if was { let _ = bell.try_send(true) }
+    }
+}
+
+priv fn on_one_line(x: str) -> str { x.replace("\r", " ").replace("\n", " ").replace("\0", " ") }
+
+/// An event as text. Data of more than one line is more than one line of data.
+pub fn event_text(id: str, name: str, data: str) -> str {
+    let lines = std.text.join(["data: $l" for l in data.replace("\r\n", "\n").replace("\r", "\n").split("\n")], "\n")
+    "${if id.is_empty() { "" } else { "id: ${on_one_line(id)}\n" }}event: ${on_one_line(name)}\n$lines\n\n"
+}
+
+/// The next message of a stream, as text, and whether it was the last.
+priv fn heard(raw: i32) -> (str, bool) needs { std.sys.Net, std.tasks.Tasks } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let got: Option<Vec<u8>> = try { rpcbin.read_message_within(fd, rpcbin.MAX_ANSWER, START_MS)? } catch { std.sys.IoError { .. } | std.tasks.Timeout { .. } => .None }
+    let .Some(m) = got else { return ("", true) }
+    try {
+        let r = rpcbin.Reader.new(m)
+        let kind = r.byte()?
+        let status = r.byte()?
+        if kind != rpcbin.KIND_EVENTS || status != 0 && status != 13 { return ("", true) }
+        let out = ""
+        for _ in 0..r.varint()? {
+            // An event of a type has its number here; no service gives any yet.
+            if r.varint()? != 0 { return (out, true) }
+            let id: str = rpcbin.Wire.get(mut r)?
+            let name: str = rpcbin.Wire.get(mut r)?
+            let data: str = rpcbin.Wire.get(mut r)?
+            out.push(event_text(id, name, data))
+        }
+        (out, status == 13)
+    } catch { rpcbin.Malformed { .. } => ("", true) }
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn listen_to(mut poll: std.sys.Poller, raw: i32, id: u64) -> bool needs { std.sys.Poll } {
+    try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Listens to all streams of one door until the door closes. `bells` gives what wakes its server.
+pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { Taps, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let server = bells.recv() catch { std.sync.ChannelClosed { .. } => return () }
+    defer http.ServerHandle.release(move server)
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return () }
+    let lines: Map<u64, i32> = Map.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            if lines.is_empty() && !Taps.wait() { break }
+            let (fresh, left) = Taps.news()
+            for g in left {
+                router.lazy.Bedroom.leave(g.name, seconds())
+                // One that ended by itself is closed already.
+                if lines.remove(g.id) is .Some(_) { std.sys.Poll.deregister(mut poll, g.raw) ?? (); hang_up(g.raw) }
+            }
+            for (id, raw) in fresh { if listen_to(mut poll, raw, id) { let _ = lines.insert(id, raw) } else { Taps.end(id); hang_up(raw) } }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(TURN_NS)) ?? 0
+            let at = now()
+            for e in ready {
+                let id = e.token.raw
+                let .Some(raw) = lines.get_view(id) else { continue }
+                let line = raw
+                let (text, last) = heard(line)
+                if !text.is_empty() { Taps.pour(id, text, at) }
+                if last { Taps.end(id); let _ = lines.remove(id); std.sys.Poll.deregister(mut poll, line) ?? (); hang_up(line) }
+            }
+            Taps.soothe(at)
+            server.wake()
+        }
+    }
+    for (_, raw) in lines.entries() { hang_up(raw) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// What HTTP says for a refusal of a service.
+priv fn http_of(status: u8) -> u16 {
+    match status { 3 => 401, 4 => 403, 14 => 404, 5 | 6 => 400, 8 => 503, _ => 502 }
+}
+
+/// The pairs of a query, as they were meant.
+pub fn pairs_of(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = part.find("=") ?? part.len()
+        out.push((percent_decoded(part[0..at]), if at < part.len() { percent_decoded(part[at + 1..part.len()]) } else { "" }))
+    }
+    out
+}
+
+/// One try to open the stream `method`. The number is its connection.
+priv fn start(path: str, session: Vec<u8>, method: Vec<u8>, after: str, query: str) -> i32 needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let m = rpcbin.call_head(rpcbin.KIND_STREAM_OPEN, session, method)
+    rpcbin.put_text(mut m, after)
+    let pairs = [p.clone() for p in pairs_of(query) if p.0 != "vid"]
+    rpcbin.put_varint(mut m, pairs.len())
+    for (name, value) in pairs { rpcbin.put_text(mut m, name); rpcbin.put_text(mut m, value) }
+    let raw = try { std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { std.sys.IoError { .. } => fail rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
+    let said = first_answer(raw, m)
+    if said.status == 0 { return raw }
+    hang_up(raw)
+    let e = rpcbin.unpack<rpcbin.ErrorBody>(said.result.clone()) catch { _ => fail rpcbin.Fault { status: said.status, code: -32059, text: "the service does not answer" } }
+    fail rpcbin.Fault { status: said.status, code: e.code, text: e.text }
+}
+
+priv fn first_answer(raw: i32, m: Vec<u8>) -> rpcbin.Reply needs { std.sys.Net, std.tasks.Tasks } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let said: Option<Vec<u8>> = try { rpcbin.send_message(fd, m)?; rpcbin.read_message_within(fd, rpcbin.MAX_ANSWER + 2, START_MS)? } catch { std.sys.IoError { .. } | std.tasks.Timeout { .. } => .None }
+    if said is .Some(r) { if r.len() >= 2 && r[0] == rpcbin.KIND_REPLY { return rpcbin.Reply { status: r[1], result: r.slice(2, r.len()) } } }
+    rpcbin.Reply { status: 8, result: [] }
+}
+
+/// The stream of a service at `address`, or `.None` when it has none there. An address can have more than one; then it is
+/// the first that takes what was asked.
+pub fn stream_at(path: str, name: str, address: str, a: Asked, of: rpcbin.LocalSession, key: u64) -> Option<http.Outcome>
+    needs { Taps, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let refused: Option<http.Outcome> = .None
+    for id in Interfaces.streams_at(name, address) {
+        for again in [false, true] {
+            let raw = start(path, session_of(of, again)?, id, a.first("last-event-id"), a.query) catch { rpcbin.Fault { status, text, .. } => {
+                if status == 3 && !again { continue }
+                if refused is .None { refused = .Some(http.Outcome.Reply(plain_reply(http_of(status), text))) }
+                break
+            } }
+            if !Taps.open(key, raw, name, now()) { hang_up(raw); return .Some(http.Outcome.Reply(plain_reply(429, "router: too many live streams"))) }
+            let head = http.ResponseHead { status: 200 }
+            for (k, v) in [("content-type", "text/event-stream"), ("cache-control", "no-cache")] { head.headers.set(k, v) ?? () }
+            return .Some(http.Outcome.Pull { head, flight: http.FlightId.new(key) })
+        }
+    }
+    refused
+}
+
+test "an event as text" {
+    assert event_text("7", "job.done", "{\"a\":1}") == "id: 7\nevent: job.done\ndata: {\"a\":1}\n\n"
+    assert event_text("", "x\ny", "a\r\nb\n") == "event: x y\ndata: a\ndata: b\ndata: \n\n"
+    assert pairs_of("run_sid=a%20b&x&=1") == [("run_sid", "a b"), ("x", ""), ("", "1")]
+}
+
+priv fn taps_test(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>) -> bool {
+    provide { Taps.Kept(all, bell) } {
+        let id: u64 = 7
+        if !Taps.open(id, 5, "x", 0) { return false }
+        let (fresh, _) = Taps.news()
+        let out = std.bytes.Bytes.new()
+        let waits = Taps.drink(id, mut out) == http.PullStep.Wait
+        Taps.pour(id, "abc", 1)
+        let more = Taps.drink(id, mut out) == http.PullStep.More
+        Taps.soothe(100)
+        Taps.end(id)
+        let done = Taps.drink(id, mut out) == http.PullStep.Done
+        Taps.leave(id)
+        let (_, left) = Taps.news()
+        fresh == [(id, 5)] && waits && more && done && left == [Gone { id, raw: 5, name: "x" }] && (out.to_str() ?? "") == "abc:\n\n"
+    }
+}
+
+test "a stream gives what came, and then ends" {
+    let all: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let good = taps_test(all, bell)
+    let _ = std.sync.Mutex.into_inner(move all)
+    let _ = std.sync.Channel.into_vec(move bell)
+    assert good
+}

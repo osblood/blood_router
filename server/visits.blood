@@ -1,0 +1,210 @@
+/// Where a GET at the door leads: `/<hero>/<service>/<kind>/...`. The first part is always the Hero, and `local` is this one.
+namespace router
+
+priv const FILES: [(str, str, str); 12] = [
+    ("hflow", "interface.hflow", "hflow_interface"), ("hflow", "instructions.md", "hflow_instructions"), ("hflow", "instructions_naked.md", "hflow_instructions_naked"), ("hflow", "code.hflow", "hflow_code"),
+    ("jsflow", "interface.d.ts", "jsflow_interface"), ("jsflow", "instructions.md", "jsflow_instructions"), ("jsflow", "instructions_naked.md", "jsflow_instructions_naked"), ("jsflow", "code.jsflow", "jsflow_code"),
+    ("pyflow", "interface.pyi", "pyflow_interface"), ("pyflow", "instructions.md", "pyflow_instructions"), ("pyflow", "instructions_naked.md", "pyflow_instructions_naked"), ("pyflow", "code.pyflow", "pyflow_code"),
+]
+/// The kinds of flow files by the names they had before.
+priv const FORMER: [(str, str); 3] = [("hdag", "hflow"), ("jsdag", "jsflow"), ("pydag", "pyflow")]
+
+/// A value of the secrets of this Hero, for the router itself. Empty when it is not there.
+priv fn told_here(key: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let said = ask_here(Box.facts().name, "secrets", "secret_get_by_key", json_text(key)) catch { rpcbin.Fault { .. } => return "" }
+    raw_text(std.json.Value.parse(said) ?? std.json.Value.Null, "value")
+}
+
+/// How pages look here, and which host names are allowed. Asked at most once in half a minute.
+pub fn look_here() -> (str, str) needs { Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if Gates.look(now()) is .Some(known) { return known }
+    let look = Look { family: told_here("THEME_FAMILY"), mode: told_here("THEME") }
+    if std.sys.Fs.exists(socket_at(Box.sockets(), "hero_desktop")) ?? false {
+        let who = "default"
+        for k in ["HERO_HUB_CONTEXT", "HERO_DESKTOP_CONTEXT"] { let v = std.text.trim(told_here(k)).clone(); if !v.is_empty() && v != "default" && v != "0" { who = v } }
+        for sid in [who, "default"] {
+            let said = ask_here("hero_desktop", "main", "pref_get", json_text(sid)) catch { rpcbin.Fault { code, .. } => {
+                if code != -32002 { break }
+                look.colour = .Some("")
+                continue
+            } }
+            let v = std.json.Value.parse(said) ?? std.json.Value.Null
+            let mode = clean_text(v, "appearance_mode")
+            look.person = if mode.is_empty() { raw_text(v, "theme") } else { mode }
+            look.colour = .Some(raw_text(v, "brand_color"))
+            break
+        }
+    }
+    let hosts = told_here("ROUTER_ALLOWED_HOSTS")
+    Gates.keep_look(look.head(), hosts, now())
+    (look.head(), hosts)
+}
+
+/// A file that the domain `codegen` makes. Nothing is kept: it is made from what the service says now.
+priv fn made_file(method: str, name: str, domain: str, kind: str, file: str) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let of = if domain.is_empty() { "" } else { ",\"domain\":${json_text(domain)}" }
+    let said = ask_here(Box.facts().name, "codegen", method, "{\"service\":${json_text(name)}$of}") catch { rpcbin.Fault { text, .. } => return plain_reply(404, text) }
+    text_reply(200, kind, std.json.decode<str>(said) ?? "").with_header("content-disposition", "inline; filename=\"$file\"")
+}
+
+/// `[file]` or `[domain, file]`.
+priv fn file_in(rest: Vec<str>) -> Option<(str, str)> {
+    if rest.len() == 1 { .Some(("", rest[0].clone())) } else if rest.len() == 2 { .Some((rest[0].clone(), rest[1].clone())) } else { .None }
+}
+
+priv fn client_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let end = if kind == "js" { "js" } else { "py" }
+    if file_in(rest) is .Some((domain, file)) {
+        for what in ["client", "interface"] {
+            if file == "$what.$end" { return made_file("${kind}_$what", name, domain, if kind == "js" { "text/javascript; charset=utf-8" } else { "text/x-python; charset=utf-8" }, file) }
+        }
+    }
+    plain_reply(404, "Available: /$kind/client.$end, /$kind/interface.$end, /$kind/<domain>/client.$end, /$kind/<domain>/interface.$end")
+}
+
+priv fn flow_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if file_in(rest) is .Some((domain, file)) {
+        for (k, f, method) in FILES { if k == kind && f == file { return made_file(method, name, domain, if f.ends_with(".md") { "text/markdown; charset=utf-8" } else { "text/plain; charset=utf-8" }, file) } }
+    }
+    let all = std.text.join(["/$kind/<domain>/$f" for (k, f, _) in FILES if k == kind], ", ")
+    plain_reply(404, "Available: $all (without <domain>: the whole service)")
+}
+
+/// The document with all of a service, which the domain `services` makes.
+priv fn document(name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if rest.len() > 1 { return plain_reply(404, "Available: /html, /html/<domain>") }
+    if rest.len() == 1 { return plain_reply(501, "The document of one domain is not written yet.") }
+    let said = ask_here(Box.facts().name, "services", "service_html", json_text(name)) catch { rpcbin.Fault { text, .. } => return plain_reply(501, text) }
+    text_reply(200, "text/html; charset=utf-8", std.json.decode<str>(said) ?? "").with_header("content-disposition", "inline; filename=\"$name.html\"")
+}
+
+@derive(std.Json) priv struct Named_ { priv name: Option<str> = .None, priv admin: bool = false }
+
+/// Who a browser is, by what the relay before this door says. No page here signs anybody in.
+priv fn who_is(a: Asked) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let persons = values_of(a.lines, "x-hero-person")
+    let key: Option<str> = if persons.len() == 1 { hex_key(persons[0], 40) } else { .None }
+    let r = match key {
+        .None => text_reply(401, "application/json", "{\"authenticated\":false,\"email\":null,\"is_admin\":false,\"name\":null,\"person\":null,\"username\":null}"),
+        .Some(k) => {
+            let row = std.json.decode<Named_>(ask_here(Box.facts().name, "users", "user_get", json_text(k)) ?? "{}") ?? Named_ {}
+            let name = std.text.trim(row.name ?? "").clone()
+            let person = json_text(k.upper())
+            let shown = if name.is_empty() { person.clone() } else { json_text(name) }
+            text_reply(200, "application/json", "{\"auth_provider\":\"hero_router\",\"authenticated\":true,\"email\":null,\"is_admin\":${row.admin},\"name\":${if name.is_empty() { "null" } else { shown.clone() }},\"person\":$person,\"username\":$shown}")
+        }
+    }
+    r.with_header("cache-control", "no-store")
+}
+
+/// Styles and scripts that pages of several services share, from where hero_router keeps them. What is not there yet is
+/// not fetched from the internet here.
+priv fn shared_file(rel: str) -> http.Response needs { Box, std.sys.Fs } {
+    for part in rel.split("/") { if part.is_empty() || part.starts_with(".") || part.contains("\\") || part.contains("\0") { return plain_reply(404, "no such file") } }
+    let sockets = Box.sockets()
+    let parts = sockets.split("/")
+    let bytes = std.sys.Fs.read("${sockets[0..sockets.len() - parts[parts.len() - 1].len()]}cache/webserver/static/$rel") catch { std.sys.IoError { .. } => return plain_reply(404, "static asset $rel is not in the store of this Hero") }
+    http.Response.bytes(200, bytes).with_content_type(media_of(rel)).with_header("cache-control", "public, max-age=3600")
+}
+
+/// A service in this Hero: it runs, sleeps, or has a page.
+priv fn is_known(name: str) -> bool needs { Box, std.sys.Fs } { is_name(name) && ((std.sys.Fs.exists("${Box.sockets()}/local/$name") ?? false) || has_page(www_of(Box.sockets()), name, "ui")) }
+
+/// The folder of the page of a service. This router also has the page of the one it takes the place of.
+priv fn page_root(name: str, kind: str) -> Option<str> needs { Box, std.sys.Fs } {
+    let www = www_of(Box.sockets())
+    if has_page(www, name, kind) { return .Some("$www/$name/$kind") }
+    if name == Box.facts().name && has_page(www, CONTRACT, kind) { return .Some("$www/$CONTRACT/$kind") }
+    .None
+}
+
+priv fn health_of(path: str, name: str) -> http.Response needs { std.sys.Net } {
+    let i = rpcbin.info(path) catch { rpcbin.Fault { text, .. } => return plain_reply(502, text) }
+    text_reply(200, "application/json", "{\"commit\":${json_text(rpcbin.hex(i.commit.bytes))},\"service\":${json_text(name)},\"status\":\"${if i.ready { "ok" } else { "starting" }}\",\"version\":${json_text(i.version)}}")
+}
+
+/// What is under `/<hero>/<service>/api/`. The calls themselves are not here: they are no GET.
+priv fn api_part(name: str, rest: Vec<str>, a: Asked, of: rpcbin.LocalSession, key: u64) -> http.Outcome
+    needs { Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let path = socket_at(Box.sockets(), name)
+    // Only what brings events is worth waking a service for: the rest is known, or asked again.
+    let counted = router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
+    let stays = false
+    defer if counted && !stays { router.lazy.Bedroom.leave(name, seconds()) }
+    if counted && router.lazy.manages() && router.lazy.Bedroom.rest(name).phase != .Awake {
+        let why: str = try { let _ = router.lazy.wake(name, .Request)?; "" } catch { rpcbin.Fault { text, .. } => text, std.tasks.Cancelled { .. } => "the router stops" }
+        if !why.is_empty() { return .Reply(Trouble.no_wake(name, "api", why).reply(a)) }
+    }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Reply((if is_known(name) { Trouble.not_running(name, "api") } else { Trouble.no_service(name, "api") }).reply(a)) }
+    let _ = learn(path, name) catch { rpcbin.Fault { text, .. } => {
+        return .Reply((Trouble { code: "definitions_unknown", http: 503, name: name.clone(), what: "api", again: true, reason: "the router cannot call '$name' yet: $text", hints: ["hero_proc service status $name"] }).reply(a))
+    } }
+    if rest.is_empty() { return .Reply(text_reply(200, "application/json", api_index("local", name, Interfaces.about(name) ?? About { title: "" }))) }
+    if rest.len() == 1 && rest[0] == "health.json" { return .Reply(health_of(path, name)) }
+    if rest[rest.len() - 1] == "rpc" { return .Reply(empty_reply(405).with_header("allow", "POST")) }
+    let found = stream_at(path, name, "/api/${std.text.join(rest, "/")}", a, of, key)
+    let .Some(stream) = found else { return .Reply(empty_reply(404)) }
+    stays = stream is .Pull { .. }
+    stream
+}
+
+/// Where `/<hero>/<service>` leads: to its page, or to what the page of the router says of it.
+priv fn front_of(name: str, query: str) -> Option<str> needs { Box, std.sys.Fs } {
+    let more = if query.is_empty() { "" } else { "?$query" }
+    for kind in ["ui", "admin_ui", "admin"] { if page_root(name, kind) is .Some(_) { return .Some("/local/$name/$kind/$more") } }
+    if is_known(name) { .Some("/local/${Box.facts().name}/ui/?tab=service&svc=$name") } else { .None }
+}
+
+/// The answer to one GET. `key` is the number of its connection.
+pub fn visit(a: Asked, of: rpcbin.LocalSession, key: u64) -> http.Outcome
+    needs { Gates, Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let own = Box.facts().name
+    if a.path == "/" { return .Reply(go_to(303, "/local/$own/ui")) }
+    if a.path == "/auth/whoami" || a.path == "/auth/whoami/" { return .Reply(who_is(a)) }
+    if a.path == "/auth/login" { return .Reply(plain_reply(404, "This Hero has no sign-in page. Sign in through Hero Navigator.")) }
+    if a.path == "/heroservice.json" {
+        return .Reply(text_reply(200, "application/json", "{\"commit\":\"${Box.facts().commit}\",\"description\":\"Single TCP entry point, service discovery proxy, and MCP gateway for the Hero stack.\",\"name\":\"$own\",\"protocol\":[\"openrpc\",\"sse\"],\"socket\":\"rpc\",\"title\":\"$own\",\"version\":\"$VERSION\"}"))
+    }
+    if a.path.starts_with("/static/shared/") { return .Reply(shared_file(percent_decoded(a.path["/static/shared/".len()..a.path.len()]))) }
+    // The path begins with `/`.
+    let below = a.path[1..a.path.len()].clone()
+    let parts = [percent_decoded(p) for p in below.split("/")]
+    let slash = parts.len() > 1 && parts[parts.len() - 1].is_empty()
+    if slash { let _ = parts.try_pop() }
+    // The domains of the router itself, without its name.
+    if parts.len() > 2 && parts[0] == "api" { for m in rpc_methods(own) { if m.full.starts_with("$own/${parts[1]}/") { 
+        let more: Vec<str> = ["local", own.clone()]
+        for p in parts { more.push(p.clone()) }
+        parts = more
+        break
+    } } }
+    if parts[0] != "local" { return .Reply(no_node(parts[0], a.path)) }
+    if parts.len() == 1 { return .Reply(go_to(303, "/local/$own/ui")) }
+    // `/<hero>/docs/<service>` is the older order.
+    if parts.len() > 2 && (parts[1] == "api" || parts[1] == "docs" || parts[1] == "js" || parts[1] == "python") { let kind = parts[1].clone(); parts[1] = parts[2].clone(); parts[2] = kind }
+    let name = running_name(Box.sockets(), parts[1])
+    if name.starts_with(".") || !is_name(name) { return .Reply(plain_reply(404, "not found")) }
+    if parts.len() == 2 { return .Reply(if front_of(name, a.query) is .Some(to) { go_to(303, to) } else { plain_reply(404, "not found") }) }
+    let kind = parts[2].clone()
+    for (former, now_) in FORMER { if kind == former { kind = now_.clone() } }
+    let rest = parts[3..parts.len()].to_vec()
+    if kind == "api" { return api_part(name, rest, a, of, key) }
+    if page_root(name, kind) is .Some(root) {
+        let sub = std.text.join(rest, "/")
+        return .Reply(app_file(root, "/local/$name/$kind", if slash && !sub.is_empty() { "$sub/" } else { sub }, name, a, look_here().0))
+    }
+    let papers = kind == "docs" || kind == "js" || kind == "python" || kind == "html" || kind == "hflow" || kind == "jsflow" || kind == "pyflow"
+    if papers && !is_known(name) { return .Reply(Trouble.no_service(name, kind).reply(a)) }
+    if kind == "js" || kind == "python" { return .Reply(client_file(kind, name, rest)) }
+    if kind == "hflow" || kind == "jsflow" || kind == "pyflow" { return .Reply(flow_file(kind, name, rest)) }
+    if kind == "html" { return .Reply(document(name, rest)) }
+    if kind == "docs" {
+        let path = socket_at(Box.sockets(), name)
+        let _ = learn(path, name) catch { rpcbin.Fault { .. } => return .Reply(Trouble.not_running(name, "docs").reply(a)) }
+        let x = Interfaces.about(name) ?? About { title: name.clone() }
+        return .Reply(text_reply(200, "text/html; charset=utf-8", docs_page("local", name, x.title, x.domains)))
+    }
+    .Reply((if is_known(name) { Trouble.no_kind(name, kind) } else { Trouble.no_service(name, kind) }).reply(a))
+}

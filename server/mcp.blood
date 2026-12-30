@@ -185,11 +185,10 @@ priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str) -> 
 }
 
 /// The same, with a line in the diary and as an answer over HTTP.
-priv fn mcp_reply(mut req: http.Request, name: str, only: str) -> http.Outcome
+priv fn mcp_reply(mut req: http.Request, lines: str, name: str, only: str) -> http.Outcome
     needs { Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let from = std.sys.Clock.now()
-    let lines = header_lines(req)
     let body = req.body_bytes()
     // As at the other door: no key is a key we can trust.
     if req.header("authorization") is .Some(_) { return json_reply(401, mcp_bad("null", -32054, "access keys are not written yet")) }

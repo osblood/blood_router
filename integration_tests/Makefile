@@ -5,6 +5,8 @@ BIN := $(abspath ../target)/hrouter
 SERVICE := test_hero_router_blood
 DATA := $(HOME)/hero/var/$(SERVICE)
 SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
+# Its TCP port: the first free one from here.
+PORT := 19988
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
@@ -22,7 +24,7 @@ run: ## start, every step, stop
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(DATA)
 	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
-	hero_proc -q service add-job $(SERVICE) server --exec "exec $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
 	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
@@ -55,4 +57,4 @@ logs: ## what it printed
 clean: stop ## take it out of hero_proc, with its databases
 	hero_proc -q service remove $(SERVICE)
 	-hero_proc -q service remove test_directory_nap
-	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration.sqlite*
+	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration*.sqlite*
