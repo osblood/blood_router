@@ -388,6 +388,12 @@ is "a stack that is none" "$(dep deploy "{\"req\":{\"target\":{\"nodes\":[\"$N\"
 is "the engine of its machine" "$(dep deploy_parent_check "{\"parent\":\"$N\"}")" "a['sal_ok'] and a['engine_ok']"
 is "it is no node any more" "$(dep deploy_node_remove "{\"req\":{\"name\":\"$N\"}}")$(dep deploy_node_list_full)" "a == 'null[]' or a == '[]' or a == []"
 
+# Calls that wait must not hold up others, on either side: at the door, between the Heroes, and at the sockets of other Heroes.
+WIDE=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"admin\":true,\"access\":[]}}" | tr -d '"')
+sleep 3.2
+SW=$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]},{\"service\":\"hero_router\",\"commit\":[]}]}")
+is "80 calls to another Hero that wait hold up nobody" "$(python3 "$(dirname "$0")/waits.py" "$DOOR" "$SOCKETS" "test-far-$MARK" "$SW" "$(idof "$OTHER" catalog/catalog_service_wait)" "$PING")" "a['ended_well'] == a['calls'] == 80 and not a['not_well'] and max(a['slowest_ms'].values()) < 1000"
+
 # A name that comes to mean another Hero: who holds a connection must not go on with the old one.
 S2=$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}]}")
 is "a name that means another Hero now" "$(python3 "$(dirname "$0")/moved.py" "$BIN" "$SERVICE" "$AT" "$S2" "$PING" "$SELF" "$FAR" "test-far-$MARK")" "a == {'before': 0, 'held': 'closed', 'socket_gone': True, 'other': 'closed', 'back': 0}"

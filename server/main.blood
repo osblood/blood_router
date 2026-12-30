@@ -102,6 +102,7 @@ priv fn knows_sessions() -> bool needs { Box } { Box.facts().name == CONTRACT ||
 
 priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { router.frames.Lines, router.messages.Post, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
     fn may_wait(index: u64) -> bool { !is_prompt(short(methods[index].full), methods[index].reads) }
+    fn is_long(index: u64) -> bool { match short(methods[index].full) { "catalog/catalog_service_wait" | "servicedir/job_wait" | "servicedir/ensure_wait" => true, _ => false } }
     fn own_session(session: Vec<u8>) -> Option<rpcbin.SessionInfo> fails { rpcbin.Fault } {
         if knows_sessions() { .Some(router.sessions.own(session)?) } else { .None }
     }
@@ -203,7 +204,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
     let line: std.sync.Channel<i32> = std.sync.Channel.unbounded()
     let book: std.sync.Mutex<router.frames.Book> = std.sync.Mutex.new(router.frames.Book {})
     let todo: std.sync.Channel<router.frames.Talk> = std.sync.Channel.unbounded()
-    let done: std.sync.Channel<(u64, bool)> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<(u64, router.frames.After)> = std.sync.Channel.unbounded()
     let code = serve_with_bus(server, bus, watch, vaults, turns, mail, line, book, todo, done)
     for raw in std.sync.Channel.into_vec(move line) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
     let _ = std.sync.Channel.into_vec(move todo)
@@ -216,7 +217,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 }
 
 /// One that does what was handed out: the first ones for `servicedir`, others for `aimodels`, others for the network drive, others for calls to other Heroes, others for the pools of drops, the last for the deployer.
-priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) needs { std.sys.Poll, router.lazy.Bedroom, router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, router.frames.After)>) needs { std.sys.Poll, router.lazy.Bedroom, router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let others = router.servicedir.HANDS + router.aimodels.HANDS + router.drive.HANDS + router.frames.HANDS
     if n >= others + router.droppool.TASKS { router.deployer.work_yard(); return () }
     if n >= others { router.droppool.run_task(n - others); return () }
@@ -224,7 +225,7 @@ priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.
 }
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
-priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>, mail: std.sync.Mutex<router.messages.Mail>, line: std.sync.Channel<i32>, book: std.sync.Mutex<router.frames.Book>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) -> u8
+priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>, mail: std.sync.Mutex<router.messages.Mail>, line: std.sync.Channel<i32>, book: std.sync.Mutex<router.frames.Book>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, router.frames.After)>) -> u8
     needs { router.mesh.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), router.frames.Lines.Kept(book), router.messages.Post.Kept(mail, bus.state), router.sessions.Near(knows_sessions(), rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), if knows_sessions() { Box.facts().name } else { CONTRACT }), session: rpcbin.no_session() }) } {
@@ -320,8 +321,8 @@ priv fn give(to: std.sync.Channel<http.ServerHandle>, move h: http.ServerHandle)
 
 /// Takes requests until its handle, which goes into `stop`, ends it. The server takes any listener as one of a socket,
 /// and then asks `std.sys.Unix` for each connection: there the guard stands.
-priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.ServerHandle>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
-    needs { Ports, Node, router.usage.Tally, Accounts, Gates, Taps, Box, http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
+priv fn listen(way: Way, stop: std.sync.Channel<http.ServerHandle>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
+    needs { Hall, Ports, Node, router.usage.Tally, Accounts, Gates, Taps, Box, http.SseHub, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError }
 {
     let config = http.ServerConfig { config: http.Config { max_body: rpcbin.MAX_CALL } }
     let name = way.text()
@@ -334,7 +335,7 @@ priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.Serv
     let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: name.clone() }, config)
     give(bells, handle.share())
     give(stop, move handle)
-    provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } {
+    provide { HallLane, Routes, http.Ticker.None, http.PipeLane.None } {
         try {
             if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, AnyPortNet, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
         } catch {
@@ -353,7 +354,21 @@ priv fn keep_door(way: Way, stop: std.sync.Channel<http.ServerHandle>)
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let bells: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
     let strangers: std.sync.Channel<Stranger> = std.sync.Channel.new(64)
-    keep_door_with(way, stop, water, bell, bells, strangers)
+    let bench: std.sync.Mutex<Bench> = std.sync.Mutex.new(Bench {})
+    let quick: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let slow: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let work: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<http.OffloadResult<http.Outcome>> = std.sync.Channel.unbounded()
+    let held: std.sync.Channel<(u64, Held)> = std.sync.Channel.unbounded()
+    keep_door_with(way, stop, water, bell, bells, strangers, bench, quick, slow, work, done, held)
+    let b = std.sync.Mutex.into_inner(move bench)
+    if move b.wake is .Some(w) { w.release() }
+    let _ = std.sync.Channel.into_vec(move quick)
+    let _ = std.sync.Channel.into_vec(move slow)
+    let _ = std.sync.Channel.into_vec(move work)
+    let _ = std.sync.Channel.into_vec(move done)
+    // One that was parked after nobody listened any more.
+    for (_, h) in std.sync.Channel.into_vec(move held) { if h.sent is .Here(_) { hang_up(h.raw) } }
     let _ = std.sync.Mutex.into_inner(move water)
     let _ = std.sync.Channel.into_vec(move bell)
     std.sync.Channel.close_drain(move bells) { move h => http.ServerHandle.release(move h) }
@@ -361,7 +376,8 @@ priv fn keep_door(way: Way, stop: std.sync.Channel<http.ServerHandle>)
 }
 
 /// A layer can only lend what came in as a param.
-priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>)
+priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, bells: std.sync.Channel<http.ServerHandle>, strangers: std.sync.Channel<Stranger>,
+    bench: std.sync.Mutex<Bench>, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, work: std.sync.Channel<bool>, done: std.sync.Channel<http.OffloadResult<http.Outcome>>, held: std.sync.Channel<(u64, Held)>)
     needs { router.deployer.Yard, router.droppool.Depot, Ports, Node, router.usage.Tally, Accounts, Gates, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
 {
     let name = way.text()
@@ -374,18 +390,18 @@ priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, wate
                 try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
             }
         }
-        let workers = std.num.min(if way is .Port { new: true, .. } { FEW_WORKERS } else { DOOR_WORKERS }, http.WorkerPool.max_workers())
-        let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: rpcbin.MAX_ANSWER })?
-        defer pool.release()
-        provide { rpcbin.Sessions.Remote(rpcbin.Peer { r#service: "hero_router", path: socket_at(Box.sockets(), "hero_router"), session: rpcbin.no_session() }), Taps.Kept(water, bell), http.SseHub.None } {
-            provide { Door(tcp) } {
+        let workers = if way is .Port { new: true, .. } { FEW_WORKERS } else { DOOR_WORKERS }
+        provide { rpcbin.Sessions.Remote(rpcbin.Peer { r#service: "hero_router", path: socket_at(Box.sockets(), "hero_router"), session: rpcbin.no_session() }), Taps.Kept(water, bell), http.SseHub.None, Hall.Kept(bench, quick, slow, work, done, workers * 2 / 3) } {
+            provide { Lot.OfDoor(held) } {
                 scope {
-                    let crew = fork { pool.run() }
+                    let crew = fork { serve_with_all(tcp, workers) }
+                    let parked = fork { keep_parked() }
                     let streams = fork { listen_to_all(bells) }
                     let refuser = fork { turn_away(strangers, Box.facts().name) }
-                    let ended: Option<std.sys.IoError> = try { listen(way, pool, stop, bells, strangers)?; .None } catch { e => .Some(e) }
-                    pool.close()
+                    let ended: Option<std.sys.IoError> = try { listen(way, stop, bells, strangers)?; .None } catch { e => .Some(e) }
+                    Hall.close()
                     std.tasks.Task.join_ok(move crew)
+                    std.tasks.Task.cancel(move parked)
                     std.tasks.Task.cancel(move streams)
                     std.tasks.Task.cancel(move refuser)
                     if ended is .Some(e) { std.sys.Stdio.eprintln("the door $name: ${e.kind}") }
@@ -395,13 +411,30 @@ priv fn keep_door_with(way: Way, stop: std.sync.Channel<http.ServerHandle>, wate
         if way is .Socket { path } { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
     } catch {
         std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("the door $name: $kind"),
-        http.WorkerLimitExceeded { limit, .. } => std.sys.Stdio.eprintln("the door $name: at most $limit workers"),
     }
+}
+
+/// `--server --bind ADDRESS:PORT`, as hero_router in Rust takes it. We listen at both addresses of this machine only, so another
+/// address is refused, as is every other option: none may be taken for the name of a file.
+priv fn port_asked(args: Vec<str>) -> Option<u16> {
+    if args.len() != 3 || args[0] != "--server" || args[1] != "--bind" { return .None }
+    let parts = args[2].split(":")
+    let number = parts[parts.len() - 1]
+    if parts.len() < 2 { return .None }
+    let host = args[2][0..args[2].len() - number.len() - 1]
+    if host != "" && host != "127.0.0.1" && host != "localhost" && host != "[::1]" { return .None }
+    let n = std.text.parse_u64(number) ?? 0
+    if n > 0 && n < 65536 { .Some(n.to_u16()) } else { .None }
+}
+test "the options of --server" {
+    assert port_asked(["--server", "--bind", "127.0.0.1:33047"]) == Option.Some(33047u16) && port_asked(["--server", "--bind", ":9988"]) == Option.Some(9988u16)
+    assert port_asked(["--server", "--bind", "0.0.0.0:9988"]) is .None && port_asked(["--server", "--bind", "x"]) is .None && port_asked(["--server", "test_a", "x:1"]) is .None
 }
 
 /// The port of this router. One that is not the router of the Hero, such as one for a test, has a port only when
 /// `HROUTER_PORT` gives it one.
 priv fn port_of(name: str) -> Option<u16> needs { std.sys.Env, std.sys.Net } {
+    if port_asked(std.os.args()) is .Some(n) { return if is_free_port(n) { .Some(n) } else { .None } }
     if std.sys.Env.var("HROUTER_PORT") is .Some(p) { let n = std.text.parse_u64(p) ?? 0; return if n > 0 && n < 65500 { free_port(n.to_u16()) } else { .None } }
     if name == NAME || name == CONTRACT { free_port(USUAL_PORT) } else { .None }
 }
@@ -535,7 +568,7 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
         host: std.sys.Env.hostname() ?? "", machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
         database: file.clone(), started: now(),
     }
-    let server = rpcbin.Server { workers: CALL_WORKERS, reserve: CALL_WORKERS / 3, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
+    let server = rpcbin.Server { workers: CALL_WORKERS, reserve: CALL_WORKERS / 4, long: CALL_WORKERS / 4, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
         let catalog = catalog_file(file)?
         provide { Node.Kept(wires, air, bells), router.usage.Tally.Kept(counts), Gates.Kept(keeper), Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {
@@ -597,7 +630,10 @@ pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator
     if (args.len() == 4 || args.len() == 5) && args[0] == "call" { return call_once(args[1], args[2], args[3], if args.len() == 5 { .Some(args[4].clone()) } else { .None }) }
     if args[0] != "--server" || args.len() == 2 || args.len() > 3 { return command_line.wrong_command(NAME) }
     keep_little()
-    if args.len() == 3 { serve_as(args[1], args[2], about) } else {
+    if args.len() == 3 && port_asked(args) is .None {
+        if !is_name(args[1]) || args[1].starts_with("-") { std.sys.Stdio.eprintln("--server takes nothing, --bind with an address of this machine such as 127.0.0.1:9988, or NAME FILE for one beside the router of this Hero"); return 2 }
+        serve_as(args[1], args[2], about)
+    } else {
         let (name, file) = (own_name(), usual_file(own_name()))
         if not_taken_over(name, file) is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
         serve_as(name, file, about)

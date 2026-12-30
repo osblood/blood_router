@@ -1,0 +1,151 @@
+/// The workers of one door. They are ours and not those of `http`, because a request may leave its worker before it has an
+/// answer: see `Lot`. The server gives requests through `http.WorkerLane` and takes the answers there.
+namespace router
+
+/// More requests than this at once are refused.
+priv const MOST_REQUESTS: u64 = 4096
+
+/// `slow`: what may wait for something outside of this Hero while it has a worker.
+pub struct Job { pub meta: http.RequestMeta, pub req: http.Request, pub slow: bool }
+pub struct Bench { pub wake: Option<http.OffloadWake> = .None, pub reactor: Option<u64> = .None, pub within: u64 = 0, pub slow_now: u64 = 0, pub closed: bool = false }
+
+pub shareable service Hall {
+    /// Waits for work. `false`: the door closes.
+    fn wait() -> bool
+    /// The next request that may have a worker now. Slow ones never take all workers.
+    fn pick() -> Option<Job>
+    fn slow_done()
+    fn complete(conn: http.ConnId, move out: http.Outcome)
+    fn close()
+    // What the server asks.
+    fn closed() -> bool
+    fn claim(reactor: u64, move wake: http.OffloadWake) -> bool
+    fn release(reactor: u64)
+    fn submit(reactor: u64, move j: Job) -> Option<Job>
+    fn drain(reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64
+    fn within() -> u64
+}
+
+pub fn ticket_of(c: http.ConnId) -> u64 { (c.slot.to_u64() << 32) | c.gen.to_u64() }
+priv fn conn_of(ticket: u64) -> http.ConnId { http.ConnId { slot: (ticket >> 32).to_u32(), gen: (ticket & 0xffffffff).to_u32() } }
+
+pub layer Hall.Kept(bench: std.sync.Mutex<Bench>, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, bell: std.sync.Channel<bool>, done: std.sync.Channel<http.OffloadResult<http.Outcome>>, most_slow: u64): Hall {
+    fn wait() -> bool { try { bell.recv()? } catch { std.sync.ChannelClosed { .. } => false } }
+    fn pick() -> Option<Job> {
+        bench.with { mut b =>
+            if quick.try_recv() is .Ok(j) { return .Some(j) }
+            if b.slow_now >= most_slow { return .None }
+            if slow.try_recv() is .Ok(j) { b.slow_now += 1; return .Some(j) }
+            .None
+        }
+    }
+    fn slow_done() { bench.with { mut b => b.slow_now -= 1 } }
+    fn complete(conn: http.ConnId, move out: http.Outcome) {
+        let r = http.OffloadResult { conn, value: move out }
+        bench.with { mut b => if b.reactor is .Some(_) && done.try_send(move r) is .Ok(_) { if b.wake is .Some(w) { w.signal() } } }
+    }
+    fn close() { bench.with { mut b => b.closed = true }; bell.close() }
+    fn closed() -> bool { bench.with { mut b => b.closed } }
+    fn claim(reactor: u64, move wake: http.OffloadWake) -> bool {
+        // What is left in `given` is not needed: the one from before, or this one when it is refused.
+        let given: Option<http.OffloadWake> = .Some(move wake)
+        let good = bench.with { mut b =>
+            let good = !b.closed && (b.reactor is .None || b.reactor == Option.Some(reactor))
+            if good { b.reactor = .Some(reactor); std.mem.swap(mut b.wake, mut given) }
+            good
+        }
+        if move given is .Some(w) { w.release() }
+        good
+    }
+    fn release(reactor: u64) {
+        let old: Option<http.OffloadWake> = .None
+        bench.with { mut b => if b.reactor == Option.Some(reactor) { b.reactor = .None; b.within = 0; std.mem.swap(mut b.wake, mut old) } }
+        if move old is .Some(w) { w.release() }
+    }
+    fn submit(reactor: u64, move j: Job) -> Option<Job> {
+        let good = bench.with { mut b =>
+            let good = !b.closed && b.reactor == Option.Some(reactor) && b.within < MOST_REQUESTS
+            if good { b.within += 1 }
+            good
+        }
+        if !good { return .Some(j) }
+        let _ = if j.slow { slow.try_send(j) } else { quick.try_send(j) }
+        let _ = bell.try_send(true)
+        .None
+    }
+    fn drain(reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let n = done.drain(mut out)
+        if n > 0 { bench.with { mut b => b.within -= std.num.min(n, b.within) } }
+        n
+    }
+    fn within() -> u64 { bench.with { mut b => b.within } }
+}
+
+/// What a request may wait for outside of this Hero: pages of other Heroes, models, and tools that are called for an agent.
+priv fn is_slow(meta: http.RequestMeta, req: http.Request) -> bool {
+    let n = meta.route_id
+    if n == RPC || n == OWN_RPC || n == UNLOCK { return false }
+    if n == VISIT || n == VISIT_HEAD || n == DEFINITIONS { return !std.bytes.starts_with(req.path(), std.bytes.of_str("/local/")) }
+    n != VISIT_UNLOCK && n != V1_MODELS && n != V1_MODEL
+}
+
+/// What the server of a door gives its requests to.
+pub layer HallLane: http.WorkerLane needs { Hall } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { Hall.closed() }
+    fn max_response_bytes() -> u64 { rpcbin.MAX_ANSWER }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool { Hall.claim(reactor_id, move wake) }
+    fn release_reactor(reactor_id: u64) { Hall.release(reactor_id) }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let slow = is_slow(meta, req)
+        match Hall.submit(reactor_id, Job { meta: http.RequestMeta { conn_id: conn, ..meta }, req: move req, slow }) {
+            .None => .Ok(()),
+            .Some(j) => .Err((http.Overloaded { in_flight: Hall.within(), max_in_flight: MOST_REQUESTS, retry_after_secs: .Some(1) }, j.req)),
+        }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { Hall.drain(reactor_id, mut out) }
+    fn in_flight() -> u64 { Hall.within() }
+}
+
+/// The parked calls of a door.
+pub layer Lot.OfDoor(held: std.sync.Channel<(u64, Held)>): Lot needs { Hall } {
+    fn park(ticket: u64, move h: Held) { let _ = held.try_send((ticket, h)) }
+    fn next() -> Option<(u64, Held)> { try { .Some(held.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+    fn try_next() -> Option<(u64, Held)> { if held.try_recv() is .Ok(x) { .Some(x) } else { .None } }
+    fn deliver(ticket: u64, move d: Done) { Hall.complete(conn_of(ticket), .Reply(for_http(move d))) }
+}
+
+/// A door makes no packed calls.
+priv fn for_http(move d: Done) -> http.Response { match d { .Http(r) => r, .Packed(_) => empty_reply(500) } }
+
+/// One worker of a door, until the door closes.
+priv fn serve_door(tcp: bool)
+    needs { Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    while Hall.wait() {
+        // One that ends a slow request looks again: another may have waited for that.
+        while Hall.pick() is .Some(j) {
+            let conn = j.meta.conn_id
+            let later: Option<Held> = .None
+            let req = j.req
+            let out = answer_door(tcp, j.meta, mut req, mut later)
+            // A request may carry a secret: nothing of it stays in memory that is used again.
+            if req.rx.cap() > 0 { req.rx.zeroize() }
+            if j.slow { Hall.slow_done() }
+            if later is .Some(h) {
+                match in_a_moment(h) { .Out(d) => Hall.complete(conn, .Reply(for_http(d))), .Still(x) => Lot.park(ticket_of(conn), x) }
+            } else { Hall.complete(conn, move out) }
+        }
+    }
+}
+
+/// All workers of a door; the task that calls this is one of them.
+pub fn serve_with_all(tcp: bool, workers: u64)
+    needs { Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    scope {
+        let others = [fork { serve_door(tcp) } for _ in 1..workers]
+        serve_door(tcp)
+        for o in move others { std.tasks.Task.join_ok(move o) }
+    }
+}

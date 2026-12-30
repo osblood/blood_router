@@ -285,7 +285,7 @@ priv fn may_any(g: Guest, h: Hosted) -> bool needs { router.remoting.Known, rout
 }
 
 /// The answer to a call in a session of another Hero, and what it was for.
-priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str) -> rpcbin.Reply
+priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str, parks: bool, mut later: Option<router.Held>) -> rpcbin.Reply
     needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     // The rights are those of the call it is a piece of.
@@ -324,6 +324,14 @@ priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str) -> rpcbin.
     if counted { if router.awake(name) is .Some(why) { return refusal(8, "$name was asleep and did not wake: $why") } }
     let path = router.socket_at(router.Box.sockets(), name)
     if !(std.sys.Fs.exists(path) ?? false) { return empty(5) }
+    // Only a few strangers are worked for at once, so their calls are not parked: each of them has its place until its answer.
+    if parks && !g.stranger {
+        let held = router.begin_packed(path, name, g.of, method, params) catch { rpcbin.Fault { status, text, .. } => return refusal(if status == 8 { 8 } else { 9 }, "$name: $text") }
+        let mine = counted
+        counted = false
+        later = .Some(router.Held { lazy: if mine { .Some(name.clone()) } else { .None }, ..held })
+        return empty(0)
+    }
     let secs = if g.stranger { STRANGER_SECS } else { CALL_SECS }
     with_timeout(std.time.millis(secs.to_i64() * 1000)) { pass_on(path, g.of, method, params)? } catch {
         std.tasks.Timeout { .. } => refusal(9, "$name: no answer in $secs s"),
@@ -342,15 +350,23 @@ priv fn pass_on(path: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec
     router.send_up(path, again)?
 }
 
+/// A call that is under way, and what its answer is to carry.
+pub struct Later { pub held: router.Held, priv view_id: Vec<u8>, priv id: CallId }
+/// The message for that answer, and what became of the call in the words of HTTP.
+pub fn answer_later(view_id: Vec<u8>, id: CallId, r: rpcbin.Reply) -> (Vec<u8>, u16) { (put_reply(r.status, r.result, view_id, id), in_http(r.status)) }
+priv fn in_http(status: u8) -> u16 { match status { 0 => 200, 1 | 6 => 400, 4 => 403, 5 => 409, 8 => 503, 9 => 504, 14 => 404, _ => 500 } }
+
 /// One CALL, in the session it names.
-priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut status: u8) -> Vec<u8>
+priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut status: u8, parks: bool, mut later: Option<Later>) -> Vec<u8>
     needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Damaged }
 {
     let id = id_of_call(b)?
     // It ended, or this router started again: nothing was done, and the caller opens another.
     let .Some(g) = Lines.guest(id.session, peer, stranger, router.now()) else { status = 5; return put_reply(5, [], no_view(), id) }
     let c = get_call(b, g.view_id)?
-    let r = do_call(g, id.session, c, mut target) catch { rpcbin.Fault { text, .. } => refusal(9, text) }
+    let held: Option<router.Held> = .None
+    let r = do_call(g, id.session, c, mut target, parks, mut held) catch { rpcbin.Fault { text, .. } => refusal(9, text) }
+    if held is .Some(h) { later = .Some(Later { held: h, view_id: g.view_id.clone(), id }); return [] }
     status = r.status
     put_reply(r.status, r.result, g.view_id, id)
 }
@@ -358,8 +374,9 @@ priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut st
 /// Whether a message is one of these. JSON never begins so.
 pub fn is_frame(b: [u8]) -> bool { b.len() > 0 && b[0] >= 0x20 && b[0] <= 0x2f }
 
-/// The answer to one message, what it was for, and what became of it in the words of HTTP. `.None`: nothing can be said.
-pub fn answer_frame(peer: str, b: Vec<u8>) -> (Option<Vec<u8>>, str, u16)
+/// The answer to one message, what it was for, and what became of it in the words of HTTP. `.None`: nothing can be said, or
+/// it comes `later`.
+pub fn answer_frame(peer: str, b: Vec<u8>, mut later: Option<Later>) -> (Option<Vec<u8>>, str, u16)
     needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
 {
     let stranger = try { !router.remoting.is_admin(peer)? && router.remoting.grant_of(peer, router.now())? is .None } catch { rpcbin.Fault { .. } => true }
@@ -388,8 +405,9 @@ pub fn answer_frame(peer: str, b: Vec<u8>) -> (Option<Vec<u8>>, str, u16)
             },
             CALL => {
                 let status: u8 = 0
-                let out = take_call(peer, stranger, b, mut target, mut status)?
-                (.Some(out), target, match status { 0 => 200, 1 | 6 => 400, 4 => 403, 5 => 409, 8 => 503, 9 => 504, 14 => 404, _ => 500 })
+                let out = take_call(peer, stranger, b, mut target, mut status, true, mut later)?
+                if later is .Some(_) { return (.None, target, 200) }
+                (.Some(out), target, in_http(status))
             },
             CLOSE => {
                 target = "?/session/close"
@@ -423,7 +441,9 @@ priv fn open_all(peer: str, stranger: bool, o: Opening) -> Opened
         for i in 0..o.first_calls.len() {
             let (target, status) = ("", 0u8)
             let c = put_call(Call { id: CallId { session: out.session_id.bytes.clone(), method: o.first_calls[i].method_id.bytes.clone(), seq: i + 1 }, params: o.first_calls[i].params.bytes.clone() }, v.bytes)
-            out.first_replies.push(rpcbin.Bin { bytes: take_call(peer, stranger, c, mut target, mut status) catch { Damaged { what } => fail store.refused(what) } })
+            // These answers go in one message, so each is waited for.
+            let none: Option<Later> = .None
+            out.first_replies.push(rpcbin.Bin { bytes: take_call(peer, stranger, c, mut target, mut status, false, mut none) catch { Damaged { what } => fail store.refused(what) } })
         }
     }
     if nonce is .Some(n) {

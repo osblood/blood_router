@@ -48,33 +48,57 @@ pub fn methods_of(v: std.json.Value) -> Option<Vec<str>> {
     if out.is_empty() { .None } else { .Some(out) }
 }
 
-/// A call for another Hero, sent as it came. `to` is its key.
-pub fn call_far(to: str, name: str, domain: str, lines: str, body: std.json.Value) -> http.Response
-    needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
-{
-    if node_here() is .None { return far_error(503, NODE_OFF) }
+/// The message for a call of another Hero, as it came, and what is to be known of it later.
+priv fn far_message(to: str, name: str, domain: str, lines: str, body: std.json.Value) -> (Vec<u8>, FarCall) needs { std.sys.Clock } {
     let agent = if values_of(lines, "x-hero-agent").is_empty() { "" } else { ",\"is_agent\":true" }
     let sent = std.bytes.of_str("{\"v\":1,\"path\":\"/api/$name/$domain/rpc\",\"headers\":${headers_out(lines, [], ["accept-encoding", "x-mesh-reply-timeout-secs"])},\"body\":${body.encode()}$agent}")
-    let from = std.sys.Clock.now()
+    let f = FarCall { to: to.clone(), targets: ["$name/$domain/$m" for m in methods_of(body) ?? ["?"]], size: sent.len(), from: std.sys.Clock.now() }
+    (sent, f)
+}
+
+/// Sends a call for another Hero. `to` is its key. `.Err`: it did not go.
+pub fn begin_far(to: str, name: str, domain: str, lines: str, body: std.json.Value) -> Result<Held, http.Response> needs { Node, router.usage.Tally, Box, std.sys.Clock } {
+    if node_here() is .None { return .Err(far_error(503, NODE_OFF)) }
+    let (sent, f) = far_message(to, name, domain, lines, body)
+    let secs = std.num.max(wait_of(lines), 1)
+    let raw = send_with_bell(to, CALLS, sent, secs) catch { Lost { http, text } => return .Err(told_far(f, .Err(Lost { http, text }))) }
+    .Ok(Held { raw, until: std.sys.Clock.now() + secs * 1000000000, sent: .Far(f) })
+}
+
+/// Its answer, or that there is none.
+pub fn finish_far(raw: i32, f: FarCall) -> http.Response needs { Node, router.usage.Tally, std.sys.Clock } {
+    told_far(f, if far_answer(raw) is .Some(bytes) { Result.Ok(bytes) } else { Result.Err(Lost { http: 504, text: "no reply received over mycelium within the reply timeout" }) })
+}
+
+/// A call for another Hero and its answer, for who has the time to wait.
+pub fn call_far(to: str, name: str, domain: str, lines: str, body: std.json.Value) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Clock } {
+    if node_here() is .None { return far_error(503, NODE_OFF) }
+    let (sent, f) = far_message(to, name, domain, lines, body)
+    told_far(f, try send_far(to, CALLS, sent, wait_of(lines)))
+}
+
+priv fn told_far(f: FarCall, said: Result<Vec<u8>, Lost>) -> http.Response needs { router.usage.Tally, std.sys.Clock } {
     let got: u64 = 0
     let why: Option<str> = .None
-    let r = try {
-        let bytes = send_far(to, CALLS, sent, wait_of(lines))?
-        got = bytes.len()
-        let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
-        let status = if v.get_view("status") is .Some(n) { n.as_i64() ?? 502 } else { 502 }
-        let flow = raw_text(v, "flow")
-        let out = if status == 200 { text_reply(200, "application/json", sub(v, "body").encode()) } else {
-            let text = raw_text(v, "error")
-            why = .Some(if text.is_empty() { "remote error" } else { text.clone() })
-            far_error(if status >= 100 && status < 600 { status.to_u16() } else { 502 }, why ?? "")
-        }
-        if flow.is_empty() { out } else { out.with_header("x-hero-flow", flow) }
-    } catch { Lost { http, text } => { why = .Some(text.clone()); far_error(http, if http == 504 || http == 503 { text } else { "mycelium send failed: $text" }) } }
-    let ms = since(from)
+    let r = match said {
+        .Ok(bytes) => {
+            got = bytes.len()
+            let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
+            let status = if v.get_view("status") is .Some(n) { n.as_i64() ?? 502 } else { 502 }
+            let flow = raw_text(v, "flow")
+            let out = if status == 200 { text_reply(200, "application/json", sub(v, "body").encode()) } else {
+                let text = raw_text(v, "error")
+                why = .Some(if text.is_empty() { "remote error" } else { text.clone() })
+                far_error(if status >= 100 && status < 600 { status.to_u16() } else { 502 }, why ?? "")
+            }
+            if flow.is_empty() { out } else { out.with_header("x-hero-flow", flow) }
+        },
+        .Err(Lost { http, text }) => { why = .Some(text.clone()); far_error(http, if http == 504 || http == 503 { text.clone() } else { "mycelium send failed: $text" }) },
+    }
+    let ms = since(f.from)
     let first = true
-    for m in methods_of(body) ?? ["?"] {
-        router.usage.Tally.note(router.usage.Call { direction: .Out, key: to.clone(), target: "$name/$domain/$m", status: r.status, ms, bytes_in: if first { got } else { 0 }, bytes_out: if first { sent.len() } else { 0 }, reason: why.clone() }, now())
+    for t in f.targets {
+        router.usage.Tally.note(router.usage.Call { direction: .Out, key: f.to.clone(), target: t.clone(), status: r.status, ms, bytes_in: if first { got } else { 0 }, bytes_out: if first { f.size } else { 0 }, reason: why.clone() }, now())
         first = false
     }
     r
@@ -214,18 +238,24 @@ pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64, own_por
 }
 
 /// A call to an address of another Hero.
-pub fn call_at(h: FarHero, name: str, domain: str, lines: str, body: [u8]) -> http.Response
-    needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
-{
-    if !reaches(h, name) { return not_there(h, name) }
-    if node_here() is .None { return far_error(503, NODE_OFF) }
-    if !is_segment(name) || !is_segment(domain) { return far_error(404, "not a machine RPC path") }
+pub fn call_at(h: FarHero, name: str, domain: str, lines: str, body: [u8]) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Clock } {
+    match body_for(h, name, domain, body) { .Ok(v) => call_far(h.pubkey, name, domain, lines, v), .Err(no) => no }
+}
+/// The same without waiting for its answer.
+pub fn begin_at(h: FarHero, name: str, domain: str, lines: str, body: [u8]) -> Result<Held, http.Response> needs { Node, router.usage.Tally, Box, std.sys.Clock } {
+    match body_for(h, name, domain, body) { .Ok(v) => begin_far(h.pubkey, name, domain, lines, v), .Err(no) => .Err(no) }
+}
+/// What is to be sent, or why it does not go.
+priv fn body_for(h: FarHero, name: str, domain: str, body: [u8]) -> Result<std.json.Value, http.Response> needs { Node } {
+    if !reaches(h, name) { return .Err(not_there(h, name)) }
+    if node_here() is .None { return .Err(far_error(503, NODE_OFF)) }
+    if !is_segment(name) || !is_segment(domain) { return .Err(far_error(404, "not a machine RPC path")) }
     let most = Node.rules().most_bytes
-    if body.len > most { return far_error(413, "a remote call's body must fit the bus limit ($most bytes)") }
+    if body.len > most { return .Err(far_error(413, "a remote call's body must fit the bus limit ($most bytes)")) }
     let v = std.json.Value.parse(std.text.from_utf8(body.to_vec()) ?? "") ?? std.json.Value.Null
-    if v is .Null { return far_error(400, "a remote call's body must be a JSON-RPC request") }
-    if v.get_view("destination") is .Some(_) { return far_error(400, "the path already routes this call to `${h.name}` — remove the `destination` field") }
-    call_far(h.pubkey, name, domain, lines, v)
+    if v is .Null { return .Err(far_error(400, "a remote call's body must be a JSON-RPC request")) }
+    if v.get_view("destination") is .Some(_) { return .Err(far_error(400, "the path already routes this call to `${h.name}` — remove the `destination` field")) }
+    .Ok(v)
 }
 
 /// Why this names no other router.
@@ -235,14 +265,14 @@ pub fn no_router(given: str) -> str {
 }
 
 /// A call whose body says for which Hero it is. `.None`: it is for this one.
-pub fn call_to(v: std.json.Value, name: str, domain: str, lines: str) -> Option<http.Response>
+pub fn call_to(v: std.json.Value, name: str, domain: str, lines: str) -> Option<Result<Held, http.Response>>
     needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let .Some(d) = v.get_view("destination") else { return .None }
     let .Some(given) = d.as_str() else { return .None }
-    let .Some(key) = hex_key(given, 64) else { return .Some(far_error(400, no_router(given))) }
+    let .Some(key) = hex_key(given, 64) else { return .Some(Result.Err(far_error(400, no_router(given)))) }
     if is_us(key) { return .None }
     let parts = ["${json_text(m.key)}:${m.node.encode()}" for m in members(v) if m.key != "destination"]
     let left = std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? std.json.Value.Null
-    .Some(call_far(key, name, domain, lines, left))
+    .Some(begin_far(key, name, domain, lines, left))
 }

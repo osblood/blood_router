@@ -1,0 +1,136 @@
+/// Calls whose answer takes its time. A worker sends a call on and waits for a moment; when there is no answer by then, the
+/// call is parked: one task listens for the answers of all of them, and the worker is free for others.
+namespace router
+
+/// So long a worker waits itself. Most answers are there by then.
+pub const MOMENT_MS: u64 = 30
+/// An answer that began to come must be whole after this.
+priv const REST_MS: i64 = 10000
+priv const LOOK_AGAIN_NS: u64 = 10000000
+
+/// A call that went to a service of this Hero.
+pub struct HereCall { pub path: str, pub name: str, pub domain: str, pub method: str, pub id: str, pub key: Vec<u8>, pub params: Vec<u8>, pub of: rpcbin.LocalSession, pub again: bool,
+    /// Its answer goes on as it is, and not as JSON.
+    pub packed: bool = false,
+}
+/// One that went to another Hero: to whom, for what, how large it was and when it went.
+pub struct FarCall { pub to: str, pub targets: Vec<str>, pub size: u64, pub from: u64 }
+pub enum Sent { Here(HereCall), Far(FarCall) }
+
+/// A call that is under way. `raw` can be read when its answer is there; after `until` nobody waits for it.
+pub struct Held { pub raw: i32, pub until: u64, pub sent: Sent,
+    /// A service that must not fall asleep, and a Hero that is in use, until this is over.
+    pub lazy: Option<str> = .None, pub used: Option<str> = .None,
+}
+/// An answer: for HTTP, or as the service packed it.
+pub enum Done { Http(http.Response), Packed(rpcbin.Reply) }
+/// `Still`: it was sent once more, and is under way again.
+pub enum Step { Out(Done), Still(Held) }
+
+/// Whether something can be read there within so many milliseconds.
+pub fn is_soon(raw: i32, ms: u64) -> bool needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut p) ?? () }
+    let seen: Vec<std.sys.PollEvent> = []
+    listen_to(mut p, raw, 1) && (std.sys.Poll.wait(mut p, mut seen, .Some(ms * 1000000)) ?? 0) > 0
+}
+
+/// Sends a call to a service of this Hero.
+pub fn begin_here(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession, id: str) -> Held
+    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let (method, call) = packed_for(path, name, domain, doc)?
+    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: domain.clone(), method, id: id.clone(), key: call.id.clone(), params: call.params.clone(), of: of.clone(), again: false })?
+}
+
+priv fn sent_here(move c: HereCall) -> Held needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(c.of, c.again)?, c.key)
+    m.append_copy(c.params)
+    Held { raw: send_out(c.path, m)?, until: std.sys.Clock.now() + CALL_MS.to_u64() * 1000000, sent: .Here(c) }
+}
+
+/// The same for a call that is packed already.
+pub fn begin_packed(path: str, name: str, of: rpcbin.LocalSession, key: Vec<u8>, params: Vec<u8>) -> Held needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: "", method: "", id: "", key: key.clone(), params: params.clone(), of: of.clone(), again: false, packed: true })?
+}
+
+/// Reads the answer, or says that there is none, when its time is over.
+pub fn finish(h: Held) -> Step
+    needs { Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let late = std.sys.Clock.now() >= h.until
+    let out = match h.sent {
+        .Far(f) => Done.Http(finish_far(h.raw, f)),
+        .Here(c) => match finish_here(h.raw, c, late) {
+            .Still(x) => return .Still(Held { lazy: h.lazy.clone(), used: h.used.clone(), ..x }),
+            .Out(r) => r,
+        },
+    }
+    if h.lazy is .Some(name) { router.lazy.Bedroom.leave(name, seconds()) }
+    if h.used is .Some(name) { router.deployer.leave(name) }
+    .Out(out)
+}
+
+priv fn finish_here(raw: i32, c: HereCall, late: bool) -> Step needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        if late { drop_line(raw); fail rpcbin.Fault { status: 9, code: -32059, text: "the service did not answer in time" } }
+        let r = hear(c.path, raw, REST_MS)?
+        // It says it does not know the session, so it did not run the method.
+        if r.status == 3 && !c.again { return .Still(sent_here(HereCall { again: true, ..c.clone() })?) }
+        if c.packed { return .Out(.Packed(r)) }
+        .Out(.Http(json_response(200, "{\"id\":${c.id},\"jsonrpc\":\"2.0\",\"result\":${shown(c.name, c.domain, c.method, r)?}}")))
+    } catch { rpcbin.Fault { status, code, text, data } => .Out(if c.packed {
+        Done.Packed(rpcbin.Reply { status: if status == 8 { 8 } else { 9 }, result: rpcbin.pack(rpcbin.ErrorBody { code: -32000, text: "${c.name}: $text", data: .None }) })
+    } else { Done.Http(json_response(200, error_body(c.id, rpcbin.Fault { status, code, text, data }))) }) }
+}
+
+/// Waits a moment for the answer. `Still`: it takes longer, and is to be parked.
+pub fn in_a_moment(move h: Held) -> Step
+    needs { std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    if is_soon(h.raw, MOMENT_MS) { finish(h) } else { .Still(h) }
+}
+
+/// Where calls are parked, and where their answers go. A ticket says whose it is.
+pub shareable service Lot {
+    fn park(ticket: u64, move h: Held)
+    /// The next one that was parked; waits for one. `.None`: it is over.
+    fn next() -> Option<(u64, Held)>
+    fn try_next() -> Option<(u64, Held)>
+    fn deliver(ticket: u64, move d: Done)
+}
+
+/// Listens for the answers of all that are parked, until its task is cancelled or the lot is closed.
+pub fn keep_parked() needs { Lot, std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return () }
+    let all: Map<u64, (u64, Held)> = Map.new()
+    let last: u64 = 0
+    let ready: Vec<std.sys.PollEvent> = []
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let fresh: Vec<(u64, Held)> = []
+            if all.is_empty() { if Lot.next() is .Some(x) { fresh.push(x) } else { break } }
+            while Lot.try_next() is .Some(x) { fresh.push(x) }
+            for (ticket, h) in move fresh { last += 1; add(mut poll, mut all, last, ticket, h) }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(LOOK_AGAIN_NS)) ?? 0
+            let at = std.sys.Clock.now()
+            let over = [e.token.raw for e in ready]
+            for (n, x) in all.entries() { if x.1.until <= at && !over.contains(n) { over.push(n) } }
+            for n in over {
+                let .Some((ticket, h)) = all.remove(n) else { continue }
+                std.sys.Poll.deregister(mut poll, h.raw) ?? ()
+                match finish(h) { .Out(r) => Lot.deliver(ticket, r), .Still(again) => { last += 1; add(mut poll, mut all, last, ticket, again) } }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    // The router stops. Who waits gets no answer, as from a program that ends.
+    for (_, x) in all.entries() { if x.1.sent is .Far(_) { let _ = far_answer(x.1.raw) } else { drop_line(x.1.raw) } }
+}
+
+priv fn add(mut poll: std.sys.Poller, mut all: Map<u64, (u64, Held)>, n: u64, ticket: u64, move h: Held) needs { std.sys.Poll } {
+    // One that cannot be listened to ends at its time.
+    let _ = listen_to(mut poll, h.raw, n)
+    let _ = all.insert(n, (ticket, h))
+}

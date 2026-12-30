@@ -102,7 +102,7 @@ priv struct Said { priv text: str, priv status: u16, priv why: Option<str> = .No
 priv fn refused(http: u16, text: str, targets: Vec<str>) -> Said { Said { text: no(http, text), status: http, why: .Some(text.clone()), targets: targets.clone() } }
 
 /// A call, or more in one list.
-priv fn serve_call(from: str, v: std.json.Value) -> Said
+priv fn serve_call(from: str, v: std.json.Value, mut later: Option<Held>) -> Said
     needs { Readers, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let path = raw_text(v, "path")
@@ -128,16 +128,26 @@ priv fn serve_call(from: str, v: std.json.Value) -> Said
     defer if counted { router.lazy.Bedroom.leave(m.name, seconds()) }
     if counted { if awake(m.name) is .Some(why) { return refused(503, "wake_failed: service '${m.name}' was asleep and did not wake: $why", targets) } }
     let to = target(Box.sockets(), "local", m.name) catch { NoWay { http, text } => return refused(http, text, targets) }
+    if !body.is_array() {
+        let id = if body.get_view("id") is .Some(x) { x.to_owned().encode() } else { "null" }
+        try {
+            let doc = std.json.Doc.parse(body.encode()) catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" } }
+            let held = begin_here(to, m.name, domain, doc, of, id)?
+            let mine = counted
+            counted = false
+            later = .Some(Held { lazy: if mine { .Some(m.name.clone()) } else { .None }, ..held })
+            return Said { text: "", status: 200, targets }
+        } catch { rpcbin.Fault { status, code, text, data } => return Said { text: "{\"v\":1,\"status\":200,\"body\":${error_body(id, rpcbin.Fault { status, code, text, data })}}", status: 200, targets } }
+    }
     let done: Vec<str> = []
-    let all: Vec<std.json.Value> = if body.is_array() { elements(body) } else { [body.clone()] }
-    for one in all {
+    for one in elements(body) {
         let id = if one.get_view("id") is .Some(x) { x.to_owned().encode() } else { "null" }
         done.push(try {
             let doc = std.json.Doc.parse(one.encode()) catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" } }
             "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":${forward(to, m.name, domain, doc, of)?}}"
         } catch { rpcbin.Fault { status, code, text, data } => error_body(id, rpcbin.Fault { status, code, text, data }) })
     }
-    Said { text: "{\"v\":1,\"status\":200,\"body\":${if body.is_array() { "[${std.text.join(done, ",")}]" } else { done[0].clone() }}}", status: 200, targets }
+    Said { text: "{\"v\":1,\"status\":200,\"body\":[${std.text.join(done, ",")}]}", status: 200, targets }
 }
 
 /// A page, or the start of a stream: what the door says for the same address here.
@@ -243,39 +253,76 @@ priv fn serve_stream(from: str, v: std.json.Value, l: Letter) -> Option<Said>
     } catch { Lost { http, text } => .Some(refused(http, text, targets)) }
 }
 
-/// Does what one message asks, and answers it.
-priv fn take(l: Letter)
-    needs { router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-{
-    let from = std.sys.Clock.now()
-    if router.frames.is_frame(l.payload) {
-        let (out, target, status) = router.frames.answer_frame(l.from, l.payload)
-        let size: u64 = 0
-        if out is .Some(bytes) {
-            size = bytes.len()
-            answer_letter(l.id, l.ip, bytes) catch { Lost { text, .. } => std.sys.Stdio.eprintln("the network: an answer did not leave: $text") }
-        }
-        router.usage.Tally.note(router.usage.Call { direction: .In, key: l.from.clone(), ip: l.ip.clone(), target, status, ms: since(from), bytes_in: l.payload.len(), bytes_out: size }, now())
-        return ()
+/// Whose answer is to come: which message it was, from whom, for what, and since when. `frame`: it was a packed call.
+pub struct LetterDue { pub id: str, pub ip: str, pub from: str, pub targets: Vec<str>, pub start: u64, pub size: u64, pub frame: Option<(Vec<u8>, router.frames.CallId)> }
+
+/// Those whose answers are to come, each under its ticket.
+pub shareable service Dues {
+    fn keep(move d: LetterDue) -> u64
+    fn take(ticket: u64) -> Option<LetterDue>
+}
+pub struct Waits { pub last: u64 = 0, pub all: Map<u64, LetterDue> = Map.new() }
+pub layer Dues.Kept(waits: std.sync.Mutex<Waits>): Dues {
+    fn keep(move d: LetterDue) -> u64 { waits.with { mut w => w.last += 1; let _ = w.all.insert(w.last, d); w.last } }
+    fn take(ticket: u64) -> Option<LetterDue> { waits.with { mut w => w.all.remove(ticket) } }
+}
+pub layer Lot.OfLetters(held: std.sync.Channel<(u64, Held)>): Lot needs { Dues, Node, router.usage.Tally, std.sys.Stdio, std.sys.Clock } {
+    fn park(ticket: u64, move h: Held) { let _ = held.try_send((ticket, h)) }
+    fn next() -> Option<(u64, Held)> { try { .Some(held.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+    fn try_next() -> Option<(u64, Held)> { if held.try_recv() is .Ok(x) { .Some(x) } else { .None } }
+    fn deliver(ticket: u64, move d: Done) { if Dues.take(ticket) is .Some(due) { send_done(due, d) } }
+}
+
+priv fn send_done(due: LetterDue, d: Done) needs { Node, router.usage.Tally, std.sys.Stdio, std.sys.Clock } {
+    let nothing: Vec<u8> = []
+    let (out, status) = match d {
+        .Http(r) => (std.bytes.of_str("{\"v\":1,\"status\":${r.status},\"body\":${std.text.from_utf8(body_bytes(r.body)) ?? "null"}}"), r.status),
+        .Packed(r) => match due.frame { .Some((view_id, id)) => router.frames.answer_later(view_id, id, r), .None => (nothing, 500u16) },
     }
-    let v = std.json.Value.parse(std.text.from_utf8(l.payload) ?? "") ?? std.json.Value.Null
-    let said: Option<Said> = if !(v is .Object { .. }) { .Some(refused(400, "invalid envelope JSON", ["?/?/?"])) } else {
-        match raw_text(v, "kind") { "http" => .Some(serve_page(l.from, v)), "stream" => serve_stream(l.from, v, l), _ => .Some(serve_call(l.from, v)) }
-    }
-    let .Some(s) = said else { return () }
-    let out = std.bytes.of_str(s.text)
-    answer_letter(l.id, l.ip, out) catch { Lost { text, .. } => std.sys.Stdio.eprintln("the network: an answer did not leave: $text") }
-    let ms = since(from)
+    send_letter_back(due.id, due.ip, due.from, due.targets, due.start, due.size, out, status, .None, true)
+}
+
+/// An answer goes out, and is counted.
+priv fn send_letter_back(id: str, ip: str, from: str, targets: Vec<str>, start: u64, size: u64, out: Vec<u8>, status: u16, why: Option<str>, counts: bool) needs { Node, router.usage.Tally, std.sys.Stdio, std.sys.Clock } {
+    if !out.is_empty() { answer_letter(id, ip, out) catch { Lost { text, .. } => std.sys.Stdio.eprintln("the network: an answer did not leave: $text") } }
+    let ms = since(start)
     let first = true
-    for t in s.targets {
-        router.usage.Tally.note(router.usage.Call { direction: .In, key: l.from.clone(), ip: l.ip.clone(), target: t.clone(), status: s.status, ms, bytes_in: if first { l.payload.len() } else { 0 }, bytes_out: if first { out.len() } else { 0 }, reason: s.why.clone(), counts: s.counts }, now())
+    for t in targets {
+        router.usage.Tally.note(router.usage.Call { direction: .In, key: from.clone(), ip: ip.clone(), target: t.clone(), status, ms, bytes_in: if first { size } else { 0 }, bytes_out: if first { out.len() } else { 0 }, reason: why.clone(), counts }, now())
         first = false
     }
 }
 
+/// Does what one message asks, and answers it, or has its answer come later.
+priv fn take(l: Letter)
+    needs { router.deployer.Yard, std.sys.Poll, Lot, Dues, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let start = std.sys.Clock.now()
+    let due = LetterDue { id: l.id.clone(), ip: l.ip.clone(), from: l.from.clone(), targets: [], start, size: l.payload.len(), frame: .None }
+    if router.frames.is_frame(l.payload) {
+        let later: Option<router.frames.Later> = .None
+        let (out, target, status) = router.frames.answer_frame(l.from, l.payload, mut later)
+        if later is .Some(x) { return expect(LetterDue { targets: [target], frame: .Some((x.view_id, x.id)), ..due }, x.held) }
+        return send_letter_back(l.id, l.ip, l.from, [target], start, l.payload.len(), out ?? [], status, .None, true)
+    }
+    let v = std.json.Value.parse(std.text.from_utf8(l.payload) ?? "") ?? std.json.Value.Null
+    let later: Option<Held> = .None
+    let said: Option<Said> = if !(v is .Object { .. }) { .Some(refused(400, "invalid envelope JSON", ["?/?/?"])) } else {
+        match raw_text(v, "kind") { "http" => .Some(serve_page(l.from, v)), "stream" => serve_stream(l.from, v, l), _ => .Some(serve_call(l.from, v, mut later)) }
+    }
+    let .Some(s) = said else { return () }
+    if later is .Some(h) { return expect(LetterDue { targets: s.targets.clone(), ..due }, h) }
+    send_letter_back(l.id, l.ip, l.from, s.targets, start, l.payload.len(), std.bytes.of_str(s.text), s.status, s.why, s.counts)
+}
+priv fn expect(move due: LetterDue, move h: Held)
+    needs { Lot, Dues, std.sys.Poll, std.sys.Stdio, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    match in_a_moment(h) { .Out(d) => send_done(due, d), .Still(x) => { let ticket = Dues.keep(due); Lot.park(ticket, x) } }
+}
+
 /// Takes messages, one after the other, until its task is cancelled.
 priv fn letter_hand()
-    needs { router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { Lot, Dues, router.deployer.Yard, std.sys.Poll, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     scope {
         let until = std.tasks.scope_token()
@@ -294,23 +341,29 @@ pub fn answer_heroes()
     let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let reads: std.sync.Mutex<Reads> = std.sync.Mutex.new(Reads {})
-    answer_with(water, bell, reads)
+    let waits: std.sync.Mutex<Waits> = std.sync.Mutex.new(Waits {})
+    let held: std.sync.Channel<(u64, Held)> = std.sync.Channel.unbounded()
+    answer_with(water, bell, reads, waits, held)
+    let _ = std.sync.Mutex.into_inner(move waits)
+    for (_, h) in std.sync.Channel.into_vec(move held) { if h.sent is .Here(_) { hang_up(h.raw) } }
     let _ = std.sync.Mutex.into_inner(move water)
     let _ = std.sync.Mutex.into_inner(move reads)
     let _ = std.sync.Channel.into_vec(move bell)
 }
 
 /// A layer can only lend what came in as a param.
-priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>)
+priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>, waits: std.sync.Mutex<Waits>, held: std.sync.Channel<(u64, Held)>)
     needs { router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    provide { Taps.Kept(water, bell) } {
-        provide { Readers.Kept(reads) } {
+    provide { Taps.Kept(water, bell), Dues.Kept(waits) } {
+        provide { Readers.Kept(reads), Lot.OfLetters(held) } {
             scope {
                 let ears = fork { provide { Bell.Readers } { listen_on() } }
+                let parked = fork { keep_parked() }
                 let hands = [fork { letter_hand() } for _ in 0..LETTER_HANDS]
                 for h in move hands { std.tasks.Task.join_ok(move h) }
                 std.tasks.Task.cancel(move ears)
+                std.tasks.Task.cancel(move parked)
             }
         }
     }

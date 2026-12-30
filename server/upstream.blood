@@ -60,36 +60,43 @@ pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.
 
 priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
 
-/// Sends on one connection. `.None`: it did not go out, so the service has not seen the call.
-priv fn try_line(raw: i32, body: Vec<u8>) -> Option<rpcbin.Reply> needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn drop_line(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// Sends one message to a service, on a connection that is open already when there is one, and gives that connection: the
+/// answer comes there. It goes a second time only when it surely did not reach the service.
+pub fn send_out(path: str, body: Vec<u8>) -> i32 needs { Upstream, std.sys.Net, std.sys.Clock } fails { rpcbin.Fault } {
+    while Upstream.take(path, seconds()) is .Some(raw) { if went(raw, body) { return raw }; drop_line(raw) }
+    let raw = try { std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { std.sys.IoError { .. } => fail no_answer() }
+    if !went(raw, body) { drop_line(raw); fail no_answer() }
+    raw
+}
+priv fn no_answer() -> rpcbin.Fault { rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
+
+priv fn went(raw: i32, body: Vec<u8>) -> bool needs { std.sys.Net } {
     // Only lent: who called us closes it.
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
-    let went = try { rpcbin.send_message(fd, body)?; true } catch { std.sys.IoError { .. } => false }
-    if !went { return .None }
-    let said = try { with_timeout(std.time.millis(CALL_MS)) { rpcbin.read_message(fd, rpcbin.MAX_ANSWER + 2)? } } catch {
+    try { rpcbin.send_message(fd, body)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The answer to what went out on this connection, which is free for the next one after it.
+pub fn hear(path: str, raw: i32, ms: i64) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let r = read_reply(raw, ms) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
+    if !Upstream.give(path, raw, seconds()) { drop_line(raw) }
+    r
+}
+
+priv fn read_reply(raw: i32, ms: i64) -> rpcbin.Reply needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let said = try { with_timeout(std.time.millis(ms)) { rpcbin.read_message(fd, rpcbin.MAX_ANSWER + 2)? } } catch {
         std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 9, code: -32059, text: "the service did not answer in time" },
         std.sys.IoError { .. } => fail rpcbin.Fault { status: 9, code: -32059, text: "the service closed before it answered" },
     }
     let .Some(m) = said else { fail rpcbin.Fault { status: 9, code: -32059, text: "the service closed before it answered" } }
     if m.len() < 2 || m[0] != rpcbin.KIND_REPLY { fail rpcbin.Fault { status: 9, code: -32059, text: "the service does not speak this protocol" } }
-    .Some(rpcbin.Reply { status: m[1], result: m.slice(2, m.len()) })
+    rpcbin.Reply { status: m[1], result: m.slice(2, m.len()) }
 }
 
-priv fn drop_line(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
-
-/// One message to a service and its answer, on a connection that is open already when there is one. A call is sent a
-/// second time only when it surely did not reach the service: a call that may have run is never repeated.
-pub fn send_up(path: str, body: Vec<u8>) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    let now = seconds()
-    while Upstream.take(path, now) is .Some(raw) {
-        let r = try_line(raw, body) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
-        if r is .Some(reply) { if !Upstream.give(path, raw, now) { drop_line(raw) }; return reply }
-        drop_line(raw)
-    }
-    let raw = try { std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { std.sys.IoError { .. } => fail rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
-    let r = try_line(raw, body) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
-    let .Some(reply) = r else { drop_line(raw); fail rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
-    if !Upstream.give(path, raw, now) { drop_line(raw) }
-    reply
-}
+/// One message to a service and its answer. A call that may have run is never repeated.
+pub fn send_up(path: str, body: Vec<u8>) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { hear(path, send_out(path, body)?, CALL_MS)? }

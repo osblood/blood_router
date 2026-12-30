@@ -13,7 +13,7 @@ HNAV := $(abspath ../../blood_navigator/target)/hnav
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -44,6 +44,9 @@ signing: ## the signing keys: made, approved, used, checked by hero_router and b
 network: ## calls, pages and streams between this one, itself and hero_router in Rust
 	@./nodes.sh start $(BIN)
 	@trap './nodes.sh stop' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
+
+doorway: ## 60 and 200 calls at the door that wait, while pages and short calls must come through
+	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s stop; $(MAKE) -s start; sleep 1; for n in 60 200; do python3 doorway.py $(SERVICE) $$n 3000 || exit 1; done
 
 crowd: ## many programs with new sessions at once, while this router is its own judge of them, as in the place of hero_router
 	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s stop; $(MAKE) -s start EXTRA=HROUTER_OWN_SESSIONS=1; sleep 1; python3 crowd.py $(SERVICE) $(BIN)

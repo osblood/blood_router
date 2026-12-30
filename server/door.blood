@@ -124,10 +124,8 @@ pub fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstr
     opened.rpc_session.bytes
 }
 
-/// The body of one JSON-RPC request, forwarded. Gives the JSON of its result.
-pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
-    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
-{
+/// A JSON-RPC request in the form in which its service takes it, and its method.
+priv fn packed_for(path: str, name: str, domain: str, doc: std.json.Doc) -> (str, Packed) needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
     let root = doc.root()
     let method: str = if root.is_object() && root.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
     if method.is_empty() { fail rpcbin.Fault { status: 6, code: -32600, text: "missing JSON-RPC method" } }
@@ -138,15 +136,28 @@ pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.
         let _ = learn(path, name)?
         Interfaces.pack_doc(name, domain, method, doc, true)?
     } }
+    (method, call)
+}
+
+/// The JSON of a result, or the error it is.
+priv fn shown(name: str, domain: str, method: str, r: rpcbin.Reply) -> str needs { Interfaces } fails { rpcbin.Fault } {
+    if r.status == 0 { return Interfaces.show(name, domain, method, r.result)? }
+    let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result.clone()) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "$name: an error that cannot be read" } }
+    fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
+}
+
+/// The body of one JSON-RPC request, forwarded. Gives the JSON of its result, and waits for that.
+pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
+    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let (method, call) = packed_for(path, name, domain, doc)?
     for again in [false, true] {
         let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(of, again)?, call.id)
         m.append_copy(call.params)
         let r = send_up(path, m)?
-        if r.status == 0 { return Interfaces.show(name, domain, method, r.result)? }
         // It says it does not know the session, so it did not run the method.
         if r.status == 3 && !again { continue }
-        let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "$name: an error that cannot be read" } }
-        fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
+        return shown(name, domain, method, r)?
     }
     fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
 }
@@ -159,7 +170,9 @@ pub fn ask_here(name: str, domain: str, method: str, params: str) -> str
     forward(socket_at(Box.sockets(), name), name, domain, doc, rpcbin.LocalSession { r#service: NAME })?
 }
 
-pub fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json")) }
+pub fn json_response(status: u16, text: str) -> http.Response { http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json") }
+pub fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(json_response(status, text)) }
+priv fn held_back(move h: Held, mut later: Option<Held>) -> http.Outcome { later = .Some(h); http.Outcome.Abort }
 
 pub fn error_body(id: str, f: rpcbin.Fault) -> str {
     // What a service gives as the details of an error is JSON in a text.
@@ -215,83 +228,94 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
     if named && !(own && here) { "${left}x-hero-person:\n" } else { left }
 }
 
-/// One request that a worker answers. `tcp`: it came through the port.
-pub layer Door(tcp: bool): http.WorkerHandler needs { std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let own_call = meta.route_id == OWN_RPC
-        let node = if own_call { "local" } else { req.param(0) ?? "" }
-        if node != "local" && is_us(node) { node = "local" }
-        let name = if own_call || Box.facts().stands_in && req.param(1) == .Some(CONTRACT.clone()) { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
-        let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
-        let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
-        if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }
-        let gone: Option<(FarHero, bool)> = if tcp { at_its_port(asked) } else { .None }
-        if gone is .Some((h, known)) {
-            if !known { return http.Outcome.Reply(plain_reply(404, "the Hero of this port is not known here any more")) }
-            match there(asked.path, asked.query, h.name, req.head.method == .Get) {
-                .Go(to) => return http.Outcome.Reply(go_to(303, to)),
-                .Here(path) => return as_there(at_other(meta, mut req, h, Asked { path, query: asked.query.clone(), lines: asked.lines.clone() }, mount_of(asked.path)), h.name),
-                .Same => (),
-            }
+/// One request, answered by a worker. `tcp`: it came through the port. A call whose answer is still to come goes in `later`,
+/// and then nothing that is said here counts.
+pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut later: Option<Held>) -> http.Outcome
+    needs { std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let own_call = meta.route_id == OWN_RPC
+    let node = if own_call { "local" } else { req.param(0) ?? "" }
+    if node != "local" && is_us(node) { node = "local" }
+    let name = if own_call || Box.facts().stands_in && req.param(1) == .Some(CONTRACT.clone()) { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
+    let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
+    let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
+    if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }
+    let gone: Option<(FarHero, bool)> = if tcp { at_its_port(asked) } else { .None }
+    if gone is .Some((h, known)) {
+        if !known { return http.Outcome.Reply(plain_reply(404, "the Hero of this port is not known here any more")) }
+        match there(asked.path, asked.query, h.name, req.head.method == .Get) {
+            .Go(to) => return http.Outcome.Reply(go_to(303, to)),
+            .Here(path) => return as_there(at_other(meta, mut req, h, Asked { path, query: asked.query.clone(), lines: asked.lines.clone() }, mount_of(asked.path), mut later), h.name),
+            .Same => (),
         }
-        let lines = counted_lines(tcp, name == Box.facts().name, asked)
-        if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
-        if meta.route_id >= VISIT && meta.route_id <= VISIT_UNLOCK {
-            if asked.path.contains("/api/") { if key_refused(lines) is .Some(why) { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: why })) } }
-            let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
-            // A page needs no vault, and one that is not there is no reason to show none.
-            if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
-            let here = Asked { path: asked.path.clone(), query: asked.query.clone(), lines }
-            if asked.path == "/drops" || asked.path.starts_with("/drops/") { return router.droppool.drop_page(here, of, req.head.method == .Head, connection(meta)) }
-            let first = percent_decoded(asked.path.split("/")[1])
-            if first != "local" {
-                let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()
-                if is_us(first) { return visit(Asked { path: "/local$rest", query: here.query.clone(), lines: here.lines.clone() }, of, connection(meta)) }
-                if far_hero(first) is .Some(h) { let used = router.deployer.enter(h.name); defer if used { router.deployer.leave(h.name) }; return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta), false) }
-            }
-            return visit(here, of, connection(meta))
-        }
-        if meta.route_id >= V1_MODELS {
-            // The lines as they came: over the port one that says to be a relay is no program of this Hero either.
-            let no = v1_refused(asked, meta.route_id == V1_MESSAGES)
-            if no is .Some(r) { return r }
-            return match meta.route_id { V1_MODELS => v1_models(""), V1_MODEL => v1_models(req.param(0) ?? "?"), n => v1_chat(req.body_bytes(), n == V1_MESSAGES, connection(meta)) }
-        }
-        if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
-        if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
-        if node != "local" { if far_hero(node) is .Some(h) {
-            let used = router.deployer.enter(h.name)
-            defer if used { router.deployer.leave(h.name) }
-            if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta), false) }
-            if meta.route_id > MCP { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) }
-            return http.Outcome.Reply(call_at(h, req.param(1) ?? "", domain, lines, req.body_bytes()))
-        } }
-        if meta.route_id == RPC || own_call { if (std.text.from_utf8(req.body_bytes().to_vec()) ?? "").contains("\"destination\"") {
-            let v = std.json.Value.parse(std.text.from_utf8(req.body_bytes().to_vec()) ?? "") ?? std.json.Value.Null
-            if call_to(v, if own_call { CONTRACT } else { req.param(1) ?? "" }, domain, lines) is .Some(r) { return http.Outcome.Reply(r) }
-        } }
-        let counted = (meta.route_id == RPC || meta.route_id > MCP) && node == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
-        defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
-        if counted { if awake(name) is .Some(problem) { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) } }
-        let path = target(Box.sockets(), node, name) catch { NoWay { http, text } => {
-            if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/$node/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
-            return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))
-        } }
-        if meta.route_id > MCP { return mcp_reply(mut req, lines, name, domain) }
-        if meta.route_id == DEFINITIONS {
-            return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
-        }
-        let doc = std.json.Doc.parse_bytes(req.body_bytes()) catch { _ => return json_reply(200, error_body("null", rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" })) }
-        let root = doc.root()
-        let id: str = if root.is_object() && root.get("id") is .Some(x) { x.encode() } else { "null" }
-        try {
-            if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
-            let of = who_sent(lines)?
-            of.vid = vault_of(asked.query, lines, of.vid)?
-            let result = forward(path, name, domain, doc, of)?
-            json_reply(200, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}")
-        } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
     }
+    let lines = counted_lines(tcp, name == Box.facts().name, asked)
+    if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
+    if meta.route_id >= VISIT && meta.route_id <= VISIT_UNLOCK {
+        if asked.path.contains("/api/") { if key_refused(lines) is .Some(why) { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: why })) } }
+        let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
+        // A page needs no vault, and one that is not there is no reason to show none.
+        if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
+        let here = Asked { path: asked.path.clone(), query: asked.query.clone(), lines }
+        if asked.path == "/drops" || asked.path.starts_with("/drops/") { return router.droppool.drop_page(here, of, req.head.method == .Head, connection(meta)) }
+        let first = percent_decoded(asked.path.split("/")[1])
+        if first != "local" {
+            let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()
+            if is_us(first) { return visit(Asked { path: "/local$rest", query: here.query.clone(), lines: here.lines.clone() }, of, connection(meta)) }
+            if far_hero(first) is .Some(h) { let used = router.deployer.enter(h.name); defer if used { router.deployer.leave(h.name) }; return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta), false) }
+        }
+        return visit(here, of, connection(meta))
+    }
+    if meta.route_id >= V1_MODELS {
+        // The lines as they came: over the port one that says to be a relay is no program of this Hero either.
+        let no = v1_refused(asked, meta.route_id == V1_MESSAGES)
+        if no is .Some(r) { return r }
+        return match meta.route_id { V1_MODELS => v1_models(""), V1_MODEL => v1_models(req.param(0) ?? "?"), n => v1_chat(req.body_bytes(), n == V1_MESSAGES, connection(meta)) }
+    }
+    if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
+    if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
+    if node != "local" { if far_hero(node) is .Some(h) {
+        let used = router.deployer.enter(h.name)
+        defer if used { router.deployer.leave(h.name) }
+        if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta), false) }
+        if meta.route_id > MCP { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) }
+        match begin_at(h, req.param(1) ?? "", domain, lines, req.body_bytes()) {
+                .Err(no) => return http.Outcome.Reply(no),
+                .Ok(held) => {
+                    // It is in use until the answer is there.
+                    let mine = used
+                    used = false
+                    return held_back(Held { used: if mine { .Some(h.name.clone()) } else { .None }, ..held }, mut later)
+                },
+            }
+    } }
+    if meta.route_id == RPC || own_call { if (std.text.from_utf8(req.body_bytes().to_vec()) ?? "").contains("\"destination\"") {
+        let v = std.json.Value.parse(std.text.from_utf8(req.body_bytes().to_vec()) ?? "") ?? std.json.Value.Null
+        if call_to(v, if own_call { CONTRACT } else { req.param(1) ?? "" }, domain, lines) is .Some(r) { return match r { .Ok(held) => held_back(held, mut later), .Err(no) => http.Outcome.Reply(no) } }
+    } }
+    let counted = (meta.route_id == RPC || meta.route_id > MCP) && node == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
+    defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
+    if counted { if awake(name) is .Some(problem) { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) } }
+    let path = target(Box.sockets(), node, name) catch { NoWay { http, text } => {
+        if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/$node/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
+        return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))
+    } }
+    if meta.route_id > MCP { return mcp_reply(mut req, lines, name, domain) }
+    if meta.route_id == DEFINITIONS {
+        return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
+    }
+    let doc = std.json.Doc.parse_bytes(req.body_bytes()) catch { _ => return json_reply(200, error_body("null", rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" })) }
+    let root = doc.root()
+    let id: str = if root.is_object() && root.get("id") is .Some(x) { x.encode() } else { "null" }
+    try {
+        if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
+        let of = who_sent(lines)?
+        of.vid = vault_of(asked.query, lines, of.vid)?
+        let held = begin_here(path, name, domain, doc, of, id)?
+        let mine = counted
+        counted = false
+        held_back(Held { lazy: if mine { .Some(name.clone()) } else { .None }, ..held }, mut later)
+    } catch { rpcbin.Fault { status, code, text, data } => json_reply(200, error_body(id, rpcbin.Fault { status, code, text, data })) }
 }
 
 /// Why a request is refused for the access key it carries. A key of a router begins with `hk_`. Nothing gives one out: also
@@ -312,14 +336,19 @@ test "whose key a request carries" {
 }
 
 /// A request at the port of another Hero, whose address says its name by now.
-priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str) -> http.Outcome
+priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str, mut later: Option<Held>) -> http.Outcome
     needs { std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let used = router.deployer.enter(h.name)
     defer if used { router.deployer.leave(h.name) }
     let rest = a.path[h.name.len() + 1..a.path.len()].clone()
     let lines = counted_lines(true, false, a)
-    if meta.route_id == RPC { return http.Outcome.Reply(call_at(h, req.param(1) ?? "", req.param(2) ?? "", lines, req.body_bytes())) }
+    if meta.route_id == RPC {
+        match begin_at(h, req.param(1) ?? "", req.param(2) ?? "", lines, req.body_bytes()) {
+            .Err(no) => return http.Outcome.Reply(no),
+            .Ok(held) => { let mine = used; used = false; return held_back(Held { used: if mine { .Some(h.name.clone()) } else { .None }, ..held }, mut later) },
+        }
+    }
     if meta.route_id >= MCP { if meta.route_id < V1_MODELS || rest.ends_with("/mcp") { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) } }
     let more = if mount.is_empty() || a.has("x-forwarded-prefix") { "" } else { "x-forwarded-prefix: $mount\r\n" }
     visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, Asked { path: a.path.clone(), query: a.query.clone(), lines: "$lines$more" }, connection(meta), true)

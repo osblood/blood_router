@@ -164,6 +164,12 @@ pub fn send_far(to: str, topic: str, payload: [u8], wait_secs: u64) -> Vec<u8> n
     if wait_at(bell, secs) is .Some(bytes) { bytes } else { fail Lost { http: 504, text: "no reply received over mycelium within the reply timeout" } }
 }
 
+/// The same without waiting: the socket it gives can be read when the answer is there, and `far_answer` takes it then.
+pub fn send_with_bell(to: str, topic: str, payload: [u8], wait_secs: u64) -> i32 needs { Node } fails { Lost } {
+    let (_, bell) = hand_over(to, topic, payload, wait_secs, wait_secs, true, false)?
+    (bell - router.mesh.SOCKET_BELL).to_i32()
+}
+
 /// Sends a message for which no answer is awaited. Gives its number.
 pub fn send_only(to: str, topic: str, payload: [u8]) -> str needs { Node } fails { Lost } { let (id, _) = hand_over(to, topic, payload, Node.rules().push_secs, 0, false, false)?; letter_id(id) }
 
