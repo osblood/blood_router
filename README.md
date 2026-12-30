@@ -1,8 +1,8 @@
 # blood_router
 
 The service `hero_router`, written in [Blood](https://github.com/anomalyco/blood). It has the same contract
-(`services/hero_router`, 21 domains, 596 methods) and a name of its own, so it runs **beside** the Rust router. It does
-not replace it yet: see [what works](#what-works).
+(`services/hero_router`, 21 domains, 596 methods) and a name of its own, so it can run **beside** the Rust router, and it can
+take its place: since 30 December 2026 it is `hero_router` on the accounts builder and root. See [what works](#what-works).
 
 ```sh
 make run                 # build, install as ~/hero/bin/hrouter, start it through hero_proc
@@ -11,6 +11,25 @@ hrouter services         # every service here, and whether its methods have the 
 hrouter call hero_proc system ping
 hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 ```
+
+In the place of `hero_router` on an account:
+
+```sh
+make rehearse            # on a copy of what is stored, under a test name: do both say the same?
+make take-over           # rehearses, keeps a copy, swaps, compares 31 answers, and goes back by itself when it does not serve
+make give-back           # the kept hero_router in Rust again, with its store of before
+```
+
+`make take-over` also puts a new version in place. Tests with servers are in `integration_tests` (`make -C integration_tests`):
+`steps`, `signing`, `network`, `drops`, `settings`, `crowd` (many new sessions at once) and `doorway` (many calls that wait).
+
+## Calls that wait
+
+A call may wait for minutes, and there are only so many threads. So a worker that sends a call on waits 30 ms for its answer
+and then parks it (`server/parked.blood`): one task listens for the answers of all parked calls. That is so at the doors
+(`server/lane.blood`), for calls from other Heroes (`server/near.blood`) and for calls to them (`server/lines_out.blood`).
+What still waits with a worker has a limit, so that others always find one free: pages of other Heroes, models and tools at the
+doors, and this router's own `catalog_service_wait`, `job_wait` and `ensure_wait`. Such calls wait in line when there are many.
 
 ## What works
 
@@ -53,8 +72,10 @@ A method that is not written answers `` `name` is not written yet `` (-32601).
 A new method is therefore closed until somebody opens it. The five methods of `sessions` take no session, because a
 program asks them before it has one; only programs of this Hero can open the socket.
 
-Who a session belongs to is asked at `hero_router`, as every Blood service does. Before this program can take over that
-name, `lib/rpcbin` needs a way to look in our own table: a router that asks its own socket can wait for itself.
+Who a session belongs to is asked at `hero_router`, as every Blood service does. In the place of `hero_router` it looks in its
+own table instead: a router that asks its own socket can wait for itself.
+
+Between Heroes there are links over TCP only; a peer with `quic://` is left out.
 
 ## Differences from Rust
 
