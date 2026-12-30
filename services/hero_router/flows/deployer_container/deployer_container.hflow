@@ -1,0 +1,117 @@
+# Make a container node: the container from a hero image on the parent's
+# engine, started. The deployer runs it placed on the parent (run_flow node =
+# the parent; `local` = this box), so every call below goes to the parent's
+# hero_system_sal, which owns the engine (its `container` domain).
+#
+# The container is made with the node's memory and CPU limits, when it has
+# them (0 = none). It gets four settings the hero image reads on boot: ADMINS
+# (this router's key: an admin there), HERO_LABEL (a one-time token),
+# HERO_BUS_PEERS (this router's bus endpoint, dialled directly) and
+# HERO_AUTOUPDATE (whether the Hero keeps itself current: `lab_autoupdate`). Its
+# router announces itself to this router with that label; the deployer finds
+# the node's key by the token and joins it (node_probe) once this run
+# succeeded. Run again it keeps what is there: an existing container is
+# started as it is.
+#
+# Its Hero's data is the named volume `<name>_hero` of the parent's engine,
+# mounted at /hero (PATH_ROOT): a container made again finds its router key,
+# its mycelium key and everything else there. The engine fills a new volume
+# from the image's /hero. Only deployer_container_purge removes it. The
+# container gets /dev/net/tun and NET_ADMIN, so the image's mycelium daemon
+# gives the Hero its own overlay address; it stays unprivileged.
+flow deployer_container "Make a container node on its parent"
+folder hero_router
+on_failure fail_fast
+
+# The container's name on the parent's engine.
+input name: string
+# The hero image it starts from; the engine pulls it when it does not have it.
+input image: string
+# The container's hostname.
+input hostname: string
+# This router's key: the container's Hero makes it an admin and announces to it.
+input owner: string
+# A one-time token: the container's announcement label, and an engine label.
+input token: string
+# This router's bus endpoint as the container reaches it (tcp://host:port):
+# the container's router dials it directly (HERO_BUS_PEERS) instead of
+# reaching this router through the public overlay peers; '' = none.
+input bus_peer: string = ''
+# Whether the Hero keeps itself current on its channel ('on'), or takes the
+# builds it is handed only ('off': a warm-pool node, a node labelled so).
+input autoupdate: string = 'on'
+# The container's memory limit in bytes; 0 = none.
+input memory_bytes: u64 = 0
+# The container's CPU limit in cores; 0 = none.
+input cpus: int = 0
+# The parent's builds view ($PATH_VAR/install/builds on the parent): every
+# build its provider pinned, unpacked, which the Hero runs in place through
+# links (hero_provider_hero spec 15). Bound read only at the same path in the
+# container; '' = none (the Hero installs from the store or the pool).
+input builds: string = ''
+
+# Verify the container engine is reachable on the parent via hero_system_sal.
+engine = hero_system_sal.container.engine_info(target={})
+    label "Check container engine"
+    no retry
+
+# The container, when it exists already (a run again, a stopped node).
+have = hero_system_sal.container.container_inspect(req={id=name})
+    label "Inspect existing container"
+    after engine
+    no retry
+
+# Only when there is none: create it. The router's and hero_proc's public TCP
+# ports stay closed: the node is reached through this router. The SAL pulls
+# the image when the engine does not have it. /hero is the node's volume
+# (created by the engine on first use, kept when it exists), the builds view
+# is bound read only inside it; the TUN device and NET_ADMIN are for the
+# Hero's mycelium.
+# The node's volume at /hero and, when the parent has one, its builds view
+# read only inside it.
+mounts = builds == '' ? [{'source': name + '_hero', 'target': '/hero', 'read_only': false, 'volume': true}] : [{'source': name + '_hero', 'target': '/hero', 'read_only': false, 'volume': true}, {'source': builds, 'target': '/hero/var/install/builds', 'read_only': true, 'volume': false}]
+
+made = hero_system_sal.container.container_create(req={name=name, image=image, hostname=hostname, env={'HERO_ROUTER_PUBLIC_PORT': '0', 'HERO_PROC_PUBLIC_PORT': '0', 'ADMINS': owner, 'HERO_LABEL': 'deployer:' + token, 'HERO_BUS_PEERS': bus_peer, 'HERO_AUTOUPDATE': autoupdate}, labels={'org.hero.deployer': 'node', 'org.hero.deployer.token': token, 'org.hero.deployer.router': owner}, mounts=mounts, devices=[{'host': '/dev/net/tun'}], cap_add=['NET_ADMIN'], init=true, auto_remove=false, restart='always', tty=false, privileged=false, memory_bytes=memory_bytes, cpus=cpus, start=false})
+    when have.failed
+
+# The create runs as a SAL operation: waited for, not polled. op_wait answers
+# the moment the operation is final (an image the engine has: well under a
+# second), and after a minute at most.
+soon = hero_system_sal.op.op_wait(req={op_id=made.op_id, timeout_ms=60000})
+    when have.failed
+    timeout 75s
+    no retry
+    expect soon.state != 'queued' && soon.state != 'running' && soon.state != 'cancelling'
+
+# Not final after a minute: a pull of the image, which can take minutes more.
+late = hero_system_sal.op.op_get(op_id=made.op_id)
+    when soon.failed
+    retry 20 backoff 2s max 30s
+    expect late.state != 'queued' && late.state != 'running' && late.state != 'cancelling'
+
+created = join soon
+    ok: soon
+    failed: late
+
+made_ok = created.state != 'succeeded' ? int('creating ' + name + ' failed: ' + (has(created.error) && has(created.error.message) ? created.error.message : created.state)) : 0
+
+# There either way: the one it had, or the one just made.
+there = join have
+    ok: true
+    failed: made_ok == 0
+
+# Started either way: false = it was running already.
+started = hero_system_sal.container.container_start(req={id=name})
+    after there
+
+# Running, as the engine sees it: looked at again soon, then less often.
+running = hero_system_sal.container.container_inspect(req={id=name})
+    after started
+    retry 20 backoff 250ms max 2s
+    expect running.summary.state == 'running'
+
+output container = name
+output volume = name + '_hero'
+output state = running.summary.state
+output engine_kind = engine.kind
+output engine_version = engine.version

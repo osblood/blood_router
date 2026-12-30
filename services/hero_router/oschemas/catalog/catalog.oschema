@@ -1,0 +1,384 @@
+# hero_router.catalog — durable per-location OpenRPC catalog and module intent
+
+# local=this router, remote=a peer router reached over remoting
+LocationKind = "local" | "remote"
+
+# empty=never scanned | scanning=building next gen (reads use current)
+LocationState = "empty" | "scanning" | "ready"
+
+# One scanned router (this one or a remote peer) and the state of its catalog snapshot
+CatalogLocation = {
+  location:      str            # "local" or remoting RemoteRouter.name
+  kind:          LocationKind   # local=this box
+  state:         LocationState  # see LocationState
+  generation:    u64            # 0=never scanned
+  scanned_at:    str            # RFC-3339; ""=never
+  scan_ms:       u64            # ms
+  services:      u32            # live count
+  domains:       u32            # live count
+  methods:       u32            # live count
+  declared:      u32            # repo-only, not in services/domains/methods
+  repos_read_at: str            # RFC-3339; ""=live sockets only
+  db_bytes:      u64            # SQLite size in bytes; 0=none
+  error:         str            # ""=ok
+  skipped:       [str]          # "<service>/<domain>: <reason>"
+  hash:          str            # ""=never scanned
+}
+
+# Result of comparing the stored catalog hash with a fresh live hash; no rescan
+CatalogCheck = {
+  location:  str   # "local" or remote name
+  hash:      str   # ""=never scanned
+  live_hash: str   # ""=unreadable (see error)
+  stale:     bool  # true=hash differs; run location_rescan
+  check_ms:  u64   # ms
+  error:     str   # ""=ok
+}
+
+# Locations to hash-check
+LocationCheckArgs = {
+  locations: [str]  # []=all cataloged locations
+}
+
+# One service (socket dir name) in a location's catalog
+CatalogService = {
+  location:    str    # "local" or remote name
+  service:     str    # service name = socket dir, e.g. "hero_proc"
+  title:       str    # display title from the OpenRPC info
+  version:     str    # ""=absent
+  commit:      str = ""    # git commit it was built from, 40 hex; ""=it does not say
+  description: str    # ""=absent
+  domains:     [str]  # sorted
+  methods:     u32    # total across domains
+  spec_hash:   str    # 32-hex
+  live:        bool   # false=declared only
+}
+
+# One domain (API group, /api/<domain>/rpc) of a service with its intent summary and method names
+CatalogDomain = {
+  location:    str          # "local" or remote name
+  service:     str          # service name = socket dir
+  domain:      str          # domain name
+  title:       str          # OpenRPC info title
+  version:     str          # ""=absent
+  description: str          # ""=absent
+  summary:     str          # one line of the description
+  purposes:    [str]        # always []; older clients need the field. Intent: catalog_module_domain
+  keywords:    [str]        # always [], as purposes
+  not_for:     [NotForRef]  # always [], as purposes
+  methods:     [str]        # spec order
+  spec_hash:   str          # 32-hex sha256
+  route:       str          # e.g. "/local/hero_proc/api/jobs/rpc"
+  live:        bool         # false=declared only
+}
+
+# One-line view of a method in a domain listing
+CatalogMethodBrief = {
+  method:     str   # wire name
+  summary:    str   # one line of the description; ""=none
+  deprecated: bool  # true=do not use
+}
+
+# One method parameter
+CatalogParam = {
+  name:        str   # param name; all Hero methods take 0 or 1
+  description: str   # ""=none
+  required:    bool  # false=optional
+  schema:      str   # $ref-inlined JSON Schema
+}
+
+# Full detail of one method: docs, schemas, intent sentences and HTTP route
+CatalogMethod = {
+  location:      str             # "local" or remote name
+  service:       str             # service name = socket dir
+  domain:        str             # domain name
+  method:        str             # wire name
+  summary:       str             # one line of the description
+  description:   str             # ""=none
+  params:        [CatalogParam]  # wire order
+  result_name:   str             # ""=void
+  input_schema:  str             # $ref-inlined JSON Schema
+  output_schema: str             # $ref-inlined JSON Schema; ""=none
+  deprecated:    bool            # true=do not use
+  crud_kind:     str             # "get"|"list"|"set"|…; ""=custom
+  purposes:      [str]           # always []; older clients need the field. Intent: catalog_module_domain
+  not_for:       [NotForRef]     # always [], as purposes
+  has_intent:    bool            # always false, as purposes
+  route:         str             # HTTP path to call it, e.g. "/local/hero_proc/api/jobs/rpc"
+}
+
+# Which catalog location
+LocationRef = {
+  location: str  # "local" or remote name
+}
+
+# A service declared from repo specs without a live socket (appears with live=false)
+ServiceDeclare = {
+  service:  str               # service name = socket dir
+  version?: str               # ?/""=first spec info.version
+  domains:  [DeclaredDomain]  # non-empty
+}
+
+# One domain of a declared service
+DeclaredDomain = {
+  domain:  str  # domain name
+  openrpc: str  # OpenRPC JSON text
+}
+
+# Wait until a service is live
+ServiceWaitArgs = {
+  location:   str  # "local" or remote name (rescanned each round)
+  service:    str  # service name = socket dir
+  timeout_ms: u32  # ms; 0=60000; max 600000
+}
+
+# Names one service in one location
+ServiceRef = {
+  location: str  # "local" or remote name
+  service:  str  # service name = socket dir
+}
+
+# Names one domain of a service
+DomainRef = {
+  location: str  # "local" or remote name
+  service:  str  # service name = socket dir
+  domain:   str  # domain name
+}
+
+# Names one method; used to fetch its schemas and intent
+MethodRef = {
+  location: str  # "local" or remote name
+  service:  str  # service name = socket dir
+  domain:   str  # domain name
+  method:   str  # wire method name
+}
+
+# ── finding a method ─────────────────────────────────────────────────────────
+
+# Which methods to look for
+CatalogFind = {
+  words:     str = ""  # every word must be in the name or the description; ""=all methods
+  location:  str = ""  # "local", a remote name, or "*" for every Hero we talk to; ""=local
+  service:   str = ""  # ""=every service
+  domain:    str = ""  # ""=every domain
+  uses_type: str = ""  # only methods that take or return this type, directly or inside another; ""=any
+  max:       u32 = 0  # 0=50; at most 200
+}
+
+# One method that was found: one line, without its types
+CatalogHit = {
+  service:   str    # service name = socket dir
+  domain:    str    # domain name
+  method:    str    # wire name
+  line:      str    # what it does
+  id:        obin   # method id of the binary protocol, 8 bytes; empty=it has no binary form
+  live:      bool   # false=declared only
+  locations: [str]  # Heroes that have it in this form, at most 10; ask the first for its types
+  heroes:    u32    # how many have it
+}
+
+# The best hits first
+CatalogHits = {
+  hits:  [CatalogHit]  # at most CatalogFind.max
+  total: u32           # how many there are
+}
+
+# Names one method by the id it has in a call, a log or a recorded message
+MethodIdRef = {
+  location: str   # as in CatalogFind, but ""=local first, then every Hero
+  id:       obin  # 8 bytes
+}
+
+# Which versions of a service to list
+CatalogVersionFind = {
+  service: str  # service name = socket dir
+  commit:  str  # only the version built from this commit, or from one that starts with it; ""=all
+}
+
+# A Hero that runs a version
+CatalogVersionRun = {
+  location: str   # "local" or remote name
+  commit:   str   # git commit it was built from; ""=it does not say
+  version:  str   # ""=absent
+  live:     bool  # false=declared only
+}
+
+# One version of a service: Heroes that offer exactly the same methods are in the same one
+CatalogVersion = {
+  service:   str                  # service name = socket dir
+  hash:      str                  # of what it offers, 32 hex
+  domains:   u32                  # count
+  methods:   u32                  # count
+  runs:      [CatalogVersionRun]  # by location
+}
+
+# Which two versions of a service to compare: each by the start of a commit, or of CatalogVersion.hash
+CatalogCompare = {
+  service: str  # service name = socket dir
+  from:    str  # the older one
+  to:      str  # the newer one
+}
+
+# What is different, as "<domain>.<method>"
+CatalogChanges = {
+  added:   [str]  # only in the newer one
+  removed: [str]  # only in the older one
+  changed: [str]  # in both, but a call to it has another form
+}
+
+# A param of a method, or a field of a type
+CatalogField = {
+  name:     str   # wire name
+  kind:     str   # "Job", "[Job]", "uint32", "string", "A | B"
+  required: bool  # true=must be given
+  note:     str   # ""=none
+}
+
+# One type, as it is written: other types are only named
+CatalogType = {
+  name:   str             # type name
+  kind:   str             # "object", "enum", or what it stands for as in CatalogField
+  note:   str             # ""=none
+  fields: [CatalogField]  # of an object, in order
+  values: [str]           # of an enum
+}
+
+# All that a call to one method needs, each type once
+CatalogShape = {
+  location: str             # "local" or remote name
+  service:  str             # service name = socket dir
+  domain:   str             # domain name
+  method:   str             # wire name
+  line:     str             # what it does
+  id:       obin            # method id of the binary protocol, 8 bytes; empty=it has no binary form
+  route:    str             # HTTP path to call it
+  params:   [CatalogField]  # wire order
+  result:   str             # as CatalogField.kind; ""=nothing
+  types:    [CatalogType]   # every type it needs, through others too
+}
+
+# Which types of a domain
+CatalogTypeFind = {
+  location: str  # "local" or remote name
+  service:  str  # service name = socket dir
+  domain:   str  # domain name
+  name:     str  # ""=all types of the domain
+}
+
+# One question in SQL (SQLite). Tables and views: SELECT name, sql FROM sqlite_schema
+CatalogSql = {
+  sql: str  # one SELECT; it can only read the catalog, for at most 2 seconds
+  max: u32  # rows; 0=100, at most 1000
+}
+
+# The answer to a CatalogSql
+CatalogRows = {
+  columns: [str]  # names
+  rows:    [str]  # each a JSON array with a value for each column
+  more:    bool   # true=there are more rows than these
+}
+
+# ── module intent ────────────────────────────────────────────────────────────
+
+# A neighbouring request that belongs to another module, domain or method
+NotForRef = {
+  text: str  # request that is easy to misroute here
+  see:  str  # "<module>[.<domain>[.<method>]]"; ""=none
+}
+
+# Intent of one module (service): summary, sentences, domains
+ModuleIntentInfo = {
+  module:      str                  # router name = socket dir
+  summary:     str                  # one line; fallback manifest description
+  description: str                  # ""=none
+  purposes:    [str]                # ~20 sentences a person would type
+  not_for:     [NotForRef]          # requests that belong to other modules
+  keywords:    [str]                # matching keywords
+  domains:     [DomainIntentBrief]  # one brief per domain
+  has_intent:  bool                 # false=no intent file; summary is a fallback
+  stale:       bool                 # true=schema changed since the intent was written
+}
+
+# Domain row in a module intent
+DomainIntentBrief = {
+  domain:      str   # domain name
+  summary:     str   # one line
+  methods:     u32   # method count
+  with_intent: u32   # methods that have an intent entry
+  stale:       bool  # true=schema changed since intent written
+}
+
+# Intent of one domain with every method's intent
+DomainIntentInfo = {
+  module:   str                 # router name = socket dir
+  domain:   str                 # domain name
+  summary:  str                 # one line
+  purposes: [str]               # sentences a person would type
+  not_for:  [NotForRef]         # requests that belong elsewhere
+  keywords: [str]               # matching keywords
+  methods:  [MethodIntentInfo]  # every method with summary and purposes
+  stale:    bool                # true=schema changed since intent written
+}
+
+# Summary, purposes and not_for of one method from its intent file, with its HTTP route
+MethodIntentInfo = {
+  module:   str          # router name = socket dir
+  domain:   str          # domain name
+  method:   str          # wire name
+  summary:  str          # one line; falls back to the OpenRPC description
+  purposes: [str]        # ~5 sentences a person would type
+  not_for:  [NotForRef]  # requests easily confused with this method
+  stale:    bool         # true=schema changed since intent written
+  route:    str          # HTTP path of the domain RPC
+}
+
+# Module + domain to look up
+IntentDomainArgs = {
+  module: str  # router name = socket dir
+  domain: str  # domain name
+}
+
+service Catalog {
+  version:     "0.1.0"
+  description: "Durable per-location catalog of services, domains, methods, and module intent."
+
+  # ── locations ──────────────────────────────────────────────────────────────
+  location_list()                                 -> [CatalogLocation]  # all known locations (local + remote routers) with scan state; no scan
+  location_get(loc: LocationRef)                  -> CatalogLocation    # state="empty" if never scanned
+  location_rescan(loc: LocationRef)               -> CatalogLocation    # admin, SLOW (30s remote timeout); keeps old on error
+  location_check(req: LocationCheckArgs)          -> [CatalogCheck]     # hash check only
+  location_drop(loc: LocationRef)                 -> bool               # admin; forget a location's catalog snapshot and stored specs
+  location_rescan_repos(loc: LocationRef)         -> CatalogLocation    # admin, SLOW, local only; includes live=false repos
+  catalog_service_declare(req: ServiceDeclare)    -> CatalogLocation    # admin, local only; registers live=false specs
+  catalog_purge_remotes()                         -> [str]              # admin; drop all legacy remote-hero catalog snapshots
+  location_repos_drop(loc: LocationRef)           -> bool               # admin, local only; drop repo-declared specs
+
+  # ── services & domains ─────────────────────────────────────────────────────
+  catalog_service_list(loc: LocationRef)          -> [CatalogService]  # live=true only
+  catalog_service_list_all(loc: LocationRef)      -> [CatalogService]  # live + declared-only
+  catalog_service_get(svc: ServiceRef)            -> CatalogService    # errors if unknown
+  catalog_service_wait(req: ServiceWaitArgs)      -> CatalogService    # SLOW (<=req.timeout_ms); waits for live=true
+  catalog_domain_list(svc: ServiceRef)            -> [CatalogDomain]   # domains of one service
+  catalog_domain_get(dom: DomainRef)              -> CatalogDomain     # one domain with intent summary and method names
+  catalog_domain_openrpc(dom: DomainRef)          -> str               # raw OpenRPC JSON of the domain, $refs not inlined
+  catalog_domain_openrpc_expanded(dom: DomainRef) -> str               # $ref-inlined OpenRPC JSON
+
+  # ── methods ────────────────────────────────────────────────────────────────
+  catalog_find(req: CatalogFind)                  -> CatalogHits           # search by words; small answers, get the types of one hit with catalog_method_get
+  catalog_method_by_id(req: MethodIdRef)          -> CatalogMethod         # what a method id means; errors if unknown
+  catalog_version_list(req: CatalogVersionFind)   -> [CatalogVersion]      # which versions of a service our Heroes run, and from which commits
+  catalog_version_compare(req: CatalogCompare)    -> CatalogChanges        # which methods came, went, or are called in another way between two versions or commits; errors if unknown
+  catalog_method_shape(m: MethodRef)              -> CatalogShape          # one method in short: params, result, and each type it needs once; the smallest way to learn a call
+  catalog_type_list(req: CatalogTypeFind)         -> [CatalogType]         # the types of a domain with their fields, or one of them
+  catalog_query(req: CatalogSql)                  -> CatalogRows           # ask the catalog in SQL (admin)
+  catalog_method_list(dom: DomainRef)             -> [CatalogMethodBrief]  # methods of a domain in spec order
+  catalog_method_get(m: MethodRef)                -> CatalogMethod         # full method detail incl. schemas, purposes and route; best call to learn how to invoke one method
+  catalog_method_input_schema(m: MethodRef)       -> str                   # $ref-inlined JSON Schema of the params
+  catalog_method_output_schema(m: MethodRef)      -> str                   # $ref-inlined JSON Schema of the return value; "" for void
+  catalog_method_description(m: MethodRef)        -> str                   # OpenRPC description text; ""=none
+
+  # ── modules (local intent) ─────────────────────────────────────────────────
+  catalog_modules()                               -> [ModuleIntentInfo]  # intent of every local module; has_intent=false when none written
+  catalog_module(module: str)                     -> ModuleIntentInfo    # one module: summary, ~20 purposes, domain briefs; module=socket dir name
+  catalog_module_domain(args: IntentDomainArgs)   -> DomainIntentInfo    # one domain with every method summary and purposes
+}

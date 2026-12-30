@@ -1,0 +1,248 @@
+# hero_router.aimodels — connections, model profiles, aliases, benchmarks, chat & catalog types
+
+# openai=REST(no decision) | openrouter=openai+decisions+provider routing+cost | anthropic=chat only | hero_voice=stt/tts
+AiConnectionType = "openai" | "openrouter" | "anthropic" | "hero_voice"
+
+# web=MCP <endpoint>/mcp (__hero_web_search/__hero_web_fetch)
+AiModelType = "completion" | "decision" | "embedding" | "rerank" | "stt" | "tts" | "image" | "video" | "realtime" | "web"
+
+# AiConnection [rootobject]
+AiConnection = {
+  name:        str               # [a-z0-9][a-z0-9_.-]*
+  endpoint:    str               # http(s) URL | unix://<path>.sock/v1 | service:<svc>/<sock> | ""=local broker/hero_voice
+  protocol:    AiConnectionType  # wire protocol, decides which kinds work
+  key_name:    str               # secret [A-Z0-9_]*; ""=no auth
+  description: str               # ""=none
+  disabled:    bool              # true=never called (ai_resolve verdict error)
+}
+
+# AiModel [rootobject]
+AiModel = {
+  name:       str          # unique across models+aliases
+  kind:       AiModelType  # must be served by connection.protocol
+  model:      str          # provider-native id (free label for web)
+  connection: str          # AiConnection.name
+  providers:  [str]        # openrouter completion only: pinned tags in order (<name>@<tag>); []=unpinned
+}
+
+# AiAlias [rootobject]
+# 0 in latency/throughput=no requirement.
+AiAlias = {
+  name:                  str    # unique across models+aliases
+  models:                [str]  # AiModel names in failover order; >=1, same kind, unique
+  latency_max:           u32    # ms TTFT (<1000 tok prompt)
+  throughput_min_prompt: u32    # tok/s (>=1000 tok prompt)
+  throughput_min_output: u32    # tok/s (completion only)
+  thinking?:             str    # ""=model default | "off" | "low" | "medium" | "high"
+}
+
+# Whole AI configuration: connections, models and aliases
+AiConfig = {
+  connections: [AiConnection]  # sorted by name
+  models:      [AiModel]       # sorted by name
+  aliases:     [AiAlias]       # sorted by name
+}
+
+# Result of one ai_model_test run for a route
+AiModelBenchmark = {
+  model:             str
+  provider:          str    # ""=unpinned
+  model_id:          str    # provider-native id
+  connection:        str
+  kind:              AiModelType
+  tested_at:         otime
+  ok:                bool   # always false for untested kinds
+  samples:           u32    # timed calls/probe
+  latency_ms:        u32    # ms median TTFT (small prompt)
+  latency_worst_ms:  u32    # ms slowest sample
+  throughput_prompt: u32    # tok/s median (large prompt)
+  throughput_output: u32    # tok/s median; 0=N/A
+  prompt_tokens:     u32    # tokens sent in the large-prompt sample
+  output_tokens:     u32    # tokens produced
+  upstream:          str    # API-reported provider; ""=unreported
+  cost_usd:          f64    # USD total
+  duration_ms:       u32    # ms wall time
+  error:             str    # ""=ok
+  notes:             [str]  # observations, e.g. skipped probes
+}
+
+# ── chat ─────────────────────────────────────────────────────────────────────
+
+# One message of a chat: role, text or multimodal parts, tool calls made, or a tool result
+AiChatMessage = {
+  role:         str              # "system" | "user" | "assistant" | "tool"
+  content:      str              # "" allowed if assistant tool_calls set
+  parts:        [AiContentPart]  # user only; []=content alone
+  tool_calls:   [AiToolCall]     # assistant only
+  tool_call_id: str              # required when role="tool"; "" otherwise
+}
+
+# One piece of multimodal user content
+AiContentPart = {
+  kind:      str  # "text" | "image_url" | "image_base64" | "file_url" | "file_base64" | "video_url" | "video_base64"
+  text:      str  # kind=text
+  url:       str  # *_url: http(s) or data: URL
+  mime_type: str  # *_base64 required; file_url optional
+  data:      str  # *_base64 base64 content
+  detail:    str  # images: ""=default | "auto" | "low" | "high"
+  filename?: str  # docs: ?=document.<ext>
+}
+
+# A function the model may call
+AiTool = {
+  name:        str  # [A-Za-z0-9_-], max 64, unique per call
+  description: str  # for model
+  parameters:  str  # JSON schema object text; ""=no args
+}
+
+# A function call requested by the model
+AiToolCall = {
+  id:        str  # provider id; matched by tool_call_id
+  name:      str
+  arguments: str  # JSON object text
+}
+
+# A source the answer cites
+AiCitation = {
+  url:   str
+  title: str  # ""=unreported
+  text:  str  # ""=unreported
+}
+
+# running=in flight, ok=answered, failed=all attempts failed
+AiCallStatus = "running" | "ok" | "failed"
+
+# One try on one route of a failover chain
+AiCallAttempt = {
+  model:    str
+  provider: str  # ""=unpinned
+  error:    str  # ""=ok
+  ttft_ms:  u32  # ms; 0=none
+  total_ms: u32  # ms
+}
+
+# Content never stored; newest 5000 records kept.
+AiCallRecord = {
+  call_id:           str              # "<kind>_<hex>" if generated; SSE filter key
+  kind:              AiModelType
+  name:              str              # requested alias or model
+  model:             str              # answering model; ""=none
+  provider:          str              # pinned provider; ""=unpinned
+  upstream:          str              # API-reported provider; ""=unreported
+  model_id:          str              # provider-native id
+  status:            AiCallStatus
+  started_at:        otime
+  input_tokens:      u32              # tokens
+  output_tokens:     u32              # tokens
+  cached_tokens:     u32              # tokens served from prompt cache
+  ttft_ms:           u32              # ms answering attempt
+  total_ms:          u32              # ms answering attempt
+  throughput_prompt: u32              # tok/s; 0 if <1000 input_tokens
+  throughput_output: u32              # tok/s; 0 if <32 output_tokens
+  cost_usd:          f64              # summed across attempts
+  cost_nano_usd:     u64              # 1e-9 USD exact integer
+  cost_reported:     bool             # false=estimated or unknown
+  audio_ms:          u32              # ms stt/tts; 0=N/A
+  context_name:      str              # ""=untagged
+  context_path:      str              # ""=untagged
+  finish_reason:     str              # ""=none answered
+  attempts:          [AiCallAttempt]  # failover tries in order
+  error:             str              # ""=ok; "ai_unavailable: … try again in N s"=retryable
+  caller:            str              # "local" | IP | "bus:<64-hex>"
+}
+
+# In-memory live window: last 20 attempts <15m per route.
+AiModelLive = {
+  route:             str    # "<model>" or "<model>@<provider>"
+  model:             str
+  provider:          str    # ""=unpinned
+  calls:             u32    # in window
+  failures:          u32    # in window
+  latency_ms:        u32    # ms median TTFT (<1000 tok); 0=no sample
+  latency_samples:   u32    # samples behind latency_ms
+  throughput_prompt: u32    # tok/s median (>=1000 tok); 0=no sample
+  prompt_samples:    u32    # samples behind throughput_prompt
+  throughput_output: u32    # tok/s median (>=32 tok); 0=no sample
+  output_samples:    u32    # samples behind throughput_output
+  last_call_at?:     otime  # ?=none in window
+}
+
+# ── catalog ──────────────────────────────────────────────────────────────────
+
+# One model listed by a provider catalog
+AiCatalogModel = {
+  id:             str          # provider-native id
+  label:          str          # ""=none
+  modality:       str          # e.g. "text->text"; ""=unlisted
+  kind:           AiModelType  # inferred from modality/id
+  usable:         bool         # true=can be added as a profile
+  context_length: u32          # tok; 0=unlisted
+  price_prompt:   f64          # USD/1M tok; 0=free/unlisted
+  price_output:   f64          # USD/1M tok; 0=free/unlisted
+  profile:        str          # matching AiModel.name; ""=none
+  caps?:          AiModelCaps  # ?=unlisted (plain OpenAI list)
+}
+
+# Capability flags a provider reports for a model
+AiModelCaps = {
+  tools:               bool  # function calling
+  reasoning:           bool  # emits reasoning
+  reasoning_mandatory: bool  # reasoning && !reasoning_mandatory => configurable effort
+  image_in:            bool  # accepts images
+  image_out:           bool  # produces images
+  video_in:            bool  # accepts video
+  audio_in:            bool  # accepts audio
+  json_mode:           bool  # JSON object mode
+  json_schema:         bool  # JSON schema constrained output
+}
+
+# Fetched model list of a connection
+AiCatalog = {
+  connection:  str
+  fetched_at?: otime  # ?=never
+  error:       str    # ""=ok
+  models:      [AiCatalogModel]
+}
+
+# An alias that has models, i.e. a usable role
+AiRole = {
+  name:   str    # alias name
+  kind:   AiModelType
+  models: [str]  # in preference order
+}
+
+# off=missing model or disabled connection
+AiRoleHealthState = "answering" | "degraded" | "failing" | "untried" | "off"
+
+# Health of an alias derived from the live window
+AiRoleHealth = {
+  role:         str
+  kind:         AiModelType
+  first_model:  str    # ""=none
+  state:        AiRoleHealthState
+  calls:        u32    # in live window
+  failures:     u32    # in live window
+  last_call_at: otime  # 0=none
+  reason:       str    # ""=answering
+}
+
+# What ai_defaults_reset would change
+AiDefaultsPlan = {
+  source:    str                 # defaults TOML URL
+  changes:   [AiDefaultsChange]  # records that would change
+  unchanged: u32                 # records already matching
+}
+
+# record kind in the defaults
+AiDefaultsRecord = "connection" | "model" | "alias"
+
+# changed=updated, added=new, removed=dropped, stays=kept as is
+AiDefaultsAction = "changed" | "added" | "removed" | "stays"
+
+# One planned defaults change
+AiDefaultsChange = {
+  kind:   AiDefaultsRecord
+  name:   str
+  change: AiDefaultsAction  # what would happen
+  detail: str               # ""=none
+}

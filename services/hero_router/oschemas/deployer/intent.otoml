@@ -1,0 +1,884 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "deployer"
+summary = "Bootstrap nodes over SSH/containers, manage warm pools, ask nodes to install service stacks, and open node logins."
+source_hash = "sha256:ad63519b6afcaa73504f9a1a6dff7f8452aba62088d60818ae54c50ea93dd19f"
+
+purposes = [
+  "Use the deployer to add a host over SSH",
+  "Configure a warm pool of containers for testing",
+  "Deploy a stack to all ready nodes in production",
+  "Export all deployer records to a directory",
+  "How do I see all my warm pools and their readiness",
+  "What would change if I apply this configuration from a backup",
+  "Plan the rollout of the frontend stack on staging nodes",
+  "Plan the bootstrap of a new container node on the local host",
+  "Export the pool configurations to a backup directory",
+  "Stack myapp plan is empty of nodes",
+  "Plan the addition of a new node for integration testing",
+  "Apply the pool configuration that was exported earlier",
+  "Plan the inclusion of a new server node in the deployment",
+  "Plan the rollout of my application stack to the cluster",
+  "Plan the bootstrap of node web-01 with the latest image",
+  "Plan the recovery of node db-node after bootstrap failure",
+  "Remove node test-node and purge its container",
+  "Resolve stack 'myapp' to see what repos it includes",
+  "Apply the node claim configuration for CI with env=staging",
+  "Deploy stack frontend to nodes labeled role=web",
+]
+
+[[method]]
+name    = "deploy_node_get"
+summary = "Load a single `DeployNode` by SmartID"
+purposes = [
+  "Load the deploy node record for web-01",
+  "What is the current state of node db-node",
+  "The details for node cache-node are not loading",
+  "Get the deploy node SSH config for prod-1",
+  "Fetch the DeployNode record for test-node in my script",
+]
+[[method.not_for]]
+text = "list all deploy node records"
+see  = "hero_router.deployer.deploy_node_list"
+
+[[method]]
+name    = "deploy_node_set"
+summary = "Create or update a `DeployNode` (upsert)"
+purposes = [
+  "Insert a new DeployNode for the host machine",
+  "How do I update the labels on node web-01",
+  "Update the deploy node old-node with the correct SSH host",
+  "Create deploy node test-01 with its SSH details",
+  "Upsert node web-01 with new labels in my script",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.deployer.deploy_node_get"
+
+[[method]]
+name    = "deploy_node_delete"
+summary = "Delete a `DeployNode` by SmartID"
+purposes = [
+  "Remove the deploy node row stale-node by its ID",
+  "Permanently delete the deploy node record for old-node",
+  "The deploy node old-node is still in the database after removal",
+  "Clean up inactive deploy nodes from the database",
+  "Delete deploy node test-01 during CI cleanup",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.deployer.deploy_node_set"
+
+[[method]]
+name    = "deploy_node_list"
+summary = "Return an **array of strings, each a `DeployNode` SmartID (sid)**"
+purposes = [
+  "Get all deploy node sids",
+  "Count the number of deploy nodes",
+  "Show me the sids of all nodes in the system",
+  "I want to get all node sids to iterate over them",
+  "I need node sids for my backup script",
+]
+[[method.not_for]]
+text = "see all fields of every deploy node"
+see  = "hero_router.deployer.deploy_node_list_full"
+
+[[method]]
+name    = "deploy_node_list_full"
+summary = "Return every `DeployNode` **fully hydrated** (the whole object each)"
+purposes = [
+  "Retrieve all deploy nodes with full details",
+  "Can I see a complete dump of all node objects",
+  "The node list only shows names, I need the full objects",
+  "I need a full export of all nodes for analysis",
+  "Backup all deploy node objects with complete data",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.deployer.deploy_node_list"
+
+[[method]]
+name    = "deploy_node_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if node web-01 exists in the database",
+  "Is node db-node still present in the system",
+  "Node test-node is not found when I try to use it",
+  "I need to verify node cache-node exists before deploying",
+  "Test existence of node web-01 in my deployment script",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.deployer.deploy_node_get"
+
+[[method]]
+name    = "deploy_node_find"
+summary = "Filter `DeployNode` rows by field value"
+purposes = [
+  "Search for deploy nodes with state ready",
+  "Find deploy nodes that have label env=production",
+  "The search for node name prefix 'web' returns nothing",
+  "Query deploy node sids for those with region=us-east",
+  "Automation script needs nodes with prefix 'web'",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.deployer.deploy_node_page"
+
+[[method]]
+name    = "deploy_node_page"
+summary = "One WINDOW of `DeployNode` SmartIDs"
+purposes = [
+  "Page through deploy node sids starting at offset 0",
+  "How do I paginate through the node list",
+  "The node list is too long to load at once, I need paging",
+  "Batch process deploy nodes with limit 100",
+  "Iterate deploy node sids with offset 100 and limit 50",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_node_find"
+
+[[method]]
+name    = "deploy_node_page_full"
+summary = "One WINDOW of `DeployNode` rows, hydrated"
+purposes = [
+  "For my deployment dashboard, get the first 30 deploy node rows with full fields",
+  "My monitoring script fetches deploy nodes in pages of 40 with all their details",
+  "The deploy node export is huge, paginate it",
+  "Load deploy node data in pages of 50 rows",
+  "In CI, fetch a page of full deploy nodes limit 20 offset 0",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_node_find"
+
+[[method]]
+name    = "deploy_pool_get"
+summary = "Load a single `DeployPool` by SmartID"
+purposes = [
+  "Retrieve the deploy pool record for image hero_os_core",
+  "Verify the deploy pool settings for image staging",
+  "The pool for image custom shows no data when I query it",
+  "Get the deploy pool details for my application's image",
+  "Script requires the pool record for image myimage",
+]
+[[method.not_for]]
+text = "list all deploy pool records"
+see  = "hero_router.deployer.deploy_pool_list"
+
+[[method]]
+name    = "deploy_pool_set"
+summary = "Create or update a `DeployPool` (upsert)"
+purposes = [
+  "Create a new warm pool with image hero_os_core and size 4",
+  "How do I update the stack on an existing warm pool",
+  "The pool configuration is outdated and needs to be changed",
+  "I want to set up a warm pool with a custom image and stack",
+  "Upsert pool for image myimage with size 3 in automation",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.deployer.deploy_pool_get"
+
+[[method]]
+name    = "deploy_pool_delete"
+summary = "Delete a `DeployPool` by SmartID"
+purposes = [
+  "Delete the warm pool for image oldimage",
+  "Remove the pool for image obsolete",
+  "The pool for image test is stuck and needs to be removed",
+  "Delete the pool record for image unused by its sid",
+  "Remove pool with image stale in my cleanup script",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.deployer.deploy_pool_set"
+
+[[method]]
+name    = "deploy_pool_list"
+summary = "Return an **array of strings, each a `DeployPool` SmartID (sid)**"
+purposes = [
+  "Get all deploy pool sids",
+  "Count the number of deploy pools",
+  "Why are no pool sids returned when I list the pools",
+  "I want to get sids of all pools for processing",
+  "I need pool sids for my backup routine",
+]
+[[method.not_for]]
+text = "see all fields of every deploy pool"
+see  = "hero_router.deployer.deploy_pool_list_full"
+
+[[method]]
+name    = "deploy_pool_list_full"
+summary = "Return every `DeployPool` **fully hydrated** (the whole object each)"
+purposes = [
+  "Show all warm pools with full configuration details",
+  "Export all deploy pool records with full details",
+  "The pool list only shows names, I need the full config",
+  "I need a complete view of all pools for capacity planning",
+  "For audit, get all deploy pool objects fully",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.deployer.deploy_pool_list"
+
+[[method]]
+name    = "deploy_pool_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if a pool for image myimage exists",
+  "Check existence of a deploy pool for stack myapp",
+  "Is the pool for image custom already created?",
+  "Verify that a deploy pool with image test exists",
+  "Test existence of pool for image test in CI",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.deployer.deploy_pool_get"
+
+[[method]]
+name    = "deploy_pool_find"
+summary = "Filter `DeployPool` rows by field value"
+purposes = [
+  "Find all pools with stack myapp",
+  "Which pools have image starting with hero",
+  "The pool search for stack myapp returns nothing",
+  "I want to get sids of pools matching a specific image",
+  "Search for pools with image prefix custom in script",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.deployer.deploy_pool_page"
+
+[[method]]
+name    = "deploy_pool_page"
+summary = "One WINDOW of `DeployPool` SmartIDs"
+purposes = [
+  "Get the first 30 deploy pool sids",
+  "Paginate deploy pool sids with offset",
+  "Fetch the next 40 deploy pool sids after offset 100",
+  "Batch process deploy pool sids with limit 50",
+  "In automation, iterate deploy pool sids limit 30 offset 0",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_pool_find"
+
+[[method]]
+name    = "deploy_pool_page_full"
+summary = "One WINDOW of `DeployPool` rows, hydrated"
+purposes = [
+  "Get the next window of complete deploy pool records",
+  "Fetch a window of complete pool records with limit 10",
+  "Deploy pool data is large, paginate it",
+  "Load deploy pool configs in chunks of 20",
+  "Fetch a window of deploy pools with limit 10 offset 0 in CI",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_pool_find"
+
+[[method]]
+name    = "deploy_record_get"
+summary = "Load a single `DeployRecord` by SmartID"
+purposes = [
+  "Show me the deploy record for run sid abc123",
+  "What is the status of the deploy record def456",
+  "The deploy record for sid xyz789 is not loading",
+  "I need the request details of a specific deploy record",
+  "Get deploy record for sid myrun in my script",
+]
+[[method.not_for]]
+text = "list all deploy record records"
+see  = "hero_router.deployer.deploy_record_list"
+
+[[method]]
+name    = "deploy_record_set"
+summary = "Create or update a `DeployRecord` (upsert)"
+purposes = [
+  "Create a new deploy record for stack myapp",
+  "How do I update an existing deploy record",
+  "The deploy record for stack oldapp has wrong data",
+  "I want to store a deploy record for my deployment",
+  "Upsert deploy record with sid newrun in automation",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.deployer.deploy_record_get"
+
+[[method]]
+name    = "deploy_record_delete"
+summary = "Delete a `DeployRecord` by SmartID"
+purposes = [
+  "Delete the deploy record with sid oldrun",
+  "How can I remove a deploy record permanently",
+  "Remove the deploy record sid oldrun from the database",
+  "I need to clean up old deploy records",
+  "Remove deploy record testrun in my CI cleanup",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.deployer.deploy_record_set"
+
+[[method]]
+name    = "deploy_record_list"
+summary = "Return an **array of strings, each a `DeployRecord` SmartID (sid)**"
+purposes = [
+  "I need to enumerate every deploy record's sid",
+  "How many deploy records are stored",
+  "The deploy record list is empty despite having deployments",
+  "I want to get sids of all deploy records for review",
+  "Get list of deploy record sids for my audit script",
+]
+[[method.not_for]]
+text = "see all fields of every deploy record"
+see  = "hero_router.deployer.deploy_record_list_full"
+
+[[method]]
+name    = "deploy_record_list_full"
+summary = "Return every `DeployRecord` **fully hydrated** (the whole object each)"
+purposes = [
+  "Show all deploy records with full details including request",
+  "Can I get a complete dump of all deploy records",
+  "The deploy record list only shows sids, I need the full objects",
+  "I need a full history of all deployments for analysis",
+  "Give me the entire set of deployment records with all fields",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.deployer.deploy_record_list"
+
+[[method]]
+name    = "deploy_record_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if a deploy record with sid myrun exists",
+  "Is there a deploy record for stack myapp",
+  "Deploy record testrun is not found when I try to access it",
+  "I need to verify a deploy record exists before proceeding",
+  "Test existence of deploy record abc123 in CI",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.deployer.deploy_record_get"
+
+[[method]]
+name    = "deploy_record_find"
+summary = "Filter `DeployRecord` rows by field value"
+purposes = [
+  "show me deploy records for stack auth",
+  "what deploy records are for node db01",
+  "I cannot find the deploy record for last night deploy",
+  "need the deploy record sid for the production stack deploy",
+  "find deploy records where stack is auth and nodes contain node1",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.deployer.deploy_record_page"
+
+[[method]]
+name    = "deploy_record_page"
+summary = "One WINDOW of `DeployRecord` SmartIDs"
+purposes = [
+  "show the next page of deploy records",
+  "what deploy records are in the second page",
+  "I only see 100 deploy records need to page through",
+  "See deploy records in batches of 50",
+  "Fetch deploy records from the 3rd batch with 50 per batch",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_record_find"
+
+[[method]]
+name    = "deploy_record_page_full"
+summary = "One WINDOW of `DeployRecord` rows, hydrated"
+purposes = [
+  "give me full details of deploy records on this page",
+  "what are the complete deploy records for the latest deploy",
+  "I need the full deploy record objects not just sids",
+  "need the deploy record page with all fields",
+  "Retrieve the next 20 deploy records with complete data",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_record_find"
+
+[[method]]
+name    = "deploy_stack_get"
+summary = "Load a single `DeployStack` by SmartID"
+purposes = [
+  "show me the deploy stack with sid abc123",
+  "Fetch the deploy stack object for sid xyz",
+  "I have a sid and need the deploy stack object",
+  "Given a sid, retrieve the full deploy stack definition",
+  "Show me the configuration of the deploy stack sid my-stack",
+]
+[[method.not_for]]
+text = "list all deploy stack records"
+see  = "hero_router.deployer.deploy_stack_list"
+
+[[method]]
+name    = "deploy_stack_set"
+summary = "Create or update a `DeployStack` (upsert)"
+purposes = [
+  "create a new deploy stack named my-stack",
+  "update the deploy stack with sid abc to change its description",
+  "I need to save a deploy stack with selectors",
+  "need to upsert a deploy stack record",
+  "set deploy stack with name test and selectors auth",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.deployer.deploy_stack_get"
+
+[[method]]
+name    = "deploy_stack_delete"
+summary = "Delete a `DeployStack` by SmartID"
+purposes = [
+  "delete the deploy stack with sid abc",
+  "remove the deploy stack test",
+  "I need to get rid of a deploy stack",
+  "I want to delete the deploy stack with sid abc123",
+  "erase deploy stack sid old-stack",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.deployer.deploy_stack_set"
+
+[[method]]
+name    = "deploy_stack_list"
+summary = "Return an **array of strings, each a `DeployStack` SmartID (sid)**"
+purposes = [
+  "list all deploy stacks",
+  "what deploy stacks do we have",
+  "show me the sids of all deploy stacks",
+  "Show me the identifiers of all deploy stacks",
+  "get all deploy stack identifiers",
+]
+[[method.not_for]]
+text = "see all fields of every deploy stack"
+see  = "hero_router.deployer.deploy_stack_list_full"
+
+[[method]]
+name    = "deploy_stack_list_full"
+summary = "Return every `DeployStack` **fully hydrated** (the whole object each)"
+purposes = [
+  "list all deploy stacks with full details",
+  "what are all the deploy stacks",
+  "show me every deploy stack object",
+  "Display all deploy stacks with their descriptions and selectors",
+  "Fetch every deploy stack record with full details for my report",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.deployer.deploy_stack_list"
+
+[[method]]
+name    = "deploy_stack_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "check if deploy stack sid abc exists",
+  "does deploy stack production exist",
+  "I need to verify a deploy stack sid",
+  "need to know if a deploy stack with sid exists",
+  "test existence of deploy stack sid xyz",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.deployer.deploy_stack_get"
+
+[[method]]
+name    = "deploy_stack_find"
+summary = "Filter `DeployStack` rows by field value"
+purposes = [
+  "find deploy stacks named prod",
+  "what deploy stacks have a description containing main",
+  "I need to search deploy stacks by name prefix",
+  "need deploy stacks with selectors including auth",
+  "search deploy stacks where name starts with dev",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.deployer.deploy_stack_page"
+
+[[method]]
+name    = "deploy_stack_page"
+summary = "One WINDOW of `DeployStack` SmartIDs"
+purposes = [
+  "page through deploy stacks",
+  "what are the first 50 deploy stacks",
+  "I need the next page of deploy stack sids",
+  "need to browse deploy stacks in pages",
+  "Show the first 100 deploy stacks in order",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_stack_find"
+
+[[method]]
+name    = "deploy_stack_page_full"
+summary = "One WINDOW of `DeployStack` rows, hydrated"
+purposes = [
+  "show full deploy stacks page by page",
+  "what are the full details on the second page of deploy stacks",
+  "I need the full deploy stacks paginated",
+  "I want the next batch of deploy stacks with complete details",
+  "Fetch 30 deploy stacks per page with all properties",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.deployer.deploy_stack_find"
+
+[[method]]
+name    = "deploy_node_add"
+summary = "ASYNC bootstrap unless bootstrap=false"
+purposes = [
+  "add a new host node at 192.168.1.10",
+  "Register a host node reachable over SSH",
+  "Introduce a new host server via SSH with automatic joining",
+  "Configure a new host node with labels env=prod at 10.0.0.1",
+]
+[[method.not_for]]
+text = "claim a ready node for a user"
+see  = "hero_router.deployer.deploy_node_claim"
+[[method.not_for]]
+text = "deploy services onto an existing node"
+see  = "hero_router.deployer.deploy"
+
+[[method]]
+name    = "deploy_node_update"
+summary = "Change ssh host or labels"
+purposes = [
+  "update node node1 with new SSH host",
+  "change the labels on node db01",
+  "I need to modify the SSH settings for a node",
+  "need to set new labels for node web",
+  "replace labels on node worker with env=prod",
+]
+[[method.not_for]]
+text = "remove the node"
+see  = "hero_router.deployer.deploy_node_remove"
+
+[[method]]
+name    = "deploy_node_bootstrap"
+summary = "Admin"
+purposes = [
+  "bootstrap node new-node over SSH",
+  "make a node into a Hero",
+  "I need to turn a host into a Hero node",
+  "need to bootstrap a container node",
+  "initialize node node1 as a Hero",
+]
+[[method.not_for]]
+text = "repair a node that is already set up"
+see  = "hero_router.deployer.deploy_node_repair"
+
+[[method]]
+name    = "deploy_node_repair"
+summary = "ASYNC"
+purposes = [
+  "repair node broken-node",
+  "fix a node that is failing",
+  "I need to repair a node without losing services",
+  "need to recover a node that is unreachable",
+  "recover node db01 while keeping its stack",
+]
+[[method.not_for]]
+text = "first time setup of a node"
+see  = "hero_router.deployer.deploy_node_bootstrap"
+
+[[method]]
+name    = "deploy_node_probe"
+summary = "SLOW"
+purposes = [
+  "probe all nodes to check their status",
+  "Run a probe on node web to refresh its status",
+  "Check the health of all nodes by probing them",
+  "need to run a probe on node worker",
+  "ping node node1 to see if it is alive",
+]
+[[method.not_for]]
+text = "check engine and SAL on a parent"
+see  = "hero_router.deployer.deploy_parent_check"
+
+[[method]]
+name    = "deploy_node_stop"
+summary = "stop a handed node's container"
+purposes = [
+  "Stop the container of the Hero handed to its owner on node h_1",
+  "Stop a sold Hero's container on this host",
+  "shut down the container of handed node h_42",
+]
+[[method.not_for]]
+text = "stop the services of a stack on a node"
+see  = "hero_router.deployer.deploy_stop"
+[[method.not_for]]
+text = "remove the node and its container"
+see  = "hero_router.deployer.deploy_node_remove"
+
+[[method]]
+name    = "deploy_node_remove"
+summary = "SLOW if purge=true"
+purposes = [
+  "Delete the node named old-node and destroy its container",
+  "Remove a node and destroy its container",
+  "Unregister the node 'test-box' and clean up its resources",
+  "Unregister node 'temp' without deleting its volume",
+  "Deregister node dev-box from the system",
+]
+[[method.not_for]]
+text = "stop only the services on it"
+see  = "hero_router.deployer.deploy_stop"
+
+[[method]]
+name    = "deploy_node_claim"
+summary = "SLOW"
+purposes = [
+  "claim a node for my application",
+  "Get a node from the warm pool for my service",
+  "Assign me a node that has the label region=us",
+  "need to claim a fresh container node",
+  "Claim a container node with image hero_os_core:dev from the pool",
+]
+[[method.not_for]]
+text = "add a node by ssh"
+see  = "hero_router.deployer.deploy_node_add"
+
+[[method]]
+name    = "deploy_node_warm"
+summary = "Top up warm pools to demand"
+purposes = [
+  "warm up the warm pools",
+  "top up the warm pool to demand",
+  "I need to ensure warm pools are full",
+  "Refill the pool to match the required number of nodes",
+  "Ensure there are enough ready nodes in the pool",
+]
+[[method.not_for]]
+text = "see pool configuration"
+see  = "hero_router.deployer.deploy_pool_status"
+
+[[method]]
+name    = "deploy_parent_check"
+summary = "Check hero_system_sal & container engine on local or remote router"
+purposes = [
+  "check the container engine on node parent1",
+  "is the container engine working on local",
+  "I need to verify the parent node container support",
+  "need to inspect container engine on parent",
+  "Verify that the node db01 can run containers",
+]
+[[method.not_for]]
+text = "probe nodes"
+see  = "hero_router.deployer.deploy_node_probe"
+
+[[method]]
+name    = "deploy_pool_configure"
+summary = "Create or resize a warm pool"
+purposes = [
+  "create a warm pool with image hero_os_core size 4",
+  "resize the warm pool to 8 nodes",
+  "I need to set up a warm pool for my stack",
+  "need to configure a pool with labels env=test",
+  "set up a bare warm pool with fetch list",
+]
+[[method.not_for]]
+text = "delete the pool"
+see  = "hero_router.deployer.deploy_pool_remove"
+
+[[method]]
+name    = "deploy_pool_remove"
+summary = "Delete a warm pool"
+purposes = [
+  "remove the warm pool for image hero_os_core",
+  "delete the warm pool with stack auth",
+  "Delete the warm pool with stack auth from the system",
+  "Clear the warm pool for stack 'api'",
+  "clear the warm pool for stack db",
+]
+[[method.not_for]]
+text = "shrink the pool"
+see  = "hero_router.deployer.deploy_pool_configure"
+
+[[method]]
+name    = "deploy_pool_status"
+summary = "All warm pools with ready/booting counts"
+purposes = [
+  "show me the status of all warm pools",
+  "what are the warm pool counts",
+  "I need to see warm pool readiness",
+  "need to check warm pool states",
+  "get warm pool info with ready and booting counts",
+]
+[[method.not_for]]
+text = "change a pool"
+see  = "hero_router.deployer.deploy_pool_configure"
+
+[[method]]
+name    = "stack_list"
+summary = "Stored and lab-known stacks"
+purposes = [
+  "list all available stacks",
+  "which stacks are defined?",
+  "I cannot find any defined stacks, show me what is available",
+  "Enumerate all defined stacks",
+  "get the stack list for my cluster",
+]
+[[method.not_for]]
+text = "resolve one stack"
+see  = "hero_router.deployer.stack_resolve"
+
+[[method]]
+name    = "stack_resolve"
+summary = "Expand a stack name into repos and report unresolved selectors"
+purposes = [
+  "resolve the stack name into its repos",
+  "what repos does the 'core' stack contain?",
+  "the stack 'backend' is not expanding to repos",
+  "I need to know which repos are in the stack",
+  "Tell me which repos are included in the stack called 'myapp'",
+]
+[[method.not_for]]
+text = "list every stack"
+see  = "hero_router.deployer.stack_list"
+
+[[method]]
+name    = "deploy"
+summary = "ASYNC→deploy_status"
+purposes = [
+  "Install the stack on every node in the target selector",
+  "Please roll out my stack to the production nodes",
+  "The stack is not running on any node, start the installation",
+  "I need to install the stack on the servers",
+  "Start installing the 'analytics' stack across the cluster",
+]
+[[method.not_for]]
+text = "stop the services again"
+see  = "hero_router.deployer.deploy_stop"
+[[method.not_for]]
+text = "check how the deploy is going"
+see  = "hero_router.deployer.deploy_status"
+
+[[method]]
+name    = "deploy_stop"
+summary = "Admin"
+purposes = [
+  "stop the services of stack 'api' on all nodes",
+  "can you stop the stack running on node-3?",
+  "the stack is still running on some nodes",
+  "Halt the services of stack 'api' on selected nodes",
+  "halt stack 'worker' on node-4",
+]
+[[method.not_for]]
+text = "remove the node itself"
+see  = "hero_router.deployer.deploy_node_remove"
+
+[[method]]
+name    = "deploy_status"
+summary = "Sid=DeployRecord.sid"
+purposes = [
+  "show me the status of the current deploy",
+  "what is the deploy status for run 'abc123'?",
+  "the deploy seems stuck, I need its status",
+  "I need to check the progress of the deployment",
+  "Check the state of the deploy run 'xyz'",
+]
+[[method.not_for]]
+text = "forget the record"
+see  = "hero_router.deployer.deploy_forget"
+
+[[method]]
+name    = "deploy_forget"
+summary = "Stops the node jobs and the local run, deletes the DeployRecord"
+purposes = [
+  "forget the deploy record for run 'abc'",
+  "can you delete the deploy record and stop its jobs?",
+  "the deploy record is stale and I want it gone",
+  "I need to remove that old deploy from the history",
+  "Cancel the deploy run 'xyz' and remove its record",
+]
+[[method.not_for]]
+text = "see status"
+see  = "hero_router.deployer.deploy_status"
+
+[[method]]
+name    = "deploy_node_login"
+summary = "Peer link or SSH forward to the node's hero_proc UI"
+purposes = [
+  "Create a peer login to node-1's hero_proc interface",
+  "how do I log into node-2's UI?",
+  "the login for node-3 is not working",
+  "I need a login link for node-4",
+  "create a peer login to node-5",
+]
+[[method.not_for]]
+text = "close the login"
+see  = "hero_router.deployer.deploy_node_logout"
+
+[[method]]
+name    = "deploy_node_logout"
+summary = "Close a login opened by deploy_node_login"
+purposes = [
+  "close the login for node-1",
+  "can you log me out of node-2?",
+  "the login session for node-3 is still open",
+  "I need to end my login on node-4",
+  "logout from node-5's peer link",
+]
+[[method.not_for]]
+text = "open a login"
+see  = "hero_router.deployer.deploy_node_login"
+
+[[method]]
+name    = "export"
+summary = "Write every record of this domain's rootobjects to `<dir>/<Type>/<sid>.otoml` (OTOML, sid = file"
+purposes = [
+  "Save the entire deployer state into files under /backup",
+  "Dump all deployer root objects to a directory",
+  "Create a file-based snapshot of all deployer root objects",
+  "Store the current deployer data in the folder ./backup",
+]
+[[method.not_for]]
+text = "load records back in"
+see  = "hero_router.deployer.apply"
+
+[[method]]
+name    = "seed"
+summary = "Load a corpus directory (`<dir>/<Type>/<sid>.otoml`) into this domain through the same write path as"
+purposes = [
+  "Import the deployer configuration from the directory /restore",
+  "Import the deployer state from the backup corpus",
+]
+[[method.not_for]]
+text = "change one record"
+see  = "hero_router.deployer.apply"
+
+[[method]]
+name    = "apply"
+summary = "Converge this domain on the corpus at `<dir>/<Type>/<sid>.otoml`"
+purposes = [
+  "Sync the deployer state to remove nodes not listed in the corpus /home/admin/corpus",
+  "Align the deployer records with the corpus at /var/corpus, removing nodes not present",
+  "Update the deployer's DeployNode records to match the files in /srv/corpus/nodes",
+]
+[[method.not_for]]
+text = "preview first without writing"
+see  = "hero_router.deployer.plan"
+
+[[method]]
+name    = "plan"
+summary = "What `apply` WOULD do with the corpus at `<dir>`, without writing anything"
+purposes = [
+  "Dry-run the apply of the corpus /data/corpus on the deployer",
+  "List the differences between my deployer records and the files in /srv/corpus",
+  "Show me which deployer records the corpus at /var/corpus would delete",
+  "Give me a dry-run result of the deployer sync with the corpus at /etc/corpus",
+  "Simulate the deployer state update from the corpus /etc/deployer/corpus and report the changes",
+]
+[[method.not_for]]
+text = "really write the changes"
+see  = "hero_router.deployer.apply"

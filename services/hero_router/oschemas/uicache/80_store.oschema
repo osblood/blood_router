@@ -1,0 +1,18 @@
+# hero_router.uicache — internal KvTable metadata types
+
+# Stored bundle record (internal)
+UiBundle = {
+  service:    str
+  remote:     str         # 64-hex key
+  index_etag: str         # ""=not copied yet
+  copied_at:  i64         # epoch s
+  files:      {str: i64}  # "<face>/<path>" -> bytes
+}
+
+# Stored bundle file metadata (internal)
+UiBundleFile = {
+  path:      str  # "<face>/<path>"
+  mime:      str  # ""=guessed
+  stored_at: i64  # epoch s
+  size:      i64  # bytes
+}

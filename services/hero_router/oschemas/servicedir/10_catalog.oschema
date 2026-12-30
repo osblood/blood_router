@@ -1,0 +1,57 @@
+# hero_router.servicedir — declared service directory entries & paged catalog
+
+# One declared service of the directory with install and run state
+DirEntry = {
+  name:              str       # [[services]] name (primary id)
+  display:           str       # ""=none
+  description:       str       # ""=none
+  repo:              str       # "<org>/<repo>"
+  branch:            str       # git branch of the declaration
+  source:            ManifestSource
+  local:             bool      # checked out under $PATH_CODE
+  installed:         bool      # true=binaries (or web bundle) installed
+  tags:              [str]     # catalog tags
+  purposes:          [str]     # service roles from hero_repo.toml
+  binaries:          [str]     # binary names
+  state:             RunState  # run state in hero_proc
+  pid?:              u32       # ?=not running
+  restarts:          u32       # restart count
+  error:             str       # ""=ok
+  also_declared_by?: [str]     # other "<org>/<repo>" declaring name; ?=older router
+}
+
+# Whole declared catalog
+CatalogResult = {
+  entries:    [DirEntry]  # declared services
+  warnings:   [str]       # "<path>: <parse error>"
+  forge_url?: str         # ?=older router
+}
+
+# Filter and paging for catalog_page
+CatalogPageArgs = {
+  query?:      str       # substring over name/display/repo, or an exact tag; ?/""=all
+  state?:      RunState  # ?=all
+  local?:      bool      # true=local checkouts only; ?/false=all
+  tag?:        str       # exact tag; ?/""=all
+  deployment?: str       # deployment name; ?/""=all
+  offset?:     u32       # ?=0
+  limit?:      u32       # ?/0=25; max 500
+}
+
+# Services per run state over the filtered set
+StateCounts = {
+  running:       u32
+  stopped:       u32
+  failed:        u32
+  not_installed: u32
+  unknown:       u32
+}
+
+# One page of the declared catalog
+CatalogPage = {
+  total:      u32          # matches before paging
+  entries:    [DirEntry]   # the page
+  counts?:    StateCounts  # per state over all matches
+  warnings?:  [str]        # manifest parse problems
+  forge_url?: str
+}

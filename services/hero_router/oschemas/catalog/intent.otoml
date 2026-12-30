@@ -1,0 +1,488 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "catalog"
+summary = "Durable catalog of every service, domain and method per location (this box and remote routers), one generation each in the router's SQLite file, and the intent of each local module."
+source_hash = "sha256:4c2eff9e10b9ad494e06c6b3f578f87dc9ce0ba40d78d22b176a7e7d66ae8ac3"
+
+purposes = [
+  "list every service in the local catalog",
+  "rescan the catalog for the remote router edge01",
+  "give me the whole rpc document of the access domain",
+  "why does the jobs domain show no methods in the catalog",
+  "the catalog for the edge02 location looks empty after a restart",
+  "a service I know is running does not show up in the rpc catalog",
+  "a domain shows as scanning and never settles",
+  "I want every method the jobs domain offers in one list",
+  "a domain declared in a repo but not running should still be in the catalog",
+  "the jobs domain of hero_proc is missing from the catalog",
+  "give me a plain list of every domain of hero_proc",
+  "rescan the local catalog because the domain list looks old",
+  "catalog state of the jobs domain on edge01",
+  "show me what hero_proc exposes in the catalog",
+  "is the jobs domain of hero_indexer catalogued yet, I deploy against it next",
+  "pull the method list for jobs and diff it against last week",
+  "what is each local module for, in plain words",
+  "which domains of hero_proc carry intent and which are stale",
+  "show me the intent for the jobs section of hero_proc",
+  "I need the intent of every call in the access group",
+  "list the intent purposes for the messages part",
+  "the intent for the sshkeys section is missing method purposes",
+  "why does the jobs category show no intent purposes",
+  "which calls in the access section have intent written",
+  "each operation in the security area needs its intent listed, but it won't load",
+  "which rpc methods anywhere take a Pool",
+  "find every method about invoices across all services",
+  "search the catalog for methods that write a drop",
+  "list every method of hero_proc that streams events",
+  "give me the whole openrpc document of a domain with no refs left",
+]
+
+[[method]]
+name    = "location_list"
+summary = "All known locations (local + remote routers) with scan state; no scan"
+purposes = [
+  "list every location the rpc catalog covers",
+  "which locations does the catalog have data for",
+  "give me the list of locations whose catalog is ready",
+  "want a rundown of every location with a catalog database and its state",
+  "show the catalog generation and scan time for each location",
+]
+[[method.not_for]]
+text = "list services of one location"
+see  = "hero_router.catalog.catalog_service_list"
+
+[[method]]
+name    = "location_get"
+summary = "One location's database state"
+purposes = [
+  "check the catalog state of the local location",
+  "edge01 catalog database state is stuck on scanning",
+  "the local catalog state never gets past scanning",
+  "show me the error from the last catalog rescan of local",
+  "tell me the generation and scan time of the local catalog",
+]
+[[method.not_for]]
+text = "rescan the location"
+see  = "hero_router.catalog.location_rescan"
+
+[[method]]
+name    = "location_rescan"
+summary = "Scan the location now, build a new database and swap it in"
+purposes = [
+  "rebuild the local catalog database from the current services",
+  "can I force a fresh scan of the edge01 catalog",
+  "the catalog for edge01 is stale after we deployed new services",
+  "I want the remote catalog rebuilt from scratch",
+  "trigger a rebuild of the local catalog database",
+]
+[[method.not_for]]
+text = "only check whether the catalog is stale"
+see  = "hero_router.catalog.location_check"
+
+[[method]]
+name    = "location_check"
+summary = "Cheap: does each catalog still match what its location serves?"
+purposes = [
+  "is the catalog of edge01 still current",
+  "did any remote change its services since we last read its catalog",
+  "which catalogs are stale and need a rescan",
+  "compare the local catalog hash with what discovery sees now",
+  "check every location before turning a request into a flow",
+]
+[[method.not_for]]
+text = "refresh the catalog snapshot"
+see  = "hero_router.catalog.location_rescan"
+
+[[method]]
+name    = "location_drop"
+summary = "Delete the location's database"
+purposes = [
+  "delete the stored catalog database for edge01",
+  "what happens if I remove the catalog database of a remote",
+  "the edge01 catalog database is corrupted and answers garbage",
+  "I want the cached catalog for edge01 gone from disk",
+  "wipe the catalog data for edge01 to free up space",
+]
+[[method.not_for]]
+text = "rescan instead of forgetting"
+see  = "hero_router.catalog.location_rescan"
+
+[[method]]
+name    = "location_rescan_repos"
+summary = "Re-read the oschema of every local repo and add services that are declared but not running (live=false); admin, local only, slow"
+purposes = [
+  "read the repo specs under the code directory and refresh the local catalog",
+  "how do I get services that are not running into the catalog",
+  "include services declared in repos even if they are not running",
+  "I want declared but stopped services to appear in the catalog too",
+  "scan the repos in the code folder and mark stopped services as not live",
+]
+[[method.not_for]]
+text = "rescan only running services"
+see  = "hero_router.catalog.location_rescan"
+
+[[method]]
+name    = "catalog_service_declare"
+summary = "Admin, local only: make a not yet running service known in the catalog by its OpenRPC specs"
+purposes = [
+  "register hero_agent in the router catalog before it is installed",
+  "declare a service's api in the catalog from its openrpc json",
+  "my flow installs hero_foundry, let the router catalog know its methods first",
+  "tell the router catalog what a service will serve before it starts",
+  "replace the declared specs of a service in the local catalog",
+]
+[[method.not_for]]
+text = "list the services that run"
+see  = "hero_router.catalog.catalog_service_list"
+
+[[method]]
+name    = "location_repos_drop"
+summary = "Forget what location_rescan_repos read and rebuild from live sockets only"
+purposes = [
+  "forget the repo specs and rebuild the local catalog from running services only",
+  "can I go back to only live services in the catalog",
+  "remove the repo declared services from the local catalog",
+  "I want the catalog to list only what is actually running",
+  "drop the repo declared services from the local catalog and keep the sockets",
+]
+[[method.not_for]]
+text = "drop a whole location"
+see  = "hero_router.catalog.location_drop"
+
+[[method]]
+name    = "catalog_service_list"
+summary = "Every live service of a location, sorted by id"
+purposes = [
+  "list the live services in the local catalog",
+  "name the services currently running in the local catalog",
+  "the number of live services in the catalog seems too small",
+  "show me only the services that are currently running in the catalog",
+  "show the live services catalogued on the edge01 router",
+]
+[[method.not_for]]
+text = "include services not running"
+see  = "hero_router.catalog.catalog_service_list_all"
+
+[[method]]
+name    = "catalog_service_list_all"
+summary = "Every service, including the declared-only ones (live = false)"
+purposes = [
+  "show all services in the local catalog including the declared ones",
+  "does the catalog hold services that no process serves",
+  "a service shows up in the catalog but I cannot reach it anywhere",
+  "local catalog should show every service even if not running",
+  "every service in the local catalog, running or not",
+]
+[[method.not_for]]
+text = "list only live services"
+see  = "hero_router.catalog.catalog_service_list"
+
+[[method]]
+name    = "catalog_service_get"
+summary = "One service of a location with its version, domains and method count; errors if unknown"
+purposes = [
+  "get the catalog entry for the hero_proc service",
+  "what does the catalog know about the hero_proc service",
+  "hero_indexer's catalog entry has no description filled in",
+  "I need the catalog record for just the hero_indexer service",
+  "look up the hero_indexer service in the edge01 catalog",
+]
+[[method.not_for]]
+text = "wait until the service is live"
+see  = "hero_router.catalog.catalog_service_wait"
+
+[[method]]
+name    = "catalog_service_wait"
+summary = "Wait until a service is live in the catalog"
+purposes = [
+  "wait until hero_foundry is routed before calling it",
+  "I just started hero_db; block until the router serves it",
+  "a test flow must not call the service before it is up",
+  "wait at most a minute for hero_indexer to show up as live",
+  "is hero_proc reachable through the router yet, wait for it",
+]
+[[method.not_for]]
+text = "read it once without waiting"
+see  = "hero_router.catalog.catalog_service_get"
+
+[[method]]
+name    = "catalog_domain_list"
+summary = "Every domain of a service, sorted by name"
+purposes = [
+  "list the domains of the hero_proc service in alphabetical order",
+  "enumerate the domains of the jobs service on edge01",
+  "the catalog does not list the new domain I added to hero_proc",
+  "show the domains of hero_proc before I make any calls",
+  "list every domain of hero_indexer from the local catalog",
+]
+[[method.not_for]]
+text = "one domain with its method names"
+see  = "hero_router.catalog.catalog_domain_get"
+
+[[method]]
+name    = "catalog_domain_get"
+summary = "One domain with intent summary and method names"
+purposes = [
+  "get the catalog details for the jobs domain",
+  "the catalog description of the jobs domain is empty",
+  "I want everything the catalog knows about one single domain",
+  "fetch the catalog record for the jobs domain of hero_proc",
+  "show the summary and routes of the jobs domain",
+]
+[[method.not_for]]
+text = "list every domain of the service"
+see  = "hero_router.catalog.catalog_domain_list"
+
+[[method]]
+name    = "catalog_domain_openrpc"
+summary = "The domain's OpenRPC document, as the service served it (as its repo declares it when live = false)"
+purposes = [
+  "extract the raw openrpc spec for the access domain from the catalog",
+  "can I download the full spec of a domain as the service serves it",
+  "the spec I fetch for a domain does not match what the service advertises",
+  "feed the raw domain spec into my client generator",
+  "hand me the raw spec document for the jobs domain",
+]
+[[method.not_for]]
+text = "the spec with $refs inlined"
+see  = "hero_router.catalog.catalog_domain_openrpc_expanded"
+
+[[method]]
+name    = "catalog_domain_openrpc_expanded"
+summary = "The domain's OpenRPC document with every $ref inlined"
+purposes = [
+  "give me the jobs domain spec with every reference already resolved",
+  "I need a self-contained openrpc document for the access domain",
+  "my tool cannot follow $ref, hand me the expanded spec",
+  "show the full domain spec with all schemas written out inline",
+  "the spec I got still points at components, I want them inlined",
+]
+[[method.not_for]]
+text = "the raw spec"
+see  = "hero_router.catalog.catalog_domain_openrpc"
+
+[[method]]
+name    = "catalog_method_list"
+summary = "Every method of a domain, in spec order"
+purposes = [
+  "give me the method names of the jobs domain in catalog order",
+  "I need to see all methods of the access domain with their summaries",
+  "why is my newly added method missing from the jobs domain listing",
+  "I want a short overview of a domain's methods without the schemas",
+  "which methods does the logs domain have",
+]
+[[method.not_for]]
+text = "one method in full"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "catalog_method_get"
+summary = "Full method detail incl. schemas, purposes and route; best call to learn how to invoke one method"
+purposes = [
+  "get the full catalog entry for one method",
+  "what does the catalog say about the parameters of a method",
+  "the catalog record for the jobs method is missing its summary",
+  "print the full catalog record for one method",
+  "fetch the full catalog record for a method in the jobs domain",
+]
+[[method.not_for]]
+text = "just the input schema"
+see  = "hero_router.catalog.catalog_method_input_schema"
+
+[[method]]
+name    = "catalog_method_input_schema"
+summary = "$ref-inlined JSON Schema of the params"
+purposes = [
+  "give me the input schema for a method so I can call it",
+  "which is the input schema for the jobs method",
+  "what shape of arguments does the jobs method expect",
+  "I want to know exactly what to send when calling a method",
+  "my script needs the argument definition of the jobs method to validate a call",
+]
+[[method.not_for]]
+text = "the full method record with purposes"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "catalog_method_output_schema"
+summary = "$ref-inlined JSON Schema of the return value; \"\" for void"
+purposes = [
+  "show the output schema of the jobs method",
+  "what shape does the result of this method have",
+  "clients break on the result because its shape is undocumented",
+  "I want the response schema to generate types from",
+  "give my code generator the result schema of one local method",
+]
+[[method.not_for]]
+text = "the input schema"
+see  = "hero_router.catalog.catalog_method_input_schema"
+
+[[method]]
+name    = "catalog_method_description"
+summary = "The method's description (its summary when it has none)"
+purposes = [
+  "describe what a method does in plain words",
+  "is there any prose explaining this method",
+  "the catalog has no write-up for the jobs method",
+  "I want a readable explanation of a method before I use it",
+  "what does the catalog say the jobs method does",
+]
+[[method.not_for]]
+text = "the full method record"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "catalog_modules"
+summary = "Every module the router knows, with its domain briefs"
+purposes = [
+  "list every module the intent index knows about",
+  "which services have intent written for their domains",
+  "show the full intent list of modules and their areas",
+  "I want the intent overview for all modules",
+  "give me the intent for each module including hero_proc",
+]
+[[method.not_for]]
+text = "one module in detail"
+see  = "hero_router.catalog.catalog_module"
+
+[[method]]
+name    = "catalog_module"
+summary = "One module: summary, purposes, domain briefs"
+purposes = [
+  "pull up the intent for the router module",
+  "what is the intent for the router service",
+  "hero_proc intent is empty when I look it up",
+  "the intent purposes for one specific service",
+  "get the intent summary for hero_proc",
+]
+[[method.not_for]]
+text = "every method of one domain"
+see  = "hero_router.catalog.catalog_module_domain"
+
+[[method]]
+name    = "catalog_module_domain"
+summary = "One domain, with every method's purposes"
+purposes = [
+  "show every intent purpose inside the access area",
+  "how does the intent describe the security section",
+  "the intent page lists calls but no purposes",
+  "I need to read the intent purposes for each call in one area",
+  "hero_router messages intent should be listed for me",
+]
+[[method.not_for]]
+text = "the module overview"
+see  = "hero_router.catalog.catalog_module"
+
+[[method]]
+name    = "catalog_find"
+summary = "Methods whose name, summary, description or purposes hold all the words, best first, at most 200"
+purposes = [
+  "search every service for methods about invoices",
+  "which methods mention writing a drop into a pool",
+  "find the call that restarts a failed job without knowing its service",
+  "look for methods about ssh keys on the remote router edge01",
+  "list every rpc that takes or returns a Pool",
+]
+[[method.not_for]]
+text = "the params and result of one method"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "catalog_method_by_id"
+summary = "The method that has this id in a binary call, a log or a recorded message"
+purposes = [
+  "what method does this method id in the log belong to",
+  "look up a binary method id",
+  "which call has the id 9f3a11c2d4e5b607",
+  "decode the method id of a recorded rpc message",
+  "show the types of the method with this 8 byte id",
+]
+[[method.not_for]]
+text = "look for a method by words"
+see  = "hero_router.catalog.catalog_find"
+
+[[method]]
+name    = "catalog_version_list"
+summary = "The versions of a service our Heroes run: which commit each Hero has, and which offer the same methods"
+purposes = [
+  "which versions of hero_proc are running on our Heroes",
+  "what commit of hero_router does edge01 run",
+  "which Heroes still run an old build of a service",
+  "do all Heroes offer the same methods of hero_db",
+  "what methods did the service have at commit 14da70ec",
+]
+[[method.not_for]]
+text = "the services of one Hero"
+see  = "hero_router.catalog.catalog_service_list"
+
+[[method]]
+name    = "catalog_version_compare"
+summary = "Which methods came, went, or are called in another way between two versions of a service"
+purposes = [
+  "what changed in hero_proc between commit 14da70ec and 740d50e2",
+  "which methods did the new version of hero_router remove",
+  "will my flow still work with the newer version of the service",
+  "list the methods added to hero_db since the old build",
+  "compare the interface of two versions",
+]
+[[method.not_for]]
+text = "which versions there are"
+see  = "hero_router.catalog.catalog_version_list"
+
+[[method]]
+name    = "catalog_method_shape"
+summary = "One method in short: its params, its result, and each type it needs once"
+purposes = [
+  "how do I call hero_proc job_create",
+  "which params does this method take",
+  "show the types a call needs without repeating them",
+  "what does job_get give back",
+  "shortest description of one method for writing a flow",
+]
+[[method.not_for]]
+text = "the JSON Schema of the params, with every type written out"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "catalog_type_list"
+summary = "The types of a domain with their fields, or one of them"
+purposes = [
+  "which fields does the type Job have",
+  "show all types of the domain jobs of hero_proc",
+  "what are the values of the enum JobState",
+  "is the field sid required",
+  "describe a type of a service on another Hero",
+]
+[[method.not_for]]
+text = "the types one method needs"
+see  = "hero_router.catalog.catalog_method_shape"
+
+[[method]]
+name    = "catalog_query"
+summary = "Ask the catalog a question in SQL: Heroes, versions, commits, methods, params, types and fields"
+purposes = [
+  "run a select on the catalog",
+  "which types of all services have a field called sid",
+  "count the methods of every service with sql",
+  "join the versions and the commits of our Heroes",
+  "which methods take more than five params",
+]
+[[method.not_for]]
+text = "look for a method by words"
+see  = "hero_router.catalog.catalog_find"
+
+[[method]]
+name    = "catalog_purge_remotes"
+summary = "Drop everything the catalog holds of other Heroes, and name the ones dropped"
+purposes = [
+  "forget all other Heroes in the catalog",
+  "throw away the snapshots of remote routers",
+  "keep only the services of this Hero in the catalog",
+  "clean the catalog of old remote Heroes",
+  "which remote catalogs were removed",
+]
+[[method.not_for]]
+text = "forget one location"
+see  = "hero_router.catalog.location_drop"

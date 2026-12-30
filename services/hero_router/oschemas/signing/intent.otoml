@@ -1,0 +1,1243 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "signing"
+summary = "OpenPGP master identities, hardware-backed working keys, signing/encryption, layered policy, remote approval, and chain keys."
+source_hash = "sha256:89cc6f02a231f2284808df44e39624b7057b9ca2c460934d9dd3595b1bb6c76f"
+
+purposes = [
+  "Create a new master identity for signing",
+  "Generate a NEAR chain key for my wallet",
+  "Sign this release artifact with my default working key",
+  "Encrypt this file for my team's public keys",
+  "How can I generate a recovery phrase for my master?",
+  "Pair a new device with my master key",
+  "Which working keys are currently active?",
+  "My master key is locked and I cannot approve requests",
+  "The signing policy won't allow this purpose",
+  "My remote master connection failed",
+  "I must trust another person's master key",
+  "Route my signing requests to a remote approver",
+  "Prove my identity to another Hero with my master certificate",
+  "Show my public master certificate",
+  "list remote masters",
+  "Approve a pending enrollment request for my master",
+  "Decrypt the confidential message for the team",
+  "Sign the git tag v2.3.1 with my personal key",
+  "verify audit chain integrity",
+  "create a working key for signing with TPM provider",
+]
+
+[[method]]
+name    = "master_list"
+summary = "Masters with unlocked flag"
+purposes = [
+  "Show which masters are currently unlocked",
+  "What masters are on this box?",
+  "I cannot see any masters in the list",
+  "Are any of my masters unlocked?",
+  "List all masters and their lock status",
+]
+[[method.not_for]]
+text = "one master in full"
+see  = "hero_router.signing.master_get"
+
+[[method]]
+name    = "master_get"
+summary = "One master by id"
+purposes = [
+  "Retrieve the details of master 'alice'",
+  "Can you show me the full info on master 'bob'?",
+  "Retrieve the full record of master 'alice'",
+  "Display the full identity of master 'alice'",
+  "Look up a master by its fingerprint",
+]
+[[method.not_for]]
+text = "list all masters"
+see  = "hero_router.signing.master_list"
+
+[[method]]
+name    = "master_create"
+summary = "Returns master id"
+purposes = [
+  "Set up a new master identity with label 'work'",
+  "What's the procedure to create a master?",
+  "I tried to create a master but got an error",
+  "Create a master for a separate policy profile",
+  "Generate a master with user IDs and label",
+]
+[[method.not_for]]
+text = "create one from a recovery phrase"
+see  = "hero_router.signing.master_create_mnemonic"
+
+[[method]]
+name    = "master_create_mnemonic"
+summary = "Phrase returned once"
+purposes = [
+  "Make a mnemonic master identity",
+  "How do I get a recovery phrase for a new master?",
+  "No recovery phrase was shown after creation",
+  "I want a master that I can recover from a phrase",
+  "Produce a mnemonic master with label 'backup'",
+]
+[[method.not_for]]
+text = "restore from existing words"
+see  = "hero_router.signing.master_import_mnemonic"
+
+[[method]]
+name    = "master_import_mnemonic"
+summary = "Returns master id"
+purposes = [
+  "Restore a master from a 12-word phrase",
+  "Can I import a master using a BIP39 mnemonic?",
+  "I pasted my mnemonic but the import failed",
+  "Use my 12-word seed to bring back my master identity",
+  "Restore a master using a seed phrase and label",
+]
+[[method.not_for]]
+text = "import from an export file"
+see  = "hero_router.signing.master_import_file"
+
+[[method]]
+name    = "master_delete"
+summary = "Stage 1 -> pending_purge"
+purposes = [
+  "Delete my master identity 'oldmaster'",
+  "What happens when I delete a master?",
+  "I deleted a master but it still shows up",
+  "Remove a master identity permanently",
+  "Send master 'oldmaster' to pending purge",
+]
+[[method.not_for]]
+text = "retire instead of deleting"
+see  = "hero_router.signing.master_retire"
+
+[[method]]
+name    = "master_purge"
+summary = "Stage 2 (after stage 1, no timer)"
+purposes = [
+  "Permanently purge master 'oldmaster'",
+  "What's the second step to fully remove a master?",
+  "After delete, the master remains in the store",
+  "I require permanent removal of a master",
+  "Purge master with id 'master123' now",
+]
+[[method.not_for]]
+text = "begin the delete"
+see  = "hero_router.signing.master_delete"
+
+[[method]]
+name    = "master_retire"
+summary = "Preferred over delete"
+purposes = [
+  "Disable master 'oldmaster' from creating new keys",
+  "What's the way to disable a master while keeping records?",
+  "Stop new working keys for a retired master",
+  "Prevent a master from issuing new subkeys",
+  "Archive master 'oldmaster' to stop new keys",
+]
+[[method.not_for]]
+text = "delete it"
+see  = "hero_router.signing.master_delete"
+
+[[method]]
+name    = "master_unlock"
+summary = "Opens an administration window of ttl_secs (max 900) holding the secret in memory"
+purposes = [
+  "Unlock my master identity with passphrase",
+  "How long can I unlock my master for?",
+  "Open my master 'alice' for administrative tasks",
+  "Access my master's secret for a short time",
+  "Enter passphrase to open master 'alice'",
+]
+[[method.not_for]]
+text = "lock it again"
+see  = "hero_router.signing.master_lock"
+
+[[method]]
+name    = "master_lock"
+summary = "Closes the administration window now"
+purposes = [
+  "Lock my master identity now",
+  "What's the command to lock a master?",
+  "I forgot to lock my master after use",
+  "End the unlocked session for master 'alice'",
+  "Immediately close the admin session for master 'alice'",
+]
+[[method.not_for]]
+text = "unlock"
+see  = "hero_router.signing.master_unlock"
+
+[[method]]
+name    = "master_certificate"
+summary = "Armored OpenPGP cert"
+purposes = [
+  "Export the OpenPGP certificate for my master",
+  "Fetch the armored certificate for master 'alice'",
+  "I cannot find the public certificate for my master",
+  "Get the armored public cert for my master",
+  "Download the master's public key certificate",
+]
+[[method.not_for]]
+text = "export the secret master"
+see  = "hero_router.signing.master_export"
+
+[[method]]
+name    = "remote_master_list"
+summary = "Trusted masters of other people"
+purposes = [
+  "List all trusted remote masters",
+  "Which remote masters do I trust?",
+  "Display all remote masters I trust",
+  "Fetch the list of remote masters with certificates",
+  "Show me all remote masters I trust",
+]
+[[method.not_for]]
+text = "my own masters"
+see  = "hero_router.signing.master_list"
+
+[[method]]
+name    = "remote_master_add"
+summary = "Returns fingerprint"
+purposes = [
+  "Add a new remote master with its certificate",
+  "What's the process to add a remote master?",
+  "Adding the remote master failed",
+  "Register a remote master's certificate as trusted",
+  "Register a remote master with certificate",
+]
+[[method.not_for]]
+text = "create my own master"
+see  = "hero_router.signing.master_create"
+
+[[method]]
+name    = "remote_master_remove"
+summary = "Stop trusting"
+purposes = [
+  "Remove a trusted remote master",
+  "How can I untrust a remote master?",
+  "I can no longer trust this remote master",
+  "Untrust the remote master with fingerprint abc",
+  "Delete remote master by fingerprint ABC123",
+]
+[[method.not_for]]
+text = "delete my own master"
+see  = "hero_router.signing.master_delete"
+
+[[method]]
+name    = "master_export"
+summary = "Base64 envelope"
+purposes = [
+  "Export my master identity to an encrypted envelope",
+  "Give me an encrypted envelope of master 'alice'",
+  "Create an encrypted backup string of my master",
+  "Backup my master identity to a portable format",
+  "Create an encrypted envelope of master 'alice'",
+]
+[[method.not_for]]
+text = "write it to a file"
+see  = "hero_router.signing.master_export_file"
+
+[[method]]
+name    = "master_import"
+summary = "Returns master id"
+purposes = [
+  "Import a master from an encrypted envelope",
+  "Is there a way to import a master from a backup?",
+  "My master import attempt failed",
+  "Restore a master from a backup envelope",
+  "Bring back my master from an encrypted envelope",
+]
+[[method.not_for]]
+text = "import from a file"
+see  = "hero_router.signing.master_import_file"
+
+[[method]]
+name    = "master_export_file"
+summary = "Returns file path"
+purposes = [
+  "Can I export master to a file?",
+  "I exported a master to a file but cannot find it",
+  "Write a backup of my master to disk",
+  "Create a local backup of master 'alice' on the machine",
+]
+[[method.not_for]]
+text = "get it as text"
+see  = "hero_router.signing.master_export"
+
+[[method]]
+name    = "master_import_list"
+summary = "*.hero-master filenames"
+purposes = [
+  "List available .hero-master files to import",
+  "What .hero-master files are in the directory?",
+  "Check for available .hero-master files in the download folder",
+  "Find .hero-master files in the download folder",
+  "Scan the downloads folder for master backup files",
+]
+[[method.not_for]]
+text = "import one"
+see  = "hero_router.signing.master_import_file"
+
+[[method]]
+name    = "master_import_file"
+summary = "Returns master id"
+purposes = [
+  "Load master from a .hero-master file",
+  "Restore a master from a .hero-master file",
+  "Restore my master from a disk backup",
+  "Use the .hero-master file to restore my master",
+]
+[[method.not_for]]
+text = "import from pasted text"
+see  = "hero_router.signing.master_import"
+
+[[method]]
+name    = "working_create"
+summary = "Returns working id"
+purposes = [
+  "Make a new working key for signing",
+  "Can I create a working key with TPM?",
+  "Create a working key fails when master is locked",
+  "I need a new working key for encryption",
+  "Generate a working key for master 'alice' with TPM",
+]
+[[method.not_for]]
+text = "approve a pending key"
+see  = "hero_router.signing.working_approve"
+
+[[method]]
+name    = "working_list"
+summary = "Working keys of one master"
+purposes = [
+  "List working keys for master 'alice'",
+  "Get all working keys for master 'alice'",
+  "No working keys appear for master 'alice'",
+  "Fetch working keys for a master",
+  "Show working keys under master 'alice'",
+]
+[[method.not_for]]
+text = "one key"
+see  = "hero_router.signing.working_get"
+
+[[method]]
+name    = "working_get"
+summary = "One working key by id"
+purposes = [
+  "Get details of working key 'wk123'",
+  "Can I view the info of a working key?",
+  "Working key 'wk123' not found",
+  "I require the details of a working key",
+  "Display working key 'wk123'",
+]
+[[method.not_for]]
+text = "all keys"
+see  = "hero_router.signing.working_list"
+
+[[method]]
+name    = "working_tag"
+summary = "Add/remove tags"
+purposes = [
+  "Add tags to a working key",
+  "Modify the labels on my working key",
+  "Add tags to a revoked working key fails",
+  "Organize my working keys with custom tags",
+  "Update labels for working key 'wk123'",
+]
+[[method.not_for]]
+text = "make it default"
+see  = "hero_router.signing.working_set_default"
+
+[[method]]
+name    = "working_set_default"
+summary = "Make it the default key for its purpose"
+purposes = [
+  "Set a working key as default for signing",
+  "Make a working key the primary key for encryption",
+  "Default working key not applied to new signatures",
+  "Assign a working key as the primary for encryption",
+  "Promote working key 'wk123' to primary signing key",
+]
+[[method.not_for]]
+text = "revoke the key"
+see  = "hero_router.signing.working_revoke"
+
+[[method]]
+name    = "working_revoke"
+summary = "Local only"
+purposes = [
+  "Revoke my signing working key because it was compromised",
+  "How do I revoke a lost working key?",
+  "My working key shows as stolen but I haven't revoked it",
+  "Revoke a compromised encrypt working key",
+  "Automate revocation of a working key with reason",
+]
+[[method.not_for]]
+text = "delete it afterwards"
+see  = "hero_router.signing.working_delete"
+
+[[method]]
+name    = "working_delete"
+summary = "After revoke"
+purposes = [
+  "Delete the revoked working key from the system",
+  "Permanently remove a revoked working key",
+  "Wipe a revoked working key from the system",
+  "Erase a retired working key completely",
+  "CI pipeline delete working key wkey-002 after revocation",
+]
+[[method.not_for]]
+text = "revoke first"
+see  = "hero_router.signing.working_revoke"
+
+[[method]]
+name    = "working_enrollment_list"
+summary = "Pending enrollment requests for a master"
+purposes = [
+  "List pending enrollment requests for my master",
+  "How can I see enrollment requests waiting for approval?",
+  "There are no enrollment requests shown even though I have devices",
+  "List pending key approvals for master abc",
+  "Fetch pending device enrollments for master-id-123",
+]
+[[method.not_for]]
+text = "approve one"
+see  = "hero_router.signing.working_approve"
+
+[[method]]
+name    = "working_approve"
+summary = "Master approves an enrollment"
+purposes = [
+  "Approve a local enrollment request for a working key",
+  "How do I approve a pending enrollment with confirm?",
+  "The enrollment request is stuck in pending",
+  "Authorize a pending working key enrollment now",
+  "Accept enrollment request req-456 with confirm",
+]
+[[method.not_for]]
+text = "approve a remote device"
+see  = "hero_router.signing.working_approve_remote"
+
+[[method]]
+name    = "working_approve_remote"
+summary = "Box only"
+purposes = [
+  "Approve the remote enrollment for a new device",
+  "Authorize the remote device's key enrollment and give me the certificate",
+  "The enrollment JSON I received needs my okay to produce a certificate",
+  "My master is unlocked, I need to accept the remote key enrollment",
+  "Confirm the remote enrollment with expiry 2026-01-01 and return the certificate",
+]
+[[method.not_for]]
+text = "approve a local request"
+see  = "hero_router.signing.working_approve"
+
+[[method]]
+name    = "working_enroll_remote"
+summary = "Box only"
+purposes = [
+  "Enroll this box's working key to a remote master",
+  "How do I enroll my device to another person's master?",
+  "I need to send my working key to a remote master for binding",
+  "Script enroll remote with certificate from file cert.asc and label my-key",
+]
+[[method.not_for]]
+text = "finish enrollment"
+see  = "hero_router.signing.working_activate_remote"
+
+[[method]]
+name    = "working_activate_remote"
+summary = "Box only"
+purposes = [
+  "Activate the working key from the approved certificate",
+  "How do I install the certificate from remote approval?",
+  "My device cannot activate the remote approval certificate",
+  "I need to activate the remote working key after approval",
+  "Remote activation with certificate armored string",
+]
+[[method.not_for]]
+text = "start the enrollment"
+see  = "hero_router.signing.working_enroll_remote"
+
+[[method]]
+name    = "working_activate_guest"
+summary = "Box only"
+purposes = [
+  "Activate the guest working key from the certificate",
+  "The guest certificate from the bond does not activate",
+  "The guest certificate activation fails because it lacks the guest mark",
+  "Install the guest key from the bond certificate",
+  "Activate the guest key from the bond certificate",
+]
+[[method.not_for]]
+text = "install a lasting device key"
+see  = "hero_router.signing.working_activate_remote"
+
+[[method]]
+name    = "key_copy_check"
+summary = "Box only"
+purposes = [
+  "Check the key copy using the user master fingerprint and secret",
+  "How do I verify my key copy is valid?",
+  "The key copy check returns an error, secret may be wrong",
+  "Verify my master backup with the recovery secret",
+  "Validate the master backup with the six-word secret",
+]
+[[method.not_for]]
+text = "make a new secret"
+see  = "hero_router.signing.key_copy_secret_make"
+
+[[method]]
+name    = "key_copy_secret_make"
+summary = "Box only"
+purposes = [
+  "Generate a six-word recovery secret for my master",
+  "How do I generate a six-word recovery secret?",
+  "I need a new recovery phrase for my master backup",
+  "Produce a six-word recovery secret for my master",
+  "Print a six-word recovery secret for my master",
+]
+[[method.not_for]]
+text = "compute the read check"
+see  = "hero_router.signing.key_copy_check"
+
+[[method]]
+name    = "sign_request"
+summary = "Sign a payload with the policy-chosen working key"
+purposes = [
+  "Sign the release notes with the policy profile default",
+  "How do I sign a payload using a policy profile?",
+  "Request sign with profile default and payload base64 string",
+]
+[[method.not_for]]
+text = "ask someone else to sign"
+see  = "hero_router.signing.signing_request_create"
+
+[[method]]
+name    = "sign_verify"
+summary = "Verify a detached signature layer by layer"
+purposes = [
+  "Verify this detached signature over the payload",
+  "How can I check if a signature is valid?",
+  "The signature verification shows cryptographically invalid",
+  "I want to confirm the signature matches the document",
+  "Check signature from file sig.asc with payload content",
+]
+[[method.not_for]]
+text = "verify for a given person"
+see  = "hero_router.signing.verify_for_person"
+
+[[method]]
+name    = "sign_profile_list"
+summary = "Policy profile names"
+purposes = [
+  "List all signing policy profiles",
+  "How do I see which signing profiles are available?",
+  "Why is the list of signing policies empty?",
+  "List all signing profile names",
+  "Get all signing profile names",
+]
+[[method.not_for]]
+text = "read a profile policy"
+see  = "hero_router.signing.policy_get"
+
+[[method]]
+name    = "verify_for_person"
+summary = "Check a signature against a person's master and the trusted store"
+purposes = [
+  "Verify that Alice's signature on this contract is genuine",
+  "How do I check a signature made by a specific person?",
+  "The signature on the document from Alice fails master verification",
+  "I need to confirm this document was signed by John",
+  "Check the signature on the order against the person's master fingerprint",
+]
+[[method.not_for]]
+text = "generic verification"
+see  = "hero_router.signing.sign_verify"
+
+[[method]]
+name    = "person_certificate"
+summary = "Public certificate of a person held, trusted or connected as a user here"
+purposes = [
+  "Get the public certificate for person with fingerprint 40hex",
+  "How do I retrieve someone's OpenPGP certificate?",
+  "The certificate for that person is not found locally",
+  "I need the OpenPGP public key of a user to check their signature",
+  "Retrieve the OpenPGP public key for the user with fingerprint 40hex",
+]
+[[method.not_for]]
+text = "my own master's certificate by id"
+see  = "hero_router.signing.master_certificate"
+
+[[method]]
+name    = "signing_request_create"
+summary = "Returns request id"
+purposes = [
+  "Create a signing request for approval by a peer",
+  "How do I request a signature from another device?",
+  "I need to submit a signing job for a document to be signed later",
+  "Make a signing job with profile default and description invoice",
+]
+[[method.not_for]]
+text = "sign immediately"
+see  = "hero_router.signing.sign_request"
+
+[[method]]
+name    = "signing_request_approve"
+summary = "Approver signs a pending request"
+purposes = [
+  "Approve the pending signing request with id 123",
+  "How do I approve a signature request from another user?",
+  "The signature submission is pending but I cannot accept it",
+  "I need to authorize and accept the submission for the release",
+  "Script approve signing request req-456 with my unlocked master",
+]
+[[method.not_for]]
+text = "reject by cancelling"
+see  = "hero_router.signing.signing_request_cancel"
+
+[[method]]
+name    = "signing_request_list"
+summary = "Signing requests with a given status"
+purposes = [
+  "List all pending signing requests",
+  "How can I see all signing requests with status pending?",
+  "No signature requests are showing up in the list",
+  "I want to view all completed signature submissions",
+  "Fetch all signature submissions with status cancelled",
+]
+[[method.not_for]]
+text = "one request"
+see  = "hero_router.signing.signing_request_get"
+
+[[method]]
+name    = "signing_request_get"
+summary = "One request by id"
+purposes = [
+  "Get details of signing request with id abc",
+  "How do I retrieve a specific signing request?",
+  "The signing request with that id returns not found",
+  "I need to view the payload and description of the signature submission xyz",
+  "Retrieve the signature submission with id req-789 from the audit log",
+]
+[[method.not_for]]
+text = "list requests"
+see  = "hero_router.signing.signing_request_list"
+
+[[method]]
+name    = "signing_request_cancel"
+summary = "Withdraw a pending request"
+purposes = [
+  "Cancel my pending signing request",
+  "How do I withdraw a signing request I created?",
+  "The signing request is still pending but I no longer need it",
+  "I need to withdraw the signature submission before the approver sees it",
+  "Abort the signature submission with id req-111 in the CI script",
+]
+[[method.not_for]]
+text = "approve it"
+see  = "hero_router.signing.signing_request_approve"
+
+[[method]]
+name    = "encrypt"
+summary = "Encrypt to explicit recipient fingerprints"
+purposes = [
+  "How do I secure a payload for specific people?",
+  "I need to protect the secret data for the team",
+  "Encode a payload with profile default for the recipients list",
+]
+[[method.not_for]]
+text = "decrypt"
+see  = "hero_router.signing.decrypt"
+
+[[method]]
+name    = "decrypt"
+summary = "Base64 plaintext"
+purposes = [
+  "Decipher this ciphertext with my encryption key",
+  "How do I decode a message that was encrypted for me?",
+  "I need to read the encrypted message from Alice",
+  "Reveal the contents of this ciphertext with reason read email",
+]
+[[method.not_for]]
+text = "encrypt"
+see  = "hero_router.signing.encrypt"
+
+[[method]]
+name    = "policy_get"
+summary = "JSON"
+purposes = [
+  "Get the policy JSON for profile default",
+  "How do I view the current signing policy?",
+  "The policy get returns empty for this profile",
+  "I need to see the policy rules for signing",
+  "Fetch policy for profile custom from local layer",
+]
+[[method.not_for]]
+text = "the layer summary only"
+see  = "hero_router.signing.policy_status"
+
+[[method]]
+name    = "policy_status"
+summary = "Which layers apply, version and signer"
+purposes = [
+  "Show the policy status for profile default",
+  "The remote policy layer is not showing in the status after push",
+  "Get policy status for profile custom in deployment script",
+]
+[[method.not_for]]
+text = "the full policy JSON"
+see  = "hero_router.signing.policy_get"
+
+[[method]]
+name    = "policy_set_local"
+summary = "Set local layer"
+purposes = [
+  "Apply a local signing policy to this box",
+  "What's the command to set local policy for signing",
+  "The local signing policy is missing",
+  "I want to enforce a custom signing policy locally",
+  "Apply a local signing policy to this device",
+]
+[[method.not_for]]
+text = "sign it for distribution"
+see  = "hero_router.signing.policy_sign"
+
+[[method]]
+name    = "policy_sign"
+summary = "Signed JSON"
+purposes = [
+  "Attach my master's signature to the local policy",
+  "Which master key do I use to sign the policy",
+  "Endorse the signing policy with master 'alice'",
+  "I want to sign the local policy with the master key",
+  "Sign policy profile default with master f1a2b3",
+]
+[[method.not_for]]
+text = "apply a signed policy"
+see  = "hero_router.signing.policy_push"
+
+[[method]]
+name    = "policy_push"
+summary = "Accept a signed policy from a master"
+purposes = [
+  "Accept the pushed signing policy from my master",
+  "A policy was sent to me, apply it now",
+  "A policy was pushed but it's not active",
+  "I need to install the pushed configuration from the master",
+  "Implement the submitted policy JSON from master at 10.0.0.1",
+]
+[[method.not_for]]
+text = "send my policy to others"
+see  = "hero_router.signing.policy_distribute"
+
+[[method]]
+name    = "policy_targets_list"
+summary = "Routers that receive distributed policy"
+purposes = [
+  "Show me the distribution targets for policies",
+  "Which routers are set to receive policy distributions",
+  "Is router 0xabcd1234 listed as a policy distribution target?",
+  "I want to see all routers that get policy pushed to them",
+  "Display the policy distribution targets for profile default",
+]
+[[method.not_for]]
+text = "change them"
+see  = "hero_router.signing.policy_targets_set"
+
+[[method]]
+name    = "policy_targets_set"
+summary = "Replace the target list"
+purposes = [
+  "Set the policy distribution targets to these routers",
+  "How do I change which routers get policy updates",
+  "The wrong routers are listed as policy targets",
+  "I need to update the policy distribution list",
+  "Replace policy targets with router keys a1b2 and c3d4",
+]
+[[method.not_for]]
+text = "list them"
+see  = "hero_router.signing.policy_targets_list"
+
+[[method]]
+name    = "policy_distribute"
+summary = "Push the signed policy to every target"
+purposes = [
+  "Push the signed policy to all distribution targets",
+  "How do I distribute the signed policy to routers",
+  "Policy distribution failed for some targets",
+  "I need to send the signed policy out to all targets",
+  "Send the signed configuration for profile default to all targets now",
+]
+[[method.not_for]]
+text = "apply to this box only"
+see  = "hero_router.signing.policy_set_local"
+
+[[method]]
+name    = "remote_hello"
+summary = "Remote session step 1 (peer allowed): exchange keys"
+purposes = [
+  "The remote handshake isn't starting, what's the first step?",
+  "The remote session handshake is failing",
+  "I need to send the first hello to the remote router",
+  "Send remote hello to router at 192.168.1.5",
+]
+[[method.not_for]]
+text = "send the encrypted request"
+see  = "hero_router.signing.remote_call"
+
+[[method]]
+name    = "remote_call"
+summary = "Remote session step 2 (peer allowed): encrypted request/response inside a session"
+purposes = [
+  "Send an encrypted request through the remote session",
+  "How do I make a remote call within the session",
+  "Remote session returned an error for my encrypted call",
+  "I need to exchange encrypted messages in the remote session",
+  "Call remote with sequence 5 payload base64",
+]
+[[method.not_for]]
+text = "start the session"
+see  = "hero_router.signing.remote_hello"
+
+[[method]]
+name    = "remote_device_create"
+summary = "Returns working id"
+purposes = [
+  "Remote key creation failed because the provider is not allowed in production",
+  "How do I create a key for a remote master to sign",
+  "Key creation for remote approval errored out",
+  "I need a new key that a remote master can approve",
+  "Make a working key for remote master f1a2 with provider vault",
+]
+[[method.not_for]]
+text = "send the request"
+see  = "hero_router.signing.remote_device_send"
+
+[[method]]
+name    = "remote_device_send"
+summary = "Device side: send the enrollment to the master's router"
+purposes = [
+  "Transmit the enrollment to the remote router",
+  "Enrollment transmission to the remote master failed with a timeout",
+  "Resend the enrollment because the previous attempt timed out",
+  "Router did not acknowledge the enrollment I sent",
+]
+[[method.not_for]]
+text = "check for the decision"
+see  = "hero_router.signing.remote_device_sync"
+
+[[method]]
+name    = "remote_device_sync"
+summary = "Device side: poll the decision and activate when approved"
+purposes = [
+  "Check if the remote master approved my key",
+  "How do I poll for the remote approval decision",
+  "My key is still pending remote approval after sending",
+  "I need to sync with the remote master to see if my key is approved",
+  "Sync remote device status for working key 456",
+]
+[[method.not_for]]
+text = "send the request first"
+see  = "hero_router.signing.remote_device_send"
+
+[[method]]
+name    = "remote_incoming_list"
+summary = "Enrollments received from remote devices"
+purposes = [
+  "Show all incoming enrollment requests from remote devices",
+  "List incoming enrollments that arrived in the past hour",
+  "There are pending enrollments from remote devices",
+  "Display only pending incoming enrollments from a specific remote device",
+  "How many remote devices have sent enrollment requests that are still pending?",
+]
+[[method.not_for]]
+text = "decide one"
+see  = "hero_router.signing.remote_incoming_decide"
+
+[[method]]
+name    = "remote_incoming_decide"
+summary = "Approve or refuse a received enrollment"
+purposes = [
+  "Approve the enrollment from device at 10.0.0.2",
+  "How do I approve or reject a remote device enrollment",
+  "A remote device is waiting for my decision on its enrollment",
+  "I need to decide on the incoming enrollment request",
+  "Confirm my approval of the incoming enrollment from device abc123",
+]
+[[method.not_for]]
+text = "list them"
+see  = "hero_router.signing.remote_incoming_list"
+
+[[method]]
+name    = "bond_offer"
+summary = "Box only"
+purposes = [
+  "Show a bond offer link key for device pairing",
+  "How do I generate a link key to pair with another device",
+  "The bond link key is not showing on the screen, how do I display it?",
+  "I need to create a one-time link for a new device to join",
+  "Offer a bond with role approver for device myphone",
+]
+[[method.not_for]]
+text = "pair a router as admin"
+see  = "hero_router.remoting.pairing_code_new"
+
+[[method]]
+name    = "bond_connect"
+summary = "Box only"
+purposes = [
+  "Scan the bond link key from the other device",
+  "How do I connect to a device by scanning its link key",
+  "Bond connection failed after scanning the QR code",
+  "I need to join a device's bond by entering the link key",
+  "Connect bond with link key hero-link:v1:xyz",
+]
+[[method.not_for]]
+text = "show a link key myself"
+see  = "hero_router.signing.bond_offer"
+
+[[method]]
+name    = "bond_sync"
+summary = "Box only"
+purposes = [
+  "Update the bond status from the shower",
+  "How do I check the bond progress after connecting",
+  "The bond sync is stuck at waiting stage",
+  "I need to refresh the bond state from the shower",
+  "Sync bond id a1b2c3 with the shower",
+]
+[[method.not_for]]
+text = "approve the joining device"
+see  = "hero_router.signing.bond_confirm"
+
+[[method]]
+name    = "bond_confirm"
+summary = "Box only"
+purposes = [
+  "Approve the bond request from the joining device",
+  "How do I confirm the device pairing",
+  "The joining device is waiting for my approval",
+  "I need to approve the bond with the other device",
+  "Confirm bond id def456 with approval and validity 3600",
+]
+[[method.not_for]]
+text = "approve an enrollment JSON by hand"
+see  = "hero_router.signing.working_approve_remote"
+
+[[method]]
+name    = "bond_enrollment_set"
+summary = "Box only"
+purposes = [
+  "Provide the guest enrollment for the bond",
+  "How do I give the guest hero's enrollment to the shower",
+  "The guest bond is waiting for the enrollment data",
+  "Guest enrollment for bond abc was invalid, I need to set a corrected one",
+  "New guest enrollment replaces the old one for bond abc",
+]
+[[method.not_for]]
+text = "approve the enrollment"
+see  = "hero_router.signing.bond_confirm"
+
+[[method]]
+name    = "bond_cancel"
+summary = "Box only"
+purposes = [
+  "Terminate the bond with the other device",
+  "How do I abort a device bonding process",
+  "The bond is taking too long, I want to cancel it",
+  "I need to stop the bond and notify the other side",
+  "Cancel bond id jkl012 immediately",
+]
+[[method.not_for]]
+text = "remove a linked device's key"
+see  = "hero_router.signing.working_revoke"
+
+[[method]]
+name    = "bond_list"
+summary = "Box only"
+purposes = [
+  "Show all active bonds and their status",
+  "What bonds are currently active on this device",
+  "List bonds that are in the approved stage",
+  "List bonds with status done",
+]
+[[method.not_for]]
+text = "my working keys"
+see  = "hero_router.signing.working_list"
+
+[[method]]
+name    = "bond_wire"
+summary = "Open to every Mycelium caller: the scanner's messages"
+purposes = [
+  "Send a wire message for the bond to the shower",
+  "How do I communicate with the shower via bond wire",
+  "Bond wire messages are not reaching the other device",
+  "Send a cancel message over the bond wire to the shower",
+  "Transmit a done message over the bond wire to finalize the pairing",
+]
+[[method.not_for]]
+text = "start linking from this box"
+see  = "hero_router.signing.bond_connect"
+
+[[method]]
+name    = "chain_key_create"
+summary = "Local only"
+purposes = [
+  "Generate a new NEAR account key",
+  "How do I generate a blockchain key for NEAR",
+  "Generate a NEAR key with a mnemonic for backup",
+  "Create a NEAR key that requires a password to use",
+  "Make a NEAR key for a testnet account, not mainnet",
+]
+[[method.not_for]]
+text = "import an existing key"
+see  = "hero_router.signing.chain_key_import"
+
+[[method]]
+name    = "chain_key_import"
+summary = "Local only"
+purposes = [
+  "How do I import a chain key from a seed phrase",
+  "The imported chain key is not showing up in the list",
+  "Import a NEAR key from a 64-character hex seed",
+  "Import my NEAR key from a backup file",
+]
+[[method.not_for]]
+text = "create a new key"
+see  = "hero_router.signing.chain_key_create"
+
+[[method]]
+name    = "chain_key_list"
+summary = "Chain keys of one chain, near or tfchain"
+purposes = [
+  "Show me all my NEAR keys",
+  "Display only the retired chain keys",
+  "No chain keys appear in the list",
+  "I need to see all chain keys for chain near",
+  "List chain keys for chain near",
+]
+[[method.not_for]]
+text = "one key"
+see  = "hero_router.signing.chain_key_get"
+
+[[method]]
+name    = "chain_key_get"
+summary = "Label or id"
+purposes = [
+  "Find out the expiration date of my chain key",
+  "Display the tags associated with my chain key",
+  "I need to check the status of my chain key but only have its label",
+  "When was my chain key created",
+  "Fetch the account id of my chain key from the store",
+]
+[[method.not_for]]
+text = "search by public key"
+see  = "hero_router.signing.chain_key_find"
+
+[[method]]
+name    = "chain_key_find"
+summary = "Look up by public key"
+purposes = [
+  "Find which local chain key corresponds to the public key that signed a recent transaction",
+  "Which account is associated with the public key ed25519:XYZ789?",
+  "I have a public key but don't know which chain key it belongs to",
+  "Identify which chain key matches a public key from a peer",
+  "Look up chain key for public key 'ed25519:abc123' in the local store",
+]
+[[method.not_for]]
+text = "look up by label"
+see  = "hero_router.signing.chain_key_get"
+
+[[method]]
+name    = "chain_key_set_account"
+summary = "Bind account id"
+purposes = [
+  "Change the account id on my chain key to a different NEAR account",
+  "Can I attach an account id to an existing chain key?",
+  "My chain key doesn't have an account id set yet",
+  "Make the account id on my chain key empty to make it implicit",
+  "Modify the account id on my chain key because I renamed my account",
+]
+[[method.not_for]]
+text = "tag it"
+see  = "hero_router.signing.chain_key_tag"
+
+[[method]]
+name    = "chain_key_tag"
+summary = "Add/remove tags"
+purposes = [
+  "How do I remove a tag from a chain key?",
+  "I need to organize my chain keys with tags but can't find the option",
+  "Replace all tags on my chain key with a new set of tags",
+  "Remove all existing tags from my chain key and add urgent and migration",
+]
+[[method.not_for]]
+text = "bind an account"
+see  = "hero_router.signing.chain_key_set_account"
+
+[[method]]
+name    = "chain_key_retire"
+summary = "Disable but keep"
+purposes = [
+  "Retire my chain key because I lost the device that holds its password",
+  "Can I disable a chain key without deleting it permanently?",
+  "I have a chain key I no longer use but don't want to lose the data",
+  "Deactivate a NEAR key because it may be compromised",
+]
+[[method.not_for]]
+text = "bring it back"
+see  = "hero_router.signing.chain_key_activate"
+
+[[method]]
+name    = "chain_key_activate"
+summary = "Re-enable a retired key"
+purposes = [
+  "Reactivate my chain key because I retired it by mistake",
+  "How do I bring a retired chain key back to active status?",
+  "My chain key was retired but I need to use it for a transaction",
+  "I want to re-enable a deactivated chain key",
+  "Activate a retired chain key for a single transaction and then retire it again",
+]
+[[method.not_for]]
+text = "retire it"
+see  = "hero_router.signing.chain_key_retire"
+
+[[method]]
+name    = "chain_key_delete"
+summary = "Retired only"
+purposes = [
+  "Confirmation code for deleting my retired chain key is incorrect",
+  "Can I permanently delete a chain key after retiring it?",
+  "I have a retired chain key I want to erase completely from the system",
+  "Delete a retired chain key but I don't remember the last 8 characters of its public key",
+  "Delete multiple retired chain keys in one go",
+]
+[[method.not_for]]
+text = "just retire it"
+see  = "hero_router.signing.chain_key_retire"
+
+[[method]]
+name    = "chain_key_password_change"
+summary = "Change protection password"
+purposes = [
+  "My chain key password was exposed in a data breach, I need to update it",
+  "How do I update the password for a password-protected chain key?",
+  "I forgot the password for my chain key and need to reset it",
+  "Change the password on my chain key because the old one was stolen",
+  "Set a password on a chain key that currently has no password protection",
+]
+[[method.not_for]]
+text = "export the key"
+see  = "hero_router.signing.chain_key_export"
+
+[[method]]
+name    = "chain_sign"
+summary = "Sign NEAR transaction, delegate action or message"
+purposes = [
+  "Sign a NEAR delegate action and log the reason as contract deployment",
+  "Can I sign a NEP-413 message using a chain key?",
+  "I need to produce a signature for a NEAR delegate action",
+  "Sign a NEP-413 message to prove ownership of my NEAR account",
+  "Produce a signature for a NEAR transaction with an audit reason",
+]
+[[method.not_for]]
+text = "sign with OpenPGP"
+see  = "hero_router.signing.sign_request"
+
+[[method]]
+name    = "chain_key_export"
+summary = "Armored envelope"
+purposes = [
+  "Export all my chain keys to separate envelopes for backup",
+  "How do I export a chain key for backup on another device?",
+  "Need to export a chain key but I forgot the last 8 characters of its public key",
+  "Want to export a chain key but I do not know the confirmation code",
+  "Export a chain key with a custom secret for additional security",
+]
+[[method.not_for]]
+text = "reveal the plain secret"
+see  = "hero_router.signing.chain_key_reveal"
+
+[[method]]
+name    = "chain_key_import_envelope"
+summary = "Import from chain_key_export"
+purposes = [
+  "Load a chain key from an exported envelope backup",
+  "How do I restore a chain key from an armored envelope?",
+  "I have an envelope from another device and need to import the key",
+  "Envelope import failed because the secret does not match",
+  "Have an exported chain key envelope but I lost the secret, can I still import it",
+]
+[[method.not_for]]
+text = "import a raw secret"
+see  = "hero_router.signing.chain_key_import"
+
+[[method]]
+name    = "chain_key_reveal"
+summary = "Returns the plain secret"
+purposes = [
+  "Retrieve the recovery phrase for my chain key",
+  "Can I see the raw ed25519 secret of a chain key?",
+  "I need to extract the secret key from a chain key for external use",
+  "Reveal my chain key secret without the password",
+  "Reveal the mnemonic of my chain key for recovery purposes",
+]
+[[method.not_for]]
+text = "export it encrypted instead"
+see  = "hero_router.signing.chain_key_export"
+
+[[method]]
+name    = "signing_status"
+summary = "Store health and counts"
+purposes = [
+  "Check the health of the signing store and its counts",
+  "Is the signing store healthy and operational?",
+  "My signing operations are failing, show me the store status",
+  "Check whether the signing store is in production mode and rejecting test providers",
+  "Does the signing store contain any software test only keys?",
+]
+[[method.not_for]]
+text = "verify the audit chain"
+see  = "hero_router.signing.signing_audit_verify"
+
+[[method]]
+name    = "signing_audit_list"
+summary = "Newest first"
+purposes = [
+  "Show the last 50 audit events from the signing log",
+  "What are the most recent signing audit entries?",
+  "View the signing audit events for the last hour",
+  "Filter audit events by operation sign request",
+]
+[[method.not_for]]
+text = "check integrity"
+see  = "hero_router.signing.signing_audit_verify"
+
+[[method]]
+name    = "signing_audit_verify"
+summary = "True=hash chain intact"
+purposes = [
+  "Verify the integrity of the signing audit log hash chain",
+  "Is the audit hash chain intact and unbroken?",
+  "Check if the signing log's hash chain is still unbroken",
+  "Run a hash chain integrity check on the signing store",
+]
+[[method.not_for]]
+text = "read the entries"
+see  = "hero_router.signing.signing_audit_list"
+
+[[method]]
+name    = "signing_reset_all"
+summary = "Non-production only"
+purposes = [
+  "Wipe the entire signing store for a fresh start in testing",
+  "Can I reset all signing keys and data to a clean slate?",
+  "The signing store is corrupted, I need to reset it completely",
+  "I want to clear all master and working keys from the signing system",
+  "I need to wipe the signing store clean for a new test run",
+]
+[[method.not_for]]
+text = "delete one master"
+see  = "hero_router.signing.master_delete"

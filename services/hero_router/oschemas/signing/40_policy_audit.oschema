@@ -1,0 +1,85 @@
+# hero_router.signing — layered policy, distribution targets & hash-chained audit log
+
+# Which policy layers apply to a profile
+PolicySummary = {
+  profile:               str   # profile name
+  version:               u32   # remote layer version; 0=none
+  issued_at:             str   # RFC-3339; ""=unsigned
+  signed_by_fingerprint: str   # ""=unsigned
+  has_remote_layer:      bool  # signed policy pushed by a master
+  has_local_layer:       bool  # local policy set on this box
+}
+
+# Sign the local policy with a master
+PolicySignParams = {
+  profile:   str  # ""=default
+  master_id: str  # unlocked master that signs
+}
+
+# Set this box's local policy layer
+PolicySetLocalParams = {
+  profile:     str  # ""=default
+  policy_json: str  # policy JSON document
+}
+
+# Accept a signed policy pushed by a master
+PolicyPushParams = {
+  policy_json: str  # signed document (contains target profile)
+}
+
+# A router that receives distributed policies
+DistributionTarget = {
+  destination: str  # 64-hex router pubkey
+  label:       str  # display name
+}
+
+# Replace the distribution target list
+PolicyTargetsParams = {
+  targets: [DistributionTarget]
+}
+
+# Which profile to distribute
+PolicyDistributeParams = {
+  profile: str  # ""=default
+}
+
+# Per-target outcome of policy_distribute
+DistributeResult = {
+  destination: str  # 64-hex router pubkey
+  ok:          bool
+  error:       str  # ""=ok
+}
+
+# Summary counts of the signing store
+SigningStatus = {
+  ok:            bool  # store healthy
+  production:    bool  # true=refuses software_test_only
+  master_count:  u32   # masters
+  working_count: u32   # working keys
+  active_count:  u32   # active working keys
+  store_root:    str   # store directory on disk
+}
+
+# One entry of the hash-chained audit log
+AuditEvent = {
+  id:                  str  # SmartId string
+  occurred_at:         str  # RFC-3339
+  request_id:          str  # ""=none
+  source_peer:         str  # ""=local
+  master_id:           str  # ""=none
+  working_fingerprint: str  # ""=none
+  operation:           str  # RPC or operation name
+  payload_digest:      str  # sha256 hex; ""=none
+  decision:            str  # "allow" | "deny" | "pending"
+  reason_code:         str  # machine-readable reason
+  previous_hash:       str  # sha256 hex chain link
+  chain:               str  # ""=non-chain event
+  chain_key:           str  # ""=none
+  chain_account:       str  # ""=none
+  summary:             str  # ""=none
+}
+
+# Confirmation for wiping the signing store
+ResetAllParams = {
+  confirm: bool  # must be true
+}

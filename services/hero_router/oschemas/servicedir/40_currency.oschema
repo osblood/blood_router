@@ -1,0 +1,20 @@
+# hero_router.servicedir — git & installed binary currency status
+
+# Git and installed-binary currency of one service
+ServiceCurrency = {
+  name:          str              # DirEntry.name
+  repo:          str              # "<org>/<repo>"
+  branch:        str              # checked-out branch
+  commit:        str              # ""=unknown
+  pull:          CurrencyVerdict  # current | behind | unknown
+  push:          CurrencyVerdict  # current | ahead | dirty | dirty_and_ahead | unknown
+  ahead?:        i64              # ?=never fetched
+  behind?:       i64              # ?=never fetched
+  dirty:         bool             # uncommitted changes
+  untracked:     bool             # untracked files exist
+  installed:     InstalledOrigin  # who built the installed binary
+  built_at?:     otime            # binary build time
+  installed_at?: otime            # install time
+  checked_at:    otime            # when this was computed
+  note:          str              # ""=none
+}

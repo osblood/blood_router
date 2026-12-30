@@ -1,0 +1,17 @@
+# hero_router.droppool — KnownPool and PoolIntroduce
+
+# KnownPool [rootobject]
+KnownPool = {
+  name:       str @index @unique  # local alias
+  remote?:    str                 # network pool name; ?=name
+  contacts:   [str]               # 64-hex pool node keys, recently seen first
+  introduced: otime               # when added
+  refreshed?: otime               # ?=never
+}
+
+# Add a remote pool by one of its pool nodes
+PoolIntroduce = {
+  name:        str  # network pool name
+  contact:     str  # 64-hex pool node key
+  local_name?: str  # ?/""=name
+}

@@ -1,0 +1,14 @@
+/// What the domain `usage` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.usage
+
+pub layer UsageApi.Live: UsageApi {
+    fn usage_keys(q: UsageQuery) -> std.Vec<UsageKey> fails { rpcbin.Fault } { rpcbin.not_made("usage_keys")? }
+    fn usage_detail(q: UsageDetailQuery) -> UsageDetail fails { rpcbin.Fault } { rpcbin.not_made("usage_detail")? }
+    fn usage_by_service(q: UsageQuery) -> std.Vec<UsageTarget> fails { rpcbin.Fault } { rpcbin.not_made("usage_by_service")? }
+    fn usage_events(q: UsageQuery) -> std.Vec<UsageEvent> fails { rpcbin.Fault } { rpcbin.not_made("usage_events")? }
+    fn usage_clear() fails { rpcbin.Fault } { rpcbin.not_made("usage_clear")? }
+    fn caller_list() -> std.Vec<CallerSummary> fails { rpcbin.Fault } { rpcbin.not_made("caller_list")? }
+    fn caller_get(id: str) -> CallerSummary fails { rpcbin.Fault } { rpcbin.not_made("caller_get")? }
+    fn caller_event_list(id: str) -> std.Vec<CallerEvent> fails { rpcbin.Fault } { rpcbin.not_made("caller_event_list")? }
+    fn caller_clear() fails { rpcbin.Fault } { rpcbin.not_made("caller_clear")? }
+}

@@ -1,0 +1,8 @@
+/// What the domain `uicache` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.uicache
+
+pub layer UicacheApi.Live: UicacheApi {
+    fn ui_cache_list() -> std.Vec<UiCacheEntry> fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_list")? }
+    fn ui_cache_clear(r#service: std.Option<str>) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_clear")? }
+    fn ui_cache_clear_for(req: UiCacheClearFor) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("ui_cache_clear_for")? }
+}

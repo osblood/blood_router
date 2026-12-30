@@ -1,0 +1,60 @@
+# hero_router.servicedir — full service detail & resource samples
+
+# A socket a service declares
+DetailSocket = {
+  name:      str    # role name, e.g. rpc
+  path:      str    # abs path under $PATH_SOCKETS
+  protocols: [str]  # e.g. openrpc, sse
+  exists:    bool   # true=socket file present
+}
+
+# A TCP port a service declares
+DetailTcp = {
+  address:     str    # bind address
+  port:        i64    # port number
+  description: str    # ""=none
+  protocols:   [str]  # protocol names
+}
+
+# A service another service needs
+DetailDependency = {
+  repo:    str  # ""=same repo
+  service: str  # service name
+}
+
+# An environment variable a service reads
+DetailEnv = {
+  var:     str  # variable name
+  default: str  # ""=none
+  desc:    str  # ""=none
+}
+
+# Sampled every 5s in memory (last 720 = 1h).
+StatSample = {
+  at:           otime  # sample time
+  cpu_percent:  f64    # 0.0..100.0
+  memory_bytes: i64    # RSS bytes
+  pid:          i64    # process id
+}
+
+# Everything about one service: manifest, sockets, resources, recent logs
+ServiceDetail = {
+  entry:          DirEntry            # directory entry
+  version:        str                 # ""=none
+  implementation: str                 # "rustcrate" | "container" | …
+  path:           str                 # rel: repo root
+  manifest:       str                 # ""=registry
+  purposes:       [str]               # service roles
+  sockets:        [DetailSocket]      # declared sockets
+  tcp:            [DetailTcp]         # declared TCP ports
+  dependencies:   [DetailDependency]  # services it needs
+  env:            [DetailEnv]         # env vars it reads
+  widgets:        [str]               # UI widgets it ships
+  cpu_percent:    f64                 # 0.0..100.0
+  memory_bytes:   i64                 # RSS bytes
+  uptime_secs:    i64                 # s
+  children:       [str]               # "<pid>  <name>"
+  blocked_on:     [str]               # what it waits for to start
+  build_sha:      str                 # ""=unknown
+  logs:           [str]               # last 200 lines, oldest first, ANSI stripped
+}

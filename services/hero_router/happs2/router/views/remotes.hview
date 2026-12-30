@@ -1,0 +1,380 @@
+# Remotes (ROUTER-ACL-S03): the outbound side, every router this one names as
+# a peer by its key: whether it answers, what it lets us do there, and why
+# calls to it fail. One drawer per peer holds every action on it
+# (ROUTER-ACL-R16…R26, R37, R38, R41). The filter, the search and the open
+# drawer are in the address; the frame's search opens remotes(open=<name>).
+view remotes "Remotes"
+
+import "widgets/frame"
+import "widgets/access"
+
+use hero_router.remoting
+use hero_router.router
+use hero_router.mycelium
+use hero_router.usage
+use hero_router.uicache
+
+state show: string = "all" route
+state find: string = "" route
+state open: string = "" route
+
+state dialog: string = ""
+state form_error: string = ""
+state drawer_error: string = ""
+# The peers still to be asked by Refresh all (ROUTER-ACL-R20), and the one
+# asked alone (R22): each shows "asking…" until it answers.
+state asking: [string] = []
+state net_for: string = ""
+state net_at: int = 0
+state net_result: hero_router/mycelium/NetTestResult = {destination="", error="", payload_bytes=0, reachable=false, rtt_ms=0, throughput_mbps=0.0}
+
+query me = hero_router.router.whoami()
+    remote
+query views = hero_router.remoting.remote_view_list()
+    remote
+    refresh every 60s
+query cache = hero_router.uicache.ui_cache_list()
+    remote
+    when open != ""
+
+fn lab(r: hero_router/remoting/RemoteRouter) -> string = r.?label.orValue("")
+fn des(r: hero_router/remoting/RemoteRouter) -> string = r.?description.orValue("")
+fn nte(r: hero_router/remoting/RemoteRouter) -> string = r.?note.orValue("")
+fn svc(r: hero_router/remoting/RemoteRouter) -> [string] = r.?services.orValue([])
+fn names_of(text: string) -> [string] = text.split(",").map(s, s.trim()).filter(s, s != "")
+fn short(k: string) -> string = size(k) > 8 ? k.substring(0, 4) + "…" + k.substring(size(k) - 4) : k
+fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+fn reachable(v: hero_router/remoting/RemoteView) -> bool = v.?state.?reachable.orValue(false)
+fn in_keys(v: hero_router/remoting/RemoteView) -> bool = v.admin || v.?grant.hasValue()
+fn there(v: hero_router/remoting/RemoteView) -> string = !v.?state.?granted.hasValue() ? "unknown" : (string(v.?state.?granted.?role.orValue("stranger")) in ["box", "admin"]) ? "admin" : string(v.?state.?granted.?role.orValue("stranger")) == "stranger" ? "nothing" : v.?state.?granted.?rules.orValue([]).size() == 1 ? "peer: 1 rule" : "peer: " + string(v.?state.?granted.?rules.orValue([]).size()) + " rules"
+
+let rows = views.?value.orValue([])
+let me_role = me.?value.hasValue() ? string(me.?value.?role.orValue("stranger")) : ""
+let can_write = me_role == "box" || me_role == "admin"
+let peers = rows.filter(v, v.remote.name != "" && v.remote.?sid.hasValue())
+let word = find.trim().lowerAscii()
+let found = peers.filter(v, word == "" || v.remote.name.lowerAscii().contains(word) || lab(v.remote).lowerAscii().contains(word) || v.remote.pubkey.startsWith(word))
+let listed = show == "all" ? found : show == "reachable" ? found.filter(v, reachable(v)) : found.filter(v, !reachable(v))
+let picked = peers.filter(v, v.remote.name == open)
+let asked_at = peers.map(v, v.?state.?checked_at.orValue(0)).sort().last().orValue(0)
+let cached = cache.?value.orValue([])
+
+action put(data: hero_router/remoting/RemoteRouter, done: string) = call hero_router.remoting.remote_router_set(data=data)
+    remote
+    on ok
+        set dialog = ""
+        toast ok done
+        reload views
+    on err: set form_error = err.message
+
+action save_peer(data: hero_router/remoting/RemoteRouter) = call hero_router.remoting.remote_router_set(data=data)
+    remote
+    on ok
+        set drawer_error = ""
+        toast ok ("Saved " + data.name)
+        reload views
+    on err: set drawer_error = err.message
+
+action remove(sid: string, name: string, pubkey: string, also_key: bool) = call hero_router.remoting.remote_router_delete(sid=sid)
+    remote
+    confirm {title="Remove the peer " + name + "?", effect="Links under /" + name + "/ stop working" + (also_key ? ", and its key may no longer call this router: it is also a key in Keys." : "."), object=[["Peer", name], ["Public key", short(pubkey)]], verb="Remove"}
+    on ok
+        set open = ""
+        toast ok ("Removed " + name)
+        reload views
+    on err: toast error err.message
+
+# One peer asked now (slow: up to the bus timeout); the row is busy meanwhile.
+action refresh_one(pubkey: string, name: string) = call hero_router.remoting.access_refresh(pubkey=pubkey)
+    remote
+    on ok
+        set asking = asking.filter(k, k != pubkey)
+        toast (result.?reachable.orValue(false) ? name + " answered in " + string(result.?rtt_ms.orValue(0)) + " ms" : name + " did not answer: " + result.?error.orValue("no reply"))
+        reload views
+    on err
+        set asking = asking.filter(k, k != pubkey)
+        toast error err.message
+
+# Refresh all, one peer after the other; a refusal does not stop the rest.
+action refresh_step(keys: [string], i: int) = call hero_router.remoting.access_refresh(pubkey=nth(keys, i))
+    remote
+    on ok
+        set asking = asking.filter(k, k != nth(keys, i))
+        if i + 1 < keys.size(): refresh_step(keys=keys, i=i + 1)
+        if i + 1 >= keys.size(): toast ok ("Asked " + string(keys.size()) + " peers")
+        reload views
+    on err
+        set asking = asking.filter(k, k != nth(keys, i))
+        if i + 1 < keys.size(): refresh_step(keys=keys, i=i + 1)
+        if i + 1 >= keys.size(): toast ok ("Asked " + string(keys.size()) + " peers")
+        reload views
+
+action refresh_all = local
+    do
+        set asking = peers.map(v, v.remote.pubkey)
+        if peers.size() > 0: refresh_step(keys=peers.map(v, v.remote.pubkey), i=0)
+
+action net(destination: string) = call hero_router.mycelium.net_test(req={destination=destination, payload_bytes=65536})
+    remote
+    on ok
+        set net_for = destination
+        set net_result = result
+        set net_at = int(ui.now)
+    on err
+        set net_for = destination
+        set net_result = {destination=destination, error=err.message, payload_bytes=0, reachable=false, rtt_ms=0, throughput_mbps=0.0}
+        set net_at = int(ui.now)
+
+# The UI copies made from one peer: one service's, or all of them at once
+# (`ui_cache_clear_for`, service "" = every copy from that remote).
+action clear_one(service: string, peer: string, key: string) = call hero_router.uicache.ui_cache_clear_for(req={remote=key, service=service})
+    remote
+    confirm {title="Clear the UI copy of " + service + " from " + peer + "?", effect="The copied bundle of " + service + " is removed; the next visit fetches it from " + peer + " again. Copies from other peers stay.", object=[["Service", service], ["Peer", peer]], verb="Clear"}
+    on ok
+        toast ok ("Cleared " + string(result) + " files of " + service + " from " + peer)
+        reload cache
+    on err: toast error ("remoting.ui_cache_clear_for: " + err.message)
+
+action clear_peer(services: [string], peer: string, key: string) = call hero_router.uicache.ui_cache_clear_for(req={remote=key, service=""})
+    remote
+    confirm {title="Clear every UI copied from " + peer + "?", effect=string(services.size()) + " bundles are removed (" + services.join(", ") + "); the next visit fetches them again.", object=[["Peer", peer], ["Bundles", string(services.size())]], verb="Clear"}
+    on ok
+        toast ok ("Cleared " + string(result) + " files copied from " + peer)
+        reload cache
+    on err: toast error ("remoting.ui_cache_clear_for: " + err.message)
+
+# Everything about one peer (ROUTER-ACL-R38): grants, network test, failed
+# calls with the expected ones apart, its UI copies, label, Remove last.
+component PeerDrawer(v: hero_router/remoting/RemoteView, cached: [hero_router/uicache/UiCacheEntry] = [], can_write: bool = true, asking: bool = false, testing: bool = false, net_known: bool = false, net: hero_router/mycelium/NetTestResult, net_at: int = 0, busy: bool = false, error: string = "")
+    event close()
+    event save(row: hero_router/remoting/RemoteRouter)
+    event remove()
+    event refresh()
+    event test()
+    event services()
+    event clear(service: string)
+    event clear_all()
+    state d_label: string = v.remote.?label.orValue("")
+    state d_description: string = v.remote.?description.orValue("")
+    state d_services: string = v.remote.?services.orValue([]).join(", ")
+    state d_ui: string = (v.remote.ui_source_local ? "local" : "remote")
+    query events = hero_router.usage.usage_events(q={direction="out", pubkey=v.remote.pubkey, limit=500})
+        remote
+    let k = v.remote.pubkey
+    let evs = events.?value.orValue([])
+    let failed = evs.filter(e, e.?status.orValue(0) >= 400)
+    let groups = failed.map(e, e.?target.orValue("") + "|" + string(e.?status.orValue(0))).distinct()
+    let fails = groups.map(g, {id=g, target=g.substring(0, g.indexOf("|")), status=g.substring(g.indexOf("|") + 1), reason=failed.filter(e, e.?target.orValue("") + "|" + string(e.?status.orValue(0)) == g).map(e, e.?reason.orValue("")).first().orValue(""), count=failed.filter(e, e.?target.orValue("") + "|" + string(e.?status.orValue(0)) == g).size(), expected=g.startsWith("hero_router/remoting/access_mine|")}).sortBy(x, -x.count)
+    let mine = cached.filter(c, c.?remote.orValue("") == k)
+    let also_key = v.admin || v.?grant.hasValue()
+    Drawer v.remote.name open=true width=640
+        on close: emit close()
+        Column gap=3
+            Row gap=2 align=center wrap=true
+                Text "key" tone=mut
+                ShortId k keep=12
+                CopyButton k label="Copy key" what=("the key of " + v.remote.name) icon=true size=sm
+                PeerStatus v asking=asking
+                if v.?state.hasValue()
+                    Text "asked" tone=mut size=12
+                    Time v.?state.?checked_at.orValue(0)
+            if also_key
+                Row gap=1 align=center
+                    Text "also a key in Keys:" tone=mut size=12
+                    Link (v.admin ? "admin" : "peer with " + string(v.?grant.?access.orValue([]).size()) + " rules")
+                        on click: go keys(open=k)
+            Row gap=2 wrap=true
+                if !ui.embedded
+                    Button "Open its services"
+                        on click: emit services()
+                Button (asking ? "Asking…" : "Refresh access") icon="refresh" disabled=asking
+                    on click: emit refresh()
+                Button (testing ? "Testing…" : "Test network") disabled=testing
+                    on click: emit test()
+            Section ("What " + v.remote.name + " lets us do")
+            GrantedTable v
+            Section "Network test"
+            if testing
+                Spinner ("Sending 64 KiB to " + v.remote.name + "…")
+            elif net_known
+                Row gap=2 align=center wrap=true
+                    if net.reachable
+                        Pill "reachable" tone=success
+                        Text (string(net.?payload_bytes.orValue(0) / 1024) + " KiB · round trip " + string(net.?rtt_ms.orValue(0)) + " ms · " + string(int(net.?throughput_mbps.orValue(0.0) * 10.0) / 10) + "." + string(int(net.?throughput_mbps.orValue(0.0) * 10.0) % 10) + " Mbit/s ·") tone=mut
+                    else
+                        Pill "unreachable" tone=danger
+                        Text (net.?error.orValue("no reply") + " ·") tone=mut
+                    Time net_at
+            else
+                Text "Not tested yet: Test network sends 64 KiB and times the echo." tone=mut
+            Section "Failed calls, 48 h"
+            LoadError of=events title="Could not read the calls" method="hero_router.usage.usage_events" retry=true
+                on retry: reload events
+            if events.loading && !events.?value.hasValue()
+                Skeleton rows=3
+            else
+                Text (string(failed.size()) + " of " + string(evs.size()) + " recent calls failed" + (fails.exists(f, f.expected) ? "; the access refresh failures are expected" : "")) tone=mut size=14
+                Table fails as f key=f.id search=false page_size=10
+                    Col "Target"
+                        Text f.target mono=true size=14
+                    Col "Status" width="70px"
+                        Text f.status
+                    Col "Reason"
+                        if f.expected
+                            Pill "expected: access refresh" tone=neutral
+                        else
+                            El title=f.reason tag="span"
+                                Text (size(f.reason) > 90 ? f.reason.substring(0, 90) + "…" : f.reason) tone=mut size=14
+                    Col "Count" width="70px" by=f.count align="right"
+                        Text string(f.count)
+                    empty
+                        Text "No failed calls." tone=mut
+            Section "UI bundles copied from it"
+            Table mine as c key=c.service search=false page_size=0
+                Col "Service"
+                    Row gap=1 align=center
+                        Text c.service mono=true size=14
+                        if c.?shadowed.orValue(false)
+                            Pill "unused" tone=neutral
+                Col "Files" width="70px" align="right"
+                    Text string(c.?files.orValue(0))
+                Col "Size" width="90px" by=c.?bytes.orValue(0) align="right"
+                    Size c.?bytes.orValue(0)
+                Col "Copied" width="110px" by=c.?copied_at.orValue(0)
+                    Time c.?copied_at.orValue(0)
+                Col "" width="90px" sort=false
+                    RowButton "Clear…" aria=("Clear the UI copy of " + c.service) disabled=(!can_write)
+                        on click: emit clear(service=c.service)
+                empty
+                    Text "Nothing copied from this peer." tone=mut
+            if mine.size() > 1
+                Button "Clear all copies…" size=sm disabled=(!can_write)
+                    on click: emit clear_all()
+            Field "UI source"
+                Segmented ["local", "remote"] labels=["Local copy first", "Always from the peer"] value<=>d_ui
+            Section "Label and description"
+            TextInput value<=>d_label placeholder="Label, e.g. Vast Box" label="Label"
+            TextInput value<=>d_description placeholder="What it is, who runs it" label="Description"
+            Field "Services" hint="Comma-separated. Empty means every service it grants us."
+                TextInput value<=>d_services mono=true
+            if error != ""
+                LoadError text=error title="The router refused the change" method="hero_router.remoting.remote_router_set"
+            if !can_write
+                Text "only admins may change this" tone=mut
+        slot actions
+            FormActions
+                Button "Cancel"
+                    on click: emit close()
+                Button "Save" tone=primary disabled=(!can_write || busy)
+                    on click: emit save(row={sid=v.remote.?sid.orValue("0000"), name=v.remote.name, pubkey=k, label=d_label.trim(), description=d_description.trim(), note=v.remote.?note.orValue(""), services=d_services.split(",").map(s, s.trim()).filter(s, s != ""), ui_source_local=(d_ui == "local")})
+                slot danger
+                    Button "Remove peer…" tone=danger disabled=(!can_write || v.from_env)
+                        on click: emit remove()
+
+RouterFrame area="access" tab="remotes" crumbs=(open == "" ? [{label="Access", to="access"}, {label="Remotes", to=""}] : [{label="Access", to="access"}, {label="Remotes", to="remotes"}, {label=open, to=""}])
+    PageHead "Remotes" sub=("Other routers this one calls, each by a name in the address · naming grants nothing here · " + string(size(peers)) + (size(peers) == 1 ? " peer" : " peers"))
+        if !can_write && me_role != ""
+            Text "only admins may change this" tone=mut size=12
+        Button (size(asking) > 1 ? "Asking " + string(size(asking)) + "…" : "Refresh all") icon="refresh" disabled=(size(asking) > 0 || size(peers) == 0)
+            on click: refresh_all()
+        Button "Add peer" tone=primary disabled=(!can_write)
+            on click
+                set form_error = ""
+                set dialog = "add"
+    LoadError of=views title="Could not load the peers" method="hero_router.remoting.remote_view_list" retry=true
+        on retry: reload views
+    Row gap=2 align=center wrap=true
+        Chip ("All " + string(size(found))) on=(show == "all")
+            on click: set show = "all"
+        Chip ("Reachable " + string(found.filter(v, reachable(v)).size())) on=(show == "reachable")
+            on click: set show = "reachable"
+        Chip ("Unreachable " + string(found.filter(v, !reachable(v)).size())) on=(show == "unreachable")
+            on click: set show = "unreachable"
+        Spacer
+        TextInput value<=>find placeholder="Name, label or key" label="Name, label or key"
+    if views.loading && !views.?value.hasValue()
+        Skeleton rows=6
+    else
+        Table listed as v key=v.remote.name search=false selected=open page_size=50
+            on select: set open = key
+            Col "Name"
+                Column gap=0
+                    El v.remote.name tag="b"
+                    if in_keys(v)
+                        Row align=start
+                            Link "also a key in Keys"
+                                on click: go keys(open=v.remote.pubkey)
+                    elif lab(v.remote) != ""
+                        Text lab(v.remote) tone=mut size=14
+                    else
+                        Text ("/" + v.remote.name + "/") mono=true tone=mut size=14
+            Col "Key" width="110px"
+                ShortId v.remote.pubkey keep=10
+            Col "Status" width="190px" by=(reachable(v) ? 0 : 1)
+                PeerStatus v asking=(v.remote.pubkey in asking)
+            Col "Our access there" width="140px" by=there(v)
+                Column gap=0
+                    Text there(v) tone=(there(v) == "unknown" ? "faint" : "text")
+                    if there(v) == "unknown" && reachable(v)
+                        Text "update that router" size=12 tone=faint
+            Col "Services" width="80px" by=v.?state.?granted.?services.orValue([]).size() align="right"
+                Text (v.?state.?granted.hasValue() ? string(v.?state.?granted.?services.orValue([]).size()) : "—")
+            Col "Calls 48 h" width="90px" by=v.?usage_out.?calls.orValue(0) align="right"
+                Text string(v.?usage_out.?calls.orValue(0))
+            Col "Errors" width="130px" sort=false align="right"
+                PeerErrors v.remote.pubkey
+                    on click: set open = v.remote.name
+            Col "" width="60px" sort=false
+                MenuButton "⋯" size=sm title=("Actions for peer " + v.remote.name)
+                    menu
+                        MenuItem "Open details"
+                            on click: set open = v.remote.name
+                        if !ui.embedded
+                            MenuItem "Open its services"
+                                on click
+                                    node v.remote.name
+                                    go services
+                        MenuItem "Refresh access"
+                            on click
+                                set asking = asking + [v.remote.pubkey]
+                                refresh_one(pubkey=v.remote.pubkey, name=v.remote.name)
+                        MenuItem "Test network"
+                            on click
+                                set open = v.remote.name
+                                net(destination=v.remote.pubkey)
+                        if in_keys(v)
+                            MenuItem "Open in Keys"
+                                on click: go keys(open=v.remote.pubkey)
+                        MenuItem "Copy key"
+                            on click
+                                copy v.remote.pubkey
+                                toast ("Copied the key of " + v.remote.name)
+                        MenuSeparator
+                        MenuItem "Remove peer…" tone=danger disabled=(!can_write || v.from_env)
+                            on click: remove(sid=v.remote.?sid.orValue("0000"), name=v.remote.name, pubkey=v.remote.pubkey, also_key=in_keys(v))
+            empty
+                EmptyState (size(peers) == 0 ? "No peers named yet. Name a router by its key to call its services from here; naming grants it nothing." : "No peer matches.")
+        Row gap=1 align=center
+            Text (string(size(listed)) + " of " + string(size(peers)) + " peers · asked") tone=mut size=14
+            Time asked_at
+        Note "Most failed calls to a peer are the periodic access refresh (hero_router/remoting/access_mine) against routers that do not answer or are too old to report access. They are counted apart as expected; the Errors figure is the rest and opens the failed calls with their reason."
+    for v in picked key v.remote.pubkey max 1
+        PeerDrawer v=v cached=cached can_write=can_write asking=(v.remote.pubkey in asking) testing=net.running net_known=(net_for == v.remote.pubkey) net=net_result net_at=net_at busy=save_peer.running error=drawer_error
+            on close
+                set open = ""
+                set drawer_error = ""
+            on save: save_peer(data=row)
+            on remove: remove(sid=v.remote.?sid.orValue("0000"), name=v.remote.name, pubkey=v.remote.pubkey, also_key=in_keys(v))
+            on refresh
+                set asking = asking + [v.remote.pubkey]
+                refresh_one(pubkey=v.remote.pubkey, name=v.remote.name)
+            on test: net(destination=v.remote.pubkey)
+            on services
+                node v.remote.name
+                go services
+            on clear: clear_one(service=service, peer=v.remote.name, key=v.remote.pubkey)
+            on clear_all: clear_peer(services=cached.filter(c, c.?remote.orValue("") == v.remote.pubkey).map(c, c.service), peer=v.remote.name, key=v.remote.pubkey)
+    if dialog == "add"
+        AddRemoteDialog views=rows error=form_error busy=put.running
+            on close: set dialog = ""
+            on add: put(data={pubkey=key, name=name, label=label, services=names_of(services), ui_source_local=true}, done=("Named " + name + " as a peer"))

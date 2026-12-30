@@ -1,0 +1,47 @@
+# Remove a container node's container on its parent, with its anonymous
+# volumes, then its Hero's data: the named volume `<name>_hero` mounted at
+# /hero. The deployer runs it placed on the parent (the parent's
+# hero_system_sal talks to its engine), then forgets the node. Only a purge
+# removes that volume, and not when it is asked to keep it (`keep_volume`):
+# a container made again under that name then mounts it.
+flow deployer_container_purge "Remove a container node's container and its /hero volume"
+folder hero_router
+on_failure fail_fast
+
+# The container's name on the parent's engine.
+input name: string
+# true: the Hero's /hero volume stays (deploy_node_remove keep_volume).
+input keep_volume: bool = false
+
+# The container, when there is one.
+have = hero_system_sal.container.container_inspect(req={id=name})
+    no retry
+
+gone = hero_system_sal.container.container_remove(req={id=name, force=true, volumes=true})
+    when have.ok
+
+# false = there was no container of that name; it is gone either way.
+removed = join have
+    ok: gone
+    failed: false
+
+# The Hero's /hero volume, when there is one (a node made before the volume
+# has none). After the container: a volume in use is not removed.
+vols = hero_system_sal.container.volume_list(target={})
+    after removed
+
+data: string = name + '_hero'
+held = branch
+    yes: !keep_volume && vols.exists(v, has(v.name) && v.name == data)
+    no: else
+
+dropped = hero_system_sal.container.volume_remove(req={name=data, force=false})
+    when held.yes
+
+# false = there was no such volume, or it was kept.
+volume_removed = join held
+    yes: dropped
+    no: false
+
+output removed
+output volume_removed

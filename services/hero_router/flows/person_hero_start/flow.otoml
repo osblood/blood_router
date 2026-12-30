@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "person_hero_start"
+title  = "Start a person's Hero"
+line   = "Start a person's Hero: a container on this box's engine, from the shared hero_os_core image with no volume, made a node of this router by the deployer (`p_<first 8 hex of the person>`), with the person stack on it"

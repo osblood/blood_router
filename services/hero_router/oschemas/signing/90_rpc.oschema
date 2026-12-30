@@ -1,0 +1,112 @@
+# hero_router.signing — OpenPGP masters, working keys, signing, policy, remote approval & chain keys RPCs
+
+service Signing {
+  version:     "0.1.0"
+  description: "OpenPGP master identities, hardware-backed working keys, signing/encryption, layered policy, remote approval, and chain keys."
+
+  # ── master identities ──────────────────────────────────────────────────────
+  master_list()                                            -> [MasterSummary]  # masters with unlocked flag
+  master_get(id: str)                                      -> MasterIdentity   # one master by id; error if unknown
+  master_create(req: MasterCreateParams)                   -> str              # returns master id
+  master_create_mnemonic(req: MasterCreateParams)          -> MasterCreated    # phrase returned once
+  master_import_mnemonic(req: MasterImportMnemonicParams)  -> str              # returns master id
+  master_delete(id: str)                                   -> bool             # stage 1 -> pending_purge; revokes the master's working keys now
+  master_purge(id: str)                                    -> bool             # stage 2 (after stage 1, no timer); removes the master and its working keys
+  master_retire(id: str)                                   -> bool             # preferred over delete; no new working keys, history kept
+  master_unlock(req: MasterUnlockParams)                   -> bool             # opens an administration window of ttl_secs (max 900) holding the secret in memory; audited
+  master_lock(id: str)                                     -> bool             # closes the administration window now
+  master_certificate(id: str)                              -> str              # armored OpenPGP cert
+  remote_master_list()                                     -> [RemoteMaster]   # trusted masters of other people
+  remote_master_add(req: RemoteMasterAddParams)            -> str              # returns fingerprint
+  remote_master_remove(fingerprint: str)                   -> bool             # stop trusting; fingerprint 40-hex
+  master_export(req: MasterExportParams)                   -> str              # base64 envelope
+  master_import(req: MasterImportParams)                   -> str              # returns master id
+  master_export_file(req: MasterExportFileParams)          -> str              # returns file path
+  master_import_list(req: MasterImportListParams)          -> [str]            # *.hero-master filenames
+  master_import_file(req: MasterImportFileParams)          -> str              # returns master id
+
+  # ── working keys & enrollment ──────────────────────────────────────────────
+  working_create(req: WorkingCreateParams)                 -> str                          # returns working id
+  working_list(master_id: str)                             -> [WorkingKey]                 # working keys of one master; empty master_id lists all
+  working_get(id: str)                                     -> WorkingKey                   # one working key by id
+  working_tag(req: WorkingTagParams)                       -> bool                         # add/remove tags
+  working_set_default(id: str)                             -> bool                         # make it the default key for its purpose
+  working_revoke(req: WorkingRevokeParams)                 -> bool                         # local only
+  working_delete(id: str)                                  -> bool                         # after revoke
+  working_enrollment_list(master_id: str)                  -> [EnrollmentRequest]          # pending enrollment requests for a master
+  working_approve(req: WorkingApproveParams)               -> bool                         # master approves an enrollment; needs unlocked master and confirm=true
+  working_approve_remote(req: WorkingApproveRemoteParams)  -> WorkingApproveRemoteResult   # box only; unlocked master approves a remote enrollment, returns certificate with bound subkey
+  working_enroll_remote(req: WorkingEnrollRemoteParams)    -> WorkingEnrollRemoteResult    # box only; enroll this box's working key to a remote master, returns enrollment JSON to hand over
+  working_activate_remote(certificate: str)                -> WorkingActivateRemoteResult  # box only; install the certificate returned by working_approve_remote
+  working_activate_guest(certificate: str)                 -> WorkingActivateRemoteResult  # box only; a guest Hero installs a certificate whose binding of its key carries the guest mark; refused without it
+  key_copy_check(req: KeyCopyCheckParams)                  -> str                          # box only; the read check kept next to a person's key copy: 64 hex
+  key_copy_secret_make()                                   -> str                          # box only; a made secret: six random words of the recovery word list; returned once, kept nowhere
+
+  # ── signing & verification ─────────────────────────────────────────────────
+  sign_request(req: SignRequestParams)                     -> Signature         # sign a payload with the policy-chosen working key; audited
+  sign_verify(req: SignVerifyParams)                       -> VerifyResult      # verify a detached signature layer by layer
+  sign_profile_list()                                      -> [str]             # policy profile names
+  verify_for_person(req: VerifyForPersonParams)            -> VerifyForPerson   # check a signature against a person's master and the trusted store; fetches an unknown person's certificate from their Hero
+  person_certificate(person: str)                          -> str               # public certificate of a person held, trusted or connected as a user here; open to every caller; person 40-hex
+  signing_request_create(req: SigningRequestParams)        -> str               # returns request id
+  signing_request_approve(req: RequestApproveParams)       -> Signature         # approver signs a pending request; returns the signature
+  signing_request_list(status: str)                        -> [SigningRequest]  # signing requests with a given status; empty status lists all
+  signing_request_get(id: str)                             -> SigningRequest    # one request by id
+  signing_request_cancel(id: str)                          -> bool              # withdraw a pending request
+
+  # ── encryption & decryption ────────────────────────────────────────────────
+  encrypt(req: EncryptParams)                              -> EncryptedMessage  # encrypt to explicit recipient fingerprints
+  decrypt(req: DecryptParams)                              -> str               # base64 plaintext
+
+  # ── layered policy ─────────────────────────────────────────────────────────
+  policy_get(profile: str)                                 -> str                   # JSON
+  policy_status(profile: str)                              -> PolicySummary         # which layers apply, version and signer
+  policy_set_local(req: PolicySetLocalParams)              -> bool                  # set local layer
+  policy_sign(req: PolicySignParams)                       -> str                   # signed JSON
+  policy_push(req: PolicyPushParams)                       -> bool                  # accept a signed policy from a master; only verified signatures apply; one of the few methods a remote peer may call
+  policy_targets_list()                                    -> [DistributionTarget]  # routers that receive distributed policy
+  policy_targets_set(req: PolicyTargetsParams)             -> bool                  # replace the target list
+  policy_distribute(req: PolicyDistributeParams)           -> [DistributeResult]    # push the signed policy to every target; per-target result
+
+  # ── remote working-key approval ────────────────────────────────────────────
+  remote_hello(req: RemoteHello)                           -> RemoteHelloReply    # remote session step 1 (peer allowed): exchange keys
+  remote_call(req: RemoteCallMsg)                          -> RemoteCallMsg       # remote session step 2 (peer allowed): encrypted request/response inside a session
+  remote_device_create(req: RemoteDeviceCreateParams)      -> str                 # returns working id
+  remote_device_send(working_id: str)                      -> RemoteDeviceStatus  # device side: send the enrollment to the master's router
+  remote_device_sync(working_id: str)                      -> RemoteDeviceStatus  # device side: poll the decision and activate when approved
+  remote_incoming_list()                                   -> [RemoteIncoming]    # enrollments received from remote devices
+  remote_incoming_decide(req: RemoteDecideParams)          -> bool                # approve or refuse a received enrollment; needs confirm=true
+
+  # ── device linking (hero-link v1 bond) ───────────────────────────────────
+  bond_offer(req: BondOfferParams)                         -> BondOffer       # box only; show a one-time link key (QR / copy-paste)
+  bond_connect(req: BondConnectParams)                     -> BondView        # box only; SLOW; scan a link key and open the bond with the shower over Mycelium
+  bond_sync(bond_id: str)                                  -> BondView        # box only; SLOW on a scanner: one round with the shower (poll / resend); a shower answers from memory
+  bond_confirm(req: BondConfirmParams)                     -> BondView        # box only; approver: approve (unlocked master, confirm=true) or refuse the joining device
+  bond_enrollment_set(req: BondEnrollmentSetParams)        -> BondView        # box only; a guest bond's shower: hand the guest Hero's enrollment; one waits at a time
+  bond_cancel(bond_id: str)                                -> BondView        # box only; end the bond and tell the other side
+  bond_list()                                              -> [BondView]      # box only; live bonds and recent outcomes
+  bond_wire(req: BondWireReq)                              -> BondWireReply   # open to every Mycelium caller: the scanner's messages; only a live bond id and its bound key get anywhere
+
+  # ── chain keys (local only) ────────────────────────────────────────────────
+  chain_key_create(req: ChainKeyCreateReq)                 -> ChainKeyCreated  # local only; new NEAR key
+  chain_key_import(req: ChainKeyImportReq)                 -> ChainKey         # local only; import secret
+  chain_key_list(chain: str)                               -> [ChainKey]       # chain keys of one chain, near or tfchain; empty chain lists all
+  chain_key_get(key: str)                                  -> ChainKey         # label or id
+  chain_key_find(public_key: str)                          -> ChainKey         # look up by public key
+  chain_key_set_account(req: ChainKeyAccountReq)           -> ChainKey         # bind account id
+  chain_key_tag(req: ChainKeyTagReq)                       -> ChainKey         # add/remove tags
+  chain_key_retire(key: str)                               -> ChainKey         # disable but keep
+  chain_key_activate(key: str)                             -> ChainKey         # re-enable a retired key
+  chain_key_delete(req: ChainKeyDeleteReq)                 -> ChainKey         # retired only
+  chain_key_password_change(req: ChainKeyPasswordReq)      -> bool             # change protection password
+  chain_sign(req: ChainSignReq)                            -> ChainSignature   # sign NEAR transaction, delegate action or message; audited
+  chain_key_export(req: ChainKeyExportReq)                 -> str              # armored envelope
+  chain_key_import_envelope(req: ChainKeyEnvelopeReq)      -> ChainKey         # import from chain_key_export
+  chain_key_reveal(req: ChainKeyRevealReq)                 -> ChainKeySecret   # returns the plain secret; needs confirm; audited
+
+  # ── status & audit ─────────────────────────────────────────────────────────
+  signing_status()                                         -> SigningStatus  # store health and counts
+  signing_audit_list(limit: u64)                           -> [AuditEvent]   # newest first
+  signing_audit_verify()                                   -> bool           # true=hash chain intact
+  signing_reset_all(req: ResetAllParams)                   -> bool           # non-production only
+}

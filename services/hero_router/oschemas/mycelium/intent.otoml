@@ -1,0 +1,167 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "mycelium"
+summary = "Embedded mycelium bus transport status, config, and diagnostics."
+source_hash = "sha256:c6452590d75301f71bf1b85d2b2e9db71c14da27f82c88216a1255651b8beb35"
+
+purposes = [
+  "restart the mycelium bus",
+  "show mycelium peers",
+  "disable the mycelium node",
+  "check mycelium config",
+  "how many mycelium peers are connected?",
+  "can I see the mycelium node address?",
+  "tell me the mycelium bus mode",
+  "mycelium bus is not connecting to any peers",
+  "mycelium node shows zero peer count",
+  "node status shows mycelium is offline",
+  "I need the mycelium bus to use LAN discovery",
+  "want to reduce mycelium reply timeout",
+  "I think the mycelium node is online",
+  "test the mycelium bus with a custom string",
+  "does the mycelium bus reflect my input",
+  "list mycelium routes",
+  "adjust mycelium bus to listen on port 9651",
+  "resolve address 400::1 to pubkey",
+  "verify reachability of a mycelium peer",
+  "verify mycelium peer count in CI",
+]
+
+[[method]]
+name    = "node_status"
+summary = "Bus node on/off, pubkey, overlay address, peer count"
+purposes = [
+  "show the mycelium node status",
+  "is the mycelium node running?",
+  "get the mycelium node enabled flag",
+  "what is the mycelium node status",
+  "check mycelium node status in CI pipeline",
+]
+[[method.not_for]]
+text = "change the config"
+see  = "hero_router.mycelium.config_set"
+
+[[method]]
+name    = "node_enable"
+summary = "Admin"
+purposes = [
+  "turn on the mycelium bus",
+  "how do I enable the mycelium node?",
+  "the mycelium bus is disabled",
+  "I want to start the mycelium node",
+  "set mycelium mode to embedded from script",
+]
+[[method.not_for]]
+text = "turn it off"
+see  = "hero_router.mycelium.node_disable"
+
+[[method]]
+name    = "node_disable"
+summary = "Admin"
+purposes = [
+  "shut down the mycelium bus",
+  "can I disable the mycelium node?",
+  "disabling the mycelium bus does nothing",
+  "I need to stop the mycelium bus",
+  "disable mycelium bus from automation",
+]
+[[method.not_for]]
+text = "turn it on"
+see  = "hero_router.mycelium.node_enable"
+
+[[method]]
+name    = "config_get"
+summary = "Current transport config"
+purposes = [
+  "display mycelium config",
+  "what are the mycelium bus settings?",
+  "the mycelium config seems wrong",
+  "load the mycelium bus configuration",
+  "get mycelium config in CI check",
+]
+[[method.not_for]]
+text = "change the transport config"
+see  = "hero_router.mycelium.config_set"
+
+[[method]]
+name    = "config_set"
+summary = "Admin"
+purposes = [
+  "change the mycelium bus settings",
+  "can I update the mycelium config?",
+  "my changes to mycelium config were ignored",
+  "tune the mycelium bus parameters",
+  "apply new mycelium config in staging",
+]
+[[method.not_for]]
+text = "read it"
+see  = "hero_router.mycelium.config_get"
+
+[[method]]
+name    = "peer_list"
+summary = "[] if disabled"
+purposes = [
+  "which mycelium peers were discovered by LAN multicast?",
+  "show me the tx and rx bytes for each mycelium peer",
+]
+[[method.not_for]]
+text = "the routing table"
+see  = "hero_router.mycelium.route_list"
+
+[[method]]
+name    = "echo"
+summary = "Returns payload unchanged"
+purposes = [
+  "send a test string to the mycelium bus and get it back",
+  "is the mycelium bus responding to test messages",
+  "the mycelium bus is not returning my test message",
+  "try a round-trip message on the mycelium bus",
+  "verify the mycelium bus can mirror my input",
+]
+[[method.not_for]]
+text = "test real reachability"
+see  = "hero_router.mycelium.net_test"
+
+[[method]]
+name    = "net_test"
+summary = "SLOW"
+purposes = [
+  "run a network test to a peer",
+  "can I test connectivity to another node?",
+  "test the latency to a mycelium peer",
+  "evaluate network performance to a mycelium peer",
+  "verify connectivity to mycelium peer 400::1",
+]
+[[method.not_for]]
+text = "a quick payload echo"
+see  = "hero_router.mycelium.echo"
+
+[[method]]
+name    = "route_list"
+summary = "Empty if disabled"
+purposes = [
+  "show mycelium routing table",
+  "what routes does mycelium have?",
+  "mycelium routes are empty",
+  "list the mycelium routing entries",
+  "dump mycelium route table in JSON",
+]
+[[method.not_for]]
+text = "list peers"
+see  = "hero_router.mycelium.peer_list"
+
+[[method]]
+name    = "address_resolve"
+summary = "64-hex owner pubkey for 400::/7 IPv6"
+purposes = [
+  "resolve an mycelium ip to pubkey",
+  "lookup the public key for mycelium ip 400::1",
+  "give me the mycelium node identifier for address 400::1",
+  "translate mycelium ip 400::1 to node identifier",
+  "batch resolve mycelium addresses to their public keys",
+]
+[[method.not_for]]
+text = "node status"
+see  = "hero_router.mycelium.node_status"

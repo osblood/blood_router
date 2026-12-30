@@ -1,0 +1,31 @@
+/// What the domain `vault` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.vault
+
+pub layer VaultApi.Live: VaultApi {
+    fn vault_list() -> std.Vec<Vault> fails { rpcbin.Fault } { rpcbin.not_made("vault_list")? }
+    fn vault_get(key: str) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_get")? }
+    fn vault_create(req: VaultCreateReq) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_create")? }
+    fn vault_update(req: VaultUpdateReq) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_update")? }
+    fn vault_archive(vid: u16) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_archive")? }
+    fn vault_unarchive(vid: u16) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_unarchive")? }
+    fn vault_remove(vid: u16) -> bool fails { rpcbin.Fault } { rpcbin.not_made("vault_remove")? }
+    fn vault_contents(vid: u16) -> VaultContents fails { rpcbin.Fault } { rpcbin.not_made("vault_contents")? }
+    fn vault_preview(repos: std.Vec<VaultRepo>) -> VaultContents fails { rpcbin.Fault } { rpcbin.not_made("vault_preview")? }
+    fn vault_osis(req: VaultOsisReq) -> OsisInstance fails { rpcbin.Fault } { rpcbin.not_made("vault_osis")? }
+    fn vault_collections(req: VaultCollectionsReq) -> std.Vec<Collection> fails { rpcbin.Fault } { rpcbin.not_made("vault_collections")? }
+    fn vault_instance_create(req: VaultInstanceReq) -> OsisInstance fails { rpcbin.Fault } { rpcbin.not_made("vault_instance_create")? }
+    fn vault_foundry_repos() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("vault_foundry_repos")? }
+    fn vault_foundry_remote(key: str) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("vault_foundry_remote")? }
+    fn vault_foundry_create(req: VaultFoundryCreateReq) -> str fails { rpcbin.Fault } { rpcbin.not_made("vault_foundry_create")? }
+    fn vault_repo_add(req: VaultRepoAddReq) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_repo_add")? }
+    fn vault_reset(confirm: str) -> VaultReset fails { rpcbin.Fault } { rpcbin.not_made("vault_reset")? }
+    fn vault_router_check(key: str) -> RouterCheck fails { rpcbin.Fault } { rpcbin.not_made("vault_router_check")? }
+    fn vault_watch() -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("vault_watch")? }
+    fn vault_share(req: VaultShareReq) -> VaultShare fails { rpcbin.Fault } { rpcbin.not_made("vault_share")? }
+    fn vault_unshare(req: VaultShareReq) -> VaultShare fails { rpcbin.Fault } { rpcbin.not_made("vault_unshare")? }
+    fn vault_shares(vid: u16) -> std.Vec<VaultShare> fails { rpcbin.Fault } { rpcbin.not_made("vault_shares")? }
+    fn vault_incoming() -> std.Vec<IncomingVault> fails { rpcbin.Fault } { rpcbin.not_made("vault_incoming")? }
+    fn vault_follow(req: VaultFollowReq) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_follow")? }
+    fn vault_copy(req: VaultCopyReq) -> Vault fails { rpcbin.Fault } { rpcbin.not_made("vault_copy")? }
+    fn vault_decline(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("vault_decline")? }
+}

@@ -1,0 +1,312 @@
+# Models (ROUTER-AI-S02): the models this router may use, which provider
+# serves each, its last speed test (`ai_benchmark_list`) and how its real
+# calls go now (`ai_model_live`, the same figure Providers and Activity count,
+# UI-R06). A row opens the model's drawer (`open` in the address): its
+# profile, test history, routes and the roles that list it; Test now, Edit and
+# Remove. A test on a paid model says first that it spends money (R41).
+view ai_models "AI models"
+
+import "widgets/frame"
+import "widgets/ai"
+
+use hero_router.aimodels
+use hero_router.remoting
+use hero_router.router
+
+# In the address (UI-R02): the open model, the search and the filters.
+state open: string = "" route
+state find: string = "" route
+state kind: string = "" route
+state provider: string = "" route
+state show: string = "" route
+
+# Add by hand or edit.
+state m_open: bool = False
+state m_editing: bool = False
+state m_name: string = ""
+state m_kind: string = "completion"
+state m_model: string = ""
+state m_conn: string = ""
+state m_pins: [string] = []
+state m_error: string = ""
+
+# A test asked for (the paid question) and a test running.
+state asking: string = ""
+state testing: string = ""
+state removing: string = ""
+state refused: string = ""
+
+fn mkind(k: string) -> hero_router/aimodels/AiModelType = k == "embedding" ? "embedding" : k == "rerank" ? "rerank" : k == "stt" ? "stt" : k == "tts" ? "tts" : k == "image" ? "image" : k == "video" ? "video" : k == "realtime" ? "realtime" : k == "web" ? "web" : k == "decision" ? "decision" : "completion"
+
+fn kind_word(k: string) -> string = k == "completion" ? "chat" : k == "stt" ? "speech to text" : k == "tts" ? "text to speech" : k == "realtime" ? "realtime voice" : k == "web" ? "web search and fetch" : k
+
+query models = hero_router.aimodels.ai_model_list_full()
+    remote
+query conns = hero_router.aimodels.ai_connection_list_full()
+    remote
+query aliases = hero_router.aimodels.ai_alias_list_full()
+    remote
+query benches = hero_router.aimodels.ai_benchmark_list(model="")
+    remote
+query live = hero_router.aimodels.ai_model_live(model="")
+    remote
+    refresh every 30s
+query me = hero_router.router.whoami()
+    remote
+
+let peer = string(me.?value.?role.orValue("box")) == "peer"
+let all = models.?value.orValue([])
+let conn_rows = conns.?value.orValue([])
+let alias_rows = aliases.?value.orValue([])
+let bench_rows = benches.?value.orValue([])
+let live_rows = live.?value.orValue([])
+# A test is free only for a model this box runs itself: a provider on this
+# box (`service:` or `unix://`) and a kind a local service serves (embedding,
+# rerank, speech). Chat, image and video through a local broker are relayed
+# and may be billed, so they ask first like any paid model (ROUTER-AI-R41).
+let local_conns = conn_rows.filter(c, c.?endpoint.orValue("").startsWith("service:") || c.?endpoint.orValue("").startsWith("unix://")).map(c, c.?name.orValue(""))
+let free_models = all.filter(m, m.?connection.orValue("") in local_conns && string(m.kind) in ["embedding", "rerank", "stt", "tts"]).map(m, m.?name.orValue(""))
+# The newest test of every model, and whether it failed.
+let newest = all.map(m, {name=m.?name.orValue(""), tests=bench_rows.filter(b, b.?model.orValue("") == m.?name.orValue("")).sortBy(b, 0 - b.tested_at)})
+let failing = newest.filter(n, n.tests.size() > 0 && !n.tests.map(b, b.?ok.orValue(false)).first().orValue(true)).map(n, n.name)
+let untested = newest.filter(n, n.tests.size() == 0).map(n, n.name)
+let calls_of = all.map(m, {name=m.?name.orValue(""), n=(live_rows.filter(l, l.?model.orValue("") == m.?name.orValue("")).size() == 0 ? 0 : math.sum(live_rows.filter(l, l.?model.orValue("") == m.?name.orValue("")).map(l, l.?calls.orValue(0))))})
+let word = find.trim().lowerAscii()
+let rows = all.filter(m, (kind == "" || string(m.kind) == kind) && (provider == "" || m.?connection.orValue("") == provider) && (show == "" || (show == "failing" && m.?name.orValue("") in failing) || (show == "untested" && m.?name.orValue("") in untested)) && (word == "" || m.?name.orValue("").lowerAscii().contains(word) || m.?model.orValue("").lowerAscii().contains(word)))
+let kinds = all.map(m, string(m.kind)).distinct()
+let providers = all.map(m, m.?connection.orValue("")).distinct()
+
+# The open model.
+let cur = all.filter(m, m.?name.orValue("") == open)
+let cur_tests = bench_rows.filter(b, b.?model.orValue("") == open).sortBy(b, 0 - b.tested_at)
+let cur_live = live_rows.filter(l, l.?model.orValue("") == open)
+let cur_roles = alias_rows.filter(a, open in a.?models.orValue([])).map(a, a.?name.orValue(""))
+let cur_calls = cur_live.size() == 0 ? 0 : math.sum(cur_live.map(l, l.?calls.orValue(0)))
+# The test asked for: its estimated cost, from its last test (ROUTER-AI-R41).
+let ask_last = bench_rows.filter(b, b.?model.orValue("") == asking && b.?cost_usd.orValue(0.0) > 0.0).sortBy(b, 0 - b.tested_at).map(b, b.?cost_usd.orValue(0.0)).first().orValue(0.0)
+let ask_conn = all.filter(m, m.?name.orValue("") == asking).map(m, m.?connection.orValue("")).first().orValue("")
+let rm_roles = alias_rows.filter(a, removing in a.?models.orValue([])).map(a, a.?name.orValue(""))
+
+# Add by hand (ROUTER-AI-R13): checked before any call.
+let name_error = m_editing ? "" : m_name.trim() == "" ? "A name is needed" : all.exists(m, m.?name.orValue("") == m_name.trim()) ? "A model of that name exists" : ""
+let form_ok = name_error == "" && m_model.trim() != "" && m_conn != ""
+let m_openrouter = conn_rows.exists(c, c.?name.orValue("") == m_conn && string(c.protocol) == "openrouter")
+
+action test(name: string) = call hero_router.aimodels.ai_model_test(req={model=name, provider="", samples=0, prompt_tokens=0, output_tokens=0})
+    remote
+    on ok
+        set testing = ""
+        toast ok ("Tested " + name + ": " + (result.filter(b, b.?ok.orValue(false)).size() > 0 ? "first word in " + string(result.map(b, b.?latency_ms.orValue(0)).first().orValue(0)) + " ms" : "failed, " + result.map(b, b.?error.orValue("")).first().orValue("")))
+        reload benches
+    on err
+        set testing = ""
+        toast error ("ai_model_test " + name + ": " + err.message)
+
+action save = call hero_router.aimodels.ai_model_set(data={name=m_name.trim(), kind=mkind(m_kind), model=m_model.trim(), connection=m_conn, providers=(m_openrouter ? m_pins : [])})
+    remote
+    on ok
+        set m_open = False
+        set m_error = ""
+        toast ok ((m_editing ? "Saved the model " : "Added the model ") + m_name.trim())
+        reload models
+    on err: set m_error = err.message
+
+action remove = call hero_router.aimodels.ai_model_delete(sid=removing)
+    remote
+    on ok
+        toast ok ("Removed the model " + removing)
+        if open == removing: set open = ""
+        set removing = ""
+        reload models
+    on err
+        set refused = "Not removed: " + err.message
+        set removing = ""
+
+RouterFrame area="ai" tab="ai_models" crumbs=[{label="AI models", to="ai_providers"}, {label="Models", to=""}]
+    AiHead "AI models"
+        Button "Add by hand" tone=primary disabled=peer
+            on click
+                set m_editing = False
+                set m_name = ""
+                set m_kind = "completion"
+                set m_model = ""
+                set m_conn = conn_rows.map(c, c.?name.orValue("")).first().orValue("")
+                set m_pins = []
+                set m_error = ""
+                set m_open = True
+    if peer
+        Alert "You look at this router as a peer: only admins may change this." tone=warning
+    Row gap=2 align=center wrap=true
+        TextInput value<=>find placeholder="Filter models" label="Filter models"
+        Select ([""] + kinds) labels=(["All kinds"] + kinds.map(k, kind_word(k))) value<=>kind width="170px"
+        Select ([""] + providers) labels=(["All providers"] + providers) value<=>provider width="170px"
+        Row gap=1 align=center wrap=true
+            Chip ("All " + string(all.size())) on=(show == "")
+                on click: set show = ""
+            Chip ("Failing " + string(failing.size())) on=(show == "failing")
+                on click: set show = "failing"
+            Chip ("Not tested " + string(untested.size())) on=(show == "untested")
+                on click: set show = "untested"
+    LoadError of=models title="Could not load the models" method="hero_router.aimodels.ai_model_list_full" retry=true
+        on retry: reload models
+    LoadError of=benches title="Could not load the speed tests; the Last test column is empty" method="hero_router.aimodels.ai_benchmark_list" retry=true
+        on retry: reload benches
+    LoadError of=live title="Could not load the recent calls; that column is empty" method="hero_router.aimodels.ai_model_live" retry=true
+        on retry: reload live
+    if refused != ""
+        Alert refused tone=danger
+    if models.loading && !models.?value.hasValue()
+        Skeleton rows=8
+    else
+        Table rows as m key=m.?name.orValue("") search=false page_size=25 selected=open
+            on select: set open = key
+            Col "Model" by=m.?name.orValue("")
+                Column gap=0
+                    El m.?name.orValue("") tag="b" title=m.?name.orValue("")
+                    El m.?model.orValue("") tag="small" class="mut" title=m.?model.orValue("")
+            Col "Provider" width="110px" by=m.?connection.orValue("")
+                Text m.?connection.orValue("")
+            Col "Kind" width="120px" by=string(m.kind)
+                KindWord string(m.kind)
+            Col "Last test" width="200px" by=newest.filter(n, n.name == m.?name.orValue("")).map(n, n.tests.size()).first().orValue(0)
+                LastTest bench_rows.filter(b, b.?model.orValue("") == m.?name.orValue("")).sortBy(b, 0 - b.tested_at) testing=(testing == m.?name.orValue(""))
+            Col "Recent calls" width="120px" by=calls_of.filter(c, c.name == m.?name.orValue("")).map(c, c.n).first().orValue(0)
+                RealCalls live_rows.filter(l, l.?model.orValue("") == m.?name.orValue(""))
+            Col "" width="80px" sort=false
+                Button (m.?name.orValue("") in free_models ? "Test" : "Test…") size=sm disabled=(testing != "" || peer)
+                    on click
+                        if m.?name.orValue("") in free_models: set testing = m.?name.orValue("")
+                        if m.?name.orValue("") in free_models: test(name=m.?name.orValue(""))
+                        if !(m.?name.orValue("") in free_models): set asking = m.?name.orValue("")
+            empty
+                Column gap=2 align=center
+                    if all.size() == 0
+                        EmptyState "No models yet. Open a provider's Models to add one, or Add by hand"
+                        Button "Open Providers" size=sm
+                            on click: go ai_providers
+                    else
+                        EmptyState "No model matches these filters"
+                        Button "Clear filters" size=sm
+                            on click
+                                set find = ""
+                                set kind = ""
+                                set provider = ""
+                                set show = ""
+    Note (string(all.size()) + " models · recent calls are the router's live window; a row opens the model")
+    # The model drawer (ROUTER-AI-S02, the drawer).
+    Drawer open open=(open != "") width=640
+        on close: set open = ""
+        for m in cur key m.?name.orValue("") max 1
+            Column gap=3
+                Row gap=2 align=center
+                    Pill kind_word(string(m.kind)) tone=info
+                    if testing == open
+                        Spinner "testing… up to a minute"
+                KeyValue [["Provider", m.?connection.orValue("")], ["Provider id", m.?model.orValue("")], ["Pinned upstreams", m.?providers.orValue([]).size() == 0 ? "none" : m.?providers.orValue([]).join(", ")], ["Used by roles", cur_roles.size() == 0 ? "no role lists it" : cur_roles.join(", ")]]
+                Heading "Speed tests"
+                Table cur_tests as b key=(string(b.tested_at) + b.?provider.orValue("")) search=false page_size=10
+                    Col "When" width="110px" by=b.tested_at
+                        Time b.tested_at
+                    Col "First word" width="100px" by=b.?latency_ms.orValue(0)
+                        if b.?ok.orValue(false)
+                            Duration b.?latency_ms.orValue(0) unit=ms
+                        else
+                            Pill "failed" tone=danger
+                    Col "Reads" width="90px" by=b.?throughput_prompt.orValue(0)
+                        Text (b.?ok.orValue(false) ? string(b.?throughput_prompt.orValue(0)) + " tok/s" : "")
+                    Col "Writes" width="90px" by=b.?throughput_output.orValue(0)
+                        Text (b.?ok.orValue(false) ? string(b.?throughput_output.orValue(0)) + " tok/s" : "")
+                    Col "Cost" width="80px" by=b.?cost_usd.orValue(0.0)
+                        if b.?ok.orValue(false)
+                            Money b.?cost_usd.orValue(0.0)
+                        else
+                            El (b.?error.orValue("").size() > 40 ? b.?error.orValue("").substring(0, 40) + "…" : b.?error.orValue("")) tag="small" class="mut" title=b.?error.orValue("")
+                    empty
+                        EmptyState "Not tested yet"
+                Heading "Recent calls per route (the router's live window)"
+                Table cur_live as l key=l.?route.orValue("") search=false page_size=0
+                    Col "Route"
+                        El l.?route.orValue("") tag="code"
+                    Col "Calls" width="70px" by=l.?calls.orValue(0)
+                        Text string(l.?calls.orValue(0))
+                    Col "Failed" width="70px" by=l.?failures.orValue(0)
+                        Text string(l.?failures.orValue(0)) tone=(l.?failures.orValue(0) > 0 ? "danger" : "mut")
+                    Col "First word" width="100px" by=l.?latency_ms.orValue(0)
+                        if l.?latency_ms.orValue(0) > 0
+                            Duration l.?latency_ms.orValue(0) unit=ms
+                        else
+                            Text "—" tone=faint
+                    Col "Last call" width="100px" by=l.?last_call_at.orValue(0)
+                        Time l.?last_call_at.orValue(0) never="none"
+                    empty
+                        EmptyState "No real calls in the live window"
+                Link ("Open its " + string(cur_calls) + " calls in Activity ›")
+                    on click: go ai_activity(model=open)
+                Row gap=2 align=center wrap=true
+                    Button (m.?name.orValue("") in free_models ? "Test now · free" : cur_tests.filter(b, b.?cost_usd.orValue(0.0) > 0.0).size() > 0 ? "Test now · last test $" + "%.4f".format([cur_tests.filter(b, b.?cost_usd.orValue(0.0) > 0.0).map(b, b.?cost_usd.orValue(0.0)).first().orValue(0.0)]) : "Test now…") tone=primary disabled=(testing != "" || peer)
+                        on click
+                            if m.?name.orValue("") in free_models: set testing = open
+                            if m.?name.orValue("") in free_models: test(name=open)
+                            if !(m.?name.orValue("") in free_models): set asking = open
+                    Button "Edit…" disabled=peer
+                        on click
+                            set m_editing = True
+                            set m_name = m.?name.orValue("")
+                            set m_kind = string(m.kind)
+                            set m_model = m.?model.orValue("")
+                            set m_conn = m.?connection.orValue("")
+                            set m_pins = m.?providers.orValue([])
+                            set m_error = ""
+                            set m_open = True
+                    Spacer
+                    Button "Remove…" tone=danger disabled=peer
+                        on click
+                            set refused = ""
+                            set removing = open
+        empty
+            if open != "" && models.?value.hasValue()
+                EmptyState ("No model named " + open + " on this router")
+    # A test on a paid model says what it costs first (ROUTER-AI-R41).
+    Confirm ("Test " + asking + "?") open=(asking != "") effect=("The test makes about a dozen real calls through " + ask_conn + ", which bills them: " + (ask_last > 0.0 ? "its last test cost $" + "%.4f".format([ask_last]) + "." : "usually a few cents.") + " There is no estimate beforehand. It takes up to a minute.") object=[["Model", asking], ["Provider", ask_conn], ["Call", "aimodels.ai_model_test"]] verb=(ask_last > 0.0 ? "Test · last test $" + "%.4f".format([ask_last]) : "Test and pay") tone=primary
+        on confirm
+            set testing = asking
+            test(name=asking)
+            set asking = ""
+        on cancel: set asking = ""
+    # Remove (ROUTER-AI-R15): refused while a role lists it, naming the roles.
+    Modal ("Remove the model " + removing + "?") open=(removing != "" && rm_roles.size() > 0) width=480
+        on close: set removing = ""
+        Alert ("The router refuses: " + removing + " is listed by " + (rm_roles.size() == 1 ? "the role " : "the roles ") + rm_roles.join(", ") + ". Take it out of " + (rm_roles.size() == 1 ? "that role" : "those roles") + " on Roles first.") title="It cannot be removed while a role lists it" tone=warning
+        slot actions
+            Button "Close"
+                on click: set removing = ""
+            Button "Open Roles"
+                on click: go ai_roles
+    Confirm ("Remove the model " + removing + "?") open=(removing != "" && rm_roles.size() == 0) effect="No role lists it. It is forgotten here; it can be added again from its provider's list." object=[["Model", removing], ["Call", "aimodels.ai_model_delete"]] verb="Remove"
+        on confirm: remove()
+        on cancel: set removing = ""
+    # Add by hand or edit (ROUTER-AI-R13).
+    Modal (m_editing ? "Edit the model " + m_name : "Add a model by hand") open=m_open width=540
+        on close: set m_open = False
+        Column gap=3
+            Field "Name" hint="what roles list it by; fixed once saved" error=(m_name != "" ? name_error : "")
+                if m_editing
+                    El m_name tag="code"
+                else
+                    TextInput value<=>m_name placeholder="my_model" label="Name" mono=true
+            Field "Kind"
+                Select ["completion", "embedding", "rerank", "stt", "tts", "image", "video", "realtime", "web"] labels=["chat", "embedding", "rerank", "speech to text", "text to speech", "image", "video", "realtime voice", "web"] value<=>m_kind
+            Field "Provider id" hint="the provider's own name for the model, e.g. deepseek/deepseek-v4-flash"
+                TextInput value<=>m_model placeholder="vendor/model" label="Provider id" mono=true
+            Field "Provider"
+                Select conn_rows.map(c, c.?name.orValue("")) value<=>m_conn
+            if m_openrouter
+                Field "Pinned upstreams" hint="OpenRouter only: the upstreams to use, in order; empty lets OpenRouter choose"
+                    TagInput value<=>m_pins placeholder="Wafer"
+            if m_error != ""
+                Alert m_error title="ai_model_set refused it" tone=danger
+        slot actions
+            Button "Cancel"
+                on click: set m_open = False
+            Button (save.running ? "Saving…" : "Save") tone=primary disabled=(!form_ok || save.running || peer)
+                on click: save()

@@ -1,0 +1,59 @@
+# hero_router.remoting — AccessGrant, AccessRule, CallerRole & AccessMine
+
+# box=local machine, admin=full access, peer=router with rules, stranger=no grant
+CallerRole = "box" | "admin" | "peer" | "stranger"
+
+# Glob expressions (comma-separated, * ? !x, empty=*); case-insensitive; never grants router admin domains.
+AccessRule = {
+  service: str  # no '/'
+  domain:  str  # no '/'
+  method:  str  # no '/'; ignored for page/bundle fetch
+}
+
+# AccessGrant [rootobject]
+# Inbound permissions per 64-hex router key; subject immutable once set.
+# Subject "*" is the one grant of every key: never admin, its rules name each service, domain and method by plain name (no glob), never this router's own service.
+AccessGrant = {
+  subject:     str @index @unique  # 64-hex mycelium pubkey (lowercase), or "*" = every key
+  admin:       bool                # true=all access (ignores access rules)
+  access:      [AccessRule]        # []=open methods only (not even stranger table)
+  invite_sid?: str                 # AdminInvite.sid if granted via invite
+  device?:     str                 # device name from pairing/invite
+  granted_by?: str                 # "box" | <64-hex admin> | "router" | "claim" | "users" (router-managed)
+  expires_at?: otime               # ?/0=never
+  note?:       str                 # free text
+}
+
+# Question: may this key call this method
+AccessCheck = {
+  pubkey:  str  # 64-hex router key
+  service: str  # service name
+  domain:  str  # domain name
+  method?: str  # ?=page/bundle fetch
+}
+
+# Answer to an access check
+AccessVerdict = {
+  allowed: bool  # true=permitted
+  reason:  str   # why allowed or denied
+}
+
+# Methods callable in one domain
+DomainAccess = {
+  domain:  str    # domain name
+  methods: [str]  # ["*"]=all
+}
+
+# Domains callable in one service
+ServiceAccess = {
+  service: str             # service name
+  domains: [DomainAccess]  # callable domains
+}
+
+# Effective access of the caller
+AccessMine = {
+  pubkey?:  str              # 64-hex; ?=local box
+  role:     CallerRole
+  rules:    [AccessRule]     # [] for box/admin/stranger
+  services: [ServiceAccess]  # expanded callable methods
+}

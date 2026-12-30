@@ -1,0 +1,101 @@
+# Ensure the latest Linux build exists on the remote build farm for each
+# selected service (reusing an existing build for channel HEAD when present, or
+# building it), then download, install the binaries, and restart them locally
+# via hero_system_sal.
+flow upgrade_services "Upgrade services from the build farm"
+folder hero_router
+tags upgrade, admin
+on_failure fail_fast
+
+# Service repositories to upgrade (owner/repo or bare repo name).
+input repos: [string]
+# Release channel / branch to build and download from.
+input channel: string = 'development'
+# Target Linux musl platform (linux-musl-x86_64 or linux-musl-arm64).
+input platform: string = 'linux-musl-x86_64'
+# Force a fresh build even when the build farm already has one for HEAD.
+input force: bool = false
+
+# Check or build every requested repo in parallel on the remote build farm.
+built = each repos -> ensure_remote_build(repo=item, channel=channel, platform=platform, force=force)
+    parallel 4
+    max 50
+    mode fail_fast
+
+# Download, install, and restart each repo locally via hero_system_sal.
+installed = each repos -> install_local_repo(repo=item, channel=channel)
+    after built
+    parallel 1
+    max 50
+    mode fail_fast
+
+output repos
+output channel
+output platform
+output builds = built
+output installed
+output status = 'ok'
+
+# Check if a build for channel HEAD already exists on the build farm; if not,
+# build it and wait until the build reaches state=done.
+flow ensure_remote_build "Build or reuse latest commit on build farm"
+input repo: string
+input channel: string
+input platform: string
+input force: bool
+
+# build_remote reuses an existing done build for branch HEAD unless force=true.
+started = hero_build_orchestration.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
+    node build_farm
+    timeout 60s
+
+build_sid: string = started.filter(b, has(b.sid)).map(b, b.sid).join('')
+
+# Poll the remote build until it finishes (immediate exit when already reused/done).
+current = hero_build_orchestration.build.build_status(sid=build_sid)
+    node build_farm
+
+loop
+    max 360
+    delay 5s
+current = hero_build_orchestration.build.build_status(sid=build_sid)
+    node build_farm
+until current.state == 'done' or current.state == 'failed' or current.state == 'cancelled'
+
+done_check = current.state == 'done' ? 'done' : string(int('build failed for ' + repo + ': ' + current.?error.orValue('')))
+
+output repo
+output sid = build_sid
+output reused = current.?reused.orValue(false)
+output state = done_check
+
+# Download, install, and restart one repo locally via hero_system_sal.
+flow install_local_repo "Install and restart one repo locally"
+input repo: string
+input channel: string
+
+started = hero_system_sal.install.release_install(req={repo=repo, channel=channel, start=true, restart=true, op={title='upgrade ' + repo, tags=['upgrade', 'hero_router']}})
+    node local
+    no retry
+
+op = hero_system_sal.op.op_get(op_id=started.op_id)
+    node local
+    retry 20 every 3s
+
+loop
+    max 360
+    delay 2s
+op = hero_system_sal.op.op_get(op_id=started.op_id)
+    node local
+    retry 20 every 3s
+until op.state == 'succeeded' or op.state == 'failed' or op.state == 'cancelled'
+
+ok = validate op.state as 'succeeded'
+
+result = hero_system_sal.install.release_install_result(op_id=started.op_id)
+    node local
+    after ok
+
+output repo
+output op_id = started.op_id
+output changed = result.?changed.orValue(false)

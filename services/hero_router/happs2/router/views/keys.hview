@@ -1,0 +1,285 @@
+# Keys (ROUTER-ACL-S02): the inbound side, every key that may call this router
+# over Mycelium (its grant: role and rules), and one drawer per key with everything
+# about it: role, the rules editor with a live test, 48 h of calls, label and
+# note, Remove last (ROUTER-ACL-R06…R15, R37, R38). The filter, the search and
+# the open drawer are in the address (UI-R02).
+view keys "Keys"
+
+import "widgets/frame"
+import "widgets/access"
+
+use hero_router.remoting
+use hero_router.router
+use hero_router.usage
+
+state role: string = "all" route
+state find: string = "" route
+state open: string = "" route
+
+state dialog: string = ""
+state form_error: string = ""
+state drawer_error: string = ""
+
+query me = hero_router.router.whoami()
+    remote
+query views = hero_router.remoting.remote_view_list()
+    remote
+    refresh every 60s
+# The refusals of 48 h, for the banner (ROUTER-ACL-R11): one row per key.
+query refused = hero_router.usage.usage_keys(q={direction="in", denied_only=true})
+    remote
+
+fn star(s: string) -> string = s == "" ? "*" : s
+fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+fn method_of(xs: [string]) -> string = xs.size() > 2 ? star(xs.slice(2, xs.size()).join("/")) : "*"
+fn rules_of(text: string) -> [hero_router/remoting/AccessRule] = text.split("\n").map(l, l.trim()).filter(l, l != "").map(l, {service=star(nth(cut(l), 0)), domain=star(nth(cut(l), 1)), method=method_of(cut(l))})
+fn rule_line(r: hero_router/remoting/AccessRule) -> string = star(r.service) + "/" + star(r.domain) + "/" + star(r.method)
+fn lab(r: hero_router/remoting/RemoteRouter) -> string = r.?label.orValue("")
+# What a key may do here is its grant (access_grant_set writes the whole
+# grant). A stored grant keeps its sid, device and expiry; the router sets
+# who granted it. A key's row (remote_router_set) only names it and grants nothing.
+fn grant_of(v: hero_router/remoting/RemoteView) -> hero_router/remoting/AccessGrant = v.?grant.orValue({subject=v.remote.pubkey, admin=false, access=[]})
+fn regrant(g: hero_router/remoting/AccessGrant, admin: bool, rules: [hero_router/remoting/AccessRule], note: string) -> hero_router/remoting/AccessGrant = has(g.sid) ? (has(g.expires_at) ? {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), expires_at=g.expires_at, note=note} : {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), note=note}) : {subject=g.subject, admin=admin, access=rules, note=note}
+fn merged(g: hero_router/remoting/AccessGrant, admin: bool, rules: [hero_router/remoting/AccessRule]) -> hero_router/remoting/AccessGrant = regrant(g, admin, g.access + rules.filter(a, !(rule_line(a) in g.access.map(x, rule_line(x)))), g.?note.orValue(""))
+fn rules_now(v: hero_router/remoting/RemoteView) -> [hero_router/remoting/AccessRule] = v.?grant.?access.orValue([])
+fn short(k: string) -> string = size(k) > 8 ? k.substring(0, 4) + "…" + k.substring(size(k) - 4) : k
+fn shown(v: hero_router/remoting/RemoteView) -> string = v.remote.name != "" ? v.remote.name : short(v.remote.pubkey)
+fn is_admin(v: hero_router/remoting/RemoteView) -> bool = v.admin
+fn known(v: hero_router/remoting/RemoteView) -> bool = v.remote.?sid.hasValue() || v.?grant.hasValue()
+fn in_keys(v: hero_router/remoting/RemoteView) -> bool = v.from_env || v.admin || v.?grant.hasValue()
+fn role_of(v: hero_router/remoting/RemoteView) -> string = is_admin(v) ? "admin" : "peer"
+fn rules_text(v: hero_router/remoting/RemoteView) -> string = is_admin(v) ? "everything" : rules_now(v).map(r, rule_line(r)).join(", ")
+
+let rows = views.?value.orValue([])
+let me_role = me.?value.hasValue() ? string(me.?value.?role.orValue("stranger")) : ""
+let can_write = me_role == "box" || me_role == "admin"
+let key_rows = rows.filter(v, in_keys(v))
+let word = find.trim().lowerAscii()
+let found = key_rows.filter(v, word == "" || v.remote.name.lowerAscii().contains(word) || lab(v.remote).lowerAscii().contains(word) || v.remote.pubkey.startsWith(word) || rules_text(v).lowerAscii().contains(word))
+let listed = role == "all" ? found : found.filter(v, role_of(v) == role)
+let admins_n = key_rows.filter(v, role_of(v) == "admin").size()
+let refused_rows = refused.?value.orValue([]).filter(k, k.?pubkey.orValue("") != "" && k.total.denied > 0)
+let refused_times = math.sum(refused_rows.map(k, k.total.denied) + [0])
+let picked = rows.filter(v, v.remote.pubkey == open)
+
+action name_key(data: hero_router/remoting/RemoteRouter) = call hero_router.remoting.remote_router_set(data=data)
+    remote
+    on ok
+        set dialog = ""
+        reload views
+    on err: set form_error = err.message
+
+# A new key: its grant, then a row with its name (naming grants nothing).
+action put(data: hero_router/remoting/AccessGrant, name: string, done: string) = call hero_router.remoting.access_grant_set(data=data)
+    remote
+    on ok
+        toast ok done
+        reload views
+        if name != "": name_key(data={pubkey=data.subject, name=name, ui_source_local=true})
+        if name == "": set dialog = ""
+    on err: set form_error = err.message
+
+# The label is the key's row's (outbound) field; the rules are its grant's.
+action save_label(data: hero_router/remoting/RemoteRouter) = call hero_router.remoting.remote_router_set(data=data)
+    remote
+    on ok: reload views
+    on err: set drawer_error = err.message
+
+action save_key(data: hero_router/remoting/AccessGrant, name: string, row: hero_router/remoting/RemoteRouter, relabel: bool) = call hero_router.remoting.access_grant_set(data=data)
+    remote
+    on ok
+        set drawer_error = ""
+        toast ok ("Rules of " + name + " saved")
+        reload views
+        if relabel: save_label(data=row)
+    on err: set drawer_error = err.message
+
+action put_role(v: hero_router/remoting/RemoteView, admin: bool) = call hero_router.remoting.access_grant_set(data=regrant(grant_of(v), admin, rules_now(v), grant_of(v).?note.orValue("")))
+    remote
+    confirm {title=(admin ? "Make " + shown(v) + " an admin?" : "Make " + shown(v) + " a peer?"), effect=(admin ? "It may then do everything on this router, from its own. Its rules are kept, and count again once it is a peer." : "It may then call only what its rules match: " + (rules_now(v).size() == 0 ? "nothing" : rules_now(v).map(x, rule_line(x)).join(", ")) + "."), object=[["Key", shown(v)], ["Public key", short(v.remote.pubkey)]], verb=(admin ? "Make admin" : "Make peer"), tone=(admin ? "primary" : "danger")}
+    on ok
+        toast ok (shown(v) + (admin ? " is an admin" : " is a peer"))
+        reload views
+    on err: toast error err.message
+
+action remove(sid: string, name: string, pubkey: string) = call hero_router.remoting.access_grant_delete(sid=sid)
+    remote
+    confirm {title="Remove the key " + name + "?", effect="Its grant goes: its calls are refused from now on. Its name in Remotes, if it has one, stays (remove it there to forget the key).", object=[["Key", name], ["Public key", short(pubkey)]], verb="Remove"}
+    on ok
+        set open = ""
+        toast ok ("Removed " + name)
+        reload views
+    on err: toast error err.message
+
+# Everything about one key (ROUTER-ACL-R38): drafts start from the row, one Save.
+component KeyDrawer(v: hero_router/remoting/RemoteView, can_write: bool = true, busy: bool = false, error: string = "")
+    event close()
+    event save(grant: hero_router/remoting/AccessGrant, row: hero_router/remoting/RemoteRouter, relabel: bool)
+    event remove()
+    fn star(s: string) -> string = s == "" ? "*" : s
+    fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+    fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+    fn method_of(xs: [string]) -> string = xs.size() > 2 ? star(xs.slice(2, xs.size()).join("/")) : "*"
+    fn rules_of(text: string) -> [hero_router/remoting/AccessRule] = text.split("\n").map(l, l.trim()).filter(l, l != "").map(l, {service=star(nth(cut(l), 0)), domain=star(nth(cut(l), 1)), method=method_of(cut(l))})
+    fn rule_line(r: hero_router/remoting/AccessRule) -> string = star(r.service) + "/" + star(r.domain) + "/" + star(r.method)
+    fn regrant(g: hero_router/remoting/AccessGrant, admin: bool, rules: [hero_router/remoting/AccessRule], note: string) -> hero_router/remoting/AccessGrant = has(g.sid) ? (has(g.expires_at) ? {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), expires_at=g.expires_at, note=note} : {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), note=note}) : {subject=g.subject, admin=admin, access=rules, note=note}
+    state d_role: string = (v.admin ? "admin" : "peer")
+    state d_rules: string = v.?grant.?access.orValue([]).map(r, rule_line(r)).join("\n")
+    state d_label: string = v.remote.?label.orValue("")
+    state d_note: string = v.?grant.?note.orValue(v.remote.?note.orValue(""))
+    let g = v.?grant.orValue({subject=v.remote.pubkey, admin=false, access=[]})
+    query detail = hero_router.usage.usage_detail(q={pubkey=v.remote.pubkey, direction="in"})
+        remote
+    let has_row = v.remote.?sid.hasValue()
+    let has_grant = v.?grant.hasValue()
+    let name = v.remote.name != "" ? v.remote.name : v.remote.pubkey.substring(0, 8)
+    let k = v.remote.pubkey
+    let t_calls = detail.?value.?key.?total.?calls.orValue(0)
+    let t_denied = detail.?value.?key.?total.?denied.orValue(0)
+    let t_errors = detail.?value.?key.?total.?errors.orValue(0)
+    Drawer name open=true width=600
+        on close: emit close()
+        Column gap=3
+            Row gap=2 align=center wrap=true
+                Text ((v.remote.?label.orValue("") != "" ? v.remote.?label.orValue("") + " · " : "") + "key") tone=mut
+                ShortId k keep=12
+                CopyButton k label="Copy key" what=("the key of " + name) icon=true size=sm
+                Pill (v.from_env ? "admin (set at start)" : d_role) tone=(d_role == "admin" ? "primary" : "neutral")
+            if v.remote.name != "" && has_row
+                Row gap=1 align=center wrap=true
+                    Text "also named as a remote:" tone=mut size=12
+                    Link (v.remote.name + (v.?state.?reachable.orValue(false) ? " (reachable)" : v.?state.hasValue() ? " (unreachable)" : ""))
+                        on click: go remotes(open=v.remote.name)
+            if v.from_env
+                Note "This key is in ADMINS, set when the router started: it is an admin for this run whatever its grant says, and cannot be removed from here."
+            if has_grant && g.?granted_by.orValue("") in ["router", "users"]
+                Text ("Granted by " + (g.?granted_by.orValue("") == "router" ? "pairing or an invite" : "a user's device") + (g.?device.orValue("") != "" ? " from " + g.?device.orValue("") : "") + (g.?expires_at.hasValue() ? " · expires" : "")) tone=mut size=14
+            if !has_row
+                Note "This key has no name here: it may call what its grant allows, and this router cannot call it. Name it in Remotes to label it."
+            Field "Role"
+                Segmented ["peer", "admin"] labels=["Peer: rules below", "Admin: everything"] value<=>d_role
+            Field "May call, one rule per line: service/domain/method"
+                TextArea value<=>d_rules rows=5 mono=true placeholder="hero_proc/jobs/*_get"
+            RulesEditor pubkey=k admin=(d_role == "admin") text=d_rules
+            Section "Calls in the last 48 h"
+            if detail.loading && !detail.?value.hasValue()
+                Skeleton rows=2
+            elif !detail.?value.hasValue()
+                Text "No calls in the last 48 h." tone=mut
+            else
+                Row gap=2 align=center wrap=true
+                    Text (string(t_calls) + " calls · " + string(t_denied) + " denied · " + string(t_errors) + " errors · last") tone=mut
+                    Time detail.?value.?key.?last_seen.orValue(0)
+                HourBars detail.?value.?hours.orValue([])
+            Link "Show usage of this key"
+                on click: go usage(open=k)
+            Section "Label and note"
+            if has_row
+                TextInput value<=>d_label placeholder="Hero Navigator on this machine" label="Label"
+            Field "Note (only you see it)"
+                TextArea value<=>d_note rows=2
+            if error != ""
+                LoadError text=error title="The router refused the change" method="hero_router.remoting.access_grant_set"
+            if !can_write
+                Text "only admins may change this" tone=mut
+        slot actions
+            FormActions
+                Button "Cancel"
+                    on click: emit close()
+                Button "Save rules" tone=primary disabled=(!can_write || v.from_env || busy)
+                    on click: emit save(grant=regrant(g, d_role == "admin", rules_of(d_rules), d_note.trim()), row={sid=v.remote.?sid.orValue("0000"), name=v.remote.name, pubkey=k, label=d_label.trim(), description=v.remote.?description.orValue(""), note=v.remote.?note.orValue(""), services=v.remote.?services.orValue([]), ui_source_local=v.remote.ui_source_local}, relabel=(has_row && d_label.trim() != v.remote.?label.orValue("")))
+                slot danger
+                    Button "Remove key…" tone=danger disabled=(!can_write || !has_grant || v.from_env)
+                        on click: emit remove()
+
+RouterFrame area="access" tab="keys" crumbs=(open == "" ? [{label="Access", to="access"}, {label="Keys", to=""}] : [{label="Access", to="access"}, {label="Keys", to="keys"}, {label=picked.map(v, shown(v)).first().orValue(short(open)), to=""}])
+    PageHead "Keys" sub=("Keys that may call this router over Mycelium · " + string(size(key_rows)) + (size(key_rows) == 1 ? " key · " : " keys · ") + string(admins_n) + (admins_n == 1 ? " admin" : " admins"))
+        if !can_write && me_role != ""
+            Text "only admins may change this" tone=mut size=12
+        Button "Add key" tone=primary disabled=(!can_write)
+            on click
+                set form_error = ""
+                set dialog = "add"
+    if size(refused_rows) > 0
+        Banner (string(size(refused_rows)) + (size(refused_rows) == 1 ? " key was" : " keys were") + " refused " + string(refused_times) + " times in the last 48 h.") tone=warning action="Review refusals"
+            on action: go usage(view="denied")
+    LoadError of=views title="Could not load the keys" method="hero_router.remoting.remote_view_list" retry=true
+        on retry: reload views
+    Row gap=2 align=center wrap=true
+        Chip ("All " + string(size(found))) on=(role == "all")
+            on click: set role = "all"
+        Chip ("Admins " + string(found.filter(v, role_of(v) == "admin").size())) on=(role == "admin")
+            on click: set role = "admin"
+        Chip ("Peers " + string(found.filter(v, role_of(v) == "peer").size())) on=(role == "peer")
+            on click: set role = "peer"
+        Spacer
+        TextInput value<=>find placeholder="Name, key or rule" label="Name, key or rule"
+    if views.loading && !views.?value.hasValue()
+        Skeleton rows=4
+    else
+        Table listed as v key=v.remote.pubkey search=false selected=open page_size=50
+            on select: set open = key
+            Col "Name"
+                Column gap=0
+                    El shown(v) tag="b"
+                    if lab(v.remote) != ""
+                        Text lab(v.remote) tone=mut size=14
+            Col "Key" width="120px"
+                ShortId v.remote.pubkey keep=10
+            Col "Role" width="110px" by=role_of(v)
+                Pill (v.from_env ? "admin · at start" : role_of(v)) tone=(role_of(v) == "admin" ? "primary" : role_of(v) == "directory" ? "info" : "neutral")
+            Col "Rules" by=rules_text(v)
+                El title=rules_text(v) tag="span"
+                    Text (is_admin(v) ? "everything" : rules_now(v).size() == 0 ? "nothing" : rule_line(rules_now(v).first().orValue({service="", domain="", method=""})) + (rules_now(v).size() > 1 ? " +" + string(rules_now(v).size() - 1) + " more" : "")) mono=(!is_admin(v)) size=14 tone=(is_admin(v) ? "mut" : "text")
+            Col "Calls 48 h" width="95px" by=v.?usage_in.?calls.orValue(0) align="right"
+                Text string(v.?usage_in.?calls.orValue(0))
+            Col "Denied" width="80px" by=v.?usage_in.?denied.orValue(0) align="right"
+                Text (v.?usage_in.?denied.orValue(0) > 0 ? string(v.?usage_in.?denied.orValue(0)) + " denied" : "0") tone=(v.?usage_in.?denied.orValue(0) > 0 ? "danger" : "text")
+            Col "Last seen" width="110px" by=v.?last_seen.orValue(0)
+                Time v.?last_seen.orValue(0)
+            Col "Also a remote" width="150px" sort=false
+                if v.remote.name != "" && v.remote.?sid.hasValue()
+                    Link ("remote: " + v.remote.name)
+                        on click: go remotes(open=v.remote.name)
+            Col "" width="60px" sort=false
+                MenuButton "⋯" size=sm title=("Actions for key " + shown(v))
+                    menu
+                        MenuItem "Open details"
+                            on click: set open = v.remote.pubkey
+                        MenuItem "Edit rules…" disabled=(!can_write)
+                            on click: set open = v.remote.pubkey
+                        MenuItem "Test a call…"
+                            on click: set open = v.remote.pubkey
+                        if !is_admin(v)
+                            MenuItem "Make admin" disabled=(!can_write)
+                                on click: put_role(v=v, admin=true)
+                        else
+                            MenuItem (v.from_env ? "Make peer (set at start)" : "Make peer") disabled=(!can_write || v.from_env || !v.?grant.hasValue())
+                                on click: put_role(v=v, admin=false)
+                        MenuItem "Show usage"
+                            on click: go usage(open=v.remote.pubkey)
+                        if v.remote.name != "" && v.remote.?sid.hasValue()
+                            MenuItem ("Open as remote: " + v.remote.name)
+                                on click: go remotes(open=v.remote.name)
+                        MenuItem "Copy key"
+                            on click
+                                copy v.remote.pubkey
+                                toast ("Copied the key of " + shown(v))
+                        MenuSeparator
+                        MenuItem "Remove key…" tone=danger disabled=(!can_write || v.from_env || !v.?grant.hasValue())
+                            on click: remove(sid=(has(v.grant) && has(v.grant.sid) ? string(v.grant.sid) : ""), name=shown(v), pubkey=v.remote.pubkey)
+            empty
+                EmptyState (size(key_rows) == 0 ? "No key may call this router yet. Add a key to let another router call chosen services." : "No key matches " + find)
+    for v in picked key v.remote.pubkey max 1
+        KeyDrawer v=v can_write=can_write busy=save_key.running error=drawer_error
+            on close
+                set open = ""
+                set drawer_error = ""
+            on save: save_key(data=grant, name=shown(v), row=row, relabel=relabel)
+            on remove: remove(sid=(has(v.grant) && has(v.grant.sid) ? string(v.grant.sid) : ""), name=shown(v), pubkey=v.remote.pubkey)
+    if dialog == "add"
+        AddKeyDialog admin_only=false views=rows error=form_error busy=(put.running || name_key.running)
+            on close: set dialog = ""
+            on add: put(data={subject=key, admin=admin, access=rules_of(text)}, name=name, done=("Added the key " + name))
+            on merge: put(data=merged(grant_of(view), admin, rules_of(text)), name="", done=("Updated " + shown(view)))

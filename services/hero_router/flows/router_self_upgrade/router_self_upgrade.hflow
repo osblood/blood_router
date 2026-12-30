@@ -1,0 +1,51 @@
+# Self-upgrade hero_router on Linux: contact the remote build farm orchestrator
+# to reuse or build the latest commit on the target channel, then hand off the
+# local binary download, install, and restart to hero_system_sal so the op
+# survives hero_router restarting.
+flow router_self_upgrade "Self-upgrade hero_router from the build farm"
+folder hero_router
+tags upgrade, admin, router
+on_failure fail_fast
+
+# Router repository (owner/repo).
+input repo: string = 'lhumina_code/hero_router'
+# Release channel / branch to build and download from.
+input channel: string = 'development'
+# Target Linux musl platform (linux-musl-x86_64 or linux-musl-arm64).
+input platform: string = 'linux-musl-x86_64'
+# Force a fresh build even when the build farm already has one for HEAD.
+input force: bool = false
+
+# Contact the remote build farm: reuses an existing done build or starts one.
+started = hero_build_orchestration.build.build_remote(req={repo=repo, branch=channel, platforms=[platform], profile='release', force=force})
+    node build_farm
+    timeout 60s
+
+build_sid: string = started.filter(b, has(b.sid)).map(b, b.sid).join('')
+
+# Wait until the build is ready in the drop pool.
+current = hero_build_orchestration.build.build_status(sid=build_sid)
+    node build_farm
+
+loop
+    max 360
+    delay 5s
+current = hero_build_orchestration.build.build_status(sid=build_sid)
+    node build_farm
+until current.state == 'done' or current.state == 'failed' or current.state == 'cancelled'
+
+build_ok = current.state == 'done' ? 'done' : string(int('build failed for ' + repo + ': ' + current.?error.orValue('')))
+
+# Hand off local download, binary install, and restart to hero_system_sal.
+# Because hero_router itself restarts, the flow finishes once hero_system_sal owns the op.
+install_op = hero_system_sal.install.release_install(req={repo=repo, channel=channel, start=true, restart=true, op={title='hero_router_self_upgrade', tags=['upgrade', 'hero_router']}})
+    node local
+    after build_ok
+    no retry
+
+output repo
+output channel
+output platform
+output build_sid
+output reused = current.?reused.orValue(false)
+output op_id = install_op.op_id

@@ -1,0 +1,12 @@
+# hero_router.lazy — internal KvTable storage types
+
+# Persisted sleep state (internal)
+LazyState = {
+  sleeping:     [str]       # routed service names asleep/waking
+  last_request: {str: i64}  # service -> epoch s
+}
+
+# Last request time of a node (internal)
+NodeActivity = {
+  last_request: i64  # epoch s
+}

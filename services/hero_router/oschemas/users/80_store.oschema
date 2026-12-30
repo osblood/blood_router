@@ -1,0 +1,22 @@
+# hero_router.users — internal KvTable storage types
+
+# A user_connect proof from a router key whose user has no row here (internal).
+# Table users.device_proof, keyed by the router key. Checked again at every start.
+DeviceProof = {
+  user_key:     str   # 40-hex master fingerprint (lowercase) the proof named
+  working_key:  str   # 40-hex fingerprint of the working key that signed (lowercase)
+  until?:       i64   # epoch s the working key's approval runs out; ?=no expiry
+  certificate:  str   # armored certificate as presented: the master and the working key's binding
+  statement:    str   # the signed connect statement, exactly as presented
+  signature:    str   # armored detached signature over the statement by the working key
+  presented_at: i64   # epoch s this router last accepted the proof
+}
+
+# A device a person removed (internal): user_connect refuses it until it is
+# paired again. Table users.device_revocation, keyed by <user_key>/<router_key>.
+DeviceRevocation = {
+  user_key:     str   # 40-hex master fingerprint (lowercase) that removed the device
+  router_key:   str   # 64-hex router key of the removed device (lowercase)
+  working_key?: str   # 40-hex fingerprint of the working key it held (lowercase); blocked too
+  revoked_at:   i64   # epoch s of the removal
+}

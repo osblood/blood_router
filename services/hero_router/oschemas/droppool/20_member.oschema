@@ -1,0 +1,26 @@
+# hero_router.droppool — Member, MemberView & NodeQuota
+
+# Member [rootobject]
+# Pool nodes only; _set/_delete admin-gated (last admin/pool_node protected).
+Member = {
+  pool:            str @index  # pool name
+  key:             str @index  # 64-hex router key; unique per pool
+  roles:           Roles       # all false=remove; pool_node=true sends invite
+  label?:          str
+  node_state?:     NodeState   # set when roles.pool_node=true
+  invite_expires?: otime       # 7d after role_set while invited
+}
+
+# Member with storage figures
+MemberView = {
+  member:         Member  # the member
+  quota_mbytes?:  u64     # MiB; ?=not pool node
+  stored_mbytes?: u64     # MiB; ?=not pool node
+  last_seen?:     otime
+}
+
+# Storage a pool node offers to a pool
+NodeQuota = {
+  pool:   str  # pool name
+  mbytes: u64  # MiB; 0=index only, no new drops
+}

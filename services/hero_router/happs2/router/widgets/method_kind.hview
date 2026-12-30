@@ -1,0 +1,18 @@
+# Whether an RPC method only reads, from the words of its name: the one rule
+# of Code and Router (#124). A word that writes (set, start, checkout, ...),
+# or no word that reads (get, list, logs, ...), means it changes data;
+# `wipe_*`, `reboot`, `shutdown`, `*_purge` are irreversible; `*_stop_all`,
+# `*_delete_matching`, `*_stop_matching`, `services_*_all` are bulk. A view
+# cannot share a `fn` (#134): this draws nothing and raises `kinds` for
+# `names` ("domain.method" or "method"), again whenever they change.
+# Code and Router each carry this file: tests/method_kinds_shared.rs keeps them the same.
+component MethodKinds(names: [string])
+    event kinds(list: [{name: string, kind: string}])
+    fn writes(m: string) -> bool = m.split("_").exists(w, w in ["set", "delete", "create", "add", "remove", "start", "stop", "restart", "kill", "wipe", "reboot", "shutdown", "purge", "update", "upgrade", "clear", "cancel", "submit", "insert", "rotate", "reset", "apply", "seed", "write", "put", "move", "rename", "register", "deregister", "install", "uninstall", "build", "deploy", "evict", "sleep", "wake", "enable", "disable", "grant", "revoke", "import", "send", "reply", "receive", "accept", "decline", "destroy", "join", "leave", "prune", "scan", "sync", "rescan", "drop", "push", "pull", "merge", "commit", "checkout", "restore", "prepare", "edit", "save", "upload", "generate", "handover", "ack", "pause", "resume", "retry", "trigger", "attach", "detach", "resize", "connect", "disconnect", "login", "logout", "pin", "unpin", "approve", "reject", "archive", "unarchive", "lock", "unlock", "flush", "compact", "vacuum", "backup", "exec", "invoke", "ask", "speak", "transcribe", "forget", "assign", "unassign", "patch", "replace", "init", "spawn", "exit", "terminate", "abort", "fire", "emit", "notify", "bind", "unbind", "mount", "unmount", "repair", "fix", "migrate", "configure", "clone", "copy", "close", "hide", "unhide", "publish", "rebuild", "renew", "reorder", "switch", "takeover", "park", "tick", "act", "bulk", "buildinstall", "buildrestart", "unwatch"])
+    fn reads(m: string) -> bool = m.split("_").exists(w, w in ["get", "list", "find", "exists", "page", "info", "status", "discover", "count", "search", "check", "stats", "ping", "query", "tail", "sources", "children", "describe", "version", "health", "whoami", "schema", "openrpc", "markdown", "html", "lines", "watch", "stream", "plan", "resolve", "match", "preview", "diff", "show", "read", "view", "summary", "totals", "brief", "history", "lookup", "stat", "verify", "validate", "export", "performance", "metrics", "usage", "catalog", "interface", "instructions", "code", "client", "naked", "spec", "events", "follow", "explain", "why", "blocked", "dependents", "full", "exist", "has", "is", "test", "probe", "overview", "dump", "inspect", "current", "latest", "which", "where", "state", "states", "running", "list_full", "mine", "report", "tree", "branches", "url", "logs", "definition", "scope", "endpoints", "registered", "types", "elements", "conflicts", "meta", "explorer", "estimate", "grep", "slides", "heads", "coderoot", "artifacts", "infocheck"])
+    fn kind(m: string) -> string = (m.startsWith("wipe") || m in ["reboot", "shutdown"] || m.endsWith("_purge") || m.startsWith("purge")) ? "irreversible" : (m.endsWith("_stop_all") || m.endsWith("_delete_matching") || m.endsWith("_stop_matching") || (m.startsWith("services_") && m.endsWith("_all"))) ? "bulk" : (writes(m) || !reads(m)) ? "writes" : "read"
+    state sent: [string] = ["?"]
+    every 200ms
+        if sent != names: emit kinds(list=names.map(n, {name=n, kind=kind(n.split(".").last().orValue(n))}))
+        if sent != names: set sent = names
+    El tag="span" style="display:none"

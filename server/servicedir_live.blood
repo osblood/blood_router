@@ -1,0 +1,29 @@
+/// What the domain `servicedir` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.servicedir
+
+pub layer ServicedirApi.Live: ServicedirApi {
+    fn catalog_get() -> CatalogResult fails { rpcbin.Fault } { rpcbin.not_made("catalog_get")? }
+    fn catalog_page(args: CatalogPageArgs) -> CatalogPage fails { rpcbin.Fault } { rpcbin.not_made("catalog_page")? }
+    fn entry_get(name: str) -> DirEntry fails { rpcbin.Fault } { rpcbin.not_made("entry_get")? }
+    fn tag_list() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("tag_list")? }
+    fn selector_resolve(selector: str) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("selector_resolve")? }
+    fn deployment_list() -> std.Vec<DeploymentEntry> fails { rpcbin.Fault } { rpcbin.not_made("deployment_list")? }
+    fn deployment_get(name: str) -> DeploymentEntry fails { rpcbin.Fault } { rpcbin.not_made("deployment_get")? }
+    fn catalog_refresh() -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_refresh")? }
+    fn detail_get(name: str) -> ServiceDetail fails { rpcbin.Fault } { rpcbin.not_made("detail_get")? }
+    fn stat_list(name: str) -> std.Vec<StatSample> fails { rpcbin.Fault } { rpcbin.not_made("stat_list")? }
+    fn currency_list(names: std.Vec<str>) -> std.Vec<ServiceCurrency> fails { rpcbin.Fault } { rpcbin.not_made("currency_list")? }
+    fn action_run(request: ActionRequest) -> str fails { rpcbin.Fault } { rpcbin.not_made("action_run")? }
+    fn active_run_list(name: str) -> std.Vec<ActiveRun> fails { rpcbin.Fault } { rpcbin.not_made("active_run_list")? }
+    fn job_list() -> std.Vec<JobStatus> fails { rpcbin.Fault } { rpcbin.not_made("job_list")? }
+    fn job_get(job_id: str) -> JobStatus fails { rpcbin.Fault } { rpcbin.not_made("job_get")? }
+    fn job_wait(req: JobWaitArgs) -> JobStatus fails { rpcbin.Fault } { rpcbin.not_made("job_wait")? }
+    fn job_cancel(job_id: str) fails { rpcbin.Fault } { rpcbin.not_made("job_cancel")? }
+    fn job_lines(cursor: JobCursor) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("job_lines")? }
+    fn job_watch(job_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("job_watch")? }
+    fn freshness_list(args: FreshnessArgs) -> std.Vec<ServiceFreshness> fails { rpcbin.Fault } { rpcbin.not_made("freshness_list")? }
+    fn ensure_run(req: EnsureRequest) -> str fails { rpcbin.Fault } { rpcbin.not_made("ensure_run")? }
+    fn ensure_get(job_id: str) -> EnsureReport fails { rpcbin.Fault } { rpcbin.not_made("ensure_get")? }
+    fn ensure_wait(req: JobWaitArgs) -> EnsureReport fails { rpcbin.Fault } { rpcbin.not_made("ensure_wait")? }
+    fn core_deps_status() -> std.Vec<CoreDepStatus> fails { rpcbin.Fault } { rpcbin.not_made("core_deps_status")? }
+}

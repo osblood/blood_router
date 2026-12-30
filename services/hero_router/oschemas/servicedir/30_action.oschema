@@ -1,0 +1,19 @@
+# hero_router.servicedir — action requests and job read/wait args
+
+# Run one lifecycle action on named services
+ActionRequest = {
+  names:  [str]       # DirEntry names, non-empty
+  action: ActionKind  # start, stop, restart or delete
+}
+
+# Wait for a job to finish
+JobWaitArgs = {
+  job_id:     str
+  timeout_ms: u32  # ms; 0=60000; max 3600000
+}
+
+# Position in a job's output lines
+JobCursor = {
+  job_id: str
+  since:  u32  # 0-based line index (last 4000 kept)
+}

@@ -1,0 +1,37 @@
+# hero_router.deployer — admin-only node, pool, stack, deploy & login RPCs
+
+service Deployer {
+  version:     "0.1.0"
+  description: "Bootstrap nodes over SSH/containers, manage warm pools, ask nodes to install service stacks, and open node logins."
+
+  # ── nodes ──────────────────────────────────────────────────────────────────
+  deploy_node_add(req: NodeAdd)                -> NodeAddResult     # ASYNC bootstrap unless bootstrap=false
+  deploy_node_update(req: NodeUpdate)          -> DeployNode        # change ssh host or labels; ?=keep
+  deploy_node_bootstrap(target: NodeSelector)  -> DeployRun         # admin; make a node a Hero (hero_image over SSH, or its container) in the background
+  deploy_node_repair(target: NodeSelector)     -> DeployRun         # ASYNC; preserves services
+  deploy_node_probe(target: NodeSelector)      -> [DeployNode]      # SLOW; updates state/platform/probed_at
+  deploy_node_stop(name: str)                  -> bool              # stop a handed node's container on its parent; false=already stopped
+  deploy_node_remove(req: NodeRemove)                               # SLOW if purge=true
+  deploy_node_claim(req: NodeClaim)            -> NodeClaimResult   # SLOW; takes warm pool node or adds fresh
+  deploy_node_warm()                           -> NodeWarmResult    # top up warm pools to demand; returns counts
+  deploy_parent_check(parent: str)             -> ParentEngineInfo  # check hero_system_sal & container engine on local or remote router
+
+  # ── warm pools ─────────────────────────────────────────────────────────────
+  deploy_pool_configure(req: PoolSet)          -> PoolInfo    # create or resize a warm pool
+  deploy_pool_remove(req: PoolDelete)                         # delete a warm pool
+  deploy_pool_status()                         -> [PoolInfo]  # all warm pools with ready/booting counts
+
+  # ── stacks ─────────────────────────────────────────────────────────────────
+  stack_list()                                 -> [StackInfo]  # stored and lab-known stacks
+  stack_resolve(stack: str)                    -> StackInfo    # expand a stack name into repos and report unresolved selectors
+
+  # ── deploy ─────────────────────────────────────────────────────────────────
+  deploy(req: DeployReq)                       -> DeployRun     # ASYNC→deploy_status; each node installs the stack itself (one hero_proc job there)
+  deploy_stop(req: DeployStop)                 -> DeployRun     # admin; stop a stack's services on nodes, keeping hero_router up; ASYNC→deploy_status
+  deploy_status(sid: str)                      -> DeployStatus  # sid=DeployRecord.sid
+  deploy_forget(sid: str)                                       # stops the node jobs and the local run, deletes the DeployRecord
+
+  # ── login ──────────────────────────────────────────────────────────────────
+  deploy_node_login(req: LoginReq)             -> [LoginInfo]  # peer link or SSH forward to the node's hero_proc UI
+  deploy_node_logout(req: LogoutReq)                           # close a login opened by deploy_node_login
+}

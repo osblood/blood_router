@@ -1,0 +1,1009 @@
+# The API tabs of one service (ROUTER-API-S02 … S07): Playground, Connect,
+# Docs, Diagnostics, Performance and Logs. Each takes the service's id
+# (`hero_proc`) and asks whichever router the app is looking at (`remote`;
+# `rpc(...)` always follows the node).
+#
+# Whether a method changes state is the one rule of `MethodKinds`
+# (widgets/method_kind), shared with the Code app (ROUTER-API-R15, R28, R42).
+
+import "widgets/method_kind"
+
+use hero_router.catalog
+use hero_router.codegen
+use hero_router.services
+use hero_router.router
+use hero_proc.logs
+
+# The class of a method as a pill: read, writes, bulk, irreversible.
+component MethodClass(cls: string)
+    Pill cls tone=(cls == "irreversible" ? "danger" : cls == "bulk" ? "warning" : cls == "writes" ? "info" : "neutral")
+
+# The methods of one domain in the picker, with their summary and class.
+component DomainMethods(service: string, domain: string, find: string = "", picked: string = "", total: int = 0, kinds: [{name: string, kind: string}] = [])
+    event pick(name: string)
+    query methods = hero_router.catalog.catalog_method_list(dom={location="local", service=service, domain=domain})
+        remote
+    let word = find.trim().lowerAscii()
+    let rows = methods.?value.orValue([]).filter(m, word == "" || m.method.lowerAscii().contains(word)).map(m, {name=m.method, summary=m.?summary.orValue(""), cls=kinds.filter(k, k.name == m.method).map(k, k.kind).first().orValue("read")})
+    Column gap=0
+        if word == "" || size(rows) > 0
+            El (domain.upperAscii() + " · " + string(word == "" ? total : size(rows))) tag="div" class="mut" style="font-size:11px;font-weight:600;letter-spacing:0.04em;padding:8px 4px 2px 4px"
+        if methods.loading && size(rows) == 0 && word == ""
+            Skeleton rows=3
+        for r in rows key r.name max 250
+            El tag="button" class=(picked == domain + "." + r.name ? "ni on" : "ni") label=(domain + "." + r.name) title=(domain + "." + r.name + (r.summary != "" ? ": " + r.summary : ""))
+                on click: emit pick(name=domain + "." + r.name)
+                El r.name tag="span" style="font-family:monospace;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1"
+                if r.cls != "read"
+                    MethodClass r.cls
+
+# Pick a method: a domain, a filter, the methods grouped by domain with the
+# count of those that change state (ROUTER-API-R12).
+component MethodPicker(service: string, picked: string = "", kinds: [{name: string, kind: string}] = [])
+    event pick(name: string)
+    state dom: string = ""
+    state find: string = ""
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=service})
+        remote
+    let doms = domains.?value.orValue([])
+    let names = doms.map(d, d.methods).flatten()
+    let changing = size(kinds.filter(k, k.kind != "read"))
+    let shown = doms.filter(d, dom == "" || d.domain == dom)
+    Column gap=2
+        Select ([""] + doms.map(d, d.domain)) labels=(["All domains · " + string(size(doms))] + doms.map(d, d.domain + " · " + string(size(d.methods)))) value<=>dom width="100%"
+        # Raised over the list scrolled under it, so it keeps its taps (#29).
+        El style="display:flex;flex-direction:column;position:relative;z-index:2"
+            TextInput value<=>find placeholder="Filter methods"
+        Text (string(size(names)) + " methods · " + (size(kinds) == 0 && size(names) > 0 ? "…" : string(changing)) + " change state") tone=mut size=14
+        LoadError of=domains title="Could not load the domains" method="hero_router.catalog.catalog_domain_list" retry=true
+            on retry: reload domains
+        if domains.loading && size(doms) == 0
+            Skeleton rows=8
+        Scroll max_height="680px"
+            Column gap=0
+                for d in shown key d.domain max 60
+                    DomainMethods service domain=d.domain find=find picked=picked total=size(d.methods) kinds=kinds
+                        on pick: emit pick(name=name)
+
+# Call a method by hand (ROUTER-API-S02): its template from the schema,
+# Send (asking first for a method that writes), the answer or the error,
+# copy as curl, JS, Python or hflow, and the calls of this session.
+component ServicePlayground(svc: string)
+    bind method: string = ""
+    bind params: string = ""
+    let node = ui.node == "" ? "local" : ui.node
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=svc})
+        remote
+    query listeners = hero_router.router.router_status()
+        remote
+    let doms = domains.?value.orValue([])
+    let mdom = method.contains(".") ? method.split(".").first().orValue("") : doms.filter(d, method in d.methods).map(d, d.domain).first().orValue("")
+    let mname = method.contains(".") ? method.split(".").last().orValue("") : method
+    let full = mdom + "." + mname
+    query detail = hero_router.catalog.catalog_method_get(m={location="local", service=svc, domain=mdom, method=mname})
+        remote
+        when mdom != "" && mname != ""
+    let req = detail.?value.?params.orValue([]).filter(p, p.required)
+    let template = "{" + req.map(p, "\"" + p.name + "\": " + (p.schema.endsWith("\"type\":\"string\"}") ? "\"\"" : p.schema.endsWith("\"type\":\"integer\"}") || p.schema.endsWith("\"type\":\"number\"}") ? "0" : p.schema.endsWith("\"type\":\"boolean\"}") ? "false" : p.schema.endsWith("\"type\":\"array\"}") ? "[]" : "{}")).join(", ") + "}"
+    let text = params != "" ? params : template
+    state kinds: [{name: string, kind: string}] = []
+    let kind = kinds.filter(k, k.name == mname).map(k, k.kind).first().orValue("")
+    let cls = kind == "" ? "writes" : kind
+    let severe = cls in ["irreversible", "bulk"]
+    let infra = svc in ["hero_proc", "hero_router", "hero_db"]
+    let route = "/" + node + "/" + svc + "/api/" + mdom + "/rpc"
+    let port = listeners.?value.?tcp_listeners.orValue([]).map(l, l.split(":").last().orValue("9988")).first().orValue("9988")
+    let origin = "http://127.0.0.1:" + port
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + mname + "\",\"params\":" + text + "}"
+    let suggested = doms.map(d, d.methods.filter(m, m in ["ping", "info", "stats", "version_get", "router_status", "status"]).map(m, d.domain + "." + m)).flatten()
+    state out: string = ""
+    state took: int = 0
+    state code: int = 0
+    state emsg: string = ""
+    state sent_at: int = 0
+    state sent: string = ""
+    state bad_line: int = 0
+    state history: [{method: string, params: string, ok: bool, code: int, ms: int, at: int}] = []
+    action send_read = rpc(service=svc, domain=mdom, method=mname, params=text)
+        on ok
+            set out = result
+            set took = elapsed
+            set code = 0
+            set emsg = ""
+            set bad_line = 0
+            set sent_at = int(ui.now)
+            set sent = full
+            set history = ([{method=full, params=text, ok=true, code=0, ms=elapsed, at=int(ui.now)}] + history).slice(0, math.least(size(history) + 1, 20))
+        on err
+            if err.code == -32700 && err.message.startsWith("The params are not JSON"): set bad_line = int(err.message.split("line ").last().orValue("1").split(" ").first().orValue("1"))
+            if err.code == -32700 && err.message.startsWith("The params are not JSON"): set emsg = err.message
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set history = ([{method=full, params=text, ok=false, code=err.code, ms=0, at=int(ui.now)}] + history).slice(0, math.least(size(history) + 1, 20))
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set code = (err.code == 0 ? -1 : err.code)
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set emsg = err.message
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set out = ""
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set took = 0
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set sent_at = int(ui.now)
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set sent = full
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set bad_line = 0
+    action send_write = rpc(service=svc, domain=mdom, method=mname, params=text)
+        confirm {title="Call " + full + " on " + svc + "?", effect=(cls == "irreversible" ? mname + " cannot be undone. " : cls == "bulk" ? mname + " acts on many objects at once. " : mname + " changes state on " + svc + ". ") + detail.?value.?summary.orValue(""), object=[["Call", svc + " " + full], ["Params", text]], verb=("Call " + mname), type=(severe ? mname : ""), twice=infra}
+        on ok
+            set out = result
+            set took = elapsed
+            set code = 0
+            set emsg = ""
+            set bad_line = 0
+            set sent_at = int(ui.now)
+            set sent = full
+            set history = ([{method=full, params=text, ok=true, code=0, ms=elapsed, at=int(ui.now)}] + history).slice(0, math.least(size(history) + 1, 20))
+        on err
+            if err.code == -32700 && err.message.startsWith("The params are not JSON"): set bad_line = int(err.message.split("line ").last().orValue("1").split(" ").first().orValue("1"))
+            if err.code == -32700 && err.message.startsWith("The params are not JSON"): set emsg = err.message
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set history = ([{method=full, params=text, ok=false, code=err.code, ms=0, at=int(ui.now)}] + history).slice(0, math.least(size(history) + 1, 20))
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set code = (err.code == 0 ? -1 : err.code)
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set emsg = err.message
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set out = ""
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set took = 0
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set sent_at = int(ui.now)
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set sent = full
+            if !(err.code == -32700 && err.message.startsWith("The params are not JSON")): set bad_line = 0
+    # A narrow window (a phone) stacks the picker over the call.
+    let narrow = ui.width < 760
+    Row gap=4 align=start wrap=narrow
+        MethodKinds names=doms.map(d, d.methods).flatten()
+            on kinds: set kinds = list
+        Column gap=2 width=(narrow ? "100%" : "300px")
+            MethodPicker svc picked=full kinds=kinds
+                on pick
+                    set method = name
+                    set params = ""
+                    set bad_line = 0
+        Column gap=3 grow=1 width=(narrow ? "100%" : "auto")
+            if mname == ""
+                Card
+                    Column gap=2 align=center
+                        EmptyState "Pick a method on the left"
+                        Row gap=2 wrap=true
+                            for s in suggested key s max 3
+                                Link s
+                                    on click: set method = s
+            else
+                Row gap=2 align=center wrap=true
+                    El full tag="h3" style="margin:0;font-family:monospace"
+                    if kind != ""
+                        MethodClass cls
+                Text (detail.?value.?summary.orValue("") + (detail.?value.?output_schema.orValue("").contains("\"title\":\"") ? "  →  " + detail.?value.?output_schema.orValue("").split("\"title\":\"").last().orValue("").split("\"").first().orValue("") : "")) tone=mut
+                LoadError of=detail title="Could not load the method" method="hero_router.catalog.catalog_method_get" retry=true
+                    on retry: reload detail
+                Row gap=2 align=center wrap=true
+                    Text ("POST " + route) mono=true size=14
+                    Spacer
+                    Button "Reset"
+                        on click
+                            set params = ""
+                            set bad_line = 0
+                    MenuButton "Copy as" title="Copy the request as code"
+                        menu
+                            MenuItem "curl"
+                                on click: copy ("curl -s -X POST " + origin + route + " -H 'content-type: application/json' -d '" + body + "'")
+                            MenuItem "JavaScript"
+                                on click: copy ("const r = await fetch(\"" + origin + route + "\", {method: \"POST\", headers: {\"content-type\": \"application/json\"}, body: JSON.stringify(" + body + ")});\nconsole.log(await r.json());")
+                            MenuItem "Python"
+                                on click: copy ("import requests\nr = requests.post(\"" + origin + route + "\", json=" + body.replace("true", "True").replace("false", "False").replace("null", "None") + ")\nprint(r.json())")
+                            MenuItem "hflow"
+                                on click: copy ("r = " + svc + "." + mdom + "." + mname + "(" + req.map(p, p.name + "=" + (p.schema.endsWith("\"type\":\"string\"}") ? "\"\"" : p.schema.endsWith("\"type\":\"integer\"}") || p.schema.endsWith("\"type\":\"number\"}") ? "0" : p.schema.endsWith("\"type\":\"boolean\"}") ? "false" : p.schema.endsWith("\"type\":\"array\"}") ? "[]" : "{}")).join(", ") + ")\n# params as JSON: " + text)
+                    Button (cls == "read" ? "Send" : "Send…") tone=primary disabled=(send_read.running || send_write.running) busy=(send_read.running || send_write.running) busylabel="Sending…"
+                        on click
+                            if cls == "read": send_read()
+                            if cls != "read": send_write()
+                # The answer is under the params, often below the fold: its
+                # outcome is said here, where Send was pressed.
+                if sent == full && sent_at > 0
+                    Row gap=2 align=center
+                        if code == 0
+                            Pill "ok" tone=success
+                            Text (string(took) + " ms · the response is under the params") tone=mut size=14
+                        else
+                            Pill ("error " + string(code)) tone=danger
+                            Text (code == -32602 ? "Refused params: " + emsg : "Failed: the response under the params says why") tone=(code == -32602 ? "danger" : "mut") size=14
+                Tabs
+                    Tab "Params" value="params"
+                        Column gap=1
+                            CodeEditor value=text lang="json" height="180px" errors=(bad_line > 0 ? [bad_line] : [])
+                                on input: set params = value
+                            if bad_line > 0
+                                Text ("not valid JSON: " + emsg.replace("The params are not JSON: ", "") + ". Nothing was sent.") tone=danger size=14
+                            else
+                                Note ((size(req) > 0 ? "required: " + req.map(p, p.name).join(", ") : "no required parameter") + " · prefilled from the input schema")
+                    Tab "Input schema" value="input"
+                        CodeEditor value=detail.?value.?input_schema.orValue("") lang="json" readonly=true height="260px"
+                    Tab "Output schema" value="output"
+                        CodeEditor value=detail.?value.?output_schema.orValue("") lang="json" readonly=true height="260px"
+                    Tab "Description" value="description"
+                        Markdown (detail.?value.?description.orValue("") != "" ? detail.?value.?description.orValue("") : "No description.")
+                if sent != ""
+                    Card title="Response"
+                        Column gap=2
+                            Row gap=2 align=center wrap=true
+                                if code == 0
+                                    Pill "ok" tone=success
+                                else
+                                    Pill ("error " + string(code)) tone=danger
+                                Text (string(took) + " ms · " + node + " · " + sent) tone=mut size=14
+                                Time sent_at
+                                Spacer
+                                if code == 0
+                                    CopyButton out label="Copy result" what="the result" size=sm
+                            # Invalid params is the caller's to fix: the
+                            # service's own words say which, not "inside the app".
+                            if code == -32602
+                                Alert emsg title=(sent + " refused the params (-32602)") tone=danger
+                                Text "Fix them under Params and Send again." tone=mut size=14
+                            elif code != 0
+                                LoadError error={message=emsg, code=code, method=svc + "." + sent} title=("The call " + sent + " returned an error") node=node
+                            else
+                                CodeEditor value=out lang="json" readonly=true height="280px"
+            if size(history) > 0
+                Card title="This session"
+                    Table history as h key=(string(h.at) + h.method + string(h.ms)) search=false page_size=10
+                        on select
+                            set method = history.filter(x, string(x.at) + x.method + string(x.ms) == key).map(x, x.method).first().orValue(method)
+                            set params = history.filter(x, string(x.at) + x.method + string(x.ms) == key).map(x, x.params).first().orValue(params)
+                        Col "Method"
+                            Text h.method mono=true size=14
+                        Col "Result" width="120px"
+                            if h.ok
+                                Pill "ok" tone=success
+                            else
+                                Pill ("error " + string(h.code)) tone=danger
+                        Col "Time" width="90px" by=h.ms
+                            Text (string(h.ms) + " ms")
+                        Col "When" width="110px" by=h.at
+                            Time h.at
+
+# A generated document of the service, in a viewer: exactly as the router
+# serves it, to copy or download (ROUTER-API-R21). Only the document asked
+# for is fetched; the code generator's methods are calls, not reads.
+component DocViewer(svc: string, domain: string = "", kind: string = "", file: string = "")
+    let method = kind == "service_openrpc" ? "services.service_openrpc" : kind == "openrpc_spec" ? "catalog.catalog_domain_openrpc" : "codegen." + kind
+    let doc_lang = kind in ["openrpc_spec", "service_openrpc"] ? "json" : kind.endsWith("_instructions") || kind.endsWith("_instructions_naked") ? "markdown" : kind.startsWith("python_") || kind.startsWith("pyflow_") ? "pyflow" : kind.startsWith("js_") || kind.startsWith("jsflow_") ? "jsflow" : kind.startsWith("hflow_") ? "hflow" : "json"
+    let want = kind + "|" + domain
+    state text: string = ""
+    state failure: string = ""
+    state loaded: string = ""
+    action a_python_client = call hero_router.codegen.python_client(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_python_interface = call hero_router.codegen.python_interface(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_js_client = call hero_router.codegen.js_client(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_js_interface = call hero_router.codegen.js_interface(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_hflow_instructions = call hero_router.codegen.hflow_instructions(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_hflow_instructions_naked = call hero_router.codegen.hflow_instructions_naked(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_hflow_interface = call hero_router.codegen.hflow_interface(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_hflow_code = call hero_router.codegen.hflow_code(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_jsflow_instructions = call hero_router.codegen.jsflow_instructions(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_jsflow_instructions_naked = call hero_router.codegen.jsflow_instructions_naked(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_jsflow_interface = call hero_router.codegen.jsflow_interface(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_jsflow_code = call hero_router.codegen.jsflow_code(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_pyflow_instructions = call hero_router.codegen.pyflow_instructions(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_pyflow_instructions_naked = call hero_router.codegen.pyflow_instructions_naked(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_pyflow_interface = call hero_router.codegen.pyflow_interface(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_pyflow_code = call hero_router.codegen.pyflow_code(req={service=svc, domain=[domain].filter(d, d != "").first()})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_openrpc_spec = call hero_router.catalog.catalog_domain_openrpc(dom={location="local", service=svc, domain=domain})
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    action a_service_openrpc = call hero_router.services.service_openrpc(service_id=svc)
+        remote
+        on ok
+            set text = result
+            set failure = ""
+        on err: set failure = err.message
+    let busy = a_python_client.running || a_python_interface.running || a_js_client.running || a_js_interface.running || a_hflow_instructions.running || a_hflow_instructions_naked.running || a_hflow_interface.running || a_hflow_code.running || a_jsflow_instructions.running || a_jsflow_instructions_naked.running || a_jsflow_interface.running || a_jsflow_code.running || a_pyflow_instructions.running || a_pyflow_instructions_naked.running || a_pyflow_interface.running || a_pyflow_code.running || a_openrpc_spec.running || a_service_openrpc.running
+    every 200ms
+        if loaded != want: set text = ""
+        if loaded != want: set failure = ""
+        if loaded != want && kind == "python_client": a_python_client()
+        if loaded != want && kind == "python_interface": a_python_interface()
+        if loaded != want && kind == "js_client": a_js_client()
+        if loaded != want && kind == "js_interface": a_js_interface()
+        if loaded != want && kind == "hflow_instructions": a_hflow_instructions()
+        if loaded != want && kind == "hflow_instructions_naked": a_hflow_instructions_naked()
+        if loaded != want && kind == "hflow_interface": a_hflow_interface()
+        if loaded != want && kind == "hflow_code": a_hflow_code()
+        if loaded != want && kind == "jsflow_instructions": a_jsflow_instructions()
+        if loaded != want && kind == "jsflow_instructions_naked": a_jsflow_instructions_naked()
+        if loaded != want && kind == "jsflow_interface": a_jsflow_interface()
+        if loaded != want && kind == "jsflow_code": a_jsflow_code()
+        if loaded != want && kind == "pyflow_instructions": a_pyflow_instructions()
+        if loaded != want && kind == "pyflow_instructions_naked": a_pyflow_instructions_naked()
+        if loaded != want && kind == "pyflow_interface": a_pyflow_interface()
+        if loaded != want && kind == "pyflow_code": a_pyflow_code()
+        if loaded != want && kind == "openrpc_spec": a_openrpc_spec()
+        if loaded != want && kind == "service_openrpc": a_service_openrpc()
+        if loaded != want: set loaded = want
+    Column gap=2
+        Row gap=2 align=center wrap=true
+            Text (method + (domain != "" ? " · domain " + domain : " · all domains") + (text != "" ? " · " + string(size(text.split("\n"))) + " lines" : "")) tone=mut size=14 mono=true
+            Spacer
+            CopyButton text label="Copy" what=file size=sm
+            Download file text=text label="Download"
+        if failure != ""
+            LoadError error={message=failure, method="hero_router." + method} title=("Could not generate " + file)
+        elif text == ""
+            Skeleton rows=12
+        else
+            CodeEditor value=text lang=doc_lang readonly=true height="640px"
+
+# One generated document in a card: its name, View and the route it has.
+component DocRow(file: string)
+    event view()
+    Row gap=2 align=center
+        Text file mono=true size=14
+        Spacer
+        El "View" tag="button" class="btn sm" label=("View " + file)
+            on click: emit view()
+
+# A route or a command, with its Copy button (ROUTER-API-R20).
+component CopyLine(label: string, text: string)
+    Column gap=1
+        Text label tone=mut size=14
+        Row gap=2 align=center
+            El text tag="code" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1" title=text
+            CopyButton text label="Copy" what=label size=sm
+
+# Every way a program reaches the service (ROUTER-API-S03): OpenRPC, MCP,
+# the JS and Python clients and the flow documents, scoped by domain. The
+# MCP address and tool count are the gateway's own (`router.mcp_endpoint_list`, by
+# service id), seen from the node. The whole-service spec is
+# `services.service_openrpc`, in the viewer: no route serves it.
+component ServiceConnect(svc: string)
+    bind domain: string = ""
+    let node = ui.node == "" ? "local" : ui.node
+    state kind: string = ""
+    state file: string = ""
+    state flow: string = "hflow"
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=svc})
+        remote
+    query endpoints = hero_router.router.mcp_endpoint_list()
+        remote
+    query briefs = hero_router.services.service_brief_find(filter={query=svc})
+        remote
+    query listeners = hero_router.router.router_status()
+        remote
+    let doms = domains.?value.orValue([]).map(d, d.domain)
+    let port = listeners.?value.?tcp_listeners.orValue([]).map(l, l.split(":").last().orValue("9988")).first().orValue("9988")
+    let origin = "http://127.0.0.1:" + port
+    let base = origin + "/" + node + "/" + svc
+    let one = domain != "" ? domain : doms.first().orValue("")
+    let ep = endpoints.?value.orValue([]).filter(e, e.service_id == svc)
+    let tools = domain == "" ? ep.map(e, e.?tools_count.orValue(0)).first().orValue(0) : ep.map(e, e.?domain_tools.orValue([]).filter(t, t.domain == domain).map(t, t.tools_count).first().orValue(0)).first().orValue(0)
+    let methods = briefs.?value.orValue([]).filter(b, b.service_id == svc).map(b, b.methods_count).first().orValue(0)
+    let ep_url = ep.map(e, e.url).first().orValue("")
+    let mcp_url = ep_url.startsWith("/local/") ? origin + "/" + node + ep_url.substring(6) : base + "/mcp"
+    let flow_ext = flow == "hflow" ? ["interface.hflow", "code.hflow"] : flow == "jsflow" ? ["interface.d.ts", "code.jsflow"] : ["interface.pyi", "code.pyflow"]
+    Column gap=3
+        Row gap=3 align=center wrap=true
+            Text "Domain" tone=mut
+            Select ([""] + doms) labels=(["All domains"] + doms) value<=>domain width="220px"
+            Text ("Every address is through this router: " + base + "/…") tone=mut size=14
+        LoadError of=domains title="Could not list the domains" method="hero_router.catalog.catalog_domain_list" retry=true
+            on retry: reload domains
+        Grid columns=2 gap=3 min=340
+            Card title="OpenRPC"
+                Column gap=2
+                    Text (string(methods) + " methods · " + string(size(doms)) + " domains") tone=mut size=14
+                    CopyLine "Route of a domain" text=(base + "/api/" + one + "/rpc")
+                    DocRow "openrpc.json  (whole service)"
+                        on view
+                            set kind = "service_openrpc"
+                            set file = svc + ".openrpc.json"
+                    if domain != ""
+                        DocRow (domain + ".openrpc.json  (one domain)")
+                            on view
+                                set kind = "openrpc_spec"
+                                set file = svc + "." + domain + ".openrpc.json"
+                    Note ("Rust: the " + svc + "_sdk crate")
+            Card title=("MCP · " + string(tools) + " tools")
+                Column gap=2
+                    CopyLine "URL" text=mcp_url
+                    CopyLine "Claude Code" text=("claude mcp add --transport http " + svc + " " + mcp_url)
+                    if domain != ""
+                        CopyLine "One domain only" text=(mcp_url + "/" + domain)
+                    if node != "local"
+                        Note "The MCP gateway of a peer may not answer from here (ROUTER-MCP open question)."
+                    LoadError of=endpoints title="Could not read the MCP endpoints" method="hero_router.router.mcp_endpoint_list" retry=true
+                        on retry: reload endpoints
+            Card title="JavaScript"
+                Column gap=2
+                    DocRow "client.js"
+                        on view
+                            set kind = "js_client"
+                            set file = "client.js"
+                    DocRow "interface.js"
+                        on view
+                            set kind = "js_interface"
+                            set file = "interface.js"
+            Card title="Python"
+                Column gap=2
+                    DocRow "client.py"
+                        on view
+                            set kind = "python_client"
+                            set file = "client.py"
+                    DocRow "interface.py"
+                        on view
+                            set kind = "python_interface"
+                            set file = "interface.py"
+            Card title="Flows: steps an agent writes"
+                Column gap=2
+                    Segmented ["hflow", "jsflow", "pyflow"] value<=>flow
+                    Note "hdag, jsdag and pydag are the old names of these: the same documents."
+                    DocRow "instructions.md"
+                        on view
+                            set kind = flow + "_instructions"
+                            set file = flow + ".instructions.md"
+                    DocRow "instructions_naked.md"
+                        on view
+                            set kind = flow + "_instructions_naked"
+                            set file = flow + ".instructions_naked.md"
+                    DocRow flow_ext.first().orValue("")
+                        on view
+                            set kind = flow + "_interface"
+                            set file = flow_ext.first().orValue("")
+                    DocRow flow_ext.last().orValue("")
+                        on view
+                            set kind = flow + "_code"
+                            set file = flow_ext.last().orValue("")
+        Drawer title=(file + " · " + svc + (domain != "" ? " · " + domain : "")) open=(kind != "") width=760
+            on close: set kind = ""
+            if kind != ""
+                DocViewer svc domain=(kind == "service_openrpc" ? "" : domain) kind=kind file=file
+
+# One method in the Docs: description, parameters with their types, the
+# result, an address and Try it (ROUTER-API-R23, R26).
+component MethodDoc(svc: string, domain: string, method: string)
+    query m = hero_router.catalog.catalog_method_get(m={location="local", service=svc, domain=domain, method=method})
+        remote
+    let ps = m.?value.?params.orValue([])
+    Column gap=2
+        LoadError of=m title=("Could not read " + domain + "." + method) method="hero_router.catalog.catalog_method_get" retry=true
+            on retry: reload m
+        Markdown (m.?value.?description.orValue("") != "" ? m.?value.?description.orValue("") : m.?value.?summary.orValue(""))
+        Table ps as p key=p.name search=false page_size=0
+            Col "Name"
+                Text p.name mono=true
+            Col "Type"
+                Text (p.schema.contains("\"title\":\"") ? p.schema.split("\"title\":\"").last().orValue("").split("\"").first().orValue("") : p.schema.contains("\"type\":\"") ? p.schema.split("\"type\":\"").last().orValue("").split("\"").first().orValue("") : "any") mono=true
+            Col "Required" width="90px"
+                Text (p.required ? "yes" : "no")
+            Col "Description"
+                Text p.description tone=mut
+            empty
+                Note "It takes no parameters."
+        Row gap=2 align=center
+            Text "Result" tone=mut
+            Text (m.?value.?result_name.orValue("") != "" ? m.?value.?result_name.orValue("") : "—") mono=true
+            if m.?value.?output_schema.orValue("").contains("\"title\":\"")
+                Text ("→ " + m.?value.?output_schema.orValue("").split("\"title\":\"").last().orValue("").split("\"").first().orValue("")) mono=true tone=mut
+
+# The API as a document (ROUTER-API-S04): a table of contents, a search,
+# one domain rendered at a time, an address per method, Try it, Download.
+component ServiceDocs(svc: string)
+    bind method: string = ""
+    state dom: string = ""
+    state find: string = ""
+    state fetching: string = ""
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=svc})
+        remote
+    let doms = domains.?value.orValue([])
+    let open = method.contains(".") ? method.split(".").first().orValue("") : dom != "" ? dom : doms.map(d, d.domain).first().orValue("")
+    let mname = method.contains(".") ? method.split(".").last().orValue("") : ""
+    let word = find.trim().lowerAscii()
+    let hits = doms.map(d, d.methods.filter(m, word != "" && m.lowerAscii().contains(word)).map(m, d.domain + "." + m)).flatten()
+    let cur = doms.filter(d, d.domain == open)
+    query methods = hero_router.catalog.catalog_method_list(dom={location="local", service=svc, domain=open})
+        remote
+        when open != ""
+    state all_toc: bool = False
+    let listed = methods.?value.orValue([]).map(x, x.method)
+    let first = all_toc ? listed : listed.slice(0, math.least(size(listed), 12))
+    let toc = doms.map(d, {id=d.domain, label=d.domain + " · " + string(size(d.methods)), parent=""}) + (first + (mname != "" && !(mname in first) ? [mname] : [""]).filter(x, x != "")).map(x, {id=open + "." + x, label=x, parent=open}) + [{id="more:" + open, label="+ " + string(size(listed) - size(first)) + " more", parent=open}].filter(x, size(listed) > size(first))
+    action get_md = call hero_router.services.service_markdown(service_id=svc)
+        remote
+        on ok
+            save {name=svc + ".md", mime="text/markdown", text=result}
+            toast ok ("Saved " + svc + ".md")
+        on err: toast error ("services.service_markdown: " + err.message)
+    action get_html = call hero_router.services.service_html(service_id=svc)
+        remote
+        on ok
+            save {name=svc + ".html", mime="text/html", text=result}
+            toast ok ("Saved " + svc + ".html")
+        on err: toast error ("services.service_html: " + err.message)
+    action get_spec = call hero_router.services.service_openrpc(service_id=svc)
+        remote
+        on ok
+            save {name=svc + ".openrpc.json", mime="application/json", text=result}
+            toast ok ("Saved " + svc + ".openrpc.json")
+        on err: toast error ("services.service_openrpc: " + err.message)
+    Row gap=4 align=start
+        Column gap=2 width="280px"
+            TextInput value<=>find placeholder="Search the API"
+                on enter
+                    if size(hits) > 0: set method = hits.first().orValue("")
+                    if size(hits) > 0: set find = ""
+            if word != ""
+                Column gap=1
+                    for h in hits key h max 30
+                        Link h
+                            on click
+                                set method = h
+                                set find = ""
+                    empty
+                        Note ("No method of " + svc + " matches. The search at the top searches every service.")
+            LoadError of=domains title="Could not load the domains" method="hero_router.catalog.catalog_domain_list" retry=true
+                on retry: reload domains
+            if domains.loading && size(doms) == 0
+                Skeleton rows=8
+            Tree toc selected=(mname != "" ? open + "." + mname : open) open=true
+                on select
+                    if key.startsWith("more:"): set all_toc = True
+                    if !key.startsWith("more:") && key.contains("."): set method = key
+                    if !key.startsWith("more:") && !key.contains("."): set dom = key
+                    if !key.startsWith("more:") && !key.contains("."): set method = ""
+                    if !key.startsWith("more:") && !key.contains("."): set all_toc = False
+        Column gap=3 grow=1
+            Row gap=2 align=center wrap=true
+                El open tag="h3" style="margin:0"
+                for d in cur key d.domain max 1
+                    Text (string(size(d.methods)) + " methods · " + d.?summary.orValue("")) tone=mut
+                Spacer
+                MenuButton "Download" title=("Download the API of " + svc)
+                    menu
+                        MenuItem "Markdown"
+                            on click: get_md()
+                        MenuItem "HTML"
+                            on click: get_html()
+                        MenuItem "openrpc.json"
+                            on click: get_spec()
+                if get_md.running || get_html.running || get_spec.running
+                    Spinner "Fetching"
+            if mname != ""
+                Card title=(open + "." + mname)
+                    Column gap=2
+                        Row gap=2 align=center
+                            Link "#"
+                                on click: set method = open + "." + mname
+                            Spacer
+                            El "Try it" tag="button" class="btn sm" label=("Try " + open + "." + mname + " now")
+                                on click: go service_playground(name=svc, method=open + "." + mname)
+                        MethodDoc svc domain=open method=mname
+            LoadError of=methods title=("Could not load the methods of " + open) method="hero_router.catalog.catalog_method_list" retry=true
+                on retry: reload methods
+            for x in methods.?value.orValue([]) key x.method max 300
+                Card
+                    Column gap=2
+                        Row gap=2 align=center wrap=true
+                            El x.method tag="h4" style="margin:0;font-family:monospace"
+                            Link "#"
+                                on click: set method = open + "." + x.method
+                            Text x.?summary.orValue("") tone=mut
+                            Spacer
+                            El "Try it" tag="button" class="btn sm" label=("Try " + open + "." + x.method)
+                                on click: go service_playground(name=svc, method=open + "." + x.method)
+            empty
+                if methods.loading
+                    Skeleton rows=6
+                else
+                    EmptyState "This domain has no methods."
+
+# The probe of one domain: `rpc.discover` through the router, timed; it runs
+# when it appears and again each time `gen` moves on (Probe again), and on
+# its own Probe button (ROUTER-API-R07, R09).
+component DomainProbe(svc: string, domain: string, gen: int = 1)
+    event result(domain: string, ok: bool, ms: int, methods: int, code: int, message: string)
+    state done: int = 0
+    action probe = rpc(service=svc, domain=domain, method="rpc.discover", params="{}")
+        on ok
+            set done = gen
+            emit result(domain=domain, ok=true, ms=elapsed, methods=size(result.split("\"params\": [")) - 1, code=200, message="")
+        on err
+            set done = gen
+            emit result(domain=domain, ok=false, ms=0, methods=0, code=err.code, message=err.message)
+    every 1s
+        if done != gen && !probe.running: probe()
+    Button "Probe" size=sm disabled=probe.running label=("Probe " + domain)
+        on click: probe()
+
+# Is every domain live and compliant (ROUTER-API-S05)? One `rpc.discover`
+# per domain of `catalog.catalog_domain_list` plus any domain declared on the
+# service in `services.service_get` that failed the catalog scan (ROUTER-API-T09).
+component ServiceDiagnostics(svc: string)
+    let node = ui.node == "" ? "local" : ui.node
+    state gen: int = 1
+    state results: [{domain: string, ok: bool, ms: int, methods: int, code: int, message: string, at: int}] = []
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=svc})
+        remote
+    query svc_info = hero_router.services.service_get(service_id=svc)
+        remote
+    let cat_doms = domains.?value.orValue([])
+    let cat_names = cat_doms.map(d, d.domain)
+    let missing_doms = svc_info.?value.?domains.orValue([]).filter(name, !(name in cat_names)).map(name, {domain=name, methods_n=0})
+    let doms = (cat_doms.map(d, {domain=d.domain, methods_n=size(d.methods)}) + missing_doms).sortBy(d, d.domain)
+    let passed = results.filter(r, r.ok).size()
+    let failed = results.filter(r, !r.ok).size()
+    let all_in = size(doms) > 0 && size(results) >= size(doms)
+    let slow = results.filter(r, r.ok).sortBy(r, -r.ms).map(r, r.domain + " " + string(r.ms) + " ms").first().orValue("")
+    let last_at = results.map(r, r.at).sortBy(a, -a).first().orValue(0)
+    Column gap=3
+        Card
+            Row gap=3 align=center wrap=true
+                if !all_in
+                    Spinner ("Probing " + string(size(results)) + " of " + string(size(doms)) + " domains")
+                elif failed == 0
+                    Pill "Compliant" tone=success
+                else
+                    Pill "Not compliant" tone=danger
+                Text (string(passed) + " of " + string(size(doms)) + " domains answer rpc.discover" + (failed > 0 ? " · " + string(failed) + " failed" : "") + (slow != "" ? " · slowest " + slow : "")) tone=(failed > 0 ? "danger" : "text")
+                if last_at > 0
+                    Text "probed" tone=mut
+                    Time last_at
+                Spacer
+                Button "Probe again" tone=primary
+                    on click
+                        set results = []
+                        set gen = gen + 1
+        LoadError of=domains title="Could not load the domains" method="hero_router.catalog.catalog_domain_list" retry=true
+            on retry: reload domains
+        Table doms as d key=d.domain search=false page_size=0
+            Col "Domain"
+                Text d.domain weight=medium
+            Col "Route"
+                Text ("/" + node + "/" + svc + "/api/" + d.domain + "/rpc") mono=true size=14
+            Col "HTTP" width="90px"
+                for r in results.filter(x, x.domain == d.domain) key r.domain max 1
+                    Text (r.ok ? "200" : "error " + string(r.code)) tone=(r.ok ? "ok" : "danger")
+                empty
+                    Spinner
+            Col "Latency" width="90px"
+                for r in results.filter(x, x.domain == d.domain) key r.domain max 1
+                    Text (string(r.ms) + " ms")
+            Col "Methods" width="150px"
+                for r in results.filter(x, x.domain == d.domain) key r.domain max 1
+                    if r.ok && r.methods == d.methods_n
+                        Text string(r.methods)
+                    elif r.ok
+                        Text (string(r.methods) + " (catalog " + string(d.methods_n) + ")") tone=warn
+                    else
+                        Text r.message tone=danger size=14
+            Col "" width="110px" sort=false
+                DomainProbe svc domain=d.domain gen=gen
+                    on result: set results = results.filter(x, x.domain != domain) + [{domain=domain, ok=ok, ms=ms, methods=methods, code=code, message=message, at=int(ui.now)}]
+            empty
+                EmptyState "The catalog lists no domain for this service."
+        Note "Methods per domain are counted in the rpc.discover answer and compared with catalog.catalog_domain_list; a difference means the catalog is stale. The service files health.json and heroservice.json are not RPC methods, so this app cannot fetch them."
+
+# One worker of a benchmark: `share` calls one after the other, after one
+# warm-up call that is not counted. (A handler reads what it has just set.)
+component BenchWorker(svc: string, domain: string, method: string, params: string = "{}", share: int = 0, run: int = 0, stop: bool = false)
+    event sample(ok: bool, ms: int, message: string)
+    state k: int = 0
+    state begun: int = 0
+    action once = rpc(service=svc, domain=domain, method=method, params=params)
+        on ok
+            if k > 0: emit sample(ok=true, ms=elapsed, message="")
+            set k = k + 1
+            if k <= share && !stop: once()
+        on err
+            if k > 0: emit sample(ok=false, ms=0, message=err.message)
+            set k = k + 1
+            if k <= share && !stop: once()
+    every 200ms
+        if begun != run && share > 0 && !stop: set k = 0
+        if begun != run && share > 0 && !stop: once()
+        if begun != run: set begun = run
+    El tag="span"
+
+# Time a read method of this service end to end (ROUTER-API-S06): n calls
+# at concurrency c, min p50 p95 max mean ops/s errors, the change against
+# the previous run of the same method, the distribution, and the runs of
+# this session to export.
+component ServicePerformance(svc: string)
+    query domains = hero_router.catalog.catalog_domain_list(svc={location="local", service=svc})
+        remote
+    let doms = domains.?value.orValue([])
+    let names = doms.map(d, d.methods.map(m, d.domain + "." + m)).flatten()
+    state kinds: [{name: string, kind: string}] = []
+    let reads = kinds.filter(k, k.kind == "read").map(k, k.name)
+    bind method: string = ""
+    bind iters: int = 100
+    bind conc: int = 1
+    state params: string = "{}"
+    state run: int = 0
+    state running: bool = False
+    state stopped: bool = False
+    state t0: int = 0
+    state t1: int = 0
+    state n_ok: int = 0
+    state n_err: int = 0
+    state lo: int = -1
+    state hi: int = 0
+    state sum: int = 0
+    state first_err: string = ""
+    state hist: [int] = []
+    state history: [{at: int, method: string, n: int, c: int, errors: int, p50: int, p95: int, ops: int, stopped: bool, vs: string}] = []
+    let pick = method != "" ? method : (("system.ping" in reads) ? "system.ping" : reads.first().orValue(""))
+    let mdom = pick.split(".").first().orValue("")
+    let mname = pick.split(".").last().orValue("")
+    let n = n_ok + n_err
+    let cum = lists.range(201).map(b, math.sum(hist.slice(0, b + 1)))
+    let p50 = n_ok == 0 ? 0 : lists.range(201).filter(b, cum.slice(b, b + 1).exists(c, c * 2 >= n_ok)).first().orValue(200)
+    let p95 = n_ok == 0 ? 0 : lists.range(201).filter(b, cum.slice(b, b + 1).exists(c, c * 100 >= n_ok * 95)).first().orValue(200)
+    let now_ms = int(ui.now) * 1000 + ui.now.getMilliseconds()
+    let wall = (running ? now_ms : t1) - t0
+    let ops = wall > 0 && n > 0 ? n * 1000 / wall : 0
+    let mean = n_ok > 0 ? double(sum) / double(n_ok) : 0.0
+    let finished = running && n >= iters
+    let prev = history.filter(h, h.method == pick && !h.stopped)
+    let bars = lists.range(201).filter(b, math.sum(hist.slice(b, b + 1)) > 0).map(b, {ms=(b == 200 ? "200+" : string(b)), n=math.sum(hist.slice(b, b + 1))})
+    let workers = lists.range(math.least(math.greatest(conc, 1), 32))
+    let csv = "when,method,n,concurrency,errors,p50_ms,p95_ms,ops_per_s,stopped\n" + history.map(h, string(h.at) + "," + h.method + "," + string(h.n) + "," + string(h.c) + "," + string(h.errors) + "," + string(h.p50) + "," + string(h.p95) + "," + string(h.ops) + "," + string(h.stopped)).join("\n")
+    let json_text = "[" + history.map(h, "{\"at\":" + string(h.at) + ",\"method\":\"" + h.method + "\",\"n\":" + string(h.n) + ",\"concurrency\":" + string(h.c) + ",\"errors\":" + string(h.errors) + ",\"p50_ms\":" + string(h.p50) + ",\"p95_ms\":" + string(h.p95) + ",\"ops_per_s\":" + string(h.ops) + ",\"stopped\":" + string(h.stopped) + "}").join(",") + "]"
+    every 500ms
+        if finished: set t1 = now_ms
+        if finished: set history = [{at=int(ui.now), method=pick, n=n, c=conc, errors=n_err, p50=p50, p95=p95, ops=ops, stopped=false, vs=prev.map(h, (p50 - h.p50 >= 0 ? "+" : "") + string(p50 - h.p50) + " ms" + (h.p50 > 0 ? " (" + (p50 - h.p50 >= 0 ? "+" : "") + string((p50 - h.p50) * 100 / h.p50) + " %)" : "")).first().orValue("first run")}] + history
+        if finished: set running = False
+    Column gap=3
+        MethodKinds names=names
+            on kinds: set kinds = list
+        Card
+            Column gap=2
+                Row gap=3 align=end wrap=true
+                    Field "Method"
+                        Select reads value<=>method placeholder=(pick != "" ? pick : "Pick a read method") width="280px"
+                    Field "Iterations"
+                        NumberInput value<=>iters min=1 max=10000 width="130px"
+                    Field "Concurrency"
+                        NumberInput value<=>conc min=1 max=32 width="110px"
+                    Field "Params"
+                        TextInput value<=>params mono=true
+                    Button "Run" tone=primary disabled=(running || pick == "")
+                        on click
+                            set n_ok = 0
+                            set n_err = 0
+                            set lo = -1
+                            set hi = 0
+                            set sum = 0
+                            set first_err = ""
+                            set hist = lists.range(201).map(b, 0)
+                            set stopped = False
+                            set t0 = now_ms
+                            set t1 = 0
+                            set running = True
+                            set run = run + 1
+                    Button "Stop" tone=danger disabled=(!running)
+                        on click
+                            set stopped = True
+                            set running = False
+                            set t1 = now_ms
+                            set history = [{at=int(ui.now), method=pick, n=n, c=conc, errors=n_err, p50=p50, p95=p95, ops=ops, stopped=true, vs="stopped"}] + history
+                Text ("Only reads are offered: " + string(size(reads)) + " of " + string(size(names)) + " methods. Calls go from this app through the router; one warm-up call per worker is dropped; failed calls are counted, not timed.") tone=mut size=14
+        if running
+            for w in workers key string(w) max 32
+                BenchWorker svc domain=mdom method=mname params=params share=(iters / math.least(math.greatest(conc, 1), 32) + (w < iters % math.least(math.greatest(conc, 1), 32) ? 1 : 0)) run=run stop=stopped
+                    on sample
+                        set n_ok = n_ok + (ok ? 1 : 0)
+                        set n_err = n_err + (ok ? 0 : 1)
+                        if !ok && first_err == "": set first_err = message
+                        if ok: set hist = hist.slice(0, math.least(ms, 200)) + [math.sum(hist.slice(math.least(ms, 200), math.least(ms, 200) + 1)) + 1] + hist.slice(math.least(ms, 200) + 1, 201)
+                        if ok && (lo < 0 || ms < lo): set lo = ms
+                        if ok && ms > hi: set hi = ms
+                        if ok: set sum = sum + ms
+        if run == 0
+            EmptyState ("Pick a read method and run it" + (pick != "" ? ": " + pick + " is ready." : "."))
+        else
+            Dashboard min=120
+                StatCard "n" value=string(n) hint=(running ? string(n) + " of " + string(iters) + " · running" : stopped ? "stopped" : "of " + string(iters))
+                StatCard "errors" value=string(n_err) tone=(n_err > 0 ? "danger" : "") word=(n_err > 0 ? "failed" : "")
+                StatCard "min" value=(lo < 0 ? "—" : string(lo) + " ms")
+                StatCard "p50" value=(n_ok == 0 ? "—" : (p50 == 200 ? "≥ 200" : string(p50)) + " ms")
+                StatCard "p95" value=(n_ok == 0 ? "—" : (p95 == 200 ? "≥ 200" : string(p95)) + " ms")
+                StatCard "max" value=(n_ok == 0 ? "—" : string(hi) + " ms")
+                StatCard "mean" value=(n_ok == 0 ? "—" : string(math.round(mean * 10.0) / 10.0) + " ms")
+                StatCard "ops/s" value=string(ops)
+            if stopped
+                Alert ("Stopped after " + string(n) + " of " + string(iters) + " calls; the partial result is kept.") tone=warning
+            if first_err != ""
+                Alert ("First error: " + first_err) title=(n_ok == 0 ? "Every call failed" : string(n_err) + " calls failed") tone=danger
+            if !running && !stopped && size(history) > 0
+                for h in history.slice(0, 1) key string(h.at) max 1
+                    Text ("p50 " + h.vs + " against the previous run of " + h.method) tone=mut
+            if n_ok > 0
+                Card title="Latency distribution"
+                    Chart bars x="ms" y="n" kind=bar height=160 unit="" empty="No successful call yet"
+        Card title=("History of " + svc)
+            Column gap=2
+                Row gap=2 align=center
+                    Text (string(size(history)) + " runs this session") tone=mut size=14
+                    Spacer
+                    Download (svc + "_performance.csv") text=csv label="Export CSV"
+                    Download (svc + "_performance.json") text=json_text label="Export JSON"
+                Table history as h key=(string(h.at) + h.method) search=false page_size=10
+                    Col "When" by=h.at
+                        Time h.at
+                    Col "Method"
+                        Text h.method mono=true size=14
+                    Col "n × c"
+                        Text (string(h.n) + " × " + string(h.c))
+                    Col "p50" by=h.p50
+                        Text (string(h.p50) + " ms")
+                    Col "p95" by=h.p95
+                        Text (string(h.p95) + " ms")
+                    Col "ops/s" by=h.ops
+                        Text string(h.ops)
+                    Col "vs previous"
+                        Text h.vs
+                    empty
+                        Note "No run yet. Runs are kept while the app is open."
+
+# The log lines of the service from hero_proc (ROUTER-API-S07): newest 300,
+# by level and job, followed live, older pages from hero_proc, and an empty
+# result explained.
+component ServiceLogs(svc: string)
+    bind level: string = "all"
+    bind job: string = ""
+    bind src: string = ""
+    bind q: string = ""
+    let node = ui.node == "" ? "local" : ui.node
+    state follow: bool = True
+    state typed: string = ""
+    state edited: bool = False
+    state pages: int = 1
+    state live: [{at: int, level: string, source: string, text: string, job: string}] = []
+    query lines = hero_proc.logs.log_find(filter={service=(src == "" ? svc : ""), src=src, job_sids=[job].filter(j, j != ""), error_only=(level == "error"), level_min=(level == "warn" ? "warning" : "debug"), contains=q.trim(), limit=300 * pages})
+        remote
+    query total = hero_proc.logs.log_count(filter={service=(src == "" ? svc : ""), src=src, job_sids=[job].filter(j, j != ""), error_only=(level == "error"), level_min=(level == "warn" ? "warning" : "debug"), contains=q.trim()})
+        remote
+    query sources = hero_proc.logs.log_sources(force_refresh=false)
+        remote
+        when lines.?value.hasValue() && size(lines.?value.orValue([])) == 0
+    stream feed: {content: string, epoch: int, level: string, src: string, job_sid: string, error: bool} = hero_proc.logs.log_stream(req={service=svc})
+        when follow && src == ""
+        keep 50
+        on log.entry: set live = (size(live) >= 2000 ? live.slice(1, size(live)) : live) + [{at=data.epoch, level=data.level, source=data.src, text=data.content, job=data.job_sid}]
+    every 5s
+        if lines.?error.hasValue(): reload lines
+    let stored = lines.?value.orValue([]).reverse().map(l, {at=l.epoch, level=string(l.level), source=l.src, text=l.?content.orValue("")})
+    let newest = lines.?value.orValue([]).map(l, l.epoch).first().orValue(0)
+    let fresh = live.filter(l, l.at > newest && (q.trim() == "" || l.text.lowerAscii().contains(q.trim().lowerAscii())) && (job == "" || l.job == job) && (level == "all" || (level == "error" && l.level == "error") || (level == "warn" && l.level in ["warning", "critical", "error"]))).map(l, {at=l.at, level=l.level, source=l.source, text=l.text})
+    let shown = stored + fresh
+    let jobs = lines.?value.orValue([]).map(l, l.job_sid).filter(j, j != "").distinct()
+    let count = total.?value.orValue(0)
+    let near = sources.?value.orValue([]).filter(s, s.startsWith(svc.split("_").first().orValue(svc)))
+    Column gap=2
+        Row gap=2 align=center wrap=true
+            TextInput value=(edited ? typed : q) placeholder="Search in lines (server)"
+                on input
+                    set typed = value
+                    set edited = True
+                on enter: set q = value
+            for w in [typed].filter(x, edited && x != q) key w max 1
+                Debounce w
+                    on settle: set q = value
+            Segmented ["all", "warn", "error"] labels=["All", "Warnings +", "Errors"] value<=>level
+            Select ([""] + jobs) labels=(["All jobs"] + jobs.map(j, "job " + j)) value<=>job width="160px"
+            Switch "Follow" value<=>follow
+            if follow && feed.open
+                Pill "following" tone=success
+            Spacer
+            if !ui.embedded
+                Link "Open in hero_proc ›"
+                    on click: browse ("/" + node + "/hero_proc/ui/logs?service=" + svc)
+        Row gap=2 align=center wrap=true
+            Text ("Source " + (src != "" ? src : svc + " and " + svc + "_*") + " · newest " + string(size(stored)) + " of " + string(count) + " lines" + (q.trim() != "" ? " containing " + q.trim() : "") + (level == "error" ? " (errors)" : level == "warn" ? " (warnings and above)" : "")) tone=mut size=14
+            if src != ""
+                Link "Back to the service"
+                    on click: set src = ""
+            Spacer
+            if count > size(stored)
+                Button "↑ Load older" size=sm disabled=lines.loading
+                    on click: set pages = pages + 1
+        LoadError of=lines title="Could not read the log lines" method="hero_proc.logs.log_find" stale=(size(stored) > 0) retry=true
+            on retry: reload lines
+        if lines.loading && !lines.?value.hasValue()
+            Skeleton rows=10
+        elif size(shown) == 0
+            Card
+                Column gap=2 align=center
+                    EmptyState ("No lines for source " + (src != "" ? src : svc + " (and " + svc + "_*)"))
+                    if sources.?value.hasValue()
+                        Text ("hero_proc keeps " + string(size(sources.?value.orValue([]))) + " log sources; " + (size(near) == 0 ? "none starts with " + svc.split("_").first().orValue(svc) : string(size(near)) + " start with " + svc.split("_").first().orValue(svc)) + ". Its lines may be stored under another source name: pick one below.") tone=mut
+                    Row gap=2 align=center
+                        if size(near) > 0
+                            Select near.slice(0, math.least(size(near), 60)) value<=>src placeholder="Choose a source" width="260px"
+                        if !ui.embedded
+                            Link "Open in hero_proc ›"
+                                on click: browse ("/" + node + "/hero_proc/ui/logs")
+        else
+            LogView shown height=520 empty=(level == "error" ? "No error lines" : "No log lines")
+        Note "The search runs in hero_proc (LogFilter.contains, before limit and offset), so it finds older lines too and the count is the server's."

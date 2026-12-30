@@ -1,0 +1,48 @@
+# hero_router.remoting — RemoteRouter, observed RemoteState & views
+
+# RemoteRouter [rootobject]
+# Outbound remote router; pubkey and name immutable once set.
+RemoteRouter = {
+  pubkey:          str @index @unique  # 64-hex mycelium pubkey (lowercase; not IPv6, not user_key)
+  note?:           str                 # free text
+  name:            str @index @unique  # URL/socket segment (<name>/<svc>/...); [a-z0-9_.-], never "local" or surface name
+  label?:          str                 # ?/""=name
+  description?:    str                 # free text
+  services?:       [str]               # allowed service names; ?/[]=all granted
+  ui_source_local: bool = true         # true=local/uicache first; false=always fetch from remote
+}
+
+# Observed state in KvTable remoting.state (not persisted config).
+RemoteState = {
+  pubkey:             str         # 64-hex (lowercase)
+  granted?:           AccessMine  # last access_mine reply
+  checked_at?:        otime       # last check
+  reachable:          bool        # true=answered last check
+  rtt_ms:             u64         # ms; 0=unreachable
+  error?:             str         # ?=ok
+  unreachable_since?: otime       # ?=reachable
+  unreachable_told?:  otime       # owner told it cannot be reached; ?=not told
+  port?:              u16         # local HTTP port (connection_open)
+}
+
+# A local HTTP port forwarded to a remote router
+Connection = {
+  name:      str   # RemoteRouter.name
+  pubkey:    str   # 64-hex (lowercase)
+  port:      u16   # 19000..19899
+  url:       str   # http://127.0.0.1:<port>/local/
+  listening: bool  # true=port is bound
+  error?:    str   # ?=listening
+}
+
+# Remote router with its grant, state and 48h usage
+RemoteView = {
+  remote:     RemoteRouter         # grant-only/ADMINS keys get stub with name=""
+  grant?:     AccessGrant          # inbound grant of the same key
+  state?:     RemoteState          # observed state
+  admin:      bool                 # in ADMINS or grant.admin
+  from_env:   bool                 # in ADMINS (undeletable over RPC)
+  last_seen?: otime                # last inbound call (48h)
+  usage_in?:  usage:UsageCounters  # 48h
+  usage_out?: usage:UsageCounters  # 48h
+}

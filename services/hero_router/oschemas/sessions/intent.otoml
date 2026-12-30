@@ -1,0 +1,80 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "sessions"
+summary = "RPC sessions of the programs on this Hero: which person, machine or program is behind a call."
+source_hash = "sha256:cdfae35a00da72c26770a79d1d150a18597eea2be4f2f484ca7470b5fcecb34e"
+
+purposes = [
+  "Find out which person or machine is behind an rpc call",
+  "Open an rpc session between two services on this Hero",
+  "Check what the caller of a binary rpc call may do",
+  "End an rpc session",
+  "Is the caller behind this rpc session known or anonymous?",
+]
+
+[[method]]
+name    = "session_get"
+summary = "Who is behind a session"
+purposes = [
+  "Who is behind this rpc session?",
+  "Look up the caller of a session id",
+  "Which person or machine opened this session?",
+  "Is the caller of this session an admin?",
+]
+[[method.not_for]]
+text = "open a new session"
+see  = "hero_router.sessions.session_open_local"
+
+[[method]]
+name    = "session_in_group"
+summary = "Whether the one behind a session is in a group"
+purposes = [
+  "Is the caller of this session in the group editors?",
+  "Check the group membership of a session",
+  "Does this session belong to somebody in the finance group?",
+  "Test if a caller is a member of a group",
+]
+[[method.not_for]]
+text = "whether a method may be called"
+see  = "hero_router.sessions.session_may"
+
+[[method]]
+name    = "session_may"
+summary = "Whether a session may call a method"
+purposes = [
+  "May this session call that method?",
+  "Check if a caller is allowed to use a service method",
+  "Does this session have the right to delete a job?",
+  "Test the rights of a session before doing a call",
+]
+[[method.not_for]]
+text = "whether somebody is in a group"
+see  = "hero_router.sessions.session_in_group"
+
+[[method]]
+name    = "session_open_local"
+summary = "Open a session with a service on this Hero"
+purposes = [
+  "Open an rpc session with a service on this Hero",
+  "Start a session on behalf of a user",
+  "Get a session id for binary calls",
+  "Begin a session for an anonymous visitor",
+]
+[[method.not_for]]
+text = "who a session is of"
+see  = "hero_router.sessions.session_get"
+
+[[method]]
+name    = "session_close"
+summary = "End a session"
+purposes = [
+  "Close this rpc session",
+  "End a session I no longer use",
+  "Drop a session id now, before it runs out",
+  "Forget the session of a program that stopped",
+]
+[[method.not_for]]
+text = "open a session"
+see  = "hero_router.sessions.session_open_local"

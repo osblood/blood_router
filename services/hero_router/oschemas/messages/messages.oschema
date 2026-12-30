@@ -1,0 +1,84 @@
+# hero_router.messages — pub/sub messaging over the mycelium bus (box/admin only)
+
+# Message to send to another router over the mycelium bus
+PublishInput = {
+  destination:        str  # 64-hex router pubkey (IPv6 refused)
+  topic:              str  # max 255 bytes; reserved hero.rpc/hero.droppool/hero.drop.* → -32001
+  payload:            str  # base64 bytes, max 16 MiB
+  reply_timeout_secs: u64  # s; 0=fire-and-forget; >0=wait for message_reply
+}
+
+# Outcome of a publish
+PublishResult = {
+  message_id: str   # 16-hex
+  replied:    bool  # true=reply arrived within the timeout
+  reply:      str   # base64; check replied for empty vs none
+}
+
+# Reply to a received message
+ReplyInput = {
+  message_id: str  # ReceivedMessage.message_id
+  payload:    str  # base64
+}
+
+# Which queued message to take
+ReceiveInput = {
+  topic:        str   # ""=any subscribed topic
+  timeout_secs: u64   # s; 0=immediate, >0=long-poll (SLOW)
+  peek:         bool  # true=keep in queue
+}
+
+# A message delivered to this router
+ReceivedMessage = {
+  message_id:     str  # 16-hex
+  source:         str  # overlay IPv6
+  source_pubkey:  str  # 64-hex
+  source_person?: str  # master fingerprint (uppercase); ?=unknown
+  topic:          str  # topic it was published on
+  payload:        str  # base64
+}
+
+# Result of message_receive
+ReceiveResult = {
+  found:   bool             # false=queue empty or timeout
+  message: ReceivedMessage  # zero value if !found
+}
+
+# aborted=push_timeout_secs elapsed before ack; refused=receiving router dropped it for lack of a grant
+MessageDeliveryState = "pending" | "sending" | "received" | "read" | "aborted" | "refused"
+
+# Delivery progress of a sent message
+MessageStatus = {
+  message_id:  str                   # id from message_publish
+  state:       MessageDeliveryState  # delivery state
+  bytes_total: u64                   # message size in bytes
+  bytes_acked: u64                   # 0 if pending/aborted/refused
+  created:     otime                 # when it was queued
+  deadline:    otime                 # when delivery is abandoned
+  reason?:     str                   # refusal reason when state="refused"
+}
+
+# One active topic (polling subscription or direct handler) and its counters
+TopicInfo = {
+  topic:     str  # topic name
+  queued:    u64  # undelivered messages currently in queue (0 for direct-handler topics)
+  delivered: u64  # messages delivered (to receiver, SSE watcher, or direct handler)
+  expired:   u64  # messages expired past TTL
+  refused:   u64  # messages refused (busy, unavailable, quota, rate limit, or grant)
+}
+
+service Messages {
+  version:     "0.1.0"
+  description: "Mycelium bus pub/sub messaging: publish, reply, subscribe, poll, and SSE watch."
+
+  message_publish(req: PublishInput) -> PublishResult  # SLOW if reply_timeout_secs>0; -32001 on reserved topic
+  message_receive(req: ReceiveInput) -> ReceiveResult  # SLOW if timeout_secs>0; -32001 on reserved topic
+  message_reply(req: ReplyInput)     -> bool           # local submission ack only
+  message_status(message_id: str)    -> MessageStatus  # delivery state and bytes acked of a message this router sent
+  topic_list()                       -> [TopicInfo]    # active topics and per-topic counters
+  topic_subscribe(topic: str)        -> [str]          # returns full list; -32001 on reserved topic
+  topic_unsubscribe(topic: str)      -> [str]          # discards queued; closes watches; returns full list
+
+  # Subscribes implicitly; emits message.received (ReceivedMessage).
+  topic_watch(topic: str) @sse(emits = ["message.received", "message.watch_end"], filter = "topic", done = "message.watch_end")
+}

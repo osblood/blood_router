@@ -1,0 +1,13 @@
+# hero_router.catalog — internal KvTable storage types
+
+# Stored OpenRPC spec of one domain (internal)
+CatalogSpec = {
+  stored_at: u64  # epoch s
+  doc:       str  # canonical JSON
+}
+
+# SSE endpoint of a domain (internal)
+CatalogSpecSse = {
+  endpoint: str  # e.g. "/events"
+  filter?:  str  # ?=unfiltered
+}

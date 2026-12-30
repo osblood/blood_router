@@ -1,0 +1,123 @@
+# hero_router.droppool — internal OBIN wire frames on topic hero.droppool.v2 (never RPC-served)
+
+# Wire frame naming a pool (internal)
+PoolNameFrame = {
+  pool: str  # network pool name
+}
+
+# Wire frame naming a blob (internal)
+HashRefFrame = {
+  pool: str
+  hash: str  # 48-hex
+}
+
+# Wire frame pushing ops (internal)
+PushFrame = {
+  pool:     str
+  segments: [OpSegment]
+  vector:   [VersionEntry]
+}
+
+# Per-origin count and xor digest (internal)
+DigestEntry = {
+  origin: str  # 64-hex
+  count:  u64
+  xor:    str  # XOR of 24-byte hashes, hex
+}
+
+# Wire frame asking for missing ops (internal)
+PullFrame = {
+  pool:   str
+  vector: [VersionEntry]
+  digest: [DigestEntry]
+}
+
+# Wire frame carrying ops (internal)
+OpsFrame = {
+  pool:     str
+  segments: [OpSegment]
+  more:     bool
+  vector:   [VersionEntry]
+  rebuild:  [str]  # origins resent from seq 1 on digest mismatch
+}
+
+# Wire reply with pool info and caller roles (internal)
+InfoReplyFrame = {
+  info:  PoolInfo
+  roles: Roles
+}
+
+# Wire frame inviting a node (internal)
+InviteFrame = {
+  info:    PoolInfo
+  by:      str  # 64-hex admin key
+  expires: i64  # epoch s
+}
+
+# Wire frame asking a node to store a blob (internal)
+WriteFrame = {
+  pool:    str
+  hash:    str  # 48-hex
+  size:    u64  # bytes
+  copies?: u8   # 1..3
+  node?:   str  # 64-hex
+  wait:    bool
+}
+
+# Wire frame telling a node to fetch a blob (internal)
+FetchFrame = {
+  pool:    str
+  hash:    str    # 48-hex
+  size:    u64    # bytes
+  copies:  u8
+  sources: [str]  # 64-hex pull order
+}
+
+# Wire reply of a fetch (internal)
+FetchResultFrame = {
+  pool:   str
+  hash:   str  # 48-hex
+  ok:     bool
+  error?: str
+}
+
+# Wire frame forwarding an admin change to a pool node (internal)
+AdminFrame = {
+  pool:             str
+  kind:             str  # "member_set" | "member_delete" | "pool_set" | "pool_destroy"
+  key?:             str  # 64-hex
+  roles?:           Roles
+  label?:           str
+  max_drop_mbytes?: u64  # MiB
+  default_copies?:  u8   # 1..3
+}
+
+# Wire frame announcing pool destruction (internal)
+DestroyFrame = {
+  pool:    str
+  founder: str  # 64-hex
+  by:      str  # 64-hex
+}
+
+# Wire acknowledgement (internal)
+AckFrame = {
+  ok: bool
+}
+
+# Wire reply with members (internal)
+MembersReplyFrame = {
+  members: [MemberView]
+}
+
+# Wire refusal with an error code (internal)
+RefusedFrame = {
+  pool:    str
+  code:    i64  # -32040..-32049 or -32602
+  message: str
+}
+
+# Wire reply to an invitation (internal)
+InviteReplyFrame = {
+  pool:   str
+  accept: bool  # always false (accept uses node_joined op)
+}

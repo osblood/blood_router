@@ -1,0 +1,307 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "router"
+summary = "Router process status, caller identity, SSE multiplexer, service surfaces, MCP logs, and routing failures."
+source_hash = "sha256:0eb13cc0f83517c1e39ff78c0546595269172ab4985cfcffa71d68d8e8a4f28d"
+
+purposes = [
+  "show me the router status",
+  "restart the hero_router process",
+  "clear the MCP request logs",
+  "list the services that have MCP endpoints",
+  "how long has the router been running?",
+  "can I find out who I am on the router?",
+  "which pages can I access here?",
+  "key is not recognized by the router",
+  "MCP calls are failing",
+  "I can't see any SSE channels",
+  "build commit is missing from the router info",
+  "what surfaces are available for each service?",
+  "SSE upstream connections are open on the router?",
+  "what pages are available to me?",
+  "routing failure log on the router is growing",
+  "MCP endpoints?",
+  "show MCP logs for hero_demo from the last hour",
+  "list routing failures since last restart",
+  "verify the surfaces of the deployed service",
+  "why is my request to /api/v2/orders not in the routing errors list?",
+]
+
+[[method]]
+name    = "router_status"
+summary = "Process uptime, scan time and service counts by health"
+purposes = [
+  "last router scan time is missing",
+  "some services are reported inactive by the router",
+  "no auto-discovered services appear on the router",
+  "the router uptime is only 10 minutes",
+  "router's service healthy count dropped to zero",
+]
+[[method.not_for]]
+text = "list the services"
+see  = "hero_router.services.service_list"
+
+[[method]]
+name    = "router_info"
+summary = "Daemon version, commit, pid, start time, binary path, store size and carry-over version"
+purposes = [
+  "display the router version and binary path",
+  "what commit is the router built from?",
+  "carry-over version of the router store is unknown",
+  "check the router binary build number",
+  "get the router daemon process id and executable path",
+]
+
+[[method]]
+name    = "router_upgrade"
+summary = "Admin, Linux only"
+purposes = [
+  "upgrade the router to the latest build from the farm",
+  "can I upgrade only the demo service without restarting the router?",
+  "the router version is outdated, I need to upgrade",
+  "refresh the router binary from the build farm",
+  "install the router build from the staging branch",
+]
+
+[[method]]
+name    = "router_restart"
+summary = "Admin"
+purposes = [
+  "restart the router process now",
+  "will restarting the router flush the store?",
+  "the router is unresponsive, I need to restart it",
+  "cycle the router daemon",
+  "reboot the router process on node 3",
+]
+
+[[method]]
+name    = "router_shutdown"
+summary = "Admin"
+purposes = [
+  "shut down the router gracefully",
+  "can I stop the router without losing data?",
+  "the router needs to be taken offline for maintenance",
+  "I must stop the router process",
+  "turn off the router on the test machine",
+]
+
+[[method]]
+name    = "router_whoami"
+summary = "OS user"
+purposes = [
+  "tell me the OS user running the router",
+  "what is the operating system user of the router?",
+  "router OS user differs from expectations",
+  "determine the OS user of the router process",
+  "get the OS user for the router on server x",
+]
+[[method.not_for]]
+text = "who is the calling identity"
+see  = "hero_router.router.whoami"
+
+[[method]]
+name    = "whoami"
+summary = "Open to any caller"
+purposes = [
+  "role on the router is unknown",
+  "the router says I am a stranger",
+  "caller role on the router is not as configured",
+  "determine my access role on the router",
+]
+[[method.not_for]]
+text = "which OS user runs the router"
+see  = "hero_router.router.router_whoami"
+
+[[method]]
+name    = "sse_status"
+summary = "SSE channels discovered and upstream connections now open"
+purposes = [
+  "list all active SSE upstream connections",
+  "how many SSE channels are currently open?",
+  "the SSE multiplexer shows no active upstreams",
+  "display the SSE channel discovery state",
+  "check SSE status after restarting the router",
+]
+[[method.not_for]]
+text = "the services list"
+see  = "hero_router.services.service_list"
+
+[[method]]
+name    = "surface_get"
+summary = "Unknown→all false"
+purposes = [
+  "show the exposed surfaces for the demo service",
+  "does the billing service expose an admin surface?",
+  "I must know if the api service has an API surface",
+  "get surfaces for service named hero_catalog",
+]
+[[method.not_for]]
+text = "every service surfaces"
+see  = "hero_router.router.surface_list"
+
+[[method]]
+name    = "surface_list"
+summary = "Surfaces of every service"
+purposes = [
+  "list the surfaces of all registered services",
+  "list the API domains of all registered services",
+  "give me a report of admin surfaces per service",
+  "I want a full report of service surfaces",
+  "get surface list for inventory on the test router",
+]
+[[method.not_for]]
+text = "one service surfaces"
+see  = "hero_router.router.surface_get"
+
+[[method]]
+name    = "pages_mine"
+summary = "Bus key: the placed pages the gate opens to it"
+purposes = [
+  "show the pages I can open on this router",
+  "monitoring dashboard is missing from my available pages",
+  "after the upgrade, no pages are available on the router",
+  "router pages do not include the dashboard page",
+  "list my pages on router after logging in",
+]
+[[method.not_for]]
+text = "every service surfaces"
+see  = "hero_router.router.surface_list"
+
+[[method]]
+name    = "mcp_endpoint_list"
+summary = "MCP endpoints, one per service with tools"
+purposes = [
+  "what is the total tool count across all MCP endpoints?",
+  "how many MCP tools does the demo service offer?",
+  "the hero_demo MCP endpoint has multiple domains",
+  "domains of each MCP gateway",
+  "fetch the MCP gateways for all services",
+]
+[[method.not_for]]
+text = "read MCP request logs"
+see  = "hero_router.router.mcp_log_list"
+
+[[method]]
+name    = "mcp_log_list"
+summary = "Admin"
+purposes = [
+  "show the latest MCP requests with full bodies",
+  "MCP request id 1234 is missing from the log",
+  "MCP calls to the search service are returning errors",
+  "I must inspect the raw MCP request and response",
+  "retrieve MCP log with limit 50 for debugging",
+]
+[[method.not_for]]
+text = "the small list without bodies"
+see  = "hero_router.router.mcp_log_brief_list"
+
+[[method]]
+name    = "mcp_log_brief_list"
+summary = "Admin"
+purposes = [
+  "list MCP log summaries without request bodies",
+  "show the tool names and error flags from recent MCP logs",
+  "filter MCP log summaries to show only errors",
+  "I need a quick overview of MCP calls without payloads",
+  "give me a breakdown of MCP methods by frequency",
+]
+[[method.not_for]]
+text = "the full bodies of one request"
+see  = "hero_router.router.mcp_log_get"
+
+[[method]]
+name    = "mcp_log_get"
+summary = "Admin"
+purposes = [
+  "show the full MCP log entry for id 42",
+  "can I retrieve the complete MCP request for entry 123?",
+  "retrieve the complete MCP request for id 7 to inspect the backend request",
+  "I must see the full body of MCP log entry 5",
+  "fetch the full MCP details for entry 99",
+]
+[[method.not_for]]
+text = "list recent requests"
+see  = "hero_router.router.mcp_log_brief_list"
+
+[[method]]
+name    = "mcp_log_clear"
+summary = "Admin"
+purposes = [
+  "clear all MCP request logs",
+  "can I purge the MCP log entries?",
+  "the MCP request log is filling up with old entries",
+  "purge the MCP request history before testing",
+  "remove all MCP request records from the staging router",
+]
+[[method.not_for]]
+text = "clear routing failures"
+see  = "hero_router.router.routing_log_clear"
+
+[[method]]
+name    = "routing_log_list"
+summary = "Admin"
+purposes = [
+  "list recent routing failures with details",
+  "a failure for my request to the auth service appears in the routing log",
+  "my service gets 404 errors from the router",
+  "I require to see the routing failures for the last hour",
+  "display the routing failures from the past 30 minutes",
+]
+[[method.not_for]]
+text = "MCP request log"
+see  = "hero_router.router.mcp_log_list"
+
+[[method]]
+name    = "routing_log_clear"
+summary = "Admin"
+purposes = [
+  "clear the routing failure log",
+  "can I delete the routing failure records?",
+  "the routing log is full of old failures",
+  "I must wipe the routing failures before a new deployment",
+  "purge routing log on the development router",
+]
+[[method.not_for]]
+text = "clear the MCP log"
+see  = "hero_router.router.mcp_log_clear"
+
+[[method]]
+name    = "drive_get"
+summary = "Admin"
+purposes = [
+  "show the address of the network drive",
+  "is my Hero connected as a drive on this computer?",
+  "which services are in the WebDAV drive",
+  "what is the WebDAV address of my repositories",
+]
+[[method.not_for]]
+text = "open the network drive"
+see  = "hero_router.router.drive_open"
+
+[[method]]
+name    = "drive_open"
+summary = "Admin"
+purposes = [
+  "open my Hero as a network drive",
+  "show the files of my services in Finder",
+  "I want to mount my repositories over WebDAV",
+  "switch the WebDAV drive on",
+]
+[[method.not_for]]
+text = "address of the drive that is open"
+see  = "hero_router.router.drive_get"
+
+[[method]]
+name    = "drive_close"
+summary = "Admin"
+purposes = [
+  "close the network drive",
+  "switch the WebDAV drive off",
+  "end the key of my drive so no program can read it",
+  "disconnect the drive from this computer",
+]
+[[method.not_for]]
+text = "stop the router"
+see  = "hero_router.router.router_shutdown"

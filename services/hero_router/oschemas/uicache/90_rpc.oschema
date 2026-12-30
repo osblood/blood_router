@@ -1,0 +1,10 @@
+# hero_router.uicache — admin-only remote UI bundle cache RPCs
+
+service Uicache {
+  version:     "0.1.0"
+  description: "Inspect and clear UI bundles copied from remote routers."
+
+  ui_cache_list()                          -> [UiCacheEntry]  # all cached remote UI bundles
+  ui_cache_clear(service?: str)            -> u32             # ?/""=all; returns files removed
+  ui_cache_clear_for(req: UiCacheClearFor) -> u32             # returns files removed
+}

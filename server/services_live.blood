@@ -1,0 +1,26 @@
+/// What the domain `services` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.services
+
+pub layer ServicesApi.Live: ServicesApi {
+    fn service_list() -> std.Vec<ServiceEntry> fails { rpcbin.Fault } { rpcbin.not_made("service_list")? }
+    fn service_find(filter: ServiceFindArgs) -> std.Vec<ServiceEntry> fails { rpcbin.Fault } { rpcbin.not_made("service_find")? }
+    fn service_brief_find(filter: ServiceFindArgs) -> std.Vec<ServiceBrief> fails { rpcbin.Fault } { rpcbin.not_made("service_brief_find")? }
+    fn service_get(service_id: str) -> ServiceEntry fails { rpcbin.Fault } { rpcbin.not_made("service_get")? }
+    fn service_openrpc(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_openrpc")? }
+    fn service_probe(req: ServiceProbeArgs) -> ServiceProbe fails { rpcbin.Fault } { rpcbin.not_made("service_probe")? }
+    fn service_markdown(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_markdown")? }
+    fn service_html(service_id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("service_html")? }
+    fn service_kill(service_id: str) fails { rpcbin.Fault } { rpcbin.not_made("service_kill")? }
+    fn discovery_scan() fails { rpcbin.Fault } { rpcbin.not_made("discovery_scan")? }
+    fn discovery_clean() -> u32 fails { rpcbin.Fault } { rpcbin.not_made("discovery_clean")? }
+    fn discovery_stale_list() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("discovery_stale_list")? }
+    fn metadata_list(hero: str) -> std.Vec<ServiceMetadata> fails { rpcbin.Fault } { rpcbin.not_made("metadata_list")? }
+    fn metadata_get(req: MetadataRef) -> ServiceMetadata fails { rpcbin.Fault } { rpcbin.not_made("metadata_get")? }
+    fn happ_list(req: HappListArgs) -> std.Vec<HappOffer> fails { rpcbin.Fault } { rpcbin.not_made("happ_list")? }
+    fn metadata_openrpc(req: MetadataRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("metadata_openrpc")? }
+    fn metadata_pack(req: MetadataRef) -> MetadataPack fails { rpcbin.Fault } { rpcbin.not_made("metadata_pack")? }
+    fn metadata_file_list(req: MetadataRef) -> std.Vec<MetadataFile> fails { rpcbin.Fault } { rpcbin.not_made("metadata_file_list")? }
+    fn metadata_file(req: MetadataFileRef) -> rpcbin.Bin fails { rpcbin.Fault } { rpcbin.not_made("metadata_file")? }
+    fn manifest_sync() fails { rpcbin.Fault } { rpcbin.not_made("manifest_sync")? }
+    fn manifest_sync_status() -> SyncStatus fails { rpcbin.Fault } { rpcbin.not_made("manifest_sync_status")? }
+}

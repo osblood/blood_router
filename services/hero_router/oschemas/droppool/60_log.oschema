@@ -1,0 +1,69 @@
+# hero_router.droppool — operation log & replication sync state (pool nodes only)
+
+# kinds of index operations: pool_created, node_joined, node_declined, located=copy stored, unlocated=copy gone, quota, role_set, drop_deleted, pool_set
+OpKind = "pool_created" | "node_joined" | "node_declined" | "located" | "unlocated" | "quota" | "role_set" | "drop_deleted" | "pool_set"
+
+# One entry of a pool's replicated operation log
+Op = {
+  seq:     u64    # >=1, gapless per origin
+  at:      u64    # HLC ms
+  kind:    OpKind
+  by?:     str    # 64-hex actor key (role_set/pool_set/drop_deleted)
+  hash?:   str    # 48-hex (located/unlocated/drop_deleted)
+  size?:   u64    # bytes (located)
+  copies?: u8     # 1..3 (located)
+  key?:    str    # 64-hex member key (role_set)
+  roles?:  Roles  # (role_set)
+  label?:  str    # (role_set)
+  mbytes?: u64    # MiB (quota/node_joined)
+  field?:  str    # "max_drop_mbytes" | "default_copies" (pool_set)
+  value?:  u64    # (pool_set)
+  pool?:   Pool   # (pool_created)
+}
+
+# Up to 1000 ops per segment.
+OpSegment = {
+  pool:      str   # pool name
+  origin:    str   # 64-hex pool node key
+  first_seq: u64
+  last_seq:  u64
+  ops:       [Op]  # ops in seq order
+}
+
+# Highest op seq seen from one origin
+VersionEntry = {
+  origin: str  # 64-hex
+  seq:    u64  # 0=none
+}
+
+# Sync state with one peer
+PeerSync = {
+  peer:       str    # 64-hex
+  last_ok?:   otime  # last successful sync
+  last_err?:  str    # last failure; ?=none
+  last_seen?: otime  # last contact
+}
+
+# Replication state of a pool on this node
+PoolSync = {
+  pool:       str
+  vector:     [VersionEntry]  # highest seq per origin
+  own_seq:    u64             # last op this node wrote
+  clock:      u64             # HLC ms
+  peers:      [PeerSync]      # per-peer state
+  held:       u32             # out-of-order ops buffered
+  synced_at?: otime           # ?=never
+}
+
+# Trigger a sync
+SyncNow = {
+  pool:  str
+  peer?: str  # 64-hex pool node; ?/""=random recent
+}
+
+# Read ops of one origin from a seq
+LogRead = {
+  pool:     str
+  origin:   str  # 64-hex
+  from_seq: u64  # 0→1
+}

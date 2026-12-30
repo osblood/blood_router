@@ -1,0 +1,113 @@
+# hero_router.signing — device linking: hero-link v1 key and the one-time Mycelium bond
+
+# One Hero the joining device should connect to
+BondHero = {
+  name:       str  # display name
+  router_key: str  # 64-hex
+}
+
+# Show a link key (this device is the shower)
+BondOfferParams = {
+  role:          str  # approver | joiner | ""=decided by the scanner (a device holding one master approves)
+  device:        str  # this device's name, shown on the other device (1..64 bytes)
+  person:        str  # approver: 40-hex fingerprint or master id; ""=the only master here
+  ttl_secs:      u32  # link key life, 60..600; 0=300
+  wallet_pubkey: str  # joiner: wallet public key to hand to the approver; ""=none
+  provider:      str  # joiner: KeyProvider of the new key; ""="software_vault"
+  guest:         bool = false  # a guest Hero's key: role joiner, the caller hands the enrollment (bond_enrollment_set), a guest key is approved
+  site:          str  # guest: the website's name as it states it (1..64 bytes); ""=not a guest offer
+  site_url:      str  # guest: the website's address, https://... (1..200 bytes); ""=not a guest offer
+}
+
+# The guest Hero's enrollment, handed to a guest bond's shower
+BondEnrollmentSetParams = {
+  bond_id:    str
+  enrollment: str  # hero-identity-enrollment-v1 JSON from the guest Hero's working_enroll_remote
+}
+
+# A freshly shown link key; link_key is returned only here
+BondOffer = {
+  bond_id:    str  # 32 hex
+  link_key:   str  # hero-link:v1:... (QR or copy-paste)
+  expires_at: str  # RFC-3339
+}
+
+# Scan or paste a link key (this device is the scanner)
+BondConnectParams = {
+  link_key:      str  # hero-link:v1:...
+  role:          str  # approver | joiner | ""=the other side's complement
+  device:        str  # this device's name (1..64 bytes)
+  person:        str  # approver: 40-hex fingerprint or master id; ""=the only master here
+  wallet_pubkey: str  # joiner: wallet public key; ""=none
+  provider:      str  # joiner: KeyProvider; ""="software_vault"
+}
+
+# The approver's decision on the joining device
+BondConfirmParams = {
+  bond_id:       str
+  approve:       bool        # false=refuse
+  confirm:       bool        # must be true to approve: the user confirmed the device and code
+  validity_secs: u32         # joiner key life, 3600..31536000; 0=30 days; a guest bond: always 3600
+  heroes:        [BondHero]  # the Heroes the joiner connects to; a guest bond: none
+  reason:        str         # refusal reason; ""=none
+}
+
+# A bond as this device sees it; never holds a secret
+BondView = {
+  bond_id:            str
+  side:               str         # shower | scanner
+  role:               str         # approver | joiner | ""=not decided yet
+  stage:              str         # offered | open | enrolled | approved | done | refused | cancelled | expired | failed
+  action:             str         # show_link | confirm | wait | ""=finished
+  device:             str         # this device's name
+  peer_device:        str         # the other device's name
+  peer_router_key:    str         # 64-hex; ""=shower still waiting
+  code:               str         # 6 digits both screens show once open; ""=before
+  person:             str         # 40-hex; ""=not known yet
+  expires_at:         str         # RFC-3339, end of the current stage
+  wallet_pubkey:      str         # approver: the joiner's wallet key to add; ""=none
+  heroes:             [BondHero]  # joiner, once done: the Heroes to connect to
+  working_id:         str         # joiner: its working key id
+  working_expires_at: str         # RFC-3339; ""=not approved yet
+  reason:             str         # why it ended; ""=none
+  guest:              bool = false  # a guest bond (both sides)
+  site:               str         # guest: the website's name; ""=not a guest bond
+  site_url:           str         # guest: the website's address; ""=not a guest bond
+  certificate:        str         # guest shower: the person's public cert from the scanner, the grown cert once approved; ""=elsewhere
+}
+
+# Scanner-to-shower message over Mycelium (bond_wire); fields unused by an op stay empty
+BondWireReq = {
+  v:             u32         # 1
+  bond_id:       str         # 32 hex
+  op:            str         # hello | enroll | poll | approved | refused | done | cancel
+  proof:         str         # hello: HMAC proof of the link secret, hex
+  role:          str         # hello: scanner role; ""=complement
+  device:        str         # hello: scanner device name
+  person:        str         # hello from an approver: 40-hex
+  certificate:   str         # hello from an approver: public cert; approved: grown cert
+  enrollment:    str         # enroll: hero-identity-enrollment-v1 JSON
+  wallet_pubkey: str         # enroll: joiner wallet key; ""=none
+  heroes:        [BondHero]  # approved
+  reason:        str         # refused / cancel
+}
+
+# The shower's answer to a BondWireReq
+BondWireReply = {
+  v:             u32         # 1
+  bond_id:       str
+  stage:         str         # the shower's stage after the message
+  role:          str         # hello: the shower's role
+  device:        str         # hello: the shower's device name
+  code:          str         # hello: HMAC code proving the shower holds the secret
+  person:        str         # hello from an approver shower
+  certificate:   str         # hello from an approver shower; poll after approval: grown cert
+  enrollment:    str         # hello to a joiner shower
+  wallet_pubkey: str         # hello to a joiner shower
+  heroes:        [BondHero]  # poll after approval
+  expires_at:    str         # done: joiner key expiry RFC-3339
+  reason:        str
+  guest:         bool = false  # a guest bond: the scanner approves a guest key
+  site:          str         # guest: the website's name
+  site_url:      str         # guest: the website's address
+}

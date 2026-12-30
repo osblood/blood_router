@@ -1,0 +1,24 @@
+# hero_router.servicedir — in-memory action jobs
+
+# Progress of an action job (in memory; last 50 kept)
+JobStatus = {
+  job_id:       str         # UUID; SSE filter key
+  action:       ActionKind  # action being run
+  targets:      [str]       # service names
+  phase:        JobPhase    # queued, running, done or error
+  current:      str         # ""=none
+  started_at?:  otime       # start time
+  finished_at?: otime       # ?=still running
+  exit_code?:   i32         # ?=not finished
+  error:        str         # ""=ok
+  line_count:   u32         # next JobCursor.since
+  proc_run_sid: str         # ""=none: the verbs are hero_proc calls, not runs
+}
+
+# An action job in progress that covers a service
+ActiveRun = {
+  job_id:       str         # job it belongs to
+  action:       ActionKind  # action running
+  started_at?:  otime       # start time
+  proc_run_sid: str         # ""=none
+}

@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "deployer_guest_purge"
+title  = "Remove a guest container node's container and its /hero volume"
+line   = "Remove a guest container node's container on its parent, through the parent's narrow `guest` domain of hero_system_sal, with its Hero's data (the named volume `<name>_hero` at /hero) unless it is kept"

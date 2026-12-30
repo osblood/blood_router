@@ -1,0 +1,8 @@
+/// What the domain `sshkeys` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.sshkeys
+
+pub layer SshkeysApi.Live: SshkeysApi {
+    fn sshkey_list() -> std.Vec<SshKey> fails { rpcbin.Fault } { rpcbin.not_made("sshkey_list")? }
+    fn sshkey_add(key: str) -> SshKey fails { rpcbin.Fault } { rpcbin.not_made("sshkey_add")? }
+    fn sshkey_delete(id: str) fails { rpcbin.Fault } { rpcbin.not_made("sshkey_delete")? }
+}

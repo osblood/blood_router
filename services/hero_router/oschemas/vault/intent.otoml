@@ -1,0 +1,317 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "vault"
+summary = "Vaults: named sets of Git and Foundry repositories, the collections and OSIS instances they offer, and which OSIS instance a service uses in a vault."
+source_hash = "sha256:29615b9ad4801e122b424b3379518d388d937f3f7da074f7fa84504a0589e212"
+
+purposes = [
+  "List all vaults",
+  "Create a vault named 'dev' with Foundry repos",
+  "Archive vault 2",
+  "Remove the staging vault",
+  "How do I preview vault contents before saving?",
+  "Can I follow a vault shared by another Hero?",
+  "Which vault contains the 'users' collection?",
+  "My vault 'prod' shows no OSIS instances",
+  "The vault picker is not showing my new vault",
+  "Vault contents are empty even though repos are there",
+  "Need to see all collections in vault 10",
+  "I want to see the list of repositories in a vault",
+  "What is a vault used for?",
+  "Tell me about vaults",
+  "Show me the vault registry",
+  "How many vaults can I have?",
+  "vault 'devops' has a conflict in the 'database' category",
+  "Check vault 5's OSIS instance",
+  "Auto-create vault if not exists",
+  "Verify vault exists before deploy",
+]
+
+[[not_for]]
+text = "read or write the files of a Foundry repository"
+see  = "hero_foundry"
+
+[[method]]
+name    = "vault_list"
+summary = "── registry ── every vault, vid 0 first"
+purposes = [
+  "Show me every vault",
+  "How many vaults do I have?",
+  "I can only see one vault",
+  "Need a list of all vaults",
+  "List vaults for account 5",
+]
+
+[[method]]
+name    = "vault_get"
+summary = "Key=vid digits or name"
+purposes = [
+  "What is the origin of vault 5?",
+  "Fetch the description of vault 2",
+  "Give me the label for vault 5",
+  "Show me the version of vault 2",
+  "I want the creation date of vault 8",
+]
+
+[[method]]
+name    = "vault_create"
+summary = "Admin"
+purposes = [
+  "Create a vault with name 'test'",
+  "Can I create a vault with both Git and Foundry repos?",
+  "The vault creation failed because name is taken",
+  "I need a new vault for the project",
+  "Make vault 'infra' with repos",
+]
+
+[[method]]
+name    = "vault_update"
+summary = "Admin"
+purposes = [
+  "Update vault 2's label",
+  "How do I change the about text of a vault?",
+  "Change the about field of vault 1 to 'production'",
+  "Modify the label on vault 5",
+  "Alter vault 4's description",
+]
+
+[[method]]
+name    = "vault_archive"
+summary = "Admin"
+purposes = [
+  "Archive vault 4",
+  "Can I archive a vault that is not system?",
+  "Vault 4 is still visible after archiving",
+  "Set vault 9 to archived state",
+  "Set vault 6 to archived",
+]
+
+[[method]]
+name    = "vault_unarchive"
+summary = "Admin"
+purposes = [
+  "Make vault 7 active again",
+  "How do I make an archived vault visible again?",
+  "Restore vault 'backup' from archived",
+  "Bring vault 3 back to the picker list",
+  "I want vault 'backup' back in the picker",
+]
+
+[[method]]
+name    = "vault_remove"
+summary = "Admin"
+purposes = [
+  "Remove vault 5",
+  "Can I delete a vault without affecting repos?",
+  "Vault removal fails because it is the system vault",
+  "Wipe the registry entry for vault 6",
+  "Delete vault 'old' from registry",
+]
+
+[[method]]
+name    = "vault_contents"
+summary = "── contents ── SLOW on a new branch head (reads the repositories through hero_foundry)"
+purposes = [
+  "Show me the contents of vault 2",
+  "Which categories have conflicts in vault 5?",
+  "What conflicts exist in vault 1?",
+  "Get vault 7's contents",
+]
+
+[[method]]
+name    = "vault_preview"
+summary = "Contents of an unsaved repository list (the editor's live preview)"
+purposes = [
+  "Preview what this repo list would give",
+  "How would the contents look with these repos?",
+  "The live preview of repo list shows empty collections",
+  "Test a repo list before saving",
+  "Before saving, preview this repo list's collections",
+]
+
+[[method]]
+name    = "vault_osis"
+summary = "The one instance of category in the vault, made at the first ask in a vault of this Hero"
+purposes = [
+  "Get the OSIS instance for 'database' in vault 2",
+  "Which OSIS instance does vault 3 use for 'auth'?",
+  "Retrieve the OSIS instance for 'logging' in vault 1",
+  "Does vault 5 have an instance for 'metrics'?",
+  "Fetch the instance for 'metrics' in vault 5",
+]
+
+[[method]]
+name    = "vault_collections"
+summary = ""
+purposes = [
+  "List all collections in vault 4",
+  "What collections of kind 'service' are in vault 2?",
+  "Collections are missing from vault 3",
+  "Can I get a list of collections from vault 4?",
+  "Which entries in vault 2 have kind 'service'?",
+]
+
+[[method]]
+name    = "vault_instance_create"
+summary = "Admin"
+purposes = [
+  "Create an OSIS instance for 'monitoring' in vault 3",
+  "How do I add a new OSIS instance to a vault?",
+  "Insert a new OSIS instance for 'monitoring' in vault 3",
+  "Set up a new OSIS entry for 'dev' under 'app' in vault 2",
+  "Make a new OSIS record for 'cache' in vault 4",
+]
+
+[[method]]
+name    = "vault_foundry_repos"
+summary = "Names of this Hero's own Foundry repositories"
+purposes = [
+  "List my Foundry repositories",
+  "What Foundry repos do I own?",
+  "Display my Foundry repositories",
+  "Show the code repositories I own",
+  "Give me the repos I made",
+]
+
+[[method]]
+name    = "vault_foundry_remote"
+summary = "SLOW (up to the bus timeout)"
+purposes = [
+  "List Foundry repos accessible by key abc",
+  "Which Foundry repos can I read from that router?",
+  "What repos can I access with router key abc?",
+  "Tell me the Foundry repos I'm allowed to read from key abc",
+  "Are there code repositories accessible via router key 1234?",
+]
+
+[[method]]
+name    = "vault_foundry_create"
+summary = "Admin"
+purposes = [
+  "Create a new Foundry repo named 'data'",
+  "How do I create a Foundry repository?",
+  "Foundry repo creation failed because name exists",
+  "I need a new Foundry repo for this project",
+  "Initialize a repo named 'analytics'",
+]
+
+[[method]]
+name    = "vault_repo_add"
+summary = "Admin"
+purposes = [
+  "Include Foundry repo 'test' in vault 4",
+  "Can I add a Foundry repo that is already in another vault?",
+  "Adding repo to vault causes category conflict",
+  "Insert a code repository into vault 2",
+  "Link repo 'test' to vault 4",
+]
+
+[[method]]
+name    = "vault_reset"
+summary = "Admin"
+purposes = [
+  "Reset the entire vault system",
+  "What happens when I reset vaults?",
+  "The vault reset command did nothing",
+  "I need to wipe all vaults and start fresh",
+  "Wipe all vaults and repos clean",
+]
+
+[[method]]
+name    = "vault_router_check"
+summary = "SLOW (up to the bus timeout)"
+purposes = [
+  "Check router reachability for key abc",
+  "Is router key 1234 reachable?",
+  "Router check shows key as unreachable",
+  "Test connectivity to router key 'abc'",
+  "Can I contact the router key 'def456'?",
+]
+
+[[method]]
+name    = "vault_watch"
+summary = "Data {vid, name}: a vault or what it resolves to changed"
+purposes = [
+  "Watch for vault changes",
+  "How do I subscribe to vault updates?",
+  "No vault change events are coming through",
+  "I want to be notified when vaults change",
+  "Listen to vault.changed events",
+]
+
+[[method]]
+name    = "vault_share"
+summary = "── sharing (between Heros: not yet) ── admin"
+purposes = [
+  "Share vault 2 with user key abc",
+  "Can I share a vault with another Hero?",
+  "Vault sharing failed",
+  "I need to give access to vault 3 to a colleague",
+  "Grant vault 4 to peer 'alice'",
+]
+
+[[method]]
+name    = "vault_unshare"
+summary = "Admin"
+purposes = [
+  "Revoke access to vault 5 from user key abc",
+  "I want to stop sharing vault 3 with that peer",
+  "Unsharing vault 4 did not remove the share",
+  "Remove the share permission for vault 5",
+  "Stop sharing vault 'private'",
+]
+
+[[method]]
+name    = "vault_shares"
+summary = "Admin"
+purposes = [
+  "List shares for vault 3",
+  "After sharing, vault 3's share list shows nothing",
+  "I need to see all shares of vault 2",
+]
+
+[[method]]
+name    = "vault_incoming"
+summary = "Admin"
+purposes = [
+  "List incoming vault shares",
+  "What vaults have been shared with me?",
+  "No incoming vaults are shown",
+  "I need to see vaults others have shared",
+  "Show incoming vaults",
+]
+
+[[method]]
+name    = "vault_follow"
+summary = "Admin"
+purposes = [
+  "Follow incoming vault id 'abc'",
+  "How do I follow a shared vault?",
+  "Following vault id 'abc' did not work",
+  "I want to start using a vault shared with me",
+  "Accept incoming vault 'xyz'",
+]
+
+[[method]]
+name    = "vault_copy"
+summary = "Admin"
+purposes = [
+  "Duplicate vault 5 into my own vault",
+  "Can I copy a followed vault to my own registry?",
+  "The vault I follow is read-only and I cannot edit it",
+  "I want to fork an incoming vault into an editable one",
+  "Copy vault 12 from the remote router into my own vault",
+]
+
+[[method]]
+name    = "vault_decline"
+summary = "Admin"
+purposes = [
+  "Decline the incoming vault from the remote admin",
+  "How do I reject an incoming vault invitation?",
+  "I want to reject an incoming vault from a peer",
+  "We need to remove the pending vault from the queue",
+  "Reject incoming vault id 'inv-001' from the list",
+]

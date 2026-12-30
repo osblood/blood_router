@@ -1,0 +1,360 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "users"
+summary = "OpenPGP user-key access, connected device router keys and admin users."
+source_hash = "sha256:be8ac4381cdbf677eb16292f131503e226f9755b29c80b8c77c81e1951d0d2c2"
+
+purposes = [
+  "Export all users to a directory",
+  "Seed the user database from a backup",
+  "Apply the user corpus to sync changes",
+  "Plan what would change if I apply a user corpus",
+  "How do I find a user by their fingerprint?",
+  "Monitor every user connection attempt on this router",
+  "What users are defined on this router?",
+  "The user record for this fingerprint is not found",
+  "Some users are missing compared to the source directory",
+  "The plan showed unexpected deletions",
+  "How do I know if my device is already connected to a user key?",
+  "Want to restore users from a corpus directory",
+  "Write the current user records to a backup file",
+  "What is a seed and how do I use it?",
+  "Dump users to /tmp/users",
+  "Transfer user accounts between routers via file export and import",
+  "Archive user data to a timestamped folder",
+  "Dry run the user batch import without making changes",
+  "Run seed on the users directory after migration",
+  "Check plan before applying user corpus",
+]
+
+[[method]]
+name    = "user_get"
+summary = "Load a single `User` by SmartID"
+purposes = [
+  "Fetch the user record for sid abc",
+  "What is the full user object for sid xyz?",
+  "I cannot find the user details for this sid",
+  "Get the complete user data for sid 123",
+  "Retrieve the user record by its unique key",
+]
+[[method.not_for]]
+text = "list all user records"
+see  = "hero_router.users.user_list"
+
+[[method]]
+name    = "user_set"
+summary = "Create or update a `User` (upsert)"
+purposes = [
+  "Save a new admin user with a specific name and guest flag",
+  "Define a new user with admin privileges and expiration",
+  "Add the guest attribute to an existing user profile",
+  "Create a user entry for a given fingerprint and mark as admin",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.users.user_get"
+
+[[method]]
+name    = "user_delete"
+summary = "Delete a `User` by SmartID"
+purposes = [
+  "Expunge a user record from the user database",
+  "Wipe the user profile of a deactivated admin",
+  "Clean out the user entry for an inactive operator",
+  "Drop the user record associated with a given key",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.users.user_set"
+
+[[method]]
+name    = "user_list"
+summary = "Return an **array of strings, each a `User` SmartID (sid)**"
+purposes = [
+  "List all user sids currently stored",
+  "Retrieve a list of every user sid",
+  "Dump all user sids into a file",
+  "I only need the sids, not the full user objects",
+  "Get all user sids for export processing",
+]
+[[method.not_for]]
+text = "see all fields of every user"
+see  = "hero_router.users.user_list_full"
+
+[[method]]
+name    = "user_list_full"
+summary = "Return every `User` **fully hydrated** (the whole object each)"
+purposes = [
+  "Fetch every user record including all attributes",
+  "Pull a complete copy of every user for offline analysis",
+  "Audit the entire user database by retrieving all records",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.users.user_list"
+
+[[method]]
+name    = "user_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if a user record with SmartID exists before adding a device",
+  "Verify the presence of a user for a given fingerprint",
+  "A user query failed confirming the record does not exist",
+  "Need to verify a user exists before connecting",
+  "Confirm that a user row exists before proceeding",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.users.user_get"
+
+[[method]]
+name    = "user_find"
+summary = "Filter `User` rows by field value"
+purposes = [
+  "Find all users with admin flag set to true",
+  "How to search for users by name or key?",
+  "Locate users that match a name pattern or key fragment",
+  "Need to find users whose name starts with admin",
+  "Locate users with a master key beginning with a given hex",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.users.user_page"
+
+[[method]]
+name    = "user_page"
+summary = "One WINDOW of `User` SmartIDs"
+purposes = [
+  "Give me user sids from offset 200 to 300",
+  "Fetch a window of user sids starting at offset 150",
+  "Fetch a range of user sids between two offsets",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.users.user_find"
+
+[[method]]
+name    = "user_page_full"
+summary = "One WINDOW of `User` rows, hydrated"
+purposes = [
+  "Fetch a window of complete user objects",
+  "Pull a batch of pre-populated user records",
+  "Process a batch of users with their complete attributes",
+  "Retrieve the first 200 user objects fully",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.users.user_find"
+
+[[method]]
+name    = "user_connect"
+summary = "Open to any bus caller (box refused)"
+purposes = [
+  "Connect my device to a user key using a certificate",
+  "What proof do I need to connect a device?",
+  "The device connection failed because proof is invalid",
+  "Prove my device belongs to a user via a signed statement",
+  "Use a PGP certificate to prove device ownership",
+]
+[[method.not_for]]
+text = "connect this box to a remote router as a user"
+see  = "hero_router.users.user_connect_out"
+[[method.not_for]]
+text = "see who I am here"
+see  = "hero_router.users.user_mine"
+
+[[method]]
+name    = "user_connect_out"
+summary = "Admin, SLOW"
+purposes = [
+  "Connect to the remote router named office as a user",
+  "How does an admin connect to a remote router's user?",
+  "The remote connection to office failed",
+  "Need to establish a user connection to a remote router by name",
+  "Initiate a user link to a remote router",
+]
+[[method.not_for]]
+text = "accept a device that connects to me"
+see  = "hero_router.users.user_connect"
+[[method.not_for]]
+text = "pair with a remote router by code"
+see  = "hero_router.remoting.pairing_connect"
+
+[[method]]
+name    = "user_connect_to"
+summary = "Box or admin, SLOW"
+purposes = [
+  "Connect to router with key 1234 as a user",
+  "Join a router by providing its public key",
+  "Establish a user session with a remote router via its key",
+  "Want to establish a user connection to a specific router key",
+  "Reach a router by specifying its 64-hex key",
+]
+[[method.not_for]]
+text = "connect to a remote named in remoting"
+see  = "hero_router.users.user_connect_out"
+
+[[method]]
+name    = "user_device_remove"
+summary = "Box, admin, or live device of user_key"
+purposes = [
+  "Remove the device with router key xyz from user abc",
+  "How to remove a device from a user?",
+  "Terminate the binding of a still-connected router",
+  "Sever the connection between a router and a user",
+  "Delete the association of a specific router from a user",
+]
+[[method.not_for]]
+text = "remove a user and all of their devices"
+see  = "hero_router.users.user_delete"
+[[method.not_for]]
+text = "connect a device to a user"
+see  = "hero_router.users.user_connect"
+
+[[method]]
+name    = "user_mine"
+summary = "Open to any caller"
+purposes = [
+  "Identify my own device and user status on the bus",
+  "What user is my device currently associated with?",
+  "Grab my own user identity on the bus",
+  "Retrieve my device's user binding details",
+]
+[[method.not_for]]
+text = "list all users"
+see  = "hero_router.users.user_view_list"
+[[method.not_for]]
+text = "list what my key may call"
+see  = "hero_router.remoting.access_mine"
+
+[[method]]
+name    = "user_of"
+summary = "Box or admin"
+purposes = [
+  "Find out what user is behind router key abcd",
+  "Who is using that router key?",
+  "I see a router key but don't know which user it belongs to",
+  "Need to identify the user for a given router key",
+  "Look up user for router key 12345678",
+]
+
+[[method]]
+name    = "user_caller_take"
+summary = "Box only"
+purposes = [
+  "Identify the caller behind flow abc to service xyz",
+  "Which user is making this call to my service?",
+  "I received a call but don't know who sent it",
+  "Discover the caller identity for a specific flow and service",
+  "Get the user info for the caller of a given flow",
+]
+
+[[method]]
+name    = "user_caller_set"
+summary = "Box only"
+purposes = [
+  "Set the caller identity for the next call to service xyz",
+  "Propagate my caller information to the following service",
+  "Pass the current user identity to the next service in the chain",
+  "Need to forward the user context to the next call",
+  "Define the caller information for a specific flow before sending",
+]
+
+[[method]]
+name    = "user_guest_pass"
+summary = "Box or admin"
+purposes = [
+  "Make a temporary guest pass for a given user",
+  "Create a time-limited browser token for a user's hero",
+  "Provide a browser with a temporary access token to my hero",
+  "Get a browser cookie for guest access to my hero",
+  "Produce a temporary access token for a specific person",
+]
+
+[[method]]
+name    = "user_view_list"
+summary = "Admins first, then name"
+purposes = [
+  "Show me all users in the admin view",
+  "Display every user with their display name and admin flag",
+  "Extract a list of admins from the user view",
+]
+[[method.not_for]]
+text = "look at one user"
+see  = "hero_router.users.user_view_get"
+[[method.not_for]]
+text = "list remote routers and their grants"
+see  = "hero_router.remoting.remote_view_list"
+
+[[method]]
+name    = "user_view_get"
+summary = "One user by 40-hex user_key"
+purposes = [
+  "Get the user view for key abcd",
+  "Fetch the admin flag and note for user key xyz",
+  "Retrieve the user view for fingerprint abc123",
+  "Need a formatted view of a single user",
+  "Fetch the user view for a user who just connected",
+]
+[[method.not_for]]
+text = "list all users"
+see  = "hero_router.users.user_view_list"
+[[method.not_for]]
+text = "change the user"
+see  = "hero_router.users.user_set"
+
+[[method]]
+name    = "export"
+summary = "Write every record of this domain's rootobjects to `<dir>/<Type>/<sid>.otoml` (OTOML, sid = file"
+purposes = [
+  "What is the way to backup all user records to files?",
+  "How to dump all user data to disk?",
+  "Do you have a backup of the user database on this router?",
+  "Please store all user records as files for safekeeping",
+  "How can I save a dated backup of the user records?",
+]
+[[method.not_for]]
+text = "load records back in"
+see  = "hero_router.users.apply"
+
+[[method]]
+name    = "seed"
+summary = "Load a corpus directory (`<dir>/<Type>/<sid>.otoml`) into this domain through the same write path as"
+purposes = [
+  "Are there user records to load from the corpus at /tmp/users?",
+  "Why did the user records not appear after loading the corpus?",
+  "Where did all the user records go after the migration?",
+  "Is the user corpus in /tmp/users ready to be loaded?",
+]
+[[method.not_for]]
+text = "change one record"
+see  = "hero_router.users.apply"
+
+[[method]]
+name    = "apply"
+summary = "Converge this domain on the corpus at `<dir>/<Type>/<sid>.otoml`"
+purposes = [
+  "Synchronize the user database with a source directory",
+  "Make the user database match the source directory exactly",
+  "Ensure the user database has all records from the corpus",
+  "Get the user database to be exactly like the corpus",
+  "Need to update the user database from the corpus at /tmp/users",
+]
+[[method.not_for]]
+text = "preview first without writing"
+see  = "hero_router.users.plan"
+
+[[method]]
+name    = "plan"
+summary = "What `apply` WOULD do with the corpus at `<dir>`, without writing anything"
+purposes = [
+  "Check what would change if I sync the user database with the corpus",
+  "Tell me if any user records will be deleted by the corpus sync",
+  "Will the corpus sync remove any user records?",
+  "Can you simulate the corpus sync on the user database to see what is removed?",
+]
+[[method.not_for]]
+text = "really write the changes"
+see  = "hero_router.users.apply"

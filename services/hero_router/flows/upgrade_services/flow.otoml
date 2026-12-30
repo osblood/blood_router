@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "upgrade_services"
+title  = "Upgrade services from the build farm"
+line   = "Ensure the latest Linux build exists on the remote build farm for each selected service (reusing an existing build for channel HEAD when present, or building it), then download, install the binaries, and restart them locally via hero_system_sal"

@@ -1,0 +1,10 @@
+/// What the domain `sessions` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.sessions
+
+pub layer SessionsApi.Live: SessionsApi {
+    fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } { rpcbin.not_made("session_get")? }
+    fn session_in_group(req: GroupQuestion) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_in_group")? }
+    fn session_may(req: MayQuestion) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_may")? }
+    fn session_open_local(req: LocalSession) -> SessionInfo fails { rpcbin.Fault } { rpcbin.not_made("session_open_local")? }
+    fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { rpcbin.not_made("session_close")? }
+}

@@ -1,0 +1,64 @@
+# hero_router.vault — the vault registry: named sets of Git and Foundry repositories
+# Book: docs/hero_router_specs/03_vaults. vid 0 = "system" (This Hero), always present.
+
+VaultState = "active" | "archived"
+
+# withdrawn=followed, owner stopped sharing
+VaultOrigin = "own" | "followed" | "withdrawn"
+
+# branch ""=default branch
+GitRepo = {
+  url:    str
+  branch: str
+}
+
+# introducer=router key (""=this Hero on write); branch ""=trunk
+FoundryRepo = {
+  introducer: str
+  name:       str
+  branch:     str
+}
+
+# exactly one of git / foundry; patterns = regex on whole addresses (osis:<category>/<instance>, collection:<type>/<name>), anchored; "*"=everything
+VaultRepo = {
+  git?:     GitRepo
+  foundry?: FoundryRepo
+  include:  [str]  # []=["*"]
+  exclude:  [str]
+}
+
+Vault = {
+  vid:         u16          # 0=system
+  name:        str          # [a-z0-9_], unique
+  label:       str
+  about:       str
+  state:       VaultState
+  repos:       [VaultRepo]
+  origin:      VaultOrigin
+  owner?:      str          # followed: owner's router key
+  owner_name?: str          # followed: the vault's name on the owner's Hero
+  version:     u32          # bumps on every change
+  created_at:  otime
+  updated_at:  otime
+}
+
+# exactly one key
+Peer = {
+  user_key?:   str
+  router_key?: str
+  label:       str
+}
+
+VaultShare = {
+  vid:       u16
+  peer:      Peer
+  at:        otime
+  withdrawn: bool
+}
+
+IncomingVault = {
+  id:         str    # this Hero's id for the pointer
+  from:       Peer   # verified router key
+  definition: Vault  # as sent; vid is the owner's
+  at:         otime
+}

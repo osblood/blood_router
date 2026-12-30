@@ -1,0 +1,63 @@
+# hero_router.remoting — Noise IKpsk1 pairing handshake & pairing history types
+
+# Pairing step 1 from the joining router (Noise message 1)
+PairingBeginReq = {
+  v:  u32  # 1
+  m1: str  # base64 Noise msg 1
+}
+
+# Pairing step 1 reply (Noise message 2)
+PairingBegun = {
+  v:   u32  # 1
+  sid: str  # 32-hex session id (valid 60s)
+  m2:  str  # base64 Noise msg 2
+}
+
+# Pairing step 2 (Noise message 3)
+PairingFinishReq = {
+  v:   u32  # 1
+  sid: str  # PairingBegun.sid
+  m3:  str  # base64 Noise msg 3 ({"want":"admin","device":"<name>"})
+}
+
+# Pairing step 2 reply (Noise message 4); the key is now admin
+PairingFinished = {
+  v:  u32  # 1
+  m4: str  # base64 Noise msg 4 ({"granted":"admin","key":...,"router":...})
+}
+
+# The live one-time pairing code
+PairingCode = {
+  code?:       str    # ?=none live
+  expires_at?: otime  # code expiry
+}
+
+# The most recent successful pairing
+PairingLast = {
+  at?:     otime  # when
+  device?: str    # device name
+  key?:    str    # shortened 64-hex
+}
+
+# used=paired, waiting=still valid, expired, replaced=newer code minted
+PairingOutcome = "used" | "waiting" | "expired" | "replaced"
+
+# One pairing code and what became of it
+PairingUse = {
+  made_at:    otime  # when minted
+  made_by:    str    # who minted
+  expires_at: otime  # code expiry
+  used_at?:   otime  # ?=unused
+  key?:       str    # shortened 64-hex
+  device?:    str    # device name
+  outcome:    PairingOutcome
+}
+
+# Pair this box outbound with a remote router
+PairingConnectReq = {
+  pubkey:       str  # 64-hex remote router key (not self)
+  name?:        str  # RemoteRouter.name for new row; ?/""="hero-<8 hex>"
+  secret:       str  # remote pairing code or admin invite secret
+  description?: str  # ignored if row exists
+  device?:      str  # ?=router profile name or "Hero Navigator"
+}

@@ -1,0 +1,8 @@
+# hero_router.services — internal KvTable storage types
+
+# Stored result of the last manifest sync (internal)
+ManifestSyncState = {
+  finished_at?: i64  # epoch s
+  phase:        str  # "done" | "error"
+  error?:       str
+}

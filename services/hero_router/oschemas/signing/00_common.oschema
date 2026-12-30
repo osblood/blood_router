@@ -1,0 +1,39 @@
+# hero_router.signing — shared enums for master/working keys, signing & chain keys
+
+# active=usable, locked=secret not in memory, retired=no new keys, pending_purge=delete stage 1 done
+MasterStatus = "active" | "locked" | "retired" | "pending_purge"
+
+# what a working key is for
+KeyPurpose = "sign" | "encrypt"
+
+# where the private key lives: mac_secure_enclave, linux_tpm2, pkcs11=hardware; software_vault=encrypted file; software_test_only=tests, refused in production
+KeyProvider = "mac_secure_enclave" | "linux_tpm2" | "pkcs11" | "software_vault" | "software_test_only"
+
+# pending_approval=waits for master approval, active=usable, revoked=killed, retired=replaced, expired=past expires_at
+WorkingStatus = "pending_approval" | "active" | "revoked" | "retired" | "expired"
+
+# why a working key is revoked; kept in the audit log
+RevocationReason = "compromised" | "lost" | "retired" | "replaced" | "policy_violation"
+
+# connect=device mycelium key binding (users.user_connect); mail_claim=box claim for mail registration; name_register=box claim for a name of two 8-character parts with a dot (samantha.mycelium)
+# ledger_hero, ledger_wallet, ledger_main_hero=a person's entries in the ledger's identity tree (hero_ledger I2, I3, I8)
+# email_claim=a person saying an email sign-in at a box is theirs (my_marketplace person_claim); the signed text names the email and the box
+SignPurpose = "git_commit" | "git_tag" | "release_attestation" | "document" | "generic_detached" | "foundry_commit" | "order" | "release" | "connect" | "mail_claim" | "name_register" | "ledger_hero" | "ledger_wallet" | "ledger_main_hero" | "email_claim"
+
+# pending=not yet signed, fulfilled=signature produced, rejected=refused by approver, cancelled=withdrawn by requester
+RequestStatus = "pending" | "fulfilled" | "rejected" | "cancelled"
+
+# outgoing=we asked a peer to sign, incoming=a peer asked us
+RequestDirection = "outgoing" | "incoming"
+
+# blockchain the key is for; tfchain is not implemented yet
+Chain = "near" | "tfchain"
+
+# box=encrypted under the box key, no password; password=also needs the user's password at use
+ChainProtection = "box" | "password"
+
+# active=usable, retired=disabled but kept, pending_purge=delete requested
+ChainKeyStatus = "active" | "retired" | "pending_purge"
+
+# what is being signed: near_transaction, near_delegate_action, near_message (NEP-413)
+ChainSignKind = "near_transaction" | "near_delegate_action" | "near_message"

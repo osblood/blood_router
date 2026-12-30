@@ -1,0 +1,38 @@
+# Widgets of the Network screens (ROUTER-NET-S01…S04).
+
+use hero_router.droppool
+
+# This router's roles in a pool, as words (ROUTER-NET-S04.2).
+component PoolMine(pool: string)
+    query mine = hero_router.droppool.member_mine(pool=pool)
+        remote
+    Row gap=1 wrap=true
+        if mine.loading && !mine.?value.hasValue()
+            Text "…" tone=faint
+        if mine.?value.?admin.orValue(false)
+            Pill "admin"
+        if mine.?value.?pool_node.orValue(false)
+            Pill "pool node"
+        if mine.?value.?writer.orValue(false)
+            Pill "writer"
+        if mine.?value.hasValue() && !mine.?value.?admin.orValue(false) && !mine.?value.?pool_node.orValue(false) && !mine.?value.?writer.orValue(false)
+            Text "none" tone=faint
+        if mine.?error.hasValue()
+            Text "not a member" tone=faint
+
+# How many members a pool has and what this router stores of its quota there.
+component PoolMembers(pool: string, me: string, part: string)
+    query members = hero_router.droppool.member_view_list(pool=pool)
+        remote
+    let rows = members.?value.orValue([])
+    let mine = rows.filter(m, m.member.key == me)
+    Row gap=1 align=center
+        if part == "count"
+            Text (members.?value.hasValue() ? string(size(rows)) : "…")
+        else
+            for m in mine key m.member.key max 1
+                Size (m.?stored_mbytes.orValue(0) * 1048576)
+                Text "of" tone=mut
+                Size (m.?quota_mbytes.orValue(0) * 1048576)
+            empty
+                Text "—" tone=faint

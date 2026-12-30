@@ -1,0 +1,47 @@
+# hero_router.intent — lexical matching of natural-language queries to local modules/domains/methods
+
+# which level a hit is from: module=service, domain=API group, method=one RPC
+IntentScope = "module" | "domain" | "method"
+
+# Natural-language query and its filters
+IntentMatchArgs = {
+  query:  str      # non-empty
+  scope:  str      # "module"|"service"|"domain"|"method"; ""|"any"|"all"="method"
+  module: str      # ""=all modules
+  domain: str      # ""=all domains
+  limit:  u32 = 5  # per level, clamped 1..50
+}
+
+# One ranked match with the sentence that matched
+IntentHit = {
+  scope:     IntentScope
+  module:    str  # router name = socket dir
+  domain?:   str  # ?=module hit
+  method?:   str  # ?=module/domain hit
+  score:     f64  # 0..1; comparable within same scope only
+  matched:   str  # top scoring sentence
+  summary:   str  # intent summary of the hit
+  route?:    str  # ?=module/domain hit
+  redirect?: str  # "<module>[.<domain>[.<method>]]" when matched via not_for
+}
+
+# How much of a module has intent text
+IntentCoverage = {
+  module:      str   # router name = socket dir
+  has_module:  bool  # false=no module intent file
+  domains:     u32   # domain count
+  with_domain: u32   # domains with intent
+  methods:     u32   # method count
+  with_method: u32   # methods with intent
+  stale:       u32   # stale domains (+1 if module stale)
+  matching:    str   # "lexical"
+}
+
+service Intent {
+  version:     "0.1.0"
+  description: "Lexical intent matching and coverage for local services."
+
+  intent_match(args: IntentMatchArgs) -> [IntentHit]       # up to limit/level with score>0
+  intent_coverage()                   -> [IntentCoverage]  # per module: how many domains/methods lack intent text
+  intent_reindex()                    -> u32               # admin; returns indexed sentence count
+}

@@ -1,0 +1,53 @@
+# hero_router.droppool — pool drop index entries and drop RPC args/results
+
+# A node holding a copy of a drop
+Holder = {
+  node:  str    # 64-hex pool node key
+  since: otime  # when it stored it
+}
+
+# Index entry: one blob in a pool and who holds it
+PoolDrop = {
+  pool:    str       # pool name
+  hash:    str       # 48-hex BLAKE3-192
+  size:    u64       # bytes
+  copies:  u8        # 1..3
+  holders: [Holder]  # recently seen first
+}
+
+# Names one blob in one pool
+DropRef = {
+  pool: str  # local pool or KnownPool name
+  hash: str  # 48-hex
+}
+
+# Whether a blob is in the pool index
+DropExists = {
+  exists:    bool  # true=indexed
+  size?:     u64   # bytes
+  locations: u32   # holder count
+}
+
+# Replicate a local blob into a pool
+DropWrite = {
+  pool:    str   # local pool name (writer/admin)
+  hash:    str   # 48-hex; must be complete locally (<=max_drop_mbytes)
+  copies?: u8    # 1..3; ?=pool.default_copies
+  node?:   str   # 64-hex first-copy target; ?=auto
+  wait:    bool  # true=wait for locate (SLOW <=~2h)
+}
+
+# Which nodes will store the blob
+DropWriteAck = {
+  nodes:        [str]  # 64-hex targets ordered to store
+  copies_short: u8     # deferred to repair loop
+  already:      bool   # true=already replicated
+  located:      [str]  # populated only when wait=true
+}
+
+# Fetch a blob into the local cache
+DropGet = {
+  pool:          str  # local pool or KnownPool name
+  hash:          str  # 48-hex
+  timeout_secs?: u32  # s, >=1; ?=60 (fetch continues in background)
+}

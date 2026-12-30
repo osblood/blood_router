@@ -1,0 +1,26 @@
+/// What the domain `router` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.router
+
+pub layer RouterApi.Live: RouterApi {
+    fn router_status() -> RouterStatus fails { rpcbin.Fault } { rpcbin.not_made("router_status")? }
+    fn router_info() -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("router_info")? }
+    fn router_upgrade(req: UpgradeRequest) -> UpgradeRun fails { rpcbin.Fault } { rpcbin.not_made("router_upgrade")? }
+    fn router_restart() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_restart")? }
+    fn router_shutdown() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_shutdown")? }
+    fn router_whoami() -> str fails { rpcbin.Fault } { rpcbin.not_made("router_whoami")? }
+    fn whoami() -> Whoami fails { rpcbin.Fault } { rpcbin.not_made("whoami")? }
+    fn drive_get() -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_get")? }
+    fn drive_open(user_key: std.Option<str>) -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_open")? }
+    fn drive_close() -> bool fails { rpcbin.Fault } { rpcbin.not_made("drive_close")? }
+    fn sse_status() -> SseStatus fails { rpcbin.Fault } { rpcbin.not_made("sse_status")? }
+    fn surface_get(name: str) -> ServiceSurfaces fails { rpcbin.Fault } { rpcbin.not_made("surface_get")? }
+    fn surface_list() -> std.Vec<ServiceSurfaces> fails { rpcbin.Fault } { rpcbin.not_made("surface_list")? }
+    fn pages_mine() -> std.Vec<PageMine> fails { rpcbin.Fault } { rpcbin.not_made("pages_mine")? }
+    fn mcp_endpoint_list() -> std.Vec<McpEndpoint> fails { rpcbin.Fault } { rpcbin.not_made("mcp_endpoint_list")? }
+    fn mcp_log_list(limit: std.Option<u32>) -> std.Vec<McpLogEntry> fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_list")? }
+    fn mcp_log_brief_list(limit: std.Option<u32>) -> std.Vec<McpLogBrief> fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_brief_list")? }
+    fn mcp_log_get(id: u64) -> McpLogEntry fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_get")? }
+    fn mcp_log_clear() fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_clear")? }
+    fn routing_log_list(limit: std.Option<u32>) -> std.Vec<RoutingFailure> fails { rpcbin.Fault } { rpcbin.not_made("routing_log_list")? }
+    fn routing_log_clear() fails { rpcbin.Fault } { rpcbin.not_made("routing_log_clear")? }
+}

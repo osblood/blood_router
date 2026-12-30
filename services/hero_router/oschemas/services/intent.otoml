@@ -1,0 +1,322 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "services"
+summary = "Discovered running services, cached OpenRPC specs/docs, socket cleanup, and manifest sync."
+source_hash = "sha256:b2ebde9861a7e3ca49490d5ee9b503bb88a904a99a099ba2663004d7f7633975"
+
+purposes = [
+  "show me all running services",
+  "purge the stale socket entry for hero_proc from the discovered services list",
+  "scan for new services on sockets",
+  "sync the manifest from the build farm",
+  "how do I find a service by name?",
+  "fetch the JSON OpenRPC spec for service hero_db",
+  "are there any dead sockets in the service discovery that need cleaning?",
+  "my service shows as inactive even though it's running",
+  "the cached manifest seems outdated",
+  "discovery didn't pick up my new socket",
+  "produce the Markdown docs for hero_router service",
+  "clear out dead sockets from the discovery cache",
+  "what services are available on this machine?",
+  "render the API documentation of hero_db service as an HTML page",
+  "order the service catalog by the time of last health probe",
+  "initiate a complete rescan of all socket paths for service discovery",
+  "extract the service entry for hero_proc from the cached discovery data",
+  "probe the job-listing method of hero_db service right now",
+  "trigger a manifest sync from the pipeline",
+  "run discovery clean after each deploy",
+]
+
+[[method]]
+name    = "service_list"
+summary = "Healthy first, then title"
+purposes = [
+  "list all discovered services with their full records, putting healthy ones first",
+  "I need the entire service catalog sorted by health status and then title",
+  "provide the full service entries for all running services, ordered by health",
+  "output the complete service list with all cached details, sorted by health then name",
+  "give me the service discovery results with healthy services at the top",
+]
+[[method.not_for]]
+text = "filter by name or status"
+see  = "hero_router.services.service_find"
+
+[[method]]
+name    = "service_find"
+summary = "Filter by substring of name/title/description and/or status"
+purposes = [
+  "can I display only services with status unhealthy?",
+  "I can't find the service I'm looking for",
+  "locate the service with the title 'My Service'",
+  "search all services with status unhealthy on this box",
+]
+[[method.not_for]]
+text = "everything without filtering"
+see  = "hero_router.services.service_list"
+
+[[method]]
+name    = "service_brief_find"
+summary = "Same filter as service_find but without spec JSON"
+purposes = [
+  "give me a lightweight list of services with just their status and version",
+  "list brief entries for services with 'db' in the service name",
+  "fetch a service list without the spec JSON for quicker display",
+  "need a minimal service list without specs to populate the dashboard",
+  "show me the lightweight service entries for services declared in the checkout",
+]
+[[method.not_for]]
+text = "the spec JSON"
+see  = "hero_router.services.service_openrpc"
+
+[[method]]
+name    = "service_get"
+summary = "One service by service_id"
+purposes = [
+  "show details for service hero_proc",
+  "fetch the complete service entry for hero_router",
+  "retrieve the full record for the hero_db service",
+  "get the service entry with id hero_proc",
+  "pull the complete service entry for hero_proc",
+]
+[[method.not_for]]
+text = "list all services"
+see  = "hero_router.services.service_list"
+
+[[method]]
+name    = "service_openrpc"
+summary = "The service's cached OpenRPC spec as a JSON string"
+purposes = [
+  "fetch the OpenRPC spec for hero_proc",
+  "what is the OpenRPC spec for hero_db?",
+  "the stored OpenRPC spec for hero_router is blank",
+  "get the JSON spec of a service to validate",
+  "output the spec JSON for hero_proc",
+]
+[[method.not_for]]
+text = "the docs as markdown"
+see  = "hero_router.services.service_markdown"
+
+[[method]]
+name    = "service_probe"
+summary = "LIVE probe of one service now"
+purposes = [
+  "test the live connectivity of hero_proc service now",
+  "hero_db is not responding to my requests, run a live probe now",
+  "verify that hero_router serves the list method live",
+  "confirm that hero_db's list jobs method is responding now",
+]
+[[method.not_for]]
+text = "the cached entry with its stored spec"
+see  = "hero_router.services.service_get"
+
+[[method]]
+name    = "service_markdown"
+summary = "API docs rendered as Markdown"
+purposes = [
+  "render the API docs of hero_proc as Markdown",
+  "where are the Markdown docs for hero_db?",
+  "I can't access the Markdown documentation for hero_proc",
+  "obtain the service API reference in a text format",
+  "fetch the API documentation for hero_db in a readable text format",
+]
+[[method.not_for]]
+text = "the raw spec"
+see  = "hero_router.services.service_openrpc"
+
+[[method]]
+name    = "service_html"
+summary = "API docs rendered as an HTML page"
+purposes = [
+  "show the HTML docs for hero_proc",
+  "is there an HTML page for hero_router docs?",
+  "I cannot find the HTML documentation for hero_db service",
+  "render the service API as a web page",
+  "display hero_proc's API reference as a formatted web page",
+]
+[[method.not_for]]
+text = "the markdown"
+see  = "hero_router.services.service_markdown"
+
+[[method]]
+name    = "service_kill"
+summary = "Admin"
+purposes = [
+  "remove the dead socket entry for hero_proc",
+  "can I delete a dead socket without stopping the process?",
+  "the service entry for hero_db still shows a dead socket",
+  "purge the dead socket entry for hero_db from the discovery list",
+  "kill the socket for hero_router in the discovery cache",
+]
+[[method.not_for]]
+text = "stop the service process"
+see  = "hero_router.servicedir.action_run"
+
+[[method]]
+name    = "discovery_scan"
+summary = "Admin, ASYNC"
+purposes = [
+  "trigger a full socket rescan to discover any new services",
+  "what time was the most recent service discovery scan performed?",
+  "perform a fresh scan of all sockets to find my newly deployed service",
+  "initiate an immediate rescan of the discovery paths",
+  "run a discovery scan on this node to find new services",
+]
+[[method.not_for]]
+text = "only remove dead sockets"
+see  = "hero_router.services.discovery_clean"
+
+[[method]]
+name    = "discovery_clean"
+summary = "Admin"
+purposes = [
+  "clean up all dead sockets",
+  "how many dead sockets were removed?",
+  "there are stale sockets that need removal",
+  "purge stale sockets from the service discovery list",
+  "run socket cleanup and report the count",
+]
+[[method.not_for]]
+text = "see what would be removed"
+see  = "hero_router.services.discovery_stale_list"
+
+[[method]]
+name    = "discovery_stale_list"
+summary = "Admin"
+purposes = [
+  "list all stale sockets without removing them",
+  "display the dead sockets that need cleaning",
+  "I want to see which sockets are stale before cleanup",
+  "dry run the socket cleanup to see what would be removed",
+  "preview the stale sockets for hero_router service",
+]
+[[method.not_for]]
+text = "actually remove them"
+see  = "hero_router.services.discovery_clean"
+
+[[method]]
+name    = "manifest_sync"
+summary = "Admin, ASYNC→manifest_sync_status (refresh the registry cache from the build farm)"
+purposes = [
+  "refresh the registry cache from the build farm",
+  "is the manifest sync running right now?",
+  "the registry cache is outdated",
+  "trigger a new manifest sync to update the registry",
+  "run a manifest sync to fetch latest registry",
+]
+[[method.not_for]]
+text = "follow its progress"
+see  = "hero_router.services.manifest_sync_status"
+
+[[method]]
+name    = "manifest_sync_status"
+summary = "Phase and report of the last manifest_sync"
+purposes = [
+  "tell me if the manifest sync finished successfully",
+  "has the manifest sync finished without errors?",
+  "the manifest sync failed with an error",
+  "how many service manifests were found in the last sync?",
+  "retrieve the manifest sync report for the branch I'm on",
+]
+[[method.not_for]]
+text = "start a sync"
+see  = "hero_router.services.manifest_sync"
+
+[[method]]
+name    = "metadata_list"
+summary = "The running services of this Hero or another one, with their happs and flows"
+purposes = [
+  "which services does my other Hero run?",
+  "list the services with their commit and hash",
+  "which happs can I open on this Hero?",
+  "show every flow the services carry",
+  "what may I call on the Hero of a friend?",
+]
+[[method.not_for]]
+text = "health and sockets of the services here"
+see  = "hero_router.services.service_list"
+
+[[method]]
+name    = "metadata_get"
+summary = "What one service carries"
+purposes = [
+  "which happs does hero_proc have?",
+  "from which commit was hero_db built on that Hero?",
+  "show the metadata hash of a service",
+  "which flows come with hero_router?",
+  "is a service on the other Hero the same build as mine?",
+]
+[[method.not_for]]
+text = "read the files themselves"
+see  = "hero_router.services.metadata_pack"
+
+[[method]]
+name    = "happ_list"
+summary = "The happs of the running services, of one kind or all: happs for Hero Navigator, happs2 for the Blood Navigator"
+purposes = [
+  "which happs2 are there on this Hero?",
+  "list the apps for the Blood Navigator",
+  "which services have happs for Hero Navigator?",
+  "show every happ of both kinds",
+  "what is in the marketplace of my other Hero?",
+]
+[[method.not_for]]
+text = "all that one service carries"
+see  = "hero_router.services.metadata_get"
+
+[[method]]
+name    = "metadata_openrpc"
+summary = "The OpenRPC documents of all domains of a service"
+purposes = [
+  "get the interface of a service on another Hero",
+  "I want the OpenRPC of every domain of hero_proc",
+  "download the API definition of a remote service",
+  "generate a client for a service that runs elsewhere",
+  "which methods does the service on that Hero have?",
+]
+[[method.not_for]]
+text = "one spec of a service here"
+see  = "hero_router.services.service_openrpc"
+
+[[method]]
+name    = "metadata_pack"
+summary = "All files a service carries, packed"
+purposes = [
+  "copy the schemas, happs and flows of a service",
+  "download the metadata of hero_reflex from another Hero",
+  "install the happs of a service that runs elsewhere",
+  "get the oschema files of a running service",
+  "fetch the tar of a service's metadata",
+]
+[[method.not_for]]
+text = "one file only"
+see  = "hero_router.services.metadata_file"
+
+[[method]]
+name    = "metadata_file_list"
+summary = "The files a service carries, with their sizes"
+purposes = [
+  "which files are in the metadata of hero_proc?",
+  "list the views of a happ",
+  "show the flow files of a service",
+  "how large are the schemas of this service?",
+  "find the oschema file of a domain",
+]
+[[method.not_for]]
+text = "read one of them"
+see  = "hero_router.services.metadata_file"
+
+[[method]]
+name    = "metadata_file"
+summary = "One file a service carries"
+purposes = [
+  "read a view of a happ from its service",
+  "open the hflow file of a flow",
+  "show me the oschema of a domain",
+  "read the happ.otoml of an app",
+  "get one file of a service on another Hero",
+]
+[[method.not_for]]
+text = "all files at once"
+see  = "hero_router.services.metadata_pack"

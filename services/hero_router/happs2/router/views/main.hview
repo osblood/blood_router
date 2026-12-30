@@ -1,0 +1,226 @@
+# Overview (ROUTER-SVC-S01): is the router fine, what needs attention now,
+# and which services run, each one click away.
+#
+# "Running" has one source on every screen (UI-R06): one
+# `services.service_brief_find` call, counted by status: Running = healthy,
+# Not running = inactive, Known = every row. The tiles, the counts on the
+# filter and the cards all read that one call, as Services does;
+# router_status gives only the uptime and the last scan. The brief rows are summaries (about 550 bytes each), so the bounded
+# list is loaded once and searched here (UI-R04).
+view main "Hero Router"
+
+import "widgets/frame"
+import "widgets/svc"
+
+use hero_router.router
+use hero_router.services
+use hero_router.lazy
+use hero_router.remoting
+use hero_router.aimodels
+
+# running, stopped or all (ROUTER-DASH-R03), and the search, in the address.
+state show: string = "running" route
+state q: string = "" route
+
+# A length of time, short: "18 min", "45 s", "2 h 5 min".
+fn short_span(secs: int) -> string = secs >= 86400 ? string(secs / 86400) + " d" : secs >= 3600 ? string(secs / 3600) + " h " + string((secs % 3600) / 60) + " min" : secs >= 60 ? string(secs / 60) + " min" : string(secs < 0 ? 0 : secs) + " s"
+
+let now = int(ui.now)
+let hour_ago = (now - 3600) / 60 * 60
+
+query status = hero_router.router.router_status()
+    remote
+    refresh every 15s
+query briefs = hero_router.services.service_brief_find(filter={})
+    remote
+    refresh every 30s
+query surfaces = hero_router.router.surface_list()
+    remote
+    refresh every 60s
+# Needs attention (ROUTER-DASH-R13), every 30 s.
+query events = hero_router.lazy.lazy_events(args={limit=50, service=""})
+    remote
+    refresh every 30s
+query remotes = hero_router.remoting.remote_view_list()
+    remote
+    refresh every 30s
+query roles = hero_router.aimodels.ai_roles_health()
+    remote
+    refresh every 30s
+query sync = hero_router.services.manifest_sync_status()
+    remote
+    refresh every 60s
+# The AI calls of the last hour (ROUTER-DASH-R14): counted by the router,
+# all and failed, and their cost.
+query ai_n = hero_router.aimodels.ai_call_count(req={since=hour_ago, limit=0, model="", name=""})
+    remote
+    refresh every 60s
+query ai_f = hero_router.aimodels.ai_call_count(req={since=hour_ago, limit=0, model="", name="", status="failed"})
+    remote
+    refresh every 60s
+query ai = hero_router.aimodels.ai_call_totals(req={since=hour_ago, limit=0, model="", name=""})
+    remote
+    refresh every 60s
+
+let node = ui.node == "" ? "local" : ui.node
+# The Hero as the switcher names it ("This computer"): prose says this, paths `node`.
+let node_name = ui.heroes.filter(h, h.name == node).map(h, h.label != "" ? h.label : h.name).first().orValue(node == "local" ? "this router" : node)
+
+# A call can fail three ways, and each reads differently (ROUTER-X-R24):
+# the peer does not grant it ("not granted", greyed), the peer runs an older
+# hero_router without it (its older form is asked instead, or, with none,
+# "not on this router's version", greyed), or it failed (the method and the
+# message). Only the last is an error.
+fn refused(code: int, msg: string) -> bool = code in [-32001, -32003, -32010, -32011, 401, 403] || msg.contains("no access") || msg.contains("admins only") || msg.contains("not granted")
+fn why(code: int, msg: string) -> string = refused(code, msg) ? "not granted" : code == -32601 ? "not on this router's version" : msg
+
+let b_err = briefs.?error.hasValue()
+let b_code = briefs.?error.?code.orValue(0)
+let b_msg = briefs.?error.?message.orValue("")
+# An older router without service_brief_find: services.service_list, cut to
+# the brief columns (heavier: it carries every spec).
+let b_old = b_err && b_code == -32601
+
+query full = hero_router.services.service_list()
+    remote
+    refresh every 30s
+    when b_old
+# What this router may call on a peer (the cards when hero_router itself is
+# not granted there, ROUTER-SVC-S01 peer drawing .3).
+query grant = hero_router.remoting.access_mine()
+    remote
+    when node != "local"
+
+let surf = surfaces.?value.orValue([]).filter(x, !surfaces.?error.hasValue())
+# A failed call shows no number at all: the last good reply may be another
+# node's (the node indicator was switched), so it is not shown as this one's.
+let all = briefs.?value.orValue([]).filter(x, !b_err).map(s, {id=s.service_id, title=s.title, version=s.version, methods=s.methods_count, status=string(s.status), description=s.description}) + full.?value.orValue([]).filter(x, b_old && !full.?error.hasValue()).map(s, {id=s.service_id, title=s.?title.orValue(""), version=s.?version.orValue(""), methods=s.?methods_count.orValue(0), status=string(s.status), description=s.?description.orValue("")})
+let loaded = (briefs.?value.hasValue() && !b_err) || (b_old && full.?value.hasValue() && !full.?error.hasValue())
+# Why the services are not shown, when they are not: "" while they load or
+# when they are.
+let s_code = b_old ? full.?error.?code.orValue(0) : b_code
+let s_msg = b_old ? full.?error.?message.orValue("") : b_msg
+let s_failed = (b_err && !b_old) || (b_old && full.?error.hasValue())
+let s_why = s_failed ? why(s_code, s_msg) : ""
+let running = all.filter(s, s.status == "healthy")
+let stopped = all.filter(s, s.status == "inactive")
+let word = q.trim().lowerAscii()
+let pool = show == "running" ? running : show == "stopped" ? stopped : all
+let matching = pool.filter(s, word == "" || s.id.lowerAscii().contains(word) || s.title.lowerAscii().contains(word) || s.description.lowerAscii().contains(word))
+# The cards are a short view: the first nine by name (ROUTER-SVC-S01.6).
+let shown = matching.sortBy(s, s.id).slice(0, matching.size() > 9 ? 9 : matching.size())
+let granted = grant.?value.?services.orValue([]).filter(x, node != "local" && !grant.?error.hasValue())
+
+# The AI tile: the count of the last hour (ai_call_count), the failed ones
+# and the cost (ai_call_totals). ai_call_count has no older form.
+let ai_err = ai_n.?error.hasValue()
+let ai_why = ai_err ? why(ai_n.?error.?code.orValue(0), ai_n.?error.?message.orValue("")) : ""
+let ai_ready = ai_n.?value.hasValue() && !ai_err
+let ai_calls = ai_n.?value.orValue(0)
+let ai_fails = ai_f.?error.hasValue() ? 0 : ai_f.?value.orValue(0)
+let has_cost = ai.?value.hasValue() && !ai.?error.hasValue()
+let cents = int(ai.?value.?cost_usd.orValue(0.0) * 100.0)
+
+let up = status.?value.?uptime_secs.orValue(0)
+let up_text = up >= 86400 ? string(up / 86400) + " d " + string((up % 86400) / 3600) + " h" : up >= 3600 ? string(up / 3600) + " h " + string((up % 3600) / 60) + " min" : string(up / 60) + " min"
+let scanned = status.?value.?last_scan_at.orValue(0)
+let version = all.filter(s, s.id == "hero_router").map(s, s.version).first().orValue("")
+
+# The same peers the Remotes page lists: named ones only.
+let peers = remotes.?value.orValue([]).filter(x, !remotes.?error.hasValue() && x.remote.name != "" && x.remote.?sid.hasValue())
+let reachable = peers.filter(r, r.?state.?reachable.orValue(false))
+let unreachable = peers.filter(r, !r.?state.?reachable.orValue(false))
+let failing_peers = reachable.filter(r, r.?usage_out.?calls.orValue(0) >= 10 && r.?usage_out.?errors.orValue(0) * 2 > r.?usage_out.?calls.orValue(0))
+let bad_roles = (roles.?value.orValue([]).filter(x, !roles.?error.hasValue())).filter(r, string(r.state) in ["failing", "off"])
+let wake_fails = (events.?value.orValue([]).filter(x, !events.?error.hasValue())).filter(e, string(e.kind) == "wake_failed" && e.at > now - 172800)
+let synced = sync.?value.?finished_at.orValue(0)
+# The checks behind Needs attention that this router may not make here.
+let unchecked = [{n="failed wakes", e=events.?error.hasValue(), c=events.?error.?code.orValue(0), m=events.?error.?message.orValue("")}, {n="peers", e=remotes.?error.hasValue(), c=remotes.?error.?code.orValue(0), m=remotes.?error.?message.orValue("")}, {n="AI roles", e=roles.?error.hasValue(), c=roles.?error.?code.orValue(0), m=roles.?error.?message.orValue("")}, {n="manifest sync", e=sync.?error.hasValue(), c=sync.?error.?code.orValue(0), m=sync.?error.?message.orValue("")}].filter(x, x.e).map(x, x.n + (refused(x.c, x.m) ? " (not granted)" : x.c == -32601 ? " (not on this router's version)" : " (" + x.m + ")"))
+
+# Each problem with its time (newest first), its word, its text and the
+# screen that fixes it (ROUTER-SVC-S01.2).
+let attention = (wake_fails.map(e, {key="wake" + string(e.at) + e.service, at=e.at, word="failed", tone="danger", text=e.service + " failed to wake: " + e.detail, when="", to="sleep?tab=history&sel=" + string(e.at) + "_" + e.service, link="Sleep history ›"}) + [unreachable].filter(u, size(u) > 0).map(u, {key="peers", at=u.map(r, r.?state.?checked_at.orValue(0)).sort().last().orValue(0), word="failed", tone="danger", text=string(size(unreachable)) + (size(unreachable) == 1 ? " peer unreachable: " : " peers unreachable: ") + unreachable.map(r, r.remote.name).join(", "), when="", to=(size(unreachable) == 1 ? "remotes?open=" + unreachable.map(r, r.remote.name).first().orValue("") : "remotes"), link="Remotes ›"}) + bad_roles.map(r, {key="role" + r.role, at=r.?last_call_at.orValue(0), word="check", tone="warning", text="Role " + r.role + ": " + (string(r.state) == "off" ? "off" : "its first model " + r.first_model + " does not answer") + " (" + r.reason + ")", when="", to="ai_roles", link="Roles ›"}) + failing_peers.map(r, {key="out" + r.remote.name, at=r.?last_seen.orValue(0), word="check", tone="warning", text=string(r.?usage_out.?errors.orValue(0)) + " of " + string(r.?usage_out.?calls.orValue(0)) + " calls to " + r.remote.name + " failed", when="last 48 h", to="remotes?open=" + r.remote.name, link="Remotes ›"}) + [synced].filter(x, x > 0 && x < now - 86400).map(x, {key="sync", at=x, word="stale", tone="neutral", text="Manifests last synced from the forge " + short_span(now - x) + " ago", when="", to="services", link="Services ›"})).sortBy(a, -a.at)
+
+RouterFrame area="overview" tab="main"
+    PageHead "Overview" sub=(status.?value.hasValue() && !status.?error.hasValue() ? "hero_router " + version + " on " + node_name + " · up " + up_text + " · last scan " + (scanned > 0 ? short_span(now - scanned) + " ago" : "never") : status.?error.hasValue() ? "router_status on " + node_name + ": " + why(status.?error.?code.orValue(0), status.?error.?message.orValue("")) : "Loading…")
+    Dashboard columns=5 min=150
+        StatCard label="Running" value=(s_failed ? "—" : string(running.size())) hint=(s_failed ? s_why : "services answering") tone=(loaded ? "success" : "") word=(loaded ? "ok" : "") href="services?show=running" loading=(!loaded && !s_failed) muted=s_failed
+        StatCard label="Not running" value=(s_failed ? "—" : string(stopped.size())) hint=(s_failed ? s_why : "declared, not started") href="services?show=stopped" loading=(!loaded && !s_failed) muted=s_failed
+        StatCard label="Known" value=(s_failed ? "—" : string(all.size())) hint=(s_failed ? s_why : b_old ? "services.service_list (older router)" : "services discovered") href="services?show=all" loading=(!loaded && !s_failed) muted=s_failed
+        StatCard label="Peers" value=(remotes.?error.hasValue() ? "—" : string(reachable.size()) + " of " + string(peers.size())) hint=(remotes.?error.hasValue() ? why(remotes.?error.?code.orValue(0), remotes.?error.?message.orValue("")) : "reachable now") tone=(remotes.?value.hasValue() && size(unreachable) > 0 ? "warning" : "") word=(size(unreachable) > 0 ? string(size(unreachable)) + " down" : "") href="remotes" loading=(!remotes.?value.hasValue() && !remotes.?error.hasValue()) muted=remotes.?error.hasValue()
+        StatCard label="AI calls 1 h" value=(ai_err ? "—" : string(ai_calls)) hint=(ai_err ? ai_why : string(ai_fails) + " failed" + (has_cost ? " · $" + string(cents / 100) + "." + (cents % 100 < 10 ? "0" : "") + string(cents % 100) : "")) tone=(ai_fails > 0 ? "warning" : "") word=(ai_fails > 0 ? "failures" : "") href="ai_activity" loading=(!ai_ready && !ai_err) muted=ai_err
+    if s_failed && s_why != "not granted"
+        LoadError error={message=s_msg, code=s_code} title="Could not load the services" method=(b_old ? "hero_router.services.service_list" : "hero_router.services.service_brief_find") retry=true
+            on retry
+                reload briefs
+                reload full
+    Card title=("Needs attention" + (events.?value.hasValue() && !events.?error.hasValue() ? " · " + string(attention.size()) : ""))
+        if !events.?value.hasValue() && !events.?error.hasValue()
+            Text "Checking…" tone=mut
+        else
+            Column gap=2
+                for a in attention key a.key max 20
+                    Row gap=2 align=center
+                        Pill a.word tone=(a.tone == "danger" ? "danger" : a.tone == "warning" ? "warning" : "neutral")
+                        El a.text tag="span" title=a.text style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+                        if a.when != ""
+                            Text a.when tone=mut size=14
+                        elif a.at > 0
+                            Time a.at
+                        Link a.link
+                            on click: browse a.to
+                empty
+                    if size(unchecked) < 4
+                        Row gap=2 align=center
+                            Pill "ok" tone=success
+                            Text ("Nothing needs attention" + (size(unchecked) > 0 ? " in what could be checked" : "")) tone=ok
+                if size(unchecked) > 0
+                    Text ("Not checked on " + node_name + ": " + unchecked.join(", ")) tone=faint size=14
+    if s_failed && s_why == "not granted"
+        Card title=("Services you may call on " + node_name)
+            Column gap=3
+                if !grant.?value.hasValue() && !grant.?error.hasValue()
+                    Skeleton rows=2
+                Grid columns=3 gap=3 min=260
+                    for g in granted key g.service max 30
+                        ServiceCard g.service sub=g.domains.map(d, d.domain + (d.methods == ["*"] ? "" : ": " + d.methods.join(", "))).join(" · ") on=true
+                            on click: go service(name=g.service)
+                    empty
+                        if grant.?value.hasValue()
+                            EmptyState (node + " grants this router nothing.")
+                Button "Its row in Access › Remotes"
+                    on click: go remotes(open=node)
+    else
+        Card title="Services"
+            Column gap=3
+                if b_old
+                    Text (node + " runs an older hero_router: the services are read from services.service_list.") tone=faint size=14
+                Row gap=2 align=center wrap=true
+                    Segmented ["running", "stopped", "all"] labels=[("Running " + (loaded ? string(running.size()) : "…")), ("Not running " + (loaded ? string(stopped.size()) : "…")), ("All " + (loaded ? string(all.size()) : "…"))] value<=>show
+                    # A find field beside the chips, on their line: a label above
+                    # it put the field lower than them, and the plain field had no box.
+                    TextInput value<=>q placeholder="Find a service by name, title or description" grow=true find=true
+                if !loaded && !s_failed
+                    Grid columns=3 gap=3 min=260
+                        for i in [1, 2, 3, 4, 5, 6, 7, 8, 9] key i max 9
+                            Skeleton rows=2
+                elif loaded && matching.size() == 0
+                    if word != ""
+                        EmptyState ("No service matches " + q.trim())
+                    elif show == "running"
+                        Column gap=2 align=center
+                            EmptyState ("No service runs on " + node_name)
+                            Button "Open the Directory"
+                                on click: go directory
+                    else
+                        EmptyState "No service here"
+                elif loaded
+                    Grid columns=3 gap=3 min=260
+                        for s in shown key s.id max 9
+                            SvcCard s.id title=s.title version=s.version methods=s.methods running=(s.status == "healthy") api=surf.filter(x, x.name == s.id).map(x, x.api).first().orValue(false) has_ui=surf.filter(x, x.name == s.id).map(x, x.ui).first().orValue(false) admin=surf.filter(x, x.name == s.id).map(x, x.admin).first().orValue(false) types=surf.filter(x, x.name == s.id).map(x, x.server_types).first().orValue([])
+                                on open: go service(name=s.id)
+                    Row gap=2 align=center
+                        Text (string(shown.size()) + " of " + string(matching.size()) + " " + (show == "running" ? "running" : show == "stopped" ? "not running" : "") + " shown") tone=mut
+                        Spacer
+                        Link ("All " + string(matching.size()) + " in Services ›")
+                            on click: browse ("services?show=" + show + (q.trim() != "" ? "&find=" + q.trim() : ""))

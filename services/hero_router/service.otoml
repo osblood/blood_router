@@ -1,0 +1,30 @@
+O:
+format      = "hero.service/1"
+name        = "hero_router"
+title       = "Hero Router"
+line        = "The one door of a Hero: finds its services, brings calls to them, and says who is calling"
+description = "Single TCP entry point, service discovery proxy, and MCP gateway for the Hero stack."
+status      = "ok"
+tags        = ["core"]
+
+[[programs]]
+name = "hero_router"
+kind = "daemon"
+dir  = "crates/hero_router_server"
+line = "TCP entry point: reverse proxy, service discovery, OpenRPC/JSON-RPC daemon, and MCP gateway."
+
+[[uis]]
+name  = "ui"
+kind  = "dioxus"
+dir   = "crates/hero_router_ui"
+title = "Hero Router"
+
+[run]
+args = ["--server"]
+
+[[run.tcp]]
+address    = "auto"
+port       = 9988
+secret_var = "HERO_ROUTER_ADDR"
+protocol   = ["proxy"]
+line       = "reverse proxy to all sockets"

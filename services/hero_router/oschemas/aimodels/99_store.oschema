@@ -1,0 +1,20 @@
+# hero_router.aimodels — internal KvTable storage types
+
+# Preferred upstream provider tag remembered per route for prompt-cache locality (internal)
+AiSticky = {
+  tag:      str  # OpenRouter tag
+  upstream: str
+  at:       i64  # epoch s
+}
+
+# Cached endpoint tags of a model (internal)
+AiEndpoints = {
+  fetched_at: i64  # epoch s
+  list:       [AiEndpointTag]
+}
+
+# One provider endpoint tag of a model (internal)
+AiEndpointTag = {
+  name: str
+  tag:  str  # OpenRouter tag
+}

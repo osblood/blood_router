@@ -1,0 +1,78 @@
+# hero_router.lazy — idle sleep and on-demand wake for routed services
+
+# stopped=not router-stopped (returns 503)
+SleepState = "running" | "sleeping" | "waking" | "stopped" | "unknown"
+
+# idle=manifest idle_sleep | awake=default (never slept) | never=core/never_sleep/tcp
+SleepPolicy = "idle" | "awake" | "never"
+
+# Idle-sleep status of one routed service
+LazyService = {
+  service:         str          # routed name (socket dir)
+  supervised_as:   [str]        # hero_proc service names
+  state:           SleepState   # current state
+  policy:          SleepPolicy  # sleep policy that applies
+  idle_secs?:      u64          # s; ?=unless policy=idle
+  reason:          str          # policy source
+  last_request?:   otime        # ?=none since router start
+  in_flight:       u32          # active requests/SSE/WS (blocks sleep)
+  sleeps_in_secs?: u64          # s; ?=won't sleep
+  held_awake_by:   [str]        # running dependents
+}
+
+# Sleep status of all routed services
+LazyOverview = {
+  never_sleep: [str]          # services excluded from sleep
+  services:    [LazyService]  # every routed service
+}
+
+# sleep=stopped when idle, wake=started on demand, wake_failed=start did not complete
+LazyEventKind = "sleep" | "wake" | "wake_failed"
+
+# what caused it: idle=timeout, request=incoming call, admin=lazy_wake/lazy_sleep, preload=dependency preload
+LazyTrigger = "idle" | "request" | "admin" | "preload"
+
+# One sleep or wake in the history (newest 500 kept)
+LazyEvent = {
+  at:         otime          # event time
+  service:    str            # routed service name
+  kind:       LazyEventKind  # what happened
+  trigger:    LazyTrigger    # what caused it
+  latency_ms: u64            # ms
+  detail:     str            # outcome or failure reason
+}
+
+# target=service asked for, dependency=must start first
+WakeRole = "dependency" | "target"
+
+# One hero_proc service in a wake plan
+WakeMember = {
+  service: str    # hero_proc service name
+  routed?: str    # ?=no socket
+  sockets: [str]  # abs paths; []=wait on hero_proc only
+  role:    WakeRole
+}
+
+# Services to start, dependencies first, to wake one service
+WakePlan = {
+  service: str           # routed service to wake
+  members: [WakeMember]  # start order (deps first)
+}
+
+# Filter and limit for lazy_events
+LazyEventsArgs = {
+  limit?:   u32  # ?=100 (500 kept)
+  service?: str  # ?=all
+}
+
+service Lazy {
+  version:     "0.1.0"
+  description: "Idle sleep, on-demand wake, the wake plan, and sleep/wake history."
+
+  lazy_list()                       -> LazyOverview  # sleep state, policy and idle countdown of every routed service
+  lazy_events(args: LazyEventsArgs) -> [LazyEvent]   # newest first
+  lazy_events_clear(service: str)   -> u32           # admin; ""=all; returns removed count
+  lazy_wake(service: str)           -> LazyEvent     # admin, SLOW (<=30s)
+  lazy_sleep(service: str)          -> LazyEvent     # admin; errors if not idle/busy/dependents
+  wake_plan(service: str)           -> WakePlan      # what a wake starts, deps first
+}

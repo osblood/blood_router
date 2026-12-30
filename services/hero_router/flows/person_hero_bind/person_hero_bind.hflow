@@ -1,0 +1,143 @@
+# Bind a Hero that is already a remote of this router to a person: the Hero
+# makes a signing key for the person (working_enroll_remote, on the Hero), the
+# person's master — unlocked on THIS box — approves it until the expiry
+# (working_approve_remote, here), the Hero activates it and makes the person an
+# admin user of its router (users.user_set, admin = true). Nothing is
+# published: the Hero acts as the person towards other Heroes through
+# users.user_connect_out. The keys are the Hero router's own (hero_router.signing).
+#
+# person_hero_start does the same for the container nodes it makes; this is the
+# step on its own, for a Hero made any other way — a rented VM, a metal box, a
+# local VM (hero_image scripts/local-vm.sh) — once it is a peer here
+# (hero_router_peers: booted with this router's key as an admin, then
+# remote_router_set by its key). Run it again before the expiry to renew: the
+# Hero keeps the key it holds, drops this person's keys that wait for an
+# approval or have run out, and enrolls the new one under a name of its own.
+flow person_hero_bind "Bind a Hero of yours to your person"
+folder hero_router
+on_failure fail_fast
+
+# The person: their master's fingerprint, 40 hex (any case). The master must be
+# unlocked on this box (Signing -> Masters -> Unlock).
+input person: string
+# The Hero: its remote name on this router.
+input node: string
+# How long the Hero's key acts for the person.
+input hours: int = 720
+
+# The Hero's router key, from this router's remoting row of that name.
+rows = hero_router.remoting.remote_router_list_full()
+router_key: string = rows.filter(r, has(r.name) && r.name == node && has(r.pubkey)).map(r, r.pubkey).join('')
+has_key: string = router_key != '' ? 'yes' : 'no'
+known = validate has_key as 'yes'
+
+certificate = hero_router.signing.master_certificate(id=person)
+    after known
+
+enroll = bind_on_node(node=node, label='person_hero_bind:' + node + ':enroll', script=enroll_script, env={CERT=certificate, HOURS=string(hours), NODE=node, PERSON=person})
+
+enrollment = line_value(enroll.lines, 'enrollment')
+sign_fp = line_value(enroll.lines, 'sign_fingerprint')
+expires_at = line_value(enroll.lines, 'expires_at')
+
+approved = hero_router.signing.working_approve_remote(req={master=person, enrollment=enrollment, expires_at=expires_at})
+
+activated = bind_on_node(node=node, label='person_hero_bind:' + node + ':activate', script=activate_script, env={CERT=has(approved.certificate) ? approved.certificate : '', PERSON=person})
+
+output router_key
+output activated = activated.status
+output sign_fingerprint = sign_fp
+output expires_at
+# Said plainly, so whoever ran it knows when to run it again.
+output bound_until = node + ' acts for ' + person.upperAscii() + ' until ' + expires_at + ' (UTC); run person_hero_bind again before then to renew'
+
+# The value of `key=value` in a job's output lines, '' when absent.
+fn line_value(lines: [string], key: string) -> string = lines.filter(l, l.startsWith(key + '=')).map(l, l.substring(size(key) + 1)).join('')
+
+# On the Hero: revoke this person's keys (remote:<fingerprint>) that wait for
+# an approval or have run out, never a live approved one (a router that refuses
+# the revoke keeps the key: the new key's name is its own either way); then its router's
+# signing domain makes a signing key for the person whose certificate this is,
+# named for the node and the moment; prints the enrollment (one line of JSON),
+# the key's fingerprint and the expiry (now + HOURS).
+enroll_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    rpc() { curl -sS --max-time 60 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' http://localhost/api/signing/rpc -d "$1"; }
+    P=$(printf '%s' "$PERSON" | tr 'A-F' 'a-f')
+    now=$(date +%s)
+    old=$(rpc "$(jq -nc --arg m "remote:$P" '{jsonrpc:"2.0",id:1,method:"working_list",params:{master_id:$m}}')" \
+      | jq -r --argjson now "$now" '.result[]? | select(.status == "pending_approval" or .status == "expired" or (.status == "active" and .expires_at != "" and ((.expires_at | sub("[.][0-9]+"; "") | fromdateiso8601) <= $now))) | .id')
+    for id in $old; do
+      out=$(rpc "$(jq -nc --arg i "$id" '{jsonrpc:"2.0",id:1,method:"working_revoke",params:{req:{id:$i,reason:"retired"}}}')")
+      if echo "$out" | jq -e .result >/dev/null; then echo "revoked=$id"; else echo "kept=$id: $(echo "$out" | jq -c '.error.message // .')"; fi
+    done
+    req=$(jq -nc --arg c "$CERT" --arg l "hero $NODE $now" '{jsonrpc: "2.0", id: 1, method: "working_enroll_remote", params: {req: {certificate: $c, label: $l, provider: ""}}}')
+    out=$(rpc "$req")
+    echo "$out" | jq -e .result >/dev/null || { echo "working_enroll_remote refused: $out"; exit 1; }
+    echo "enrollment=$(echo "$out" | jq -r .result.enrollment | jq -c .)"
+    echo "sign_fingerprint=$(echo "$out" | jq -r '.result.sign_fingerprint // empty')"
+    echo "expires_at=$(date -u -d "@$(( now + HOURS * 3600 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    echo "done=1"
+    """
+
+# On the Hero: the certificate the master grew activates the key it binds, and
+# the person becomes an admin user of the Hero's router (users domain, by user
+# key; their row kept when there is one). There is no owner: every admin user
+# is equal. The Hero's router then connects out to its remotes as them.
+activate_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    req=$(jq -nc --arg c "$CERT" '{jsonrpc: "2.0", id: 1, method: "working_activate_remote", params: {certificate: $c}}')
+    out=$(curl -sS --max-time 60 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' http://localhost/api/signing/rpc -d "$req")
+    echo "$out" | jq -e .result >/dev/null || { echo "working_activate_remote refused: $out"; exit 1; }
+    echo "activated=$(echo "$out" | jq -c .result)"
+    rpc() { curl -sS --max-time 30 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' http://localhost/api/users/rpc -d "$1"; }
+    P=$(printf '%s' "$PERSON" | tr 'A-F' 'a-f')
+    U=$(rpc '{"jsonrpc":"2.0","id":1,"method":"user_list_full","params":{}}' \
+      | jq -c --arg p "$P" '[.result[]? | select((.user_key | ascii_downcase) == $p)][0] // {user_key:$p,access:[],devices:[],note:"person_hero_bind: the person this Hero is bound to"}')
+    out=$(rpc "$(jq -cn --argjson u "$U" '{jsonrpc:"2.0",id:1,method:"user_set",params:{data:($u + {admin:true})}}')")
+    echo "$out" | jq -e .result >/dev/null || { echo "user_set (admin) refused: $out"; exit 1; }
+    echo "admin=$P"
+    echo "done=1"
+    """
+
+# ── run a script on the Hero, through its router, and wait for it ─────────
+flow bind_on_node
+
+# The Hero (a remote of this router).
+input node: string
+# The job's name in hero_proc.
+input label: string
+# A bash script.
+input script: string
+# Its environment.
+input env: {string: string}
+
+created = hero_proc.jobs.job_create(req={spec={name=label, interpreter='bash', script=script, env=env, target={kind='router', node=node}, timeout_ms=300000}})
+
+job = hero_proc.jobs.job_get(sid=created)
+
+loop
+    max 300
+    delay 1s
+job = hero_proc.jobs.job_get(sid=created)
+until job.status == 'succeeded' or job.status == 'failed' or job.status == 'cancelled'
+
+# A router job's output reaches this box shortly after its status: read it
+# until the script's last line (`done=1`) is there.
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+
+loop
+    max 40
+    delay 500ms
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+until job.status != 'succeeded' or logs.exists(l, has(l.line) && l.line == 'done=1')
+
+ok = validate job.status as 'succeeded'
+    after logs
+
+lines: [string] = logs.filter(l, has(l.line)).map(l, l.line)
+
+output lines
+output status = ok

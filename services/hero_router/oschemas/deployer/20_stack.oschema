@@ -1,0 +1,20 @@
+# hero_router.deployer — stack definitions and resolution
+
+# where the stack comes from: deployment=lab deployment, tag, list=comma list, stored=saved DeployStack
+StackOrigin = "deployment" | "tag" | "list" | "stored"
+
+# DeployStack [rootobject]
+DeployStack = {
+  name:         str @index @unique  # must not shadow lab deployment
+  description?: str
+  selectors:    [str]               # >=1: deployment, tag, service, owner/repo, or comma list
+}
+
+# A stack resolved into repos
+StackInfo = {
+  name:        str          # stack name
+  origin:      StackOrigin  # how it was resolved
+  description: str          # ""=none
+  members:     [str]        # owner/repo in install order (hero_router included)
+  unresolved:  [str]        # unmatched selectors (blocks deploy)
+}

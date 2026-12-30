@@ -1,0 +1,72 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "sshkeys"
+summary = "SSH access to the box: keys kept by the router, written to ~/.ssh/authorized_keys."
+source_hash = "sha256:9142d7ba84c5fd06743ac7b7f53d1198cf96ca97da4b58f3298abfac3b098ff1"
+
+purposes = [
+  "Add my new laptop key to the authorized keys on this box",
+  "Which public keys are permitted to access this machine",
+  "Remove the old deploy key from the authorized keys file",
+  "Revoke ssh access for the key named build-bot",
+  "Where do I see the ssh keys allowed on this host",
+  "Can I add an ssh key without opening a terminal",
+  "What ssh keys are in the authorized keys file",
+  "My ssh login broke after the authorized keys file was edited",
+  "A former employee still has ssh access with an old key",
+  "This box refuses my public key when I try to connect",
+  "I want a browser page to manage ssh access on this box",
+  "Give a new teammate ssh access to this server",
+  "Let my coworker log in by authorizing their public key",
+  "Take away ssh access from someone who left the team",
+  "Audit which ssh keys can access this machine",
+  "As an admin, put a public key on the server",
+  "Add the ssh-ed25519 key from the build server to authorized keys",
+  "Delete the key with fingerprint SHA256:abc123 from this host",
+  "Provisioning script needs to place an ssh key for automation",
+  "Build pipeline must put a temporary deploy key on the box",
+]
+
+[[method]]
+name    = "sshkey_list"
+summary = "Every key with SSH access, in the order added"
+purposes = [
+  "Display the ssh keys that are authorized on this box",
+  "Show every public key that can log into this server",
+  "I need to see all ssh keys with access to this host",
+  "Before removing anything, show me the ssh keys on this machine",
+  "Locate the ssh key with comment ci-runner in authorized keys",
+]
+[[method.not_for]]
+text = "add a key"
+see  = "hero_router.sshkeys.sshkey_add"
+
+[[method]]
+name    = "sshkey_add"
+summary = "Add a public-key line and write authorized_keys"
+purposes = [
+  "Put this public key on the server so I can log in",
+  "Place my new ssh key on the server so I can connect",
+  "My ssh key fails because it is not on the server",
+  "Register my laptop's public key so it can connect",
+  "Install the ed25519 key that the deployment script made",
+]
+[[method.not_for]]
+text = "list the keys"
+see  = "hero_router.sshkeys.sshkey_list"
+
+[[method]]
+name    = "sshkey_delete"
+summary = "Remove the key with this id (from sshkey_list) and write authorized_keys"
+purposes = [
+  "Remove the ssh key with fingerprint SHA256:def456 from this host",
+  "How do I take a public key off the server",
+  "A former worker's ssh key still lets them into this machine",
+  "Block ssh access for one public key on this host",
+  "Strip the authorized keys line for fingerprint SHA256:9f2c",
+]
+[[method.not_for]]
+text = "add a key"
+see  = "hero_router.sshkeys.sshkey_add"

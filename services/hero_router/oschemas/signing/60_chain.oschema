@@ -1,0 +1,120 @@
+# hero_router.signing — local-only blockchain account keys
+
+# A blockchain account key stored on this box (public data only)
+ChainKey = {
+  id:           str             # SmartId
+  label:        str             # unique locally
+  chain:        Chain           # blockchain
+  public_key:   str             # "ed25519:<base58>"
+  account_id:   str             # ""=implicit
+  protection:   ChainProtection
+  owner:        str             # 40-hex master fingerprint; ""=machine
+  status:       ChainKeyStatus  # lifecycle status
+  origin:       str             # "generated" | "mnemonic" | "imported:<src>"
+  tags:         [str]           # free labels
+  created_at:   str             # RFC-3339
+  last_used_at: str             # RFC-3339; ""=never
+}
+
+# Generate a new chain key
+ChainKeyCreateReq = {
+  label:       str             @nonblank  # must be unique
+  chain:       Chain                      # near (tfchain phase 2)
+  protection:  ChainProtection
+  password?:   str                        # min 8 chars when protection=password; never logged
+  owner?:      str                        # 40-hex master fingerprint; ?=machine
+  account_id?: str                        # ?=implicit
+  mnemonic:    bool                       # true=derive & return 12-word BIP39 once
+}
+
+# New chain key and its one-time mnemonic
+ChainKeyCreated = {
+  key:      ChainKey
+  mnemonic: str  # 12 words once; "" if mnemonic=false
+}
+
+# Import an existing chain key secret
+ChainKeyImportReq = {
+  label:       str             @nonblank  # must be unique
+  chain:       Chain
+  secret:      str                        # "ed25519:<base58>" | 64-hex seed | BIP39; never logged
+  protection:  ChainProtection
+  password?:   str                        # required if protection=password; never logged
+  owner?:      str                        # ?=machine
+  account_id?: str                        # ?=implicit
+  source:      str                        # "secret" | "herolib_vault" | "hero_ledger_proc"
+}
+
+# Bind a chain key to an account id
+ChainKeyAccountReq = {
+  key:         str @nonblank  # label or id
+  account_id?: str            # ?=implicit
+}
+
+# Add and remove tags on a chain key
+ChainKeyTagReq = {
+  key:    str   @nonblank  # label or id
+  add:    [str]
+  remove: [str]
+}
+
+# Delete a retired chain key
+ChainKeyDeleteReq = {
+  key:     str @nonblank  # label or id
+  confirm: str            # last 8 chars of public_key
+}
+
+# Change the password of a password-protected chain key
+ChainKeyPasswordReq = {
+  key:          str @nonblank  # label or id
+  password:     str            # never logged
+  new_password: str            # >=8 chars; never logged
+}
+
+# Sign a chain payload with a chain key
+ChainSignReq = {
+  key:         str           @nonblank  # label or id
+  kind:        ChainSignKind
+  payload_b64: str                      # base64 borsh/NEP-413
+  password?:   str                      # if protection=password; never logged
+  reason:      str                      # audited; ""=none
+}
+
+# Ed25519 signature over a chain payload
+ChainSignature = {
+  signature_b64: str  # base64 64-byte Ed25519 signature
+  public_key:    str  # "ed25519:<base58>"
+  digest_hex:    str  # sha256 signed
+  summary:       str  # decoded summary
+  audit_id:      str
+}
+
+# Export a chain key as an encrypted envelope
+ChainKeyExportReq = {
+  key:       str @nonblank  # label or id
+  secret:    str            # >=12 chars; never logged
+  password?: str            # if protection=password; never logged
+  confirm:   str            # last 8 chars of public_key
+}
+
+# Import a chain key from an envelope
+ChainKeyEnvelopeReq = {
+  envelope:    str              # from chain_key_export
+  secret:      str              # never logged
+  label?:      str              # ?=envelope label
+  protection?: ChainProtection  # ?=envelope protection
+  password?:   str              # if landing as protection=password; never logged
+}
+
+# Reveal the secret of a chain key (dangerous)
+ChainKeyRevealReq = {
+  key:       str @nonblank  # label or id
+  password?: str            # if protection=password; never logged
+  confirm:   str            # last 8 chars of public_key
+}
+
+# Plain chain key secret
+ChainKeySecret = {
+  secret:   str  # "ed25519:<base58>"
+  mnemonic: str  # ""=none
+}

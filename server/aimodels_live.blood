@@ -1,0 +1,42 @@
+/// What the domain `aimodels` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.aimodels
+
+pub layer AimodelsApi.Live: AimodelsApi {
+    fn ai_catalog_get(connection: str) -> AiCatalog fails { rpcbin.Fault } { rpcbin.not_made("ai_catalog_get")? }
+    fn ai_catalog_refresh(connection: str) -> AiCatalog fails { rpcbin.Fault } { rpcbin.not_made("ai_catalog_refresh")? }
+    fn ai_catalog_add(req: AiCatalogAddArgs) -> AiModel fails { rpcbin.Fault } { rpcbin.not_made("ai_catalog_add")? }
+    fn ai_role_list() -> std.Vec<AiRole> fails { rpcbin.Fault } { rpcbin.not_made("ai_role_list")? }
+    fn ai_roles_health() -> std.Vec<AiRoleHealth> fails { rpcbin.Fault } { rpcbin.not_made("ai_roles_health")? }
+    fn ai_defaults_plan() -> AiDefaultsPlan fails { rpcbin.Fault } { rpcbin.not_made("ai_defaults_plan")? }
+    fn ai_defaults_reset() fails { rpcbin.Fault } { rpcbin.not_made("ai_defaults_reset")? }
+    fn ai_model_test(req: AiModelTestArgs) -> std.Vec<AiModelBenchmark> fails { rpcbin.Fault } { rpcbin.not_made("ai_model_test")? }
+    fn ai_benchmark_list(model: str) -> std.Vec<AiModelBenchmark> fails { rpcbin.Fault } { rpcbin.not_made("ai_benchmark_list")? }
+    fn ai_resolve(req: AiResolveArgs) -> AiResolution fails { rpcbin.Fault } { rpcbin.not_made("ai_resolve")? }
+    fn ai_chat(req: AiChatArgs) -> AiChatResult fails { rpcbin.Fault } { rpcbin.not_made("ai_chat")? }
+    fn ai_chat_start(req: AiChatArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_chat_start")? }
+    fn ai_call_get(call_id: str) -> AiCallRecord fails { rpcbin.Fault } { rpcbin.not_made("ai_call_get")? }
+    fn ai_call_list(req: AiCallListArgs) -> std.Vec<AiCallRecord> fails { rpcbin.Fault } { rpcbin.not_made("ai_call_list")? }
+    fn ai_call_count(req: AiCallListArgs) -> u64 fails { rpcbin.Fault } { rpcbin.not_made("ai_call_count")? }
+    fn ai_call_totals(req: AiCallListArgs) -> AiCallTotals fails { rpcbin.Fault } { rpcbin.not_made("ai_call_totals")? }
+    fn ai_model_live(model: str) -> std.Vec<AiModelLive> fails { rpcbin.Fault } { rpcbin.not_made("ai_model_live")? }
+    fn ai_call_report(req: AiCallReportArgs) fails { rpcbin.Fault } { rpcbin.not_made("ai_call_report")? }
+    fn ai_chat_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("ai_chat_follow")? }
+    fn ai_embed(req: AiEmbedArgs) -> AiEmbedResult fails { rpcbin.Fault } { rpcbin.not_made("ai_embed")? }
+    fn ai_rerank(req: AiRerankArgs) -> AiRerankResult fails { rpcbin.Fault } { rpcbin.not_made("ai_rerank")? }
+    fn ai_transcribe(req: AiTranscribeArgs) -> AiTranscribeResult fails { rpcbin.Fault } { rpcbin.not_made("ai_transcribe")? }
+    fn ai_listen_start(req: AiListenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_start")? }
+    fn ai_listen_push(req: AiListenPushArgs) fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_push")? }
+    fn ai_listen_end(call_id: str) -> AiTranscribeResult fails { rpcbin.Fault } { rpcbin.not_made("ai_listen_end")? }
+    fn ai_speak(req: AiSpeakArgs) -> AiSpeakResult fails { rpcbin.Fault } { rpcbin.not_made("ai_speak")? }
+    fn ai_speak_start(req: AiSpeakArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_speak_start")? }
+    fn ai_image(req: AiImageArgs) -> AiImageResult fails { rpcbin.Fault } { rpcbin.not_made("ai_image")? }
+    fn ai_image_start(req: AiImageArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_image_start")? }
+    fn ai_video_start(req: AiVideoArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_video_start")? }
+    fn ai_video_get(call_id: str) -> AiVideoJob fails { rpcbin.Fault } { rpcbin.not_made("ai_video_get")? }
+    fn ai_video_content(call_id: str) -> AiMedia fails { rpcbin.Fault } { rpcbin.not_made("ai_video_content")? }
+    fn ai_realtime_start(req: AiRealtimeArgs) -> AiRealtimeSession fails { rpcbin.Fault } { rpcbin.not_made("ai_realtime_start")? }
+    fn ai_realtime_connect(req: AiRealtimeConnectArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("ai_realtime_connect")? }
+    fn ai_web_search(req: AiWebSearchArgs) -> AiWebSearchResult fails { rpcbin.Fault } { rpcbin.not_made("ai_web_search")? }
+    fn ai_web_fetch(req: AiWebFetchArgs) -> AiWebFetchResult fails { rpcbin.Fault } { rpcbin.not_made("ai_web_fetch")? }
+    fn ai_media_follow(call_id: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("ai_media_follow")? }
+}

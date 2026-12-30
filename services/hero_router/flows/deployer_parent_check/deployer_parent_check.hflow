@@ -1,0 +1,18 @@
+# Verify that hero_system_sal and a container engine are reachable on a parent
+# node (local or remote router). Placed on the parent via run_flow node.
+# The router does not run it (its parent check is nodes::check_parent_engine):
+# it is kept as the example flow the home UI test scenarios import and run.
+flow deployer_parent_check "Check container engine on parent node"
+folder hero_router/deployer
+on_failure fail_fast
+
+# Ask hero_system_sal for the container engine's info.
+engine = hero_system_sal.container.engine_info(target={})
+    label "Probe container engine"
+    no retry
+
+output kind = engine.kind
+output name = engine.name
+output version = engine.version
+output running = engine.running
+output containers = engine.containers

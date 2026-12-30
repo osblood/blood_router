@@ -1,0 +1,499 @@
+# One service of the Router app (ROUTER-API-S01 … S07): the page every tab
+# of a service sits in, with its header, its process actions, its tab row,
+# the job drawer that follows an action, and the Overview tab.
+#
+# A service is named by its id in the `services` domain (`hero_proc`). The
+# Service Directory names the same service by its supervised binary
+# (`hero_proc_server`) or by its id (`hero_db`): the page asks for both and
+# keeps the one that exists. A service only hero_proc knows (a `test_`
+# service) is shown from hero_proc's own state.
+
+import "widgets/frame"
+
+use hero_router.services
+use hero_router.servicedir
+use hero_router.router
+use hero_router.remoting
+use hero_proc.jobs
+
+# The state of a service as a word and a tone, never the colour alone (UI-R14).
+component SvcPill(word: string)
+    Pill word tone=(word in ["running", "healthy", "done"] ? "success" : word in ["restarting", "starting", "queued", "unhealthy", "stopping"] ? "warning" : word in ["failed", "error"] ? "danger" : "neutral")
+
+# One tab of a service. A tab that cannot apply is grey and says why, on
+# hover and to a screen reader; it is never hidden (ROUTER-API-R41).
+component SvcTab(label: string, on: bool = false, why: string = "")
+    event click()
+    El label tag="button" class=(on ? "hcu-tab on" : "hcu-tab") disabled=(why != "") title=(why == "" ? label : label + ": " + why) label=(why == "" ? label : label + ": " + why) style=(why == "" ? "" : "opacity:0.45;cursor:not-allowed")
+        on click: emit click()
+
+# The output of an action job, live: the phase from `job_get`, the lines
+# captured so far from `job_lines`, then each new one as `job_watch` sends it
+# (no polling, UI-R05); `servicedir.job.done` ends it. Cancel asks first.
+component ActionJob(job_id: string)
+    event finished(phase: string)
+    query job = hero_router.servicedir.job_get(job_id=job_id)
+        remote
+        when job_id != ""
+    query backlog = hero_router.servicedir.job_lines(cursor={job_id=job_id, since=0})
+        remote
+        when job_id != ""
+    state told: bool = False
+    let phase = string(job.?value.?phase.orValue("queued"))
+    let done = phase in ["done", "error"]
+    let running = phase in ["queued", "running"]
+    stream live: {job_id: string, line_no: int, line: string, phase: string, exit_code: int, error: string} = hero_router.servicedir.job_watch(job_id=job_id)
+        when job_id != "" && job.?value.hasValue() && running
+        keep 5000
+        append servicedir.job.line
+        on servicedir.job.phase: reload job
+        on servicedir.job.done
+            reload job
+            reload backlog
+            if !told: emit finished(phase=(data.phase == "" ? "done" : data.phase))
+            set told = True
+    # A job that had already ended when the page opened is told once too.
+    every 5s
+        if !told && done: emit finished(phase=phase)
+        if !told && done: set told = True
+    let got = backlog.?value.orValue([])
+    let shown = got + live.items.filter(l, l.line_no >= size(got)).map(l, l.line)
+    action cancel = call hero_router.servicedir.job_cancel(job_id=job_id)
+        remote
+        confirm {title="Cancel job " + job_id.substring(0, 8) + "?", effect="The job stops before its next service. What it has already done is not undone.", object=[["Job", job_id], ["Action", string(job.?value.?action.orValue("restart")) + " " + job.?value.?targets.orValue([]).join(", ")]], verb="Cancel job"}
+        on ok
+            toast ok "Cancel requested"
+            reload job
+        on err: toast error ("Cancel job: " + err.message)
+    Column gap=3
+        Row gap=2 align=center wrap=true
+            SvcPill phase
+            Text ("job " + job_id.substring(0, 8)) mono=true size=14
+            if job.?value.?started_at.orValue(0) > 0
+                Text "started" tone=mut size=12
+                Time job.?value.?started_at.orValue(0)
+            Text ((job.?value.hasValue() ? string(job.?value.?action.orValue("restart")) : "") + " " + job.?value.?targets.orValue([]).join(", ")) tone=mut size=14
+        if job.?value.?current.orValue("") != ""
+            Text job.?value.?current.orValue("") tone=mut size=14
+        LoadError of=job title="Could not read the job" method="hero_router.servicedir.job_get" retry=true
+            on retry: reload job
+        if job.?value.?error.orValue("") != ""
+            Alert job.?value.?error.orValue("") tone=danger
+        if size(shown) == 0
+            Note (running ? "Waiting for the first line…" : "No output.")
+        else
+            TermOutput shown.join("\n")
+        LoadError text=live.?error.?message.orValue("") title="Could not follow the job" method="hero_router.servicedir.job_watch" retry=true
+            on retry: reload live
+        Text (string(size(shown)) + " lines" + (running ? (live.open ? " · following" : " · connecting…") : "")) tone=mut size=14
+        Row gap=2 align=center wrap=true
+            if running
+                Button "Cancel job…" tone=danger disabled=cancel.running
+                    on click: cancel()
+            Spacer
+            Link "Open in Jobs ›"
+                on click: go jobs(open=job_id)
+
+# The page of one service: header, tabs and the tab's own content (the
+# children). The Overview tab (`service`) and the stopped state of
+# Diagnostics are drawn here, because they use the page's own actions.
+component ServicePage(name: string, tab: string = "service")
+    let node = ui.node == "" ? "local" : ui.node
+    let node_name = ui.heroes.filter(h, h.name == node).map(h, h.label != "" ? h.label : h.name).first().orValue(node == "local" ? "this router" : node)
+    let svc = name.endsWith("_server") ? name.substring(0, size(name) - 7) : name
+    # The light row of the service (ROUTER-SVC "Running" has one source).
+    query briefs = hero_router.services.service_brief_find(filter={query=svc})
+        remote
+        when svc != ""
+        refresh every 15s
+    # The directory's row: ask by binary and by id in parallel so the manifest
+    # arrives in one round trip before slow supervisor data (ROUTER-DIR-R21).
+    query by_bin = hero_router.servicedir.entry_get(name=svc + "_server")
+        remote
+        when svc != ""
+    query by_id = hero_router.servicedir.entry_get(name=svc)
+        remote
+        when svc != ""
+    let dirname = by_bin.?value.hasValue() ? svc + "_server" : svc
+    let entry_loading = svc != "" && (by_bin.loading || (!by_bin.?value.hasValue() && by_id.loading))
+    let looked = svc != "" && !entry_loading
+    query surf = hero_router.router.surface_get(name=svc)
+        remote
+        when svc != ""
+    query me = hero_router.router.whoami()
+        remote
+    query listeners = hero_router.router.router_status()
+        remote
+    let rows = briefs.?value.orValue([]).filter(b, b.service_id == svc)
+    let known_brief = size(rows) > 0
+    let status = rows.map(b, string(b.status)).first().orValue("")
+    let in_dir = by_bin.?value.hasValue() || by_id.?value.hasValue()
+    let dstate = by_bin.?value.hasValue() ? string(by_bin.?value.?state.orValue("unknown")) : string(by_id.?value.?state.orValue("unknown"))
+    let dir_display = by_bin.?value.hasValue() ? by_bin.?value.?display.orValue("") : by_id.?value.?display.orValue("")
+    let dir_desc = by_bin.?value.hasValue() ? by_bin.?value.?description.orValue("") : by_id.?value.?description.orValue("")
+    let dir_repo = by_bin.?value.hasValue() ? by_bin.?value.?repo.orValue("") : by_id.?value.?repo.orValue("")
+    let dir_branch = by_bin.?value.hasValue() ? by_bin.?value.?branch.orValue("") : by_id.?value.?branch.orValue("")
+    let dir_source = by_bin.?value.hasValue() ? string(by_bin.?value.?source.orValue("local")) : string(by_id.?value.?source.orValue("local"))
+    let dir_purposes = by_bin.?value.hasValue() ? by_bin.?value.?purposes.orValue([]).join(", ") : by_id.?value.?purposes.orValue([]).join(", ")
+    let dir_has_rpc = by_bin.?value.hasValue() ? by_bin.?value.?purposes.orValue([]).exists(p, p == "rpc") : by_id.?value.?purposes.orValue([]).exists(p, p == "rpc")
+    let dir_binaries = by_bin.?value.hasValue() ? by_bin.?value.?binaries.orValue([]).join(", ") : by_id.?value.?binaries.orValue([]).join(", ")
+    let dir_tags = by_bin.?value.hasValue() ? by_bin.?value.?tags.orValue([]).join(", ") : by_id.?value.?tags.orValue([]).join(", ")
+    let dir_also = by_bin.?value.hasValue() ? by_bin.?value.?also_declared_by.orValue([]).join(", ") : by_id.?value.?also_declared_by.orValue([]).join(", ")
+    let dir_restarts = by_bin.?value.hasValue() ? by_bin.?value.?restarts.orValue(0) : by_id.?value.?restarts.orValue(0)
+    # A service the directory does not declare and discovery does not know:
+    # perhaps hero_proc runs it (a test service).
+    query proc = hero_proc.jobs.service_status(sid=svc)
+        remote
+        when looked && !in_dir && briefs.?value.hasValue() && !known_brief
+    let in_proc = proc.?value.hasValue()
+    let settled = looked && briefs.?value.hasValue() && (in_dir || known_brief || !proc.loading)
+    let unknown = settled && !in_dir && !known_brief && !in_proc
+    let pstate = string(proc.?value.?state.orValue("inactive"))
+    let not_installed = in_dir && dstate == "not_installed" && status != "healthy"
+    let healthy = status in ["healthy", "unhealthy"]
+    let running = healthy || (in_dir && dstate == "running") || (in_proc && pstate in ["running", "starting", "retrying"])
+    let methods = rows.map(b, b.methods_count).first().orValue(0)
+    let domains = rows.map(b, b.domains).first().orValue([])
+    let title = in_dir && dir_display != "" ? dir_display : rows.map(b, b.title).first().orValue(svc)
+    let version = rows.map(b, b.version).first().orValue("")
+    let description = rows.map(b, b.description).first().orValue("") != "" ? rows.map(b, b.description).first().orValue("") : dir_desc
+    let has_ui = surf.?value.?ui.orValue(false)
+    let peer = string(me.?value.?role.orValue("box")) == "peer"
+    let infra = svc in ["hero_proc", "hero_router", "hero_db"]
+    let port = listeners.?value.?tcp_listeners.orValue([]).map(l, l.split(":").last().orValue("9988")).first().orValue("9988")
+    # The job of the action last started from this page, open in the drawer.
+    state job: string = ""
+    state verb: string = ""
+    state busy: bool = False
+    let word = busy ? (verb == "restart" ? "restarting" : verb == "stop" ? "stopping" : verb == "start" ? "starting" : verb + "ing") : not_installed ? "not installed" : healthy ? (status == "healthy" ? "running" : "unhealthy") : in_dir && dstate == "failed" ? "failed" : running ? "running" : in_proc ? pstate : status == "inactive" || dstate == "stopped" ? "stopped" : status != "" ? status : dstate
+    # Why a tab cannot apply (ROUTER-API-R41).
+    let why_installed = svc + " is not installed on " + node
+    let why_rpc = svc + " has no RPC socket"
+    let why_run = not_installed ? why_installed : !known_brief ? why_rpc : svc + " is not running"
+    let why_api = not_installed ? why_installed : !known_brief ? why_rpc : "the catalog has no API for " + svc + ": it has not answered on " + node_name + " yet"
+    let why_play = healthy ? "" : why_run
+    let why_doc = known_brief && methods > 0 ? "" : why_api
+    let why_diag = not_installed ? why_installed : known_brief ? "" : why_rpc
+    let why_logs = not_installed ? why_installed : ""
+    let why_here = tab == "service_playground" || tab == "service_performance" ? why_play : tab == "service_connect" || tab == "service_docs" ? why_doc : tab == "service_diagnostics" ? why_diag : tab == "service_logs" ? why_logs : ""
+    let tabs = [{label="Overview", to="service", why=""}, {label="Playground", to="service_playground", why=why_play}, {label="Connect", to="service_connect", why=why_doc}, {label="Docs", to="service_docs", why=why_doc}, {label="Diagnostics", to="service_diagnostics", why=why_diag}, {label="Performance", to="service_performance", why=why_play}, {label="Logs", to="service_logs", why=why_logs}]
+    let stop_effect = svc == "hero_proc" ? "hero_proc supervises every service on " + node_name + ". When it stops, no service can be started, stopped or restarted, its logs and jobs stop, and this page loses its process data. It cannot be started again from this app: it needs a terminal on the box." : svc == "hero_router" ? "hero_router carries every call on " + node_name + ", including this app. When it stops, every API and UI behind it stops answering. It cannot be started again from this app: it needs a terminal on the box." : svc == "hero_db" ? "hero_db holds the data of the services that use it. They fail until it runs again." : svc + " stops answering. Whatever calls it fails until it is started again."
+    # Every process action is a directory action (start, stop, restart,
+    # delete), followed as a job (ROUTER-API-R33); never the deprecated
+    # `service` domain. The router installs nothing: a service not installed
+    # here is the Hero's to install (a deploy).
+    action act(kind: ActionKind) = call hero_router.servicedir.action_run(request={names=[in_dir ? dirname : svc], action=kind})
+        remote
+        on ok
+            set job = result
+            set busy = True
+            toast ok ((verb == "" ? "Action" : verb.substring(0, 1).upperAscii() + verb.substring(1, size(verb))) + " of " + svc + " queued") action "Open the job": go jobs(open=result)
+        on err
+            set busy = False
+            toast error ("servicedir.action_run " + verb + " " + svc + ": " + err.message)
+    action restart = call hero_router.servicedir.action_run(request={names=[in_dir ? dirname : svc], action="restart"})
+        remote
+        confirm {title="Restart " + svc + "?", effect=(infra ? stop_effect + " It is started again at once." : svc + " stops and starts again; calls in flight fail."), object=[["Service", svc + (dirname != svc ? " (" + dirname + ")" : "")]], verb=("Restart " + svc), twice=infra}
+        on ok
+            set verb = "restart"
+            set job = result
+            set busy = True
+            toast ok ("Restart of " + svc + " queued") action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run restart " + svc + ": " + err.message)
+    action stop = call hero_router.servicedir.action_run(request={names=[in_dir ? dirname : svc], action="stop"})
+        remote
+        confirm {title="Stop " + svc + "?", effect=stop_effect, object=[["Service", svc + (dirname != svc ? " (" + dirname + ")" : "")]], verb="Stop " + svc, type=(infra ? svc : ""), twice=infra}
+        on ok
+            set verb = "stop"
+            set job = result
+            set busy = True
+            toast ok ("Stop of " + svc + " queued") action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run stop " + svc + ": " + err.message)
+    action deregister = call hero_router.servicedir.action_run(request={names=[in_dir ? dirname : svc], action="delete"})
+        remote
+        confirm {title="Deregister " + svc + "?", effect="It stops and hero_proc forgets it. The installed files stay; the Hero registers it again when it installs it.", object=[["Service", svc + (dirname != svc ? " (" + dirname + ")" : "")]], verb="Deregister", type=svc, twice=infra}
+        on ok
+            set verb = "deregister"
+            set job = result
+            set busy = True
+            toast ok ("Deregister of " + svc + " queued") action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run delete " + svc + ": " + err.message)
+    RouterFrame area="services" tab=tab crumbs=[{label="Services", to="services"}, {label=(svc == "" ? "Service" : svc), to=""}]
+        if svc == ""
+            EmptyState "Pick a service in Services to see it here."
+            Link "Back to Services"
+                on click: browse "services"
+        elif unknown
+            # ROUTER-API-R04: said once, with a way back; no probe table.
+            PageHead svc sub=("Unknown on " + node)
+            EmptyState ("No such service on " + node)
+            Text ("Neither discovery (services.service_brief_find), the service directory (servicedir.entry_get) nor hero_proc knows a service named " + svc + ".") tone=mut
+            Link "Back to Services"
+                on click: go back
+        else
+            PageHead title sub=(svc + (version != "" ? " · v" + version : "") + (size(domains) > 0 ? " · " + string(size(domains)) + " domains · " + string(methods) + " methods" : "") + (in_dir && !in_proc ? "" : in_proc ? " · supervised by hero_proc, declared by no manifest" : ""))
+                SvcPill word
+                if not_installed
+                    Text "Not installed here: the Hero installs it (a deploy)" tone=mut size=14
+                else
+                    MenuButton "Process" title=("Process actions for " + svc)
+                        menu
+                            if running
+                                MenuItem "Stop…" disabled=peer
+                                    on click: stop()
+                            else
+                                MenuItem "Start" disabled=peer
+                                    on click
+                                        set verb = "start"
+                                        act(kind="start")
+                            MenuSeparator
+                            MenuItem "Deregister…" tone=danger disabled=peer
+                                on click: deregister()
+                    if running
+                        Button "Restart" tone=primary disabled=(peer || restart.running || busy)
+                            on click: restart()
+                    else
+                        Button "Start" tone=primary disabled=(peer || act.running || busy)
+                            on click
+                                set verb = "start"
+                                act(kind="start")
+                if has_ui && ui.can.browse
+                    Button "Open in browser" icon="external"
+                        on click: browse ("/" + node + "/" + svc + "/ui/")
+            if description != ""
+                Text description tone=mut
+            if peer
+                Note "Process actions are disabled: only admins may change this."
+            El class="hcu-tabs"
+                for t in tabs key t.to max 8
+                    SvcTab t.label on=(t.to == tab) why=t.why
+                        on click: browse (t.to + "?name=" + svc)
+            if why_here != ""
+                Alert ("This tab does not apply: " + why_here + ".") title="Not available" tone=info
+            elif tab == "service"
+                ServiceOverview svc dir=dirname declared=in_dir supervised=in_proc absent=not_installed up_now=running probe=status display_name=dir_display repo=dir_repo branch=dir_branch source=dir_source purposes=dir_purposes has_rpc_purpose=dir_has_rpc binaries=dir_binaries tags=dir_tags also_by=dir_also dir_restarts=dir_restarts api_domains=size(domains)
+            elif tab == "service_diagnostics" && !healthy
+                # ROUTER-API-R10: a stopped service is said once, with Start.
+                Card
+                    Column gap=3
+                        El (svc + " is not running") tag="h3" style="margin:0"
+                        Text "Diagnostics probes a running service. Start it, then probe again." tone=mut
+                        Row gap=2 align=center
+                            Text "Last seen healthy" tone=mut
+                            Time rows.map(b, b.?last_seen_healthy_at.orValue(0)).first().orValue(0)
+                            Note "(services.service_brief_find last_seen_healthy_at)"
+                        Row gap=2
+                            Button "Start" tone=primary disabled=(peer || act.running || busy)
+                                on click
+                                    set verb = "start"
+                                    act(kind="start")
+            else
+                slot
+            Drawer title=((verb == "" ? "Action" : verb.substring(0, 1).upperAscii() + verb.substring(1, size(verb))) + " " + svc) open=(job != "") width=560
+                on close
+                    set job = ""
+                    set busy = False
+                    reload briefs
+                    reload by_bin
+                    reload by_id
+                if job != ""
+                    ActionJob job
+                        on finished
+                            set busy = False
+                            reload briefs
+                            reload by_bin
+                            reload by_id
+                            if verb == "deregister" && phase == "done": go services
+                    Row gap=2
+                        Button "Close"
+                            on click
+                                set job = ""
+                                set busy = False
+
+# The Overview tab: the process (state, pid, uptime, restarts, CPU, memory
+# and their history), what runs against it, its manifest, its surfaces and
+# sockets, and what discovery last saw (ROUTER-API-R03, R32, R35, R36,
+# ROUTER-DIR-R18 … R21). The manifest comes from `entry_get` at once; the
+# slow `detail_get` fills in after, so the page is never blank.
+component ServiceOverview(id: string, dir: string = "", declared: bool = false, supervised: bool = false, absent: bool = false, up_now: bool = false, probe: string = "", display_name: string = "", repo: string = "", branch: string = "", source: string = "local", purposes: string = "", has_rpc_purpose: bool = false, binaries: string = "", tags: string = "", also_by: string = "", dir_restarts: int = 0, api_domains: int = 0)
+    # Under their own names, so the cards' contents see them too.
+    let svc = id
+    let dirname = dir
+    let in_dir = declared
+    let in_proc = supervised
+    let not_installed = absent
+    let running = up_now
+    let status = probe
+    let dir_disp = display_name != "" ? display_name : svc
+    let dir_repo = repo
+    let dir_branch = branch
+    let dir_source = source
+    let dir_purposes = purposes
+    let dir_rpc = has_rpc_purpose
+    let dir_binaries = binaries
+    let dir_tags = tags
+    let dir_also = also_by
+    let node = ui.node == "" ? "local" : ui.node
+    let node_name = ui.heroes.filter(h, h.name == node).map(h, h.label != "" ? h.label : h.name).first().orValue(node == "local" ? "this router" : node)
+    let target = in_dir ? dirname : svc
+    query detail = hero_router.servicedir.detail_get(name=dirname)
+        remote
+        when in_dir && !not_installed
+        refresh every 30s
+    # CPU and memory samples, polled only while this tab is visible (UI-R05).
+    query samples = hero_router.servicedir.stat_list(name=target)
+        remote
+        when !not_installed && running
+        refresh every 5s
+    query active = hero_router.servicedir.active_run_list(name=target)
+        remote
+        when !not_installed
+        refresh every 10s
+    query jobs = hero_router.servicedir.job_list()
+        remote
+        when !not_installed
+        refresh every 15s
+    # The same read as the page head's, refreshed as often: it read once and
+    # kept discovery's first, empty answer ("0 domains" under "5 domains").
+    query briefs = hero_router.services.service_brief_find(filter={query=svc})
+        remote
+        refresh every 15s
+    query surf = hero_router.router.surface_get(name=svc)
+        remote
+    query proc = hero_proc.jobs.service_status(sid=svc)
+        remote
+        when in_proc
+    let row = briefs.?value.orValue([]).filter(b, b.service_id == svc)
+    let pts = samples.?value.orValue([])
+    let back = pts.reverse()
+    let pid = detail.?value.?entry.?pid.orValue(0) > 0 ? detail.?value.?entry.?pid.orValue(0) : back.map(p, p.?pid.orValue(0)).first().orValue(0)
+    let cpu = detail.?value.hasValue() ? detail.?value.?cpu_percent.orValue(0.0) : back.map(p, p.?cpu_percent.orValue(0.0)).first().orValue(0.0)
+    let mem = detail.?value.hasValue() ? detail.?value.?memory_bytes.orValue(0) : back.map(p, p.?memory_bytes.orValue(0)).first().orValue(0)
+    let up = detail.?value.?uptime_secs.orValue(0)
+    let restarts = in_dir ? dir_restarts : proc.?value.?restarts.orValue(0)
+    # Running, but no process hero_proc reports: hero_proc itself, or a
+    # service started outside the supervisor (ROUTER-API-T32).
+    let unsupervised = running && detail.?value.hasValue() && pid == 0 && size(pts) == 0
+    # Figures the supervisor gave: none (no directory entry, no samples) is
+    # "—", not "0 MiB" and "no pid" under "running".
+    let measured = detail.?value.hasValue() || size(pts) > 0
+    let mine = jobs.?value.orValue([]).filter(j, target in j.targets)
+    let finished = mine.filter(j, string(j.phase) in ["done", "error"]).sortBy(j, -j.?finished_at.orValue(0))
+    let socks = detail.?value.?sockets.orValue([])
+    let pending = not_installed ? "" : "…"
+    let vtext = not_installed ? "not installed" : detail.?value.?version.orValue(pending)
+    let mcp_on = surf.?value.?server_types.orValue([]).exists(t, t == "mcp")
+    Column gap=4
+        if not_installed
+            Alert (dir_disp + " is declared by " + (dir_repo != "" ? dir_repo : "its repo") + " but not installed here: the Hero installs it (a deploy), and the router only starts, stops, restarts and deregisters what is installed. The other tabs need a running RPC service.") title="Not installed here" tone=info
+        # The process (ROUTER-API-R32).
+        if not_installed
+            Card title="No process to show"
+                Column gap=2 align=center
+                    EmptyState ("CPU, memory, restarts and runs appear once " + svc + " is installed and running.")
+        elif unsupervised
+            Card title="Process"
+                Text ("not supervised by hero_proc: " + svc + " runs, but hero_proc reports no process for " + target + ", so there are no CPU, memory or restart figures.") tone=mut
+        else
+            Dashboard min=150
+                StatCard "State" value=(running ? "running" : status == "inactive" ? "stopped" : "not running") tone=(running ? "success" : "warning") word=(running ? "up" : "down") hint=(pid > 0 ? "pid " + string(pid) : running ? "pid not reported" : "no pid") loading=(detail.loading && !detail.?value.hasValue() && in_dir && size(pts) == 0)
+                StatCard "Uptime" value=(up >= 86400 ? string(up / 86400) + " d " + string((up % 86400) / 3600) + " h" : up >= 3600 ? string(up / 3600) + " h " + string((up % 3600) / 60) + " min" : up >= 60 ? string(up / 60) + " min" : up > 0 ? string(up) + " s" : "—") loading=(detail.loading && !detail.?value.hasValue() && in_dir)
+                StatCard "Restarts" value=string(restarts) hint="since install"
+                StatCard "CPU" value=(running && measured ? string(math.round(cpu * 10.0) / 10.0) + " %" : "—") hint="now"
+                StatCard "Memory" value=(running && measured ? (mem >= 1073741824 ? string(math.round(double(mem) / 107374182.4) / 10.0) + " GiB" : string(mem / 1048576) + " MiB") : "—") hint="now"
+            LoadError of=detail title="Could not read the data of the supervisor; the manifest below is from the directory" method="hero_router.servicedir.detail_get" retry=true
+                on retry: reload detail
+            if running && size(pts) > 1
+                Card title="CPU and memory, recent samples"
+                    Grid columns=2 gap=3 min=260
+                        Chart pts x="at" y="cpu_percent" kind=line time=true unit="%" height=120 title="CPU"
+                        Chart pts x="at" y="memory_bytes" kind=area time=true unit="B" height=120 title="Memory"
+                    Note "servicedir.stat_list, every 5 s while this tab is visible"
+        # What runs against it (ROUTER-API-R36).
+        if !not_installed
+            Card title=("Runs against " + svc)
+                Column gap=2
+                    for r in active.?value.orValue([]) key r.job_id max 20
+                        Row gap=2 align=center
+                            SvcPill "running"
+                            Text string(r.action)
+                            if r.?started_at.orValue(0) > 0
+                                Time r.?started_at.orValue(0)
+                            Link "Open in Jobs ›"
+                                on click: go jobs(open=r.job_id)
+                    empty
+                        Text "Nothing runs against it now." tone=mut
+                    for j in finished key j.job_id max 1
+                        Row gap=2 align=center
+                            Text "Last" tone=mut
+                            SvcPill string(j.phase)
+                            Text string(j.action)
+                            Time j.?finished_at.orValue(0)
+                            if j.?finished_at.orValue(0) > 0 && j.?started_at.orValue(0) > 0
+                                Duration (j.?finished_at.orValue(0) - j.?started_at.orValue(0))
+                            Link "Open in Jobs ›"
+                                on click: go jobs(open=j.job_id)
+        Grid columns=2 gap=3 min=320
+            # The manifest (ROUTER-API-R35), the row of the directory first.
+            Card title="Manifest"
+                if in_dir
+                    KeyValue [["Repo", dir_repo], ["Branch", dir_branch + (dir_source == "local" ? ", checked out" : ", from the registry of hero_proc")], ["Version", vtext], ["Implementation", detail.?value.?implementation.orValue(pending)], ["Crate path", detail.?value.?path.orValue(pending)], ["Purpose", dir_purposes], ["Binaries", dir_binaries], ["Tags", dir_tags], ["Manifest", detail.?value.?manifest.orValue(pending)], ["Also declared by", dir_also != "" ? dir_also : "none"]]
+                else
+                    Text ("No manifest declares " + svc + (in_proc ? ": hero_proc runs it from a definition of its own." : ".")) tone=mut
+            Card title="Surfaces and sockets"
+                Column gap=2
+                    Row gap=1 wrap=true
+                        if surf.?value.?api.orValue(false)
+                            Pill ("api · " + string(api_domains) + " domains") tone=info
+                        if surf.?value.?ui.orValue(false)
+                            Pill "ui" tone=info
+                        if surf.?value.?admin.orValue(false)
+                            Pill "admin" tone=info
+                        if mcp_on
+                            Pill "mcp" tone=info
+                        for t in surf.?value.?server_types.orValue([]).filter(x, !(x in ["api", "mcp", "docs", "js", "python", "html", "hflow", "jsflow", "pyflow"])) key t max 10
+                            Pill t
+                    if not_installed
+                        Table ([{name="rpc", protocols="openrpc"}].filter(x, dir_rpc)) as s key=s.name search=false page_size=0
+                            Col "Socket"
+                                Text s.name mono=true
+                            Col "Protocols"
+                                Text s.protocols
+                            Col "Present"
+                                Text "no: not installed" tone=warn
+                            empty
+                                Note "It declares no socket."
+                    else
+                        Table socks as s key=s.name search=false page_size=0
+                            Col "Socket"
+                                Text s.name mono=true
+                            Col "Protocols"
+                                Text s.protocols.join(", ")
+                            Col "Present"
+                                Text (s.exists ? "yes" : "no") tone=(s.exists ? "ok" : "warn")
+                            empty
+                                Note (detail.loading ? "Reading the sockets…" : "No declared socket.")
+                        for s in socks key s.name max 10
+                            Text ("Full path: " + s.path) tone=faint size=14 mono=true
+                        Note ("Declared TCP endpoints: " + (size(detail.?value.?tcp.orValue([])) > 0 ? string(size(detail.?value.?tcp.orValue([]))) : "none"))
+        # What discovery last saw (ROUTER-API-R03).
+        if size(row) > 0
+            Card title="Discovery"
+                Column gap=2
+                    for b in row key b.service_id max 1
+                        Row gap=2 align=center
+                            Text "Status" tone=mut
+                            SvcPill string(b.status)
+                        Row gap=2 align=center
+                            Text "Last probe" tone=mut
+                            Time b.last_checked_at
+                            Text (b.error == "" ? "· no error" : "· " + b.error) tone=(b.error == "" ? "mut" : "danger")
+                        Row gap=2 align=center
+                            Text "Source" tone=mut
+                            Text b.source mono=true size=14
+                        Row gap=1 align=center wrap=true
+                            Text "Domains" tone=mut
+                            for d in b.domains key d max 40
+                                Pill d
+                            empty
+                                Note "none known"

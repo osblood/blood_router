@@ -1,0 +1,88 @@
+# hero_router.vault — RPCs (/api/vault/rpc on rpc.sock)
+
+service VaultService {
+  version:     "0.1.0"
+  description: "Vaults: named sets of Git and Foundry repositories, the collections and OSIS instances they offer, and which OSIS instance a service uses in a vault."
+
+  # ── registry ──
+  # every vault, vid 0 first
+  vault_list()                   -> [Vault]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # key=vid digits or name
+  vault_get(key: str)            -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # admin; repos []=a new Foundry repo <name>_data; refused when name/vid taken (Conflict) or the selection gives 2 instances of a category (VaultConflict)
+  vault_create(req: VaultCreateReq) -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; same checks as create
+  vault_update(req: VaultUpdateReq) -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; hides from pickers; not vid 0
+  vault_archive(vid: u16)        -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin
+  vault_unarchive(vid: u16)      -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; registry entry only, repositories untouched; not vid 0
+  vault_remove(vid: u16)         -> bool
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+
+  # ── contents ──
+  # SLOW on a new branch head (reads the repositories through hero_foundry)
+  vault_contents(vid: u16)       -> VaultContents
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # contents of an unsaved repository list (the editor's live preview)
+  vault_preview(repos: [VaultRepo]) -> VaultContents
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # the one instance of category in the vault, made at the first ask in a vault of this Hero; vid 0 = _osis/<category>/system in Foundry repo default (communicator: hero_communicator)
+  vault_osis(req: VaultOsisReq)  -> OsisInstance
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  vault_collections(req: VaultCollectionsReq) -> [Collection]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # admin; writes _osis/<category>/<instance>/.osis_instance in the vault's first Foundry repo (none: creates <name>_data and adds it); VaultConflict when another instance is offered
+  vault_instance_create(req: VaultInstanceReq) -> OsisInstance
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # names of this Hero's own Foundry repositories
+  vault_foundry_repos()          -> [str]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # SLOW (up to the bus timeout); Foundry repositories the Hero of router key lets this Hero read (its hero_foundry over mycelium); own key = vault_foundry_repos
+  vault_foundry_remote(key: str) -> [str]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # admin; Conflict when the name is taken; returns the name
+  vault_foundry_create(req: VaultFoundryCreateReq) -> str
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; adds one of this Hero's Foundry repositories to a vault, all of it; a new one is made; Conflict when the vault has it, VaultConflict when it brings a 2nd instance of a category
+  vault_repo_add(req: VaultRepoAddReq) -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; NO UNDO; deletes every Foundry repository of this Hero (files, app data, copies of shared ones) and every vault; leaves an empty repository default; confirm="delete everything"
+  vault_reset(confirm: str)      -> VaultReset
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # SLOW (up to the bus timeout); does the router of key answer over mycelium; own key = reachable at once
+  vault_router_check(key: str)   -> RouterCheck
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # data {vid, name}: a vault or what it resolves to changed
+  vault_watch() @sse(emits = ["vault.changed"])
+
+  # ── sharing (between Heros: not yet) ──
+  # admin; Refused: not yet
+  vault_share(req: VaultShareReq)   -> VaultShare
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; Refused: not yet
+  vault_unshare(req: VaultShareReq) -> VaultShare
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; live and withdrawn
+  vault_shares(vid: u16)            -> [VaultShare]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # admin; not yet answered
+  vault_incoming()                  -> [IncomingVault]
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict @readonly
+  # admin; Refused: not yet
+  vault_follow(req: VaultFollowReq) -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; an own, editable vault from a followed (vid) or incoming (id) one
+  vault_copy(req: VaultCopyReq)     -> Vault
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+  # admin; Refused: not yet
+  vault_decline(id: str)            -> bool
+    error: Refused | Forbidden | NotFound | Conflict | VaultNone | VaultUnknown | VaultArchived | VaultConflict
+}

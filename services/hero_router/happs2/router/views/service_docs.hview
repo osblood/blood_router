@@ -1,0 +1,13 @@
+# Docs (ROUTER-API-S04): the API of the service as a readable document, one
+# domain at a time, with a table of contents, a search, an address per
+# method (`method=domain.method`) and Try it.
+view service_docs "Docs"
+
+import "widgets/service"
+import "widgets/service_api"
+
+state name: string = "" route
+state method: string = "" route
+
+ServicePage name tab="service_docs"
+    ServiceDocs (name.endsWith("_server") ? name.substring(0, size(name) - 7) : name) method<=>method

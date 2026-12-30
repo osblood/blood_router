@@ -1,0 +1,22 @@
+# hero_router.servicedir — core infrastructure service status
+# Read-only: the router reports hero_system_sal and hero_reflex; the box's
+# owner installs or updates them with the command a status names.
+
+# ready=running and current, outdated=running but behind, stopped, not_installed, error=running but not healthy
+CoreDepState = "ready" | "outdated" | "stopped" | "not_installed" | "error"
+
+# Health and currency of a core dependency
+CoreDepStatus = {
+  name:           str           # e.g. "hero_system_sal" or "hero_reflex"
+  state:          CoreDepState
+  running:        bool          # process running
+  healthy:        bool          # answers its health check
+  installed:      bool          # binaries installed
+  local_checkout: bool          # source checkout exists
+  is_recent:      bool          # installed build matches latest source
+  version?:       str
+  commit?:        str           # installed commit
+  pull_verdict?:  str           # git currency verdict
+  command:        str           # what the box's owner runs to make it ready; ""=ready
+  message:        str           # human-readable summary, naming the command
+}

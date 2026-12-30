@@ -1,0 +1,114 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "lazy"
+summary = "Idle sleep, on-demand wake, the wake plan, and sleep/wake history."
+source_hash = "sha256:457b59ec3ec39c90b0ad80443d46c16078e1de32e5a9590246f24a0fdef454db"
+
+purposes = [
+  "Get the lazy sleep state for every routed service",
+  "Clear all lazy events from the log",
+  "Wake up the database service manually",
+  "Trigger lazy sleep for the search service from a script",
+  "Compare idle times of all lazy services to find the longest",
+  "Test whether lazy sleep allows stopping a service with active requests",
+  "How can I see the wake plan and trigger a wake for the indexing service?",
+  "Investigate repeated sleep-wake cycles for the analytics service via lazy events",
+  "Check the wake latency in lazy events for the search service",
+  "The event log shows a wake failure for analytics, and its state is sleeping",
+  "Fetch the lazy sleep state of all routed services for a report",
+  "Verify lazy sleep state of the database service before making requests",
+  "Why did the cache service fail to wake within the timeout?",
+  "What caused the search service to wake up last time?",
+  "View the current lazy sleep status and recent wake failures for all services",
+  "View the never-sleep list and the wake plan for a service",
+  "Clear lazy events for the payment service and then put it to sleep",
+  "Show the wake plan dependencies for the analytics service",
+  "I want to wake the cache service as part of the deployment script",
+  "Look for wake failures in the last 5 minutes from the history",
+]
+
+[[method]]
+name    = "lazy_list"
+summary = "Sleep state, policy and idle countdown of every routed service"
+purposes = [
+  "Display the lazy sleep state of every routed service in a table",
+  "List all routed services that are currently waking up according to lazy",
+  "Find why the payment service remains sleeping even with active requests via lazy",
+  "Retrieve the idle timeout setting for the search service from lazy",
+  "Get the sleep policy for the database service from lazy",
+]
+[[method.not_for]]
+text = "the sleep and wake history"
+see  = "hero_router.lazy.lazy_events"
+
+[[method]]
+name    = "lazy_events"
+summary = "Newest first"
+purposes = [
+  "Retrieve the latest wake event for the payment service from lazy events",
+  "Count wake events for the indexing service today from lazy history",
+  "Inspect lazy events for wake failures of the cache service",
+  "Show the sleep-wake history for the database service",
+  "Query lazy events for the search service with a limit of 50 entries",
+]
+[[method.not_for]]
+text = "the current state"
+see  = "hero_router.lazy.lazy_list"
+
+[[method]]
+name    = "lazy_events_clear"
+summary = "Admin"
+purposes = [
+  "Clear all lazy events from the log",
+  "Can I clear the sleep-wake history for a single service?",
+  "Trim the lazy event log to remove old entries",
+  "I need to remove all recorded sleeps and wakes for the analytics service",
+  "Remove lazy events for the payment service from a cron job",
+]
+[[method.not_for]]
+text = "read the history"
+see  = "hero_router.lazy.lazy_events"
+
+[[method]]
+name    = "lazy_wake"
+summary = "Admin, SLOW (<=30s)"
+purposes = [
+  "Wake the notification service to send alerts for the system update",
+  "Measure the wake duration of the search service from lazy events",
+  "Trigger a wake for the cache service",
+  "Start the indexing service immediately via lazy wake",
+  "Send a wake command to the payment service using lazy",
+]
+[[method.not_for]]
+text = "put it to sleep"
+see  = "hero_router.lazy.lazy_sleep"
+
+[[method]]
+name    = "lazy_sleep"
+summary = "Admin"
+purposes = [
+  "Put the search service to sleep now",
+  "Can I force a service to sleep even if it has requests?",
+  "The database service is idle but refuses to go to sleep",
+  "Force the analytics service to sleep using lazy",
+  "Schedule a lazy sleep for the cache service during maintenance",
+]
+[[method.not_for]]
+text = "wake it"
+see  = "hero_router.lazy.lazy_wake"
+
+[[method]]
+name    = "wake_plan"
+summary = "What a wake starts, deps first"
+purposes = [
+  "Show me the wake plan for the cache service",
+  "Show the dependencies required to start the database service from wake plan",
+  "The wake plan for the search service is missing a dependency",
+  "Display the start order for the indexing service from wake plan",
+  "Get the wake plan for the payment service from a script",
+]
+[[method.not_for]]
+text = "wake the service"
+see  = "hero_router.lazy.lazy_wake"

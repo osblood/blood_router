@@ -1,0 +1,74 @@
+# hero_router.usage — 48h mycelium bus usage counters, aggregates & events
+
+# in=remote called this router, out=this router called a remote
+UsageDirection = "in" | "out"
+
+# Request counters for one scope (key, target or hour)
+UsageCounters = {
+  calls:          u64  # total requests
+  allowed:        u64  # non-401/403
+  denied:         u64  # 401/403
+  errors:         u64  # 5xx or transport timeout/504
+  bytes_in:       u64  # bytes
+  bytes_out:      u64  # bytes
+  latency_avg_ms: u64  # ms
+  latency_max_ms: u64  # ms
+}
+
+# Usage of one remote router key in one direction over the last 48h
+UsageKey = {
+  pubkey:     str            # 64-hex or "*" (overflow past 1000 keys/h)
+  name?:      str            # remoting RemoteRouter.name
+  direction:  UsageDirection
+  first_seen: otime          # first request in the window
+  last_seen:  otime          # latest request
+  total:      UsageCounters  # counters over the whole window
+}
+
+# Usage of one callable target
+UsageTarget = {
+  target:   str  # "<svc>/<dom>/<method>" | "<svc>/<surf>/GET" | "hero_router/messages/<topic>"
+  keys:     u32  # distinct keys that called it
+  counters: UsageCounters
+}
+
+# Counters for one UTC hour
+UsageHour = {
+  hour:     otime  # UTC hour start
+  counters: UsageCounters
+}
+
+# One key with its targets and hourly series
+UsageDetail = {
+  key:     UsageKey
+  targets: [UsageTarget]  # most calls first
+  hours:   [UsageHour]    # 48 points, oldest first
+}
+
+# One recorded bus request
+UsageEvent = {
+  at:         otime  # request time
+  direction:  UsageDirection
+  pubkey:     str    # 64-hex
+  target:     str    # "<svc>/<dom>/<method>" or surface
+  status:     u32    # HTTP status
+  latency_ms: u64    # ms
+  bytes_in:   u64    # bytes
+  bytes_out:  u64    # bytes
+  reason?:    str    # ?=ok
+}
+
+# Filters for usage listings
+UsageQuery = {
+  direction?:   UsageDirection  # ?=both
+  pubkey?:      str             # 64-hex; ?=all
+  service?:     str             # exact service segment; ?/""=all
+  denied_only?: bool            # ?=false
+  limit?:       u32             # usage_events only: 1..500; ?=200
+}
+
+# Which key and direction to detail
+UsageDetailQuery = {
+  pubkey:    str  # 64-hex
+  direction: UsageDirection
+}

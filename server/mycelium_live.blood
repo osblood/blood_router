@@ -1,0 +1,15 @@
+/// What the domain `mycelium` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.mycelium
+
+pub layer MyceliumApi.Live: MyceliumApi {
+    fn node_status() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_status")? }
+    fn node_enable() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_enable")? }
+    fn node_disable() -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("node_disable")? }
+    fn config_get() -> MyceliumConfig fails { rpcbin.Fault } { rpcbin.not_made("config_get")? }
+    fn config_set(config: MyceliumConfig) -> MyceliumStatus fails { rpcbin.Fault } { rpcbin.not_made("config_set")? }
+    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { rpcbin.not_made("peer_list")? }
+    fn echo(payload: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("echo")? }
+    fn net_test(req: NetTestRequest) -> NetTestResult fails { rpcbin.Fault } { rpcbin.not_made("net_test")? }
+    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { rpcbin.not_made("route_list")? }
+    fn address_resolve(ip: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("address_resolve")? }
+}

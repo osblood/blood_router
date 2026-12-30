@@ -1,0 +1,50 @@
+# Remove a person's Hero: the container hero_router's deployer started for them
+# with person_hero_start. The container is removed, not stopped (it keeps nothing); node_remove with purge also drops its row in this router's remoting
+# list and its catalog location, so the next
+# sign-in can start a new one under the same node name. The keys it held were
+# approved only until their expiry, so nothing is revoked: the binding runs out.
+# The host's router runs this after PERSON_HERO_IDLE without a request to the
+# node; a sign-out may run it too.
+flow person_hero_stop "Remove a person's Hero"
+folder hero_router
+on_failure fail_fast
+
+# The person: their master's fingerprint, 40 hex (any case).
+input person: string
+# How long the removal of the container may take.
+input wait_s: int = 120  # kept for callers; the removal no longer runs apart
+
+# The container node of a person: p_ and the first 8 hex of the fingerprint.
+fn node_of(p: string) -> string = 'p_' + p.substring(0, 8).lowerAscii()
+
+name = node_of(person)
+
+# The deployer's row of the node, when there is one.
+nodes = hero_router.deployer.deploy_node_list_full()
+found: [DeployNode] = nodes.filter(n, has(n.name) && n.name == name)
+
+route = branch
+    present: size(found) > 0
+    absent: else
+
+# Forget the node and, with purge, remove its container on the engine: the
+# deployer's purge flow, finished before deploy_node_remove answers. The
+# deployer waits up to 5 minutes for it; this step as long, or a stop on a
+# loaded box gave up after the default 30 s while the purge went on.
+removed = hero_router.deployer.deploy_node_remove(req={name=name, purge=true})
+    when route.present
+    timeout 310s
+
+# deploy_node_remove answers nothing: a failed removal is an error of its step.
+removed_ok: string = 'succeeded'
+    when route.present
+    after removed
+
+# How the removal went: succeeded, or none when there was no node.
+removal = join route
+    present: removed_ok
+    absent: 'none'
+
+output node = name
+output removal
+output was_running = size(found) > 0

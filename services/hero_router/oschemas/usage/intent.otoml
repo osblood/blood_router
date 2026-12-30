@@ -1,0 +1,151 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "usage"
+summary = "Who called what over the mycelium bus: 48 h of usage in and out per router key and target, and the recent bus callers."
+source_hash = "sha256:133c3ba3146cf111fb78d8c34763b4a5543acdff44f2010264a1942708cb7a11"
+
+purposes = [
+  "Who used my services in the last two days",
+  "Which calls to this router were refused",
+  "clear the caller log the router keeps in memory",
+  "which callers have reached the router in the last day",
+  "I want to know who has been calling the router and how often",
+  "caller history disappeared after a router restart, is that expected",
+  "callers, live, right now",
+  "print the last events from the caller at fd00::1",
+  "how many calls did the router berlin make to hero_proc today",
+  "which services do other routers call most",
+  "how slow are our calls to the remote router berlin",
+  "show every refused call from strangers in the last hour",
+  "wipe the usage counters before the demo",
+  "graph one key's calls per hour over two days",
+]
+
+[[method]]
+name    = "usage_keys"
+summary = "One row per router key and direction over the last 48 h, most recent first"
+purposes = [
+  "which router keys called this router in the last two days",
+  "list the remotes we called and how often",
+  "who is calling this box the most",
+  "show only the keys that were refused something",
+  "which remote routers called me in the last two days",
+  "how much traffic did each peer router send",
+]
+[[method.not_for]]
+text = "the detail of one key"
+see  = "hero_router.usage.usage_detail"
+
+[[method]]
+name    = "usage_detail"
+summary = "One key in one direction: per target and per hour"
+purposes = [
+  "what did the router berlin call here, per service",
+  "show the hourly calls of one key over two days",
+  "how many of berlin's calls were refused, and for what",
+  "which of our calls to berlin were slow",
+  "hourly request counts of one peer key",
+]
+[[method.not_for]]
+text = "list all keys"
+see  = "hero_router.usage.usage_keys"
+
+[[method]]
+name    = "usage_by_service"
+summary = "Per target summed over every key, most calls first"
+purposes = [
+  "which services do other routers call most",
+  "how many remote calls did hero_proc get today",
+  "which targets were refused most often",
+  "what do remotes use on this box",
+  "which services receive the most bus calls",
+]
+[[method.not_for]]
+text = "per key usage"
+see  = "hero_router.usage.usage_keys"
+
+[[method]]
+name    = "usage_events"
+summary = "The counted calls, newest first"
+purposes = [
+  "show the last calls that crossed the bus",
+  "list the refused calls of the last hour with their reason",
+  "what did the key 3f9a… call last",
+  "which calls to hero_db failed over the bus",
+  "list the latest denied bus requests",
+]
+[[method.not_for]]
+text = "totals"
+see  = "hero_router.usage.usage_keys"
+
+[[method]]
+name    = "usage_clear"
+summary = "Delete all usage and events now"
+purposes = [
+  "wipe the bus usage counters",
+  "start the usage statistics from zero before the demo",
+  "forget the usage my test scripts made",
+  "reset the bus usage counters",
+  "wipe the 48 hour usage history",
+]
+[[method.not_for]]
+text = "forget recent callers"
+see  = "hero_router.usage.caller_clear"
+
+[[method]]
+name    = "caller_list"
+summary = "remote bus callers, most recent first"
+purposes = [
+  "show me the remote callers the router has seen",
+  "who has been calling the router in the last day",
+  "several unknown machines have been hitting the router since this morning",
+  "which caller burned the most bandwidth on the router overnight",
+  "show me the addresses that started calling the router only today",
+]
+[[method.not_for]]
+text = "the 48 hour usage totals"
+see  = "hero_router.usage.usage_keys"
+
+[[method]]
+name    = "caller_get"
+summary = "one bus caller by its pubkey"
+purposes = [
+  "what targets has the router caller with key 3f9a… hit most often",
+  "how long ago did the router caller with key 3f9a… last talk to it",
+  "there's a router caller key with no name in the caller log",
+  "did any request from the router caller with key 3f9a… break upstream",
+  "which overlay address does the router caller with key 3f9a… come from",
+]
+[[method.not_for]]
+text = "list callers"
+see  = "hero_router.usage.caller_list"
+
+[[method]]
+name    = "caller_event_list"
+summary = "one bus caller's last events, newest first"
+purposes = [
+  "which requests from the router caller with key 3f9a… took the longest",
+  "what did the router caller with key 3f9a… ask for last",
+  "show the router request log for one caller key from midnight onward",
+  "I want the last few events of one router caller to debug its errors",
+  "list the last twenty router events from one caller key with status codes",
+]
+[[method.not_for]]
+text = "the caller summary"
+see  = "hero_router.usage.caller_get"
+
+[[method]]
+name    = "caller_clear"
+summary = "forget every caller (refused over the bus)"
+purposes = [
+  "wipe the caller log on the router",
+  "can I empty the caller history without restarting the router",
+  "the pen test is done, forget every caller the router logged",
+  "I want caller tracking to start from zero",
+  "forget the test traffic my scripts left in the caller log",
+]
+[[method.not_for]]
+text = "clear the usage counters"
+see  = "hero_router.usage.usage_clear"

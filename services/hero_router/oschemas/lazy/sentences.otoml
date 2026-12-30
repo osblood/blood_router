@@ -1,0 +1,50 @@
+O:
+# What people say when they need this domain, in their own words. Only for finding
+# the domain; what it does is in intent.otoml. Written by AI from intent.otoml.
+format      = "hero.sentences/1"
+module      = "hero_router"
+domain      = "lazy"
+source_hash = "sha256:457b59ec3ec39c90b0ad80443d46c16078e1de32e5a9590246f24a0fdef454db"
+
+sentences = [
+  "is the shop's website asleep right now?",
+  "why is the site so slow the first time I open it?",
+  "wake the booking page up please",
+  "how long until the server goes to sleep?",
+  "what happened to the server last night?",
+  "can you put the old reports tool to sleep?",
+  "nothing loads when I click, is it down?",
+  "the app takes forever to start after lunch",
+  "who turned off the test server?",
+  "show me what happened on the system yesterday",
+  "clear the old log of sleeps and wakes",
+  "I need the portal awake for the 9am meeting",
+  "what starts up first when the shop app wakes?",
+  "is the invoice system sleeping or running?",
+  "how many minutes before the staging site dozes off?",
+  "tell me the order things start when the lab system comes back",
+  "is the photo site asleep right now?",
+  "how long until the shop goes to sleep?",
+  "why did the wiki take so long to load this morning?",
+  "can you wake up the booking page for me?",
+  "put the test server to sleep please",
+  "which of our websites are sleeping at the moment?",
+  "the intranet is really slow to open, is it down?",
+  "did anyone wake the blog up last night?",
+  "when did the forum last go to sleep?",
+  "what happens when we switch the reports server on?",
+  "it took forever to start the calendar app, why?",
+  "show me what got switched off over the weekend",
+  "is the staging environment still running or not?",
+  "please keep the old landing page awake until Friday",
+  "how long does the client portal take to come back?",
+  "which services get started first when the database wakes?",
+  "my site has been sleeping for ages, can someone bring it back?",
+  "nobody has touched the old microsite in weeks, is it still up?",
+  "I need the wiki awake before the 9am training",
+  "what was switched off overnight?",
+  "is anyone logged in to the sleepy dashboard?",
+  "the newsletter page is stuck, is it waking up?",
+  "why does the first click always take half a minute?",
+  "list every site that went to sleep today",
+]

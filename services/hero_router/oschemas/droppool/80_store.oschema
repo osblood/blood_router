@@ -1,0 +1,9 @@
+# hero_router.droppool — internal KvTable storage types
+
+# Record that a pool was destroyed (internal)
+Tombstone = {
+  pool:    str
+  founder: str  # 64-hex
+  by:      str  # 64-hex
+  at:      u64  # epoch ms
+}

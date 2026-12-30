@@ -1,0 +1,77 @@
+# MCP gateway (ROUTER-MCP-S01): every service as an MCP server. The list
+# is `mcp.endpoint_list` (151 rows, 36 KB: a bounded list, loaded once and
+# filtered here, UI-R04); the selected service shows its URL and a ready
+# Claude Code command built from this router's real origin (the TCP
+# listener of `router.router_status`) and the node, a URL per domain, and
+# its tools on demand.
+view mcp "MCP gateway"
+
+import "widgets/frame"
+import "widgets/mcp"
+
+use hero_router.router
+
+state show: string = "serving" route
+state find: string = "" route
+state open: string = "" route
+state tools: bool = False
+
+query eps = hero_router.router.mcp_endpoint_list()
+    remote
+query status = hero_router.router.router_status()
+    remote
+
+let node = ui.node == "" ? "local" : ui.node
+let listen = status.?value.?tcp_listeners.orValue([]).first().orValue("0.0.0.0:9988")
+let host = listen.split(":").first().orValue("0.0.0.0")
+let origin = "http://" + (host == "0.0.0.0" || host == "" || host == "::" ? "127.0.0.1" : host) + ":" + listen.split(":").last().orValue("9988")
+let all = eps.?value.orValue([])
+let serving = all.filter(e, e.?tools_count.orValue(0) > 0)
+let word = find.trim().lowerAscii()
+let shown = (show == "all" ? all : serving).filter(e, word == "" || e.service_id.lowerAscii().contains(word) || e.?title.orValue("").lowerAscii().contains(word) || e.?domains.orValue([]).exists(d, d.lowerAscii().contains(word)))
+let picked = all.filter(e, e.service_id == open)
+
+RouterFrame area="mcp" tab="mcp" crumbs=[{label="MCP and catalog", to="mcp"}, {label="MCP gateway", to=""}]
+    PageHead "MCP gateway" sub=(eps.?value.hasValue() ? "Every service's OpenRPC methods as MCP tools · " + string(size(serving)) + " services serve " + string(size(serving) == 0 ? 0 : math.sum(serving.map(e, e.?tools_count.orValue(0)))) + " tools" : "Reading the gateway…")
+    if node != "local"
+        Banner ("MCP is served by local only; switch the node to local. " + node + "'s gateway answers 501 to a call relayed from here.") tone=warning action="Switch to local"
+            on action: node "local"
+    LoadError of=eps title="Could not read the MCP gateway" method="hero_router.router.mcp_endpoint_list" retry=true
+        on retry: reload eps
+    Row gap=2 align=center wrap=true
+        Chip ("Serving tools " + string(size(serving))) on=(show == "serving")
+            on click: set show = "serving"
+        Chip ("All " + string(size(all))) on=(show == "all")
+            on click: set show = "all"
+        TextInput value<=>find placeholder="Find a service or domain"
+    Grid columns=2 gap=4 min=420
+        Column gap=2
+            if eps.loading && !eps.?value.hasValue()
+                Skeleton rows=10
+            else
+                Table shown as e key=e.service_id page_size=10 search=false selected=open
+                    on select
+                        set open = key
+                        set tools = False
+                    Col "Service"
+                        El e.service_id tag="b" title=e.?title.orValue("")
+                    Col "Tools" width="70px" align=right by=e.?tools_count.orValue(0)
+                        Text string(e.?tools_count.orValue(0))
+                    Col "Domains" width="80px" align=right by=size(e.?domains.orValue([]))
+                        Text string(size(e.?domains.orValue([])))
+                    empty
+                        Column gap=2 align=center
+                            if word != ""
+                                EmptyState ("No service matches " + find)
+                                Button "Clear the search" size=sm
+                                    on click: set find = ""
+                            else
+                                EmptyState ("No service on " + node + " serves MCP tools. A running service with an OpenRPC socket does.")
+                                Button "Open Services" size=sm
+                                    on click: browse "services"
+        Column gap=3
+            for e in picked key e.service_id max 1
+                McpEndpointCard e origin=origin node=node tools<=>tools
+            empty
+                Card
+                    EmptyState "Pick a service"

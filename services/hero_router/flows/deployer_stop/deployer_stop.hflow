@@ -1,0 +1,25 @@
+# Stop a stack's members on one node, through its router (servicedir stop:
+# hero_proc stops each, in the order given). hero_router is
+# never in the list: it is how the node is reached. The deployer runs it
+# placed on the node, one run per node.
+flow deployer_stop "Stop a stack's members on a node"
+folder hero_router
+on_failure fail_fast
+
+# The members to stop, in order.
+input services: [string]
+
+started = hero_router.servicedir.action_run(request={names=services, action='stop'})
+
+job = hero_router.servicedir.job_get(job_id=started)
+
+loop
+    max 300
+    delay 2s
+job = hero_router.servicedir.job_get(job_id=started)
+until job.phase == 'done' or job.phase == 'error'
+
+stopped = job.phase == 'done' ? 0 : int('stop: ' + (has(job.error) ? job.error : ''))
+
+output services
+output checked = stopped

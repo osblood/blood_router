@@ -1,0 +1,13 @@
+/// What the domain `messages` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.messages
+
+pub layer MessagesApi.Live: MessagesApi {
+    fn message_publish(req: PublishInput) -> PublishResult fails { rpcbin.Fault } { rpcbin.not_made("message_publish")? }
+    fn message_receive(req: ReceiveInput) -> ReceiveResult fails { rpcbin.Fault } { rpcbin.not_made("message_receive")? }
+    fn message_reply(req: ReplyInput) -> bool fails { rpcbin.Fault } { rpcbin.not_made("message_reply")? }
+    fn message_status(message_id: str) -> MessageStatus fails { rpcbin.Fault } { rpcbin.not_made("message_status")? }
+    fn topic_list() -> std.Vec<TopicInfo> fails { rpcbin.Fault } { rpcbin.not_made("topic_list")? }
+    fn topic_subscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("topic_subscribe")? }
+    fn topic_unsubscribe(topic: str) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("topic_unsubscribe")? }
+    fn topic_watch(topic: str) -> rpcbin.Follow fails { rpcbin.Fault } { rpcbin.not_made("topic_watch")? }
+}

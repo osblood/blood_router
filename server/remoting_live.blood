@@ -1,0 +1,24 @@
+/// What the domain `remoting` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.remoting
+
+pub layer RemotingApi.Live: RemotingApi {
+    fn info_get() -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("info_get")? }
+    fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } { rpcbin.not_made("info_set")? }
+    fn pairing_begin(req: PairingBeginReq) -> PairingBegun fails { rpcbin.Fault } { rpcbin.not_made("pairing_begin")? }
+    fn pairing_finish(req: PairingFinishReq) -> PairingFinished fails { rpcbin.Fault } { rpcbin.not_made("pairing_finish")? }
+    fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } { rpcbin.not_made("pairing_connect")? }
+    fn pairing_code_new() -> PairingCode fails { rpcbin.Fault } { rpcbin.not_made("pairing_code_new")? }
+    fn pairing_code_show() -> PairingCode fails { rpcbin.Fault } { rpcbin.not_made("pairing_code_show")? }
+    fn pairing_last() -> PairingLast fails { rpcbin.Fault } { rpcbin.not_made("pairing_last")? }
+    fn pairing_history() -> std.Vec<PairingUse> fails { rpcbin.Fault } { rpcbin.not_made("pairing_history")? }
+    fn admin_invite_new(req: AdminInviteNew) -> AdminInviteMade fails { rpcbin.Fault } { rpcbin.not_made("admin_invite_new")? }
+    fn admin_invite_revoke(sid: str) -> AdminInvite fails { rpcbin.Fault } { rpcbin.not_made("admin_invite_revoke")? }
+    fn access_list() -> std.Vec<AccessGrant> fails { rpcbin.Fault } { rpcbin.not_made("access_list")? }
+    fn remote_view_list() -> std.Vec<RemoteView> fails { rpcbin.Fault } { rpcbin.not_made("remote_view_list")? }
+    fn remote_view_get(pubkey: str) -> RemoteView fails { rpcbin.Fault } { rpcbin.not_made("remote_view_get")? }
+    fn connection_open(name: str) -> Connection fails { rpcbin.Fault } { rpcbin.not_made("connection_open")? }
+    fn connection_list() -> std.Vec<Connection> fails { rpcbin.Fault } { rpcbin.not_made("connection_list")? }
+    fn access_check(req: AccessCheck) -> AccessVerdict fails { rpcbin.Fault } { rpcbin.not_made("access_check")? }
+    fn access_mine() -> AccessMine fails { rpcbin.Fault } { rpcbin.not_made("access_mine")? }
+    fn access_refresh(pubkey: str) -> RemoteState fails { rpcbin.Fault } { rpcbin.not_made("access_refresh")? }
+}

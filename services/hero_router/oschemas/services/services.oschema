@@ -1,0 +1,225 @@
+# hero_router.services — discovered live services, OpenRPC specs & discovery control
+
+# healthy=probe ok, unhealthy=socket answers but probe fails, inactive=socket dead, non_rpc=no OpenRPC (web/other), unknown=not yet checked
+ServiceStatus = "healthy" | "unhealthy" | "inactive" | "non_rpc" | "unknown"
+
+# where the spec comes from: socket=live unix socket, file=spec file, url=remote URL
+SourceKind = "socket" | "file" | "url"
+
+# protocol the service speaks
+ServiceProtocol = "openrpc" | "rest" | "web" | "unknown"
+
+# SSE stream a service offers
+SseDescriptor = {
+  channel:    str    # "<service>/<domain>"
+  domain:     str    # "main" if single-domain
+  endpoint:   str    # socket-relative path
+  filter_key: str    # ""=unfiltered
+  last_seen:  otime  # when the stream was last observed
+}
+
+# how the service is declared: checkout=local repo manifest, registry=the build farm's service registry, undeclared=only found running
+DeclaredFrom = "checkout" | "registry" | "undeclared"
+
+# A discovered service with its cached OpenRPC spec and health
+ServiceEntry = {
+  service_id:            str                # "<svc>" for rpc.sock; "<svc>_<sock>" for others
+  title:                 str                # display name from the OpenRPC info
+  version:               str                # ""=absent
+  description:           str                # ""=absent
+  source_kind:           SourceKind
+  source:                str                # socket path, file path, or URL
+  protocols:             [ServiceProtocol]  # protocols it answers
+  status:                ServiceStatus
+  last_checked_at:       otime              # last health probe
+  last_seen_healthy_at?: otime              # ?=never healthy
+  openrpc_json:          str                # ""=none cached
+  methods_count:         u32                # total across domains
+  error:                 str                # ""=ok
+  pinned:                bool               # true=manual/built-in
+  sse:                   [SseDescriptor]    # SSE streams
+  domains:               [str]              # API domain names
+  declared_from:         DeclaredFrom
+  declared_manifest:     str                # ""=undeclared
+  declared_repo_cloned:  bool               # false=declared in registry but repo not on this box
+}
+
+# ServiceEntry without the spec JSON; cheap for listings
+ServiceBrief = {
+  service_id:            str
+  title:                 str
+  version:               str  # ""=absent
+  description:           str  # ""=absent
+  source_kind:           SourceKind
+  source:                str  # socket path, file path, or URL
+  protocols:             [ServiceProtocol]
+  status:                ServiceStatus
+  last_checked_at:       otime
+  last_seen_healthy_at?: otime
+  methods_count:         u32
+  domains:               [str]
+  sse_count:             u32  # number of SSE streams
+  pinned:                bool
+  declared_from:         DeclaredFrom
+  error:                 str  # ""=ok
+}
+
+# Filters for service_find
+ServiceFindArgs = {
+  query?:  str            # case-insensitive substring; ?/""=all
+  status?: ServiceStatus  # ?=all
+}
+
+# What service_probe asks: one local service, optionally one method of one domain
+ServiceProbeArgs = {
+  service: str  # service name as routed, e.g. "hero_proc"
+  domain:  str  # ""=only check that it answers
+  method:  str  # ""=only check that it answers
+}
+
+# Result of a LIVE probe of one service now; never from the discovery cache
+ServiceProbe = {
+  answers:       bool   # health probe succeeded now
+  serves_method: bool   # answers and the freshly fetched spec of domain lists method; false when domain or method is ""
+  checked_at:    otime  # when the probe ran
+  error:         str    # ""=ok; why it does not answer or the spec could not be read
+}
+
+# idle=none since startup
+SyncPhase = "idle" | "running" | "done" | "error"
+
+# Progress and result of the last manifest sync
+SyncStatus = {
+  phase:        SyncPhase
+  report?:      SyncReport  # present when phase=done
+  error:        str         # "" unless phase=error
+  finished_at?: otime
+}
+
+# How current the cached registry is: fetched=the farm sent a newer export, unchanged=the farm
+# said the cache is current, cached=the cache was young enough to not ask, offline=the farm
+# did not answer and the cache answered
+RegistryFreshness = "fetched" | "unchanged" | "cached" | "offline"
+
+# What a manifest sync left in the box's service registry: the build farm's export of the
+# box's release branch, cached at $PATH_VAR/registry/<branch>.json
+SyncReport = {
+  branch:      str                # release branch the box follows
+  generation:  u64                # registry generation now cached
+  repos_seen:  u32                # repos in the registry
+  manifests:   u32                # repos with a hero_repo.toml
+  freshness:   RegistryFreshness
+  age_secs:    u64                # s; age of the cache when freshness=cached|offline, else 0
+  farm_error:  str                # ""=the farm answered; else why it did not (freshness=offline)
+  errors:      [str]              # service name clashes (two repos declare one name)
+}
+
+# One happ (app with screens) a service carries, in happs/ or happs2/
+HappBrief = {
+  name:  str
+  id:    str    # e.g. "hero.notes"
+  title: str
+  line:  str    # what it is for
+  icon:  str
+  group: str    # where a launcher lists it
+  stage: str    # e.g. "test"
+  entry: str    # first view, path in the happ
+  core:  bool   # true=comes with every Hero
+  flows: [str]  # flows it runs: "flows/<name>" of its own service, or "<service>/flows/<name>"
+}
+
+# One flow a service carries
+FlowBrief = {
+  name:  str
+  title: str
+  line:  str  # what it does
+  path:  str  # folder in the metadata, "services/<name>/flows/<flow>"
+}
+
+# What a running service carries in its program: all it takes to call it, show its happs and run its flows
+ServiceMetadata = {
+  service:   str          # name on the sockets
+  title:     str
+  line:      str          # what it is for
+  version:   str          # ""=absent
+  commit:    str          # git commit, hex; ""=built with changes that are in no commit
+  hash:      str          # of its metadata files, 64 hex; ""=it carries none
+  spec_hash: str          # of its interface
+  domains:   [str]
+  methods:   u32          # total across domains
+  happs:     [HappBrief]  # of happs/: for Hero Navigator
+  happs2:    [HappBrief]  # of happs2/: for the Blood Navigator
+  flows:     [FlowBrief]
+}
+
+# Which happs: happs=for Hero Navigator, happs2=for the Blood Navigator
+HappKind = "all" | "happs" | "happs2"
+
+HappListArgs = {
+  hero: str       # ""=this Hero; else the name or router key of another one
+  kind: HappKind
+}
+
+# One happ with the service that carries it
+HappOffer = {
+  service: str
+  title:   str        # of the service
+  hash:    str        # of the metadata of the service, 64 hex: metadata_pack gives its files
+  kind:    HappKind   # happs | happs2; its folder is "services/<name>/<kind>/<happ.name>"
+  happ:    HappBrief
+}
+
+# A service on this Hero or another one
+MetadataRef = {
+  hero:    str  # ""=this Hero; else the name or router key of another one
+  service: str
+}
+
+# One file in the metadata of a service
+MetadataFileRef = {
+  hero:    str  # ""=this Hero
+  service: str
+  path:    str  # as metadata_file_list gives it
+}
+
+MetadataFile = {
+  path: str  # "services/<name>/…"
+  size: u64  # bytes
+}
+
+# All files of a service, packed
+MetadataPack = {
+  hash:   str   # 64 hex; checked before it is given
+  packed: obin  # tar.zst; its first file _manifest.tsv lists the others
+}
+
+service Services {
+  version:     "0.8.0"
+  description: "Discovered running services, cached OpenRPC specs/docs, socket cleanup, and manifest sync."
+
+  service_list()                           -> [ServiceEntry]     # healthy first, then title
+  service_find(filter: ServiceFindArgs)    -> [ServiceEntry]     # filter by substring of name/title/description and/or status
+  service_brief_find(filter: ServiceFindArgs) -> [ServiceBrief]  # same filter as service_find but without spec JSON; prefer for listings
+  service_get(service_id: str)             -> ServiceEntry       # one service by service_id; error if unknown
+  service_openrpc(service_id: str)         -> str                # the service's cached OpenRPC spec as a JSON string
+  service_probe(req: ServiceProbeArgs)     -> ServiceProbe       # LIVE probe of one service now; no cache, writes nothing, ~5 s bound
+  service_markdown(service_id: str)        -> str                # API docs rendered as Markdown
+  service_html(service_id: str)            -> str                # API docs rendered as an HTML page
+  service_kill(service_id: str)                                  # admin; unlinks dead socket & drops entry (does not stop process)
+
+  discovery_scan()                                   # admin, ASYNC; rescans sockets & manifests
+  discovery_clean()                        -> u32    # admin; unlinks dead sockets; returns count
+  discovery_stale_list()                   -> [str]  # admin; dry run of discovery_clean
+
+  # what the services carry in their programs; hero=""=this one, else asked of that Hero's router
+  metadata_list(hero: str)                     -> [ServiceMetadata]  # the running services with their happs and flows; of another Hero those this one may call
+  metadata_get(req: MetadataRef)               -> ServiceMetadata    # one service; error if it does not run there or may not be called
+  happ_list(req: HappListArgs)                 -> [HappOffer]        # every happ of the running services, of one kind or all
+  metadata_openrpc(req: MetadataRef)           -> str                # its interface: JSON object of domain name to OpenRPC document
+  metadata_pack(req: MetadataRef)              -> MetadataPack       # all its files: schemas, happs and flows
+  metadata_file_list(req: MetadataRef)         -> [MetadataFile]     # the names and sizes of its files
+  metadata_file(req: MetadataFileRef)          -> obin               # one file, e.g. a view of a happ
+
+  manifest_sync()                                         # admin, ASYNC→manifest_sync_status (refresh the registry cache from the build farm)
+  manifest_sync_status()                   -> SyncStatus  # phase and report of the last manifest_sync; idle if none ran since start
+}

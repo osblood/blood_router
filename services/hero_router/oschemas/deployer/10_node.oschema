@@ -1,0 +1,189 @@
+# hero_router.deployer — DeployNode, DeployPool & node/pool request types
+
+# host=machine reached over SSH or already joined, container=container on a parent node
+NodeKind = "host" | "container"
+
+# new=added, bootstrapping=being made a Hero, ready=joined and answering, failed=bootstrap failed, unreachable=probe failed
+NodeState = "new" | "bootstrapping" | "ready" | "failed" | "unreachable"
+
+# SSH access to a host node
+NodeSsh = {
+  host:     str  # hostname or IP
+  port?:    u16  # ?=22
+  user?:    str  # ?="root"
+  ssh_key?: str  # hero_proc SshKey name; ?=default
+}
+
+# Container details of a container node
+NodeContainer = {
+  name:       str  # container name
+  image?:     str  # ?="hero_os_core:development"
+  token?:     str  # org.hero.deployer.token label; ?=not created
+  memory_mb?: u64  # memory limit, MB; ?=none
+  cpu?:       u32  # CPU limit, cores; ?=none
+  guest?:     bool # true=made/removed via the parent hero_system_sal guest domain only
+}
+
+# Container choices when adding a container node
+ContainerSpec = {
+  name?:      str  # ?="hero_<node>"
+  image?:     str  # ?="hero_os_core:development"
+  memory_mb?: u64  # memory limit, MB; ?/0=none
+  cpu?:       u32  # CPU limit, cores; ?/0=none
+}
+
+# DeployNode [rootobject]
+# Mutated by deployer actions only (_set/_delete refused).
+DeployNode = {
+  name:           str @index @unique  # [a-z0-9][a-z0-9_-]*; never "local"; remoting name once joined
+  kind:           NodeKind
+  ssh?:           NodeSsh             # ?=router-only
+  parent?:        str                 # container host node or "local"
+  container?:     NodeContainer
+  labels:         {str: str}          # free key/value tags, used by NodeSelector
+  state:          NodeState @index    # lifecycle state
+  pubkey?:        str                 # 64-hex mycelium key; ?=not joined
+  platform?:      str                 # e.g. "linux-musl-x86_64"
+  address?:       str                 # its own overlay (400::/7) address, from its mycelium; ?=none
+  forward_port?:  u16                 # persistent local SSH forward port
+  stack?:         str                 # last deployed stack name
+  state_reason?:  str                 # last probe error; ?=ok/unprobed
+  probed_at?:     otime
+  last_run_sid?:  str                 # last hero_reflex flow run sid for this node
+  last_run_url?:  str                 # relative URL to explore last run in hero_reflex UI
+}
+
+# Container engine found on a parent node
+ParentEngineInfo = {
+  parent:          str   # node name or "local"
+  sal_ok:          bool  # hero_system_sal reachable
+  engine_ok:       bool  # container engine reachable
+  engine_kind?:    str   # e.g. "orbstack", "docker", "podman"
+  engine_name?:    str
+  engine_version?: str
+  containers?:     u32   # all containers
+  running?:        u32   # running containers
+  error?:          str   # ?=ok
+}
+
+# Provide exactly one of ssh, remote, or parent.
+NodeAdd = {
+  name:         str         # DeployNode.name
+  ssh?:         str         # "[user@]host[:port]"
+  ssh_key?:     str         # hero_proc SshKey name; ?=default
+  ssh_key_new?: bool        # generate deployer_<name> key (skips SSH test & bootstrap); ?=false
+  remote?:      str         # existing remoting name (==name); marks ready
+  parent?:      str         # ready node or "local" for container
+  container?:   ContainerSpec
+  labels?:      {str: str}  # free tags
+  bootstrap?:   bool        # ?=true for ssh (without ssh_key_new) & container
+}
+
+# Added node plus bootstrap run
+NodeAddResult = {
+  node:        DeployNode
+  public_key?: str  # with ssh_key_new: add to authorized_keys
+  run?:        DeployRun
+}
+
+# Take a node for a caller: warm pool node if one matches, else a fresh one
+NodeClaim = {
+  name:       str            # must be free; never "w_<8 hex>"
+  container?: ContainerSpec  # image picks pool (?=default)
+  labels?:    {str: str}     # free tags
+  stack?:     [str]          # owner/repo install order; ?/[]=bare pool node
+}
+
+# DeployPool [rootobject]
+# Mutated by deploy_pool_configure/remove only (_set/_delete refused).
+DeployPool = {
+  image:       str @index  # container image
+  stack:       str         # comma-joined owner/repo; ""=bare
+  size:        u32         # 1..16 (0 only while removing)
+  fetch?:      str         # bare pool only: comma-joined owner/repo to prefetch
+  fetch_pool?: str         # droppool name (introduced as hero_builds); ?=node default
+  reports:     {str: str}  # owner/repo -> build report drop id
+  parent?:     str         # deploy node its containers run on; ?/""=local
+  memory_mb?:  u64         # memory limit of each container, MB; ?/0=none
+  cpu?:        u32         # CPU limit of each container, cores; ?/0=none
+  stocker?:    str         # stack pool: who stocks its nodes; ?/""=this deployer (a deploy of the stack); else the service of the pool's owner that does (its start flow), labelling each node pool_stocked
+}
+
+# Create or change a warm pool
+PoolSet = {
+  image?:      str         # ?="hero_os_core:development"
+  size:        u32         # 1..16
+  stack?:      [str]       # owner/repo install order; ?/[]=bare
+  fetch?:      [str]       # bare pool only: owner/repo to prefetch
+  fetch_pool?: str
+  reports?:    {str: str}  # owner/repo -> build report drop id
+  parent?:     str         # deploy node to run its containers on; ?/""/"local"=this box
+  memory_mb?:  u64         # memory limit of each container, MB; ?/0=none
+  cpu?:        u32         # CPU limit of each container, cores; ?/0=none
+  stocker?:    str         # stack pool: who stocks its nodes; ?/""=this deployer (a deploy of the stack); else the service of the pool's owner that does, labelling each node pool_stocked (deploy_node_update)
+}
+
+# Which warm pool to remove
+PoolDelete = {
+  image?: str    # ?=default image
+  stack?: [str]  # ?/[]=bare pool
+}
+
+# Warm pool config and current node counts
+PoolInfo = {
+  image:       str         # container image
+  stack:       [str]       # owner/repo list
+  fetch:       [str]       # prefetched owner/repo list
+  fetch_pool?: str
+  reports:     {str: str}  # owner/repo to build report drop id
+  size:        u32         # configured size
+  source:      str         # "deploy_pool_configure" | "PERSON_HERO_POOL"
+  wanted:      u32         # size + arrivals; max 16
+  ready:       u32
+  booting:     u32
+  parent:      str         # where its containers run: "local" or a deploy node
+  parent_ready: bool       # false: the pool makes no container
+  memory_mb:   u64         # memory limit of each container, MB; 0=none
+  cpu:         u32         # CPU limit of each container, cores; 0=none
+  stocker:     str         # who stocks its nodes: ""=this deployer, else the owner's service
+  claimed:     u32         # person nodes p_<8 hex> on this router
+  claimed_max: u32         # PERSON_HERO_MAX (default 8)
+}
+
+# Node handed to the caller
+NodeClaimResult = {
+  node:     DeployNode  # the node
+  claimed:  bool        # true=pool node; false=fresh node
+  stack:    [str]       # stack installed on it
+  wants:    [str]       # stack the claim is for (named, else its guest pool's); not yet on it when `stack` is []
+  brokered: bool        # my_metal broker already set to this box
+  run?:     DeployRun   # fresh node bootstrap
+  fetched?: {str: str}  # owner/repo -> fetched report drop id
+}
+
+# Warm pool demand and node counts
+NodeWarmResult = {
+  arrivals: u32  # active arrival demand (capped by PERSON_HERO_WARM, default 2)
+  ready:    u32  # pool nodes ready
+  booting:  u32  # pool nodes starting
+}
+
+# Change a node's ssh host or labels
+NodeUpdate = {
+  name:    str         # node name
+  ssh?:    NodeSsh     # host only; ?=keep
+  labels?: {str: str}  # replaces all; ?=keep
+}
+
+# Set nodes, labels, or both (union).
+NodeSelector = {
+  nodes?:  [str]       # node names
+  labels?: {str: str}  # nodes carrying all these labels
+}
+
+# Node name to remove; purge=true also removes its Hero (the container, or the host's install) and drops the remoting row
+NodeRemove = {
+  name:         str   # node name
+  purge?:       bool  # true=destroy the container or remove the host's Hero, drop remoting row; ?/false=row only
+  keep_volume?: bool  # with purge, a container node's /hero volume (<container>_hero) stays on its parent; ?=removed with it, except a handed node's (the owner's data): kept unless false is given
+}

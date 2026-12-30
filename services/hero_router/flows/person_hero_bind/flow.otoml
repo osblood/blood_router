@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "person_hero_bind"
+title  = "Bind a Hero of yours to your person"
+line   = "Bind a Hero that is already a remote of this router to a person: the Hero makes a signing key for the person (working_enroll_remote, on the Hero), the person's master — unlocked on THIS box — approves it until the expiry (working_approve_remote, here), the Hero activates it and makes the person an admin user of its router (users.user_set, admin = true)"

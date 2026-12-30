@@ -1,0 +1,52 @@
+# hero_router.aimodels — custom RPCs (CRUD for AiConnection/AiModel/AiAlias generated)
+
+service Aimodels {
+  version:     "0.1.0"
+  description: "AI connection and model profiles, aliases with speed bounds, benchmarks, and measured failover inference."
+
+  ai_catalog_get(connection: str)                 -> AiCatalog  # SLOW first time (<=30s fetch if uncached)
+  ai_catalog_refresh(connection: str)             -> AiCatalog  # admin; keeps last list on error
+  ai_catalog_add(req: AiCatalogAddArgs)           -> AiModel    # admin; idempotent if profile exists
+
+  ai_role_list()                                  -> [AiRole]        # aliases with non-empty models
+  ai_roles_health()                               -> [AiRoleHealth]  # from live window, no model call
+  ai_defaults_plan()                              -> AiDefaultsPlan  # admin; dry-run of ai_defaults_reset
+  ai_defaults_reset()                                                # admin; merges published defaults, preserves bench+logs
+
+  ai_model_test(req: AiModelTestArgs)             -> [AiModelBenchmark]  # admin, SLOW (paid calls); completion/decision/embedding only
+  ai_benchmark_list(model: str)                   -> [AiModelBenchmark]  # newest first; ""=all
+  ai_resolve(req: AiResolveArgs)                  -> AiResolution        # dry run of routing: pass/fail verdict per candidate and the failover chain for an alias or model; no model call unless test=true
+
+  ai_chat(req: AiChatArgs)                        -> AiChatResult    # blocking chat completion with failover; returns text, tool_calls and call record; use ai_chat_start + ai_chat_follow to stream
+  ai_chat_start(req: AiChatArgs)                  -> str             # ASYNC→ai_chat_follow (chat.done); returns call_id
+  ai_call_get(call_id: str)                       -> AiCallRecord    # admin; full record of one call with tokens, cost and failover attempts, by call_id
+  ai_call_list(req: AiCallListArgs)               -> [AiCallRecord]  # admin; newest first
+  ai_call_count(req: AiCallListArgs)              -> u64             # admin; ignores limit/offset
+  ai_call_totals(req: AiCallListArgs)             -> AiCallTotals    # admin; ignores limit/offset
+  ai_model_live(model: str)                       -> [AiModelLive]   # model, "<model>@<provider>", or ""=all
+  ai_call_report(req: AiCallReportArgs)                              # admin; feeds live window only
+
+  # Subscribe before ai_chat_start. Events: chat.{attempt,delta,reasoning,failover,done}.
+  ai_chat_follow(call_id: str) @sse(emits = ["chat.attempt", "chat.delta", "chat.reasoning", "chat.failover", "chat.done"], filter = "call_id", done = "chat.done")
+
+  ai_embed(req: AiEmbedArgs)                      -> AiEmbedResult       # embeddings, one vector per text, in input order
+  ai_rerank(req: AiRerankArgs)                    -> AiRerankResult      # scores documents against a query, best first
+  ai_transcribe(req: AiTranscribeArgs)            -> AiTranscribeResult  # speech to text of a whole audio file; for live audio use ai_listen_start
+  ai_listen_start(req: AiListenArgs)              -> str                 # returns call_id; partials on ai_media_follow
+  ai_listen_push(req: AiListenPushArgs)                                  # send the next PCM chunk of a listen session
+  ai_listen_end(call_id: str)                     -> AiTranscribeResult  # close the listen session; returns the final transcript
+  ai_speak(req: AiSpeakArgs)                      -> AiSpeakResult       # text to speech, whole audio in one reply; for streaming use ai_speak_start
+  ai_speak_start(req: AiSpeakArgs)                -> str                 # ASYNC→ai_media_follow (speak.audio/speak.done)
+  ai_image(req: AiImageArgs)                      -> AiImageResult       # generate images through an image alias or model; SLOW, blocks until done (ai_image_start for async)
+  ai_image_start(req: AiImageArgs)                -> str                 # ASYNC→ai_media_follow (image.done)
+  ai_video_start(req: AiVideoArgs)                -> str                 # ASYNC→ai_video_get / ai_media_follow (video.*)
+  ai_video_get(call_id: str)                      -> AiVideoJob          # status and progress of a video job
+  ai_video_content(call_id: str)                  -> AiMedia             # error until completed
+  ai_realtime_start(req: AiRealtimeArgs)          -> AiRealtimeSession   # create a realtime voice session on the provider; follow with ai_realtime_connect
+  ai_realtime_connect(req: AiRealtimeConnectArgs) -> str                 # returns provider answer SDP; single use
+  ai_web_search(req: AiWebSearchArgs)             -> AiWebSearchResult   # web search through a web connection; returns title, url, snippet hits
+  ai_web_fetch(req: AiWebFetchArgs)               -> AiWebFetchResult    # fetch a public page as text through a web connection; private and loopback URLs refused
+
+  # Subscribe before start. Events: speak.{audio,done}, listen.{partial,done}, image.done, video.{progress,done}.
+  ai_media_follow(call_id: str) @sse(emits = ["speak.audio", "speak.done", "listen.partial", "listen.done", "image.done", "video.progress", "video.done"], filter = "call_id")
+}

@@ -1,0 +1,850 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "remoting"
+summary = "Mycelium remoting: inbound access grants, admin invites, Noise pairing, outbound remote routers, and local port forwards."
+source_hash = "sha256:b9d3baf083ccb279e7491bbd22319014af5547bf11fcb3316f09f68a840d7fa4"
+
+purposes = [
+  "Show me all access grants on this router",
+  "Create an admin invite for a new device",
+  "List remote routers configured here",
+  "Open a local port forward to the hero-lab router",
+  "How can I pair my box with a remote router?",
+  "Which admin invites are still open?",
+  "What is the pairing history?",
+  "The remote router hero-lab shows as unreachable",
+  "Admin invite for 'dev-team' has expired",
+  "I need to grant admin access to a new router key",
+  "Get the full list of access rules for all remotes",
+  "How do I let another Hero router connect to mine?",
+  "How many uses does admin invite 'pairing-abc' have?",
+  "Rotate the pairing code",
+  "Revoke invite 'pairing-abc123'",
+  "Check if access grant for pubkey 'abcd1234...' exists",
+  "Load the remote router named 'staging'",
+  "Export all remoting records to /tmp/backup",
+  "Apply the remoting configuration from corpus at /data/remoting",
+  "What is this router's public key and profile?",
+]
+
+[[method]]
+name    = "access_grant_get"
+summary = "Load a single `AccessGrant` by SmartID"
+purposes = [
+  "Load the access grant with sid 'abc123'",
+  "What are the details of access grant 'xyz456'?",
+  "Open access grant sid 'grant-001' to view its fields",
+  "I need the access grant details for sid 'abc123' to verify permissions",
+  "Get the access grant record with sid 'grant-001' from the database",
+]
+[[method.not_for]]
+text = "list all access grant records"
+see  = "hero_router.remoting.access_grant_list"
+
+[[method]]
+name    = "access_grant_set"
+summary = "Create or update a `AccessGrant` (upsert)"
+purposes = [
+  "Create a new access grant for pubkey 'abcd' with admin true",
+  "Can I update the access rules on grant 'xyz'?",
+  "I tried to create an access grant but it didn't work",
+  "Set up an access grant for pubkey 'xyz' with full admin rights",
+  "Upsert the access grant for pubkey '1234' with admin=false",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.remoting.access_grant_get"
+
+[[method]]
+name    = "access_grant_delete"
+summary = "Delete a `AccessGrant` by SmartID"
+purposes = [
+  "Delete the access grant with sid 'old-grant'",
+  "How do I remove an access grant?",
+  "There is an old access grant that should be gone",
+  "I need to clear out the access grant for key 'abcd'",
+  "Remove access grant 'grant-007' from the system",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.remoting.access_grant_set"
+
+[[method]]
+name    = "access_grant_list"
+summary = "Return an **array of strings, each a `AccessGrant` SmartID (sid)**"
+purposes = [
+  "List all access grant sids",
+  "Fetch the bare sids of all access grants in the system",
+  "List the sids of every access grant on this router",
+  "Return just the identifiers of all access grants",
+  "Fetch the array of access grant sids from the store",
+]
+[[method.not_for]]
+text = "see all fields of every access grant"
+see  = "hero_router.remoting.access_grant_list_full"
+
+[[method]]
+name    = "access_grant_list_full"
+summary = "Return every `AccessGrant` **fully hydrated** (the whole object each)"
+purposes = [
+  "Show me every access grant with all details",
+  "Can I get all access grants fully loaded?",
+  "Dump all access grants with full details",
+  "Fetch all access grants with their full content",
+  "Retrieve all access grant records in one call",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.remoting.access_grant_list"
+
+[[method]]
+name    = "access_grant_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if access grant sid 'abc' exists",
+  "Does an access grant with sid 'xyz' exist?",
+  "Test whether access grant sid 'grant-001' still exists",
+  "Is access grant 'old-grant' still present?",
+  "Verify existence of access grant 'grant-005'",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.remoting.access_grant_get"
+
+[[method]]
+name    = "access_grant_find"
+summary = "Filter `AccessGrant` rows by field value"
+purposes = [
+  "Find access grants with subject 'pubkey123'",
+  "Search for access grants where the admin flag is true",
+  "Search for the access grant for pubkey 'xyz' that I added yesterday",
+  "Get all access grants for pubkey 'deadbeef'",
+  "Look up access grants for pubkey 'abcd' that I gave permission last week",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.remoting.access_grant_page"
+
+[[method]]
+name    = "access_grant_page"
+summary = "One WINDOW of `AccessGrant` SmartIDs"
+purposes = [
+  "Get the first page of access grant sids, limit 50",
+  "How can I paginate through access grant sids?",
+  "Show me access grant sids 51 to 100",
+  "Fetch the first 30 access grant sids",
+  "Load page 2 of access grant sids with offset 100",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.access_grant_find"
+
+[[method]]
+name    = "access_grant_page_full"
+summary = "One WINDOW of `AccessGrant` rows, hydrated"
+purposes = [
+  "Fetch a page of access grants with full objects",
+  "Can I get a window of full access grant records?",
+  "Retrieve the first 20 complete access grant records",
+  "Get a window of 30 full access grant objects",
+  "Show me access grants 50 to 70 with all their fields",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.access_grant_find"
+
+[[method]]
+name    = "admin_invite_get"
+summary = "Load a single `AdminInvite` by SmartID"
+purposes = [
+  "Load the admin invite with sid 'inv-123'",
+  "Retrieve admin invite 'pairing-abc' to check its expiry",
+  "The admin invite details are missing from the UI",
+  "Look up the admin invite 'dev-invite' before I revoke it",
+  "Fetch admin invite record with sid 'invite-007'",
+]
+[[method.not_for]]
+text = "list all admin invite records"
+see  = "hero_router.remoting.admin_invite_list"
+
+[[method]]
+name    = "admin_invite_set"
+summary = "Create or update a `AdminInvite` (upsert)"
+purposes = [
+  "Create a new admin invite with 24 hour TTL",
+  "Update the note on admin invite 'dev-invite'",
+  "Build a new admin invite for 'ops-access' lasting 48 hours",
+  "Generate an admin invite limited to 5 uses",
+  "Upsert admin invite for name 'dev-team' with secret 'mysecret'",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.remoting.admin_invite_get"
+
+[[method]]
+name    = "admin_invite_delete"
+summary = "Delete a `AdminInvite` by SmartID"
+purposes = [
+  "Delete the admin invite with sid 'old-invite'",
+  "How do I permanently remove an admin invite?",
+  "Purge admin invite 'expired-001' because it's no longer needed",
+  "I need to clean up old admin invites",
+  "Remove admin invite 'invite-003' from storage",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.remoting.admin_invite_set"
+
+[[method]]
+name    = "admin_invite_list"
+summary = "Return an **array of strings, each a `AdminInvite` SmartID (sid)**"
+purposes = [
+  "List all admin invite sids",
+  "Return the sids of all admin invites",
+  "I only see invite identifiers, no full info",
+  "List all admin invite identifiers on this router",
+  "Get the array of admin invite sids",
+]
+[[method.not_for]]
+text = "see all fields of every admin invite"
+see  = "hero_router.remoting.admin_invite_list_full"
+
+[[method]]
+name    = "admin_invite_list_full"
+summary = "Return every `AdminInvite` **fully hydrated** (the whole object each)"
+purposes = [
+  "Show me every admin invite with all fields",
+  "Can I get all admin invites fully loaded?",
+  "I need the full invite objects for a report",
+  "Fetch all admin invites with full details",
+  "Retrieve all admin invite records in one go",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.remoting.admin_invite_list"
+
+[[method]]
+name    = "admin_invite_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if admin invite sid 'inv-999' exists",
+  "Does an admin invite with that sid exist?",
+  "Before I share the admin invite link, verify the admin invite sid still exists in the database",
+  "Is admin invite 'dev-invite' still in the database?",
+  "Test existence of admin invite 'pairing-abc'",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.remoting.admin_invite_get"
+
+[[method]]
+name    = "admin_invite_find"
+summary = "Filter `AdminInvite` rows by field value"
+purposes = [
+  "Find admin invites with state 'open'",
+  "Locate admin invites created by the box itself",
+  "I need the sid of the admin invite named 'office-router'",
+  "Look for admin invites with name containing 'test'",
+  "Search for admin invites where name starts with 'dev'",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.remoting.admin_invite_page"
+
+[[method]]
+name    = "admin_invite_page"
+summary = "One WINDOW of `AdminInvite` SmartIDs"
+purposes = [
+  "Get the first page of admin invite sids, limit 100",
+  "How do I paginate through admin invite sids?",
+  "Show me admin invite sids 101 to 200",
+  "Page through admin invite sids with a limit of 25",
+  "Load page 3 of admin invite sids with offset 200",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.admin_invite_find"
+
+[[method]]
+name    = "admin_invite_page_full"
+summary = "One WINDOW of `AdminInvite` rows, hydrated"
+purposes = [
+  "Fetch a page of admin invites with full objects",
+  "Can I get a window of full admin invite records?",
+  "Display admin invites 21 to 40 with all fields",
+  "Return a window of 40 full admin invite objects",
+  "Get admin invites 100 to 120 with all details",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.admin_invite_find"
+
+[[method]]
+name    = "remote_router_get"
+summary = "Load a single `RemoteRouter` by SmartID"
+purposes = [
+  "Load the remote router with sid 'remote-001'",
+  "What are the details of remote router 'staging'?",
+  "The remote router data is not showing in the dashboard",
+  "Retrieve remote router 'production' to see its pubkey",
+  "Fetch remote router record with sid 'rr-abc'",
+]
+[[method.not_for]]
+text = "list all remote router records"
+see  = "hero_router.remoting.remote_router_list"
+
+[[method]]
+name    = "remote_router_set"
+summary = "Create or update a `RemoteRouter` (upsert)"
+purposes = [
+  "Insert a remote router entry for key 'abc' with label 'backup'",
+  "Update the note on remote router 'lab' to 'development'",
+  "No local port is open for the remote router I need, so I'll create it first",
+  "Add a router that already runs as a remote node to my list",
+  "Upsert remote router for name 'production' with allowed services",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.remoting.remote_router_get"
+
+[[method]]
+name    = "remote_router_delete"
+summary = "Delete a `RemoteRouter` by SmartID"
+purposes = [
+  "Delete the remote router with sid 'old-remote'",
+  "How do I remove a remote router from the list?",
+  "An old remote router is still showing as connected",
+  "I need to clean up outdated remote routers",
+  "Remove remote router 'hero-lab' from the store",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.remoting.remote_router_set"
+
+[[method]]
+name    = "remote_router_list"
+summary = "Return an **array of strings, each a `RemoteRouter` SmartID (sid)**"
+purposes = [
+  "List all remote router sids",
+  "Fetch the sids of all remote routers",
+  "Give me the sids of all remote routers for processing",
+  "List all remote router identifiers in the system",
+  "Get the array of remote router sids",
+]
+[[method.not_for]]
+text = "see all fields of every remote router"
+see  = "hero_router.remoting.remote_router_list_full"
+
+[[method]]
+name    = "remote_router_list_full"
+summary = "Return every `RemoteRouter` **fully hydrated** (the whole object each)"
+purposes = [
+  "Show me every remote router with all fields",
+  "Can I get all remote routers fully loaded?",
+  "I need the full remote router objects for comparison",
+  "Fetch all remote routers with full details",
+  "Retrieve all remote router records in one call",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.remoting.remote_router_list"
+
+[[method]]
+name    = "remote_router_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "Check if remote router sid 'rr-123' exists",
+  "Does a remote router with that sid exist?",
+  "Before I delete the remote router entry, verify its sid still exists",
+  "Test if remote router 'staging' still exists in the database",
+  "Verify existence of remote router 'production'",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.remoting.remote_router_get"
+
+[[method]]
+name    = "remote_router_find"
+summary = "Filter `RemoteRouter` rows by field value"
+purposes = [
+  "find remote routers that allow all services",
+  "Locate remote routers that always fetch from the remote source",
+  "Find the remote router with name 'office' that I set up yesterday",
+  "Retrieve the sid for remote router named 'office-gateway'",
+  "Search for remote routers whose pubkey starts with 'a1b2'",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.remoting.remote_router_page"
+
+[[method]]
+name    = "remote_router_page"
+summary = "One WINDOW of `RemoteRouter` SmartIDs"
+purposes = [
+  "Check the first page of remote routers for sid 'abc123'",
+  "how many remote routers are there total?",
+  "I only got 20 remote routers, where are the rest?",
+  "Get the next page of remote routers after offset 50",
+  "list remote routers page by page with limit 100",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.remote_router_find"
+
+[[method]]
+name    = "remote_router_page_full"
+summary = "One WINDOW of `RemoteRouter` rows, hydrated"
+purposes = [
+  "get the first 20 remote router objects with all details",
+  "what are the full details of remote routers on page 2?",
+  "The remote router list is incomplete, I need the full objects",
+  "Fetch remote router profiles for entries 100 to 150",
+  "Fetch the third page of remote routers with all configuration fields",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.remote_router_find"
+
+[[method]]
+name    = "router_profile_get"
+summary = "Load a single `RouterProfile` by SmartID"
+purposes = [
+  "show the router profile",
+  "Display the router profile's name and description",
+  "The router profile is empty, I need to see it",
+  "Retrieve the router profile to see the location",
+  "load router profile from sid abc-def",
+]
+[[method.not_for]]
+text = "list all router profile records"
+see  = "hero_router.remoting.router_profile_list"
+
+[[method]]
+name    = "router_profile_set"
+summary = "Create or update a `RouterProfile` (upsert)"
+purposes = [
+  "set the router name to MyHome and location to Berlin",
+  "Update the router profile description to 'main office'",
+  "Correct the router profile's location to 'New York'",
+  "Update the router's location to New York City",
+  "write router profile with name office-router and description main hub",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.remoting.router_profile_get"
+
+[[method]]
+name    = "router_profile_delete"
+summary = "Delete a `RouterProfile` by SmartID"
+purposes = [
+  "delete the router profile",
+  "why can't I remove the router profile?",
+  "The router profile is corrupted and needs to go",
+  "Clear the entire router profile to defaults",
+  "remove router profile with sid xyz",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.remoting.router_profile_set"
+
+[[method]]
+name    = "router_profile_list"
+summary = "Return an **array of strings, each a `RouterProfile` SmartID (sid)**"
+purposes = [
+  "list all router profile sids",
+  "Output all router profile sids for processing",
+  "I see no router profile sid in the list",
+  "Get the sid of the router profile",
+  "Show me the router profile sids in the store",
+]
+[[method.not_for]]
+text = "see all fields of every router profile"
+see  = "hero_router.remoting.router_profile_list_full"
+
+[[method]]
+name    = "router_profile_list_full"
+summary = "Return every `RouterProfile` **fully hydrated** (the whole object each)"
+purposes = [
+  "get all router profile details",
+  "what is the full router profile?",
+  "The router profile list is empty but I know there should be one",
+  "Fetch the complete router profile object",
+  "dump router profile as full object",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.remoting.router_profile_list"
+
+[[method]]
+name    = "router_profile_exists"
+summary = "Cheap existence check by SmartID"
+purposes = [
+  "check if router profile exists",
+  "is there a router profile defined?",
+  "I get an error saying router profile not found",
+  "Verify that the router profile sid abc is valid",
+  "does router profile with sid 123 exist?",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.remoting.router_profile_get"
+
+[[method]]
+name    = "router_profile_find"
+summary = "Filter `RouterProfile` rows by field value"
+purposes = [
+  "find router profile with name Home",
+  "which router profile has location set to Paris?",
+  "No router profile matches the filter I applied",
+  "Get the router profile where name equals office",
+  "search router profile by description contains main",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.remoting.router_profile_page"
+
+[[method]]
+name    = "router_profile_page"
+summary = "One WINDOW of `RouterProfile` SmartIDs"
+purposes = [
+  "page through router profile sids with limit 10",
+  "how many router profiles are there on page 3?",
+  "The router profile page shows only one sid",
+  "Get the next 5 router profile sids",
+  "show router profile sids from offset 0 to 10",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.router_profile_find"
+
+[[method]]
+name    = "router_profile_page_full"
+summary = "One WINDOW of `RouterProfile` rows, hydrated"
+purposes = [
+  "get full router profile objects page by page",
+  "Display the first 5 router profiles with all details",
+  "I need to see all router profile fields but only 5 at a time",
+  "Fetch the first 10 router profile objects",
+  "dump router profile page 2 with all attributes",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.remoting.router_profile_find"
+
+[[method]]
+name    = "info_get"
+summary = "Key, profile and admin keys of this router"
+purposes = [
+  "show my router's public key and profile",
+  "Show my router's public key and admin list",
+  "I forgot the admin keys for this router",
+  "Get the router info including admin list",
+  "display router identity and admin keys",
+]
+[[method.not_for]]
+text = "change the profile"
+see  = "hero_router.remoting.info_set"
+
+[[method]]
+name    = "info_set"
+summary = '?/"" clears field'
+purposes = [
+  "set the router name to Gateway and location to London",
+  "Change the router's location to 'Berlin'",
+  "The router profile is outdated, I need to update it",
+  "Update the router's name to MyHero",
+  "write router profile with name home-router",
+]
+[[method.not_for]]
+text = "read the profile"
+see  = "hero_router.remoting.info_get"
+
+[[method]]
+name    = "pairing_begin"
+summary = "Open to bus callers (box refused)"
+purposes = [
+  "start pairing handshake with my router",
+  "how do I begin the noise pairing?",
+  "How do I begin the noise pairing handshake?",
+  "Initiate pairing with this router's pairing code",
+  "send pairing message 1 to begin handshake",
+]
+[[method.not_for]]
+text = "finish the pairing"
+see  = "hero_router.remoting.pairing_finish"
+
+[[method]]
+name    = "pairing_finish"
+summary = "Open to bus callers"
+purposes = [
+  "finish the pairing and grant admin access",
+  "what is the final pairing message?",
+  "The pairing process stuck at step 2",
+  "Complete the handshake and become admin",
+  "send pairing message 3 to finish",
+]
+[[method.not_for]]
+text = "start the pairing"
+see  = "hero_router.remoting.pairing_begin"
+
+[[method]]
+name    = "pairing_connect"
+summary = "SLOW"
+purposes = [
+  "pair this router with a remote router using its secret",
+  "how do I connect to a remote router via pairing?",
+  "I can't connect to the remote router using the code",
+  "Establish an outbound pairing with remote router abc",
+  "connect to remote router with pubkey xyz using secret 123",
+]
+[[method.not_for]]
+text = "create a code others can use"
+see  = "hero_router.remoting.pairing_code_new"
+
+[[method]]
+name    = "pairing_code_new"
+summary = "Admin bus peer only (box refused)"
+purposes = [
+  "generate a new pairing code",
+  "what is the current pairing code?",
+  "Mint a fresh pairing code",
+  "Create a new pairing code that lasts 30 minutes",
+  "Issue a pairing code for a new device to connect to this router",
+]
+[[method.not_for]]
+text = "show the current code"
+see  = "hero_router.remoting.pairing_code_show"
+
+[[method]]
+name    = "pairing_code_show"
+summary = "Admin bus peer only (box refused)"
+purposes = [
+  "show the current pairing code",
+  "what is the live pairing code right now?",
+  "I need the pairing code but it's not displayed",
+  "I forgot the pairing code, can you show it again?",
+  "Get the current pairing code displayed on the screen",
+]
+[[method.not_for]]
+text = "make a new code"
+see  = "hero_router.remoting.pairing_code_new"
+
+[[method]]
+name    = "pairing_last"
+summary = "Most recent pairing or empty"
+purposes = [
+  "show the last successful pairing",
+  "when was the last pairing completed?",
+  "I don't see any recent pairing",
+  "Get the most recent pairing details",
+  "display last paired device and key",
+]
+[[method.not_for]]
+text = "full history"
+see  = "hero_router.remoting.pairing_history"
+
+[[method]]
+name    = "pairing_history"
+summary = "Last 20"
+purposes = [
+  "show pairing history",
+  "Display the most recent pairing attempt and its outcome",
+  "I see no entries in pairing history",
+  "Show the last successful pairing that happened",
+  "list pairing uses with outcomes",
+]
+[[method.not_for]]
+text = "only the latest"
+see  = "hero_router.remoting.pairing_last"
+
+[[method]]
+name    = "admin_invite_new"
+summary = "Max 16 open"
+purposes = [
+  "create a new admin invite with ttl 86400",
+  "how do I invite an admin to this router?",
+  "I need to generate an admin invite secret",
+  "Make a new admin invite named team-member with 10 uses",
+  "generate admin invite for device phone with grant ttl 3600",
+]
+[[method.not_for]]
+text = "pair using a one-time code"
+see  = "hero_router.remoting.pairing_code_new"
+
+[[method]]
+name    = "admin_invite_revoke"
+summary = "Keeps granted AccessGrants"
+purposes = [
+  "revoke the admin invite with sid abc",
+  "why is the admin invite still active after revocation?",
+  "The admin invite I sent is compromised",
+  "Cancel the admin invite for team-member",
+  "invalidate admin invite sid xyz",
+]
+[[method.not_for]]
+text = "remove admin rights already granted"
+see  = "hero_router.remoting.access_list"
+
+[[method]]
+name    = "access_list"
+summary = "Active grants + ADMINS stubs"
+purposes = [
+  "show all access grants",
+  "Find all access grants that will expire soon",
+  "I see no access grants in the list",
+  "Get the list of active access grants",
+  "display access grants with admin flag",
+]
+[[method.not_for]]
+text = "my own access"
+see  = "hero_router.remoting.access_mine"
+
+[[method]]
+name    = "remote_view_list"
+summary = "Admins first, then name, then key"
+purposes = [
+  "Show me the full list of remote routers and their current state",
+  "Which remote routers have been checked recently and are reachable?",
+  "The remote router view list is empty when it should have entries",
+  "I need to see all remote routers I have access to",
+  "Get remote view list for all admin routers",
+]
+[[method.not_for]]
+text = "one remote"
+see  = "hero_router.remoting.remote_view_get"
+
+[[method]]
+name    = "remote_view_get"
+summary = "One remote by key"
+purposes = [
+  "Fetch the remote view for pubkey abc123",
+  "Retrieve remote router 'production' to see its pubkey",
+  "Need the remote view for the router named hero-node-7",
+  "Show remote view for pubkey a1b2c3d4e5f6",
+]
+[[method.not_for]]
+text = "list all remotes"
+see  = "hero_router.remoting.remote_view_list"
+
+[[method]]
+name    = "connection_open"
+summary = "Assigns/binds 127.0.0.1:<19000..19899>"
+purposes = [
+  "Open a local port forward to remote router prod-router",
+  "Which port will be used for the connection to remote router?",
+  "No local port is open for the remote router I need",
+  "I need a local HTTP port forwarding to the remote router staging",
+  "Connect to remote router hero-asia-1 via local port",
+]
+[[method.not_for]]
+text = "list open forwards"
+see  = "hero_router.remoting.connection_list"
+
+[[method]]
+name    = "connection_list"
+summary = "Active local forwards to remotes"
+purposes = [
+  "Show me all active port forwards to remote routers",
+  "Which connections to remote routers are currently listening?",
+  "Display the port forwards that are not listening",
+  "Need a list of all local port forwards to remote routers",
+  "List all open connections to remote routers",
+]
+[[method.not_for]]
+text = "open one"
+see  = "hero_router.remoting.connection_open"
+
+[[method]]
+name    = "access_check"
+summary = "Dry-run gate check"
+purposes = [
+  "Can pubkey 'abc123' call a method in the 'config' domain of the 'router' service?",
+  "I need to verify if pubkey 'xyz' can access the 'files' service on the 'data' domain",
+  "Check if my router key is allowed to use the 'pairing' service on the 'remoting' domain",
+  "Is pubkey a1b2c3 permitted to read the router's information from the 'remoting' service?",
+]
+[[method.not_for]]
+text = "what I may call myself"
+see  = "hero_router.remoting.access_mine"
+
+[[method]]
+name    = "access_mine"
+summary = "Open to any caller"
+purposes = [
+  "Show me my own effective access permissions",
+  "My access permissions are unclear and I can't call some methods",
+  "Need to see what methods I am allowed to call",
+  "I want to see the full access rules for my current session",
+]
+[[method.not_for]]
+text = "check another key"
+see  = "hero_router.remoting.access_check"
+
+[[method]]
+name    = "access_refresh"
+summary = "SLOW"
+purposes = [
+  "I suspect the access grant for remote router 'staging' has changed, fetch the latest from the remote",
+  "What is the current access status of remote router xyz?",
+  "The remote router's access state is stale or missing",
+  "I need to fetch the latest access permissions from the remote router abc123",
+  "Get the remote router's current grant status",
+]
+[[method.not_for]]
+text = "read cached access"
+see  = "hero_router.remoting.remote_view_get"
+
+[[method]]
+name    = "export"
+summary = "Write every record of this domain's rootobjects to `<dir>/<Type>/<sid>.otoml` (OTOML, sid = file"
+purposes = [
+  "Create a snapshot of the remoting state before making changes",
+  "What is the command to backup remoting settings?",
+  "Need to save remoting state before upgrade",
+  "Backup all remoting configuration including invites and grants",
+  "Save the entire remoting store to disk for migration",
+]
+[[method.not_for]]
+text = "load records back in"
+see  = "hero_router.remoting.apply"
+
+[[method]]
+name    = "seed"
+summary = "Load a corpus directory (`<dir>/<Type>/<sid>.otoml`) into this domain through the same write path as"
+purposes = [
+  "Restore remoting configuration from a backup directory",
+  "How do I sync the remoting state with a set of files?",
+  "The remoting state is empty after a restore attempt",
+  "Put the remoting data from the backup files into the router",
+]
+[[method.not_for]]
+text = "change one record"
+see  = "hero_router.remoting.apply"
+
+[[method]]
+name    = "apply"
+summary = "Converge this domain on the corpus at `<dir>/<Type>/<sid>.otoml`"
+purposes = [
+  "Converge remoting state from corpus directory",
+  "How do I sync the remoting state with a set of files?",
+  "I need to make the remoting domain match the files in the corpus",
+  "Update the remoting domain to match the files in /etc/hero/remoting",
+]
+[[method.not_for]]
+text = "preview first without writing"
+see  = "hero_router.remoting.plan"
+
+[[method]]
+name    = "plan"
+summary = "What `apply` WOULD do with the corpus at `<dir>`, without writing anything"
+purposes = [
+  "I want to preview the changes that apply would make to the remoting domain from the corpus at /backup",
+  "What will be the effect of applying the remoting corpus from /tmp/remoting-corpus on the live state?",
+  "I'm concerned that applying the remoting corpus might remove grants I didn't back up, check what would be deleted",
+  "Simulate the remoting domain update from the corpus files to see what would be modified",
+]
+[[method.not_for]]
+text = "really write the changes"
+see  = "hero_router.remoting.apply"

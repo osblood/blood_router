@@ -1,0 +1,18 @@
+# Remove a guest container node's container on its parent, through the
+# parent's narrow `guest` domain of hero_system_sal, with its Hero's data
+# (the named volume `<name>_hero` at /hero) unless it is kept. The deployer
+# runs it placed on the parent, then forgets the node. The guest domain acts
+# only on guests this router made; one that is gone already is gone.
+flow deployer_guest_purge "Remove a guest container node's container and its /hero volume"
+folder hero_router
+on_failure fail_fast
+
+# The container's name on the parent's engine.
+input name: string
+# true: its /hero volume goes with it (deploy_node_remove without keep_volume).
+input volume: bool = true
+
+# false = there was no such guest; it is gone either way.
+removed = hero_system_sal.guest.guest_remove(req={name=name, volume=volume})
+
+output removed

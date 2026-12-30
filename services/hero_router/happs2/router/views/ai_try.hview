@@ -1,0 +1,378 @@
+# Try it (ROUTER-AI-S04): ask a role or a model by hand, one form per kind
+# (chat, embed, rerank, speak, transcribe, image, video, web), and see the
+# answer, which model gave it, how long it took and what it cost. Only the
+# roles and models of the chosen kind are offered (ROUTER-AI-R25). Chat
+# streams (`ai_chat_start` + `ai_chat_follow`); image and video run in the
+# background and are followed (`ai_media_follow`). Every try is a real call,
+# billed and listed in Activity.
+view ai_try "Try AI"
+
+import "widgets/frame"
+import "widgets/ai"
+
+use hero_router.aimodels
+
+# In the address (UI-R02): the kind and what is asked.
+state kind: string = "chat" route
+state pick: string = "" route
+
+# Chat.
+state question: string = ""
+state system: string = ""
+state max_tokens: int = 512
+state streamed: bool = True
+# The call being followed or answered: its id, whether it was streamed,
+# whether it was started after the stream opened, and what came back.
+state call_id: string = ""
+state follow_on: bool = False
+state started: bool = False
+state answer: string = ""
+state attempt: string = ""
+state failovers: [string] = []
+state finished: bool = False
+state fail: string = ""
+state n: int = 0
+
+# The other kinds.
+state texts: string = "Hero routes every call through its router.\nA role names the models to try in order."
+state query_text: string = "restart a crashed service"
+state documents: string = "Restart a service and wait until it runs\nList the jobs of a run\nRead the logs of a service\nStop every service\nSet a secret"
+state speak_text: string = "Hello. This is how this voice sounds."
+state voice: string = ""
+state prompt: string = "a small test diagram: three boxes joined by arrows"
+state web_q: string = "hero router mycelium"
+state embed_res: [hero_router/aimodels/AiEmbedResult] = []
+state rerank_res: [hero_router/aimodels/AiRerankResult] = []
+state speak_res: [hero_router/aimodels/AiSpeakResult] = []
+state heard_res: [hero_router/aimodels/AiTranscribeResult] = []
+state search_res: [hero_router/aimodels/AiWebSearchResult] = []
+state fetch_res: [hero_router/aimodels/AiWebFetchResult] = []
+state image_res: [hero_router/aimodels/AiImageResult] = []
+state progress: int = 0
+state video_status: string = ""
+state video_data: string = ""
+
+fn model_kind(k: string) -> string = k == "embed" ? "embedding" : k == "rerank" ? "rerank" : k == "speak" ? "tts" : k == "transcribe" ? "stt" : k == "image" ? "image" : k == "video" ? "video" : k == "web" ? "web" : "completion"
+
+fn kind_word(k: string) -> string = k == "completion" ? "chat" : k == "stt" ? "speech to text" : k == "tts" ? "text to speech" : k == "realtime" ? "realtime voice" : k == "web" ? "web search and fetch" : k
+
+query roles = hero_router.aimodels.ai_role_list()
+    remote
+query models = hero_router.aimodels.ai_model_list_full()
+    remote
+# The measurements of the call once it ended (ROUTER-AI-R24).
+query got = hero_router.aimodels.ai_call_get(call_id=call_id)
+    remote
+    when call_id != "" && finished
+
+# Chat, streamed: subscribe first, then start (the router does not replay).
+stream chat: {call_id: string, text: string, route: string, model: string, provider: string, error: string} = hero_router.aimodels.ai_chat_follow(call_id=call_id)
+    when call_id != "" && follow_on && kind == "chat" && !finished
+    on chat.attempt: set attempt = "trying " + data.model + (data.provider != "" ? " via " + data.provider : "")
+    on chat.delta: set answer = answer + data.text
+    on chat.failover: set failovers = failovers + [data.route + ": " + data.error]
+    on chat.done: set finished = True
+
+# Image and video, followed (ROUTER-AI-R38).
+stream media: {call_id: string, error: string, status: string, progress: int, result: hero_router/aimodels/AiImageResult} = hero_router.aimodels.ai_media_follow(call_id=call_id)
+    when call_id != "" && follow_on && (kind == "image" || kind == "video") && !finished
+    on image.done
+        if data.error != "": set fail = data.error
+        if data.error == "": set image_res = [data.result]
+        set finished = True
+    on video.progress
+        set progress = data.progress
+        set video_status = data.status
+    on video.done: set finished = True
+
+let kind_type = model_kind(kind)
+let role_rows = roles.?value.orValue([]).filter(r, string(r.kind) == kind_type)
+let model_rows = models.?value.orValue([]).filter(m, string(m.kind) == kind_type)
+let options = role_rows.map(r, r.?name.orValue("")) + model_rows.map(m, m.?name.orValue(""))
+let labels = role_rows.map(r, "role: " + r.?name.orValue("") + "  (" + kind_word(string(r.kind)) + ")") + model_rows.map(m, "model: " + m.?name.orValue("") + " (" + m.?connection.orValue("") + ")")
+let target = pick != "" && pick in options ? pick : options.first().orValue("")
+let docs = documents.split("\n").map(d, d.trim()).filter(d, d != "")
+
+action chat_start = call hero_router.aimodels.ai_chat_start(req={name=target, call_id=call_id, messages=(system.trim() == "" ? [{role="user", content=question, parts=[], tool_call_id="", tool_calls=[]}] : [{role="system", content=system, parts=[], tool_call_id="", tool_calls=[]}, {role="user", content=question, parts=[], tool_call_id="", tool_calls=[]}]), max_tokens=max_tokens, body="", json=false, schema="", temperature=0.0, thinking="", timeout_s=0, tool_choice="", tools=[], top_p=0.0})
+    remote
+    on ok: set started = True
+    on err
+        set fail = "ai_chat_start: " + err.message
+        set finished = True
+
+action chat_whole = call hero_router.aimodels.ai_chat(req={name=target, call_id="", messages=(system.trim() == "" ? [{role="user", content=question, parts=[], tool_call_id="", tool_calls=[]}] : [{role="system", content=system, parts=[], tool_call_id="", tool_calls=[]}, {role="user", content=question, parts=[], tool_call_id="", tool_calls=[]}]), max_tokens=max_tokens, body="", json=false, schema="", temperature=0.0, thinking="", timeout_s=0, tool_choice="", tools=[], top_p=0.0})
+    remote
+    on ok
+        set answer = result.?text.orValue("")
+        set call_id = result.call.call_id
+        set finished = True
+    on err
+        set fail = "ai_chat: " + err.message
+        set finished = True
+
+action embed = call hero_router.aimodels.ai_embed(req={name=target, texts=texts.split("\n").map(t, t.trim()).filter(t, t != ""), call_id="", dimensions=0, model=""})
+    remote
+    on ok
+        set embed_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_embed: " + err.message
+
+action rerank = call hero_router.aimodels.ai_rerank(req={name=target, query=query_text, documents=docs, call_id="", top_n=0})
+    remote
+    on ok
+        set rerank_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_rerank: " + err.message
+
+action speak = call hero_router.aimodels.ai_speak(req={name=target, text=speak_text, voice=voice, call_id="", format="", speed=0.0})
+    remote
+    on ok
+        set speak_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_speak: " + err.message
+
+action transcribe(audio: string, filename: string) = call hero_router.aimodels.ai_transcribe(req={name=target, audio=audio, filename=filename, call_id="", language="", prompt=""})
+    remote
+    on ok
+        set heard_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_transcribe: " + err.message
+
+action image_start = call hero_router.aimodels.ai_image_start(req={name=target, call_id=call_id, prompt=prompt, aspect_ratio="", references=[], size="", timeout_s=0})
+    remote
+    on ok: set started = True
+    on err
+        set fail = "ai_image_start: " + err.message
+        set finished = True
+
+action video_start = call hero_router.aimodels.ai_video_start(req={name=target, call_id=call_id, prompt=prompt, reference="", seconds=0, size=""})
+    remote
+    on ok: set started = True
+    on err
+        set fail = "ai_video_start: " + err.message
+        set finished = True
+
+action video_fetch = call hero_router.aimodels.ai_video_content(call_id=call_id)
+    remote
+    on ok: save {name="video.mp4", mime=result.?mime.orValue("video/mp4"), data=result.?data.orValue("")}
+    on err: toast error ("ai_video_content: " + err.message)
+
+action web_search = call hero_router.aimodels.ai_web_search(req={name=target, query=web_q, limit=8, call_id=""})
+    remote
+    on ok
+        set search_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_web_search: " + err.message
+
+action web_fetch = call hero_router.aimodels.ai_web_fetch(req={name=target, url=web_q.trim(), max_chars=4000, call_id=""})
+    remote
+    on ok
+        set fetch_res = [result]
+        set call_id = result.call.call_id
+        set finished = True
+    on err: set fail = "ai_web_fetch: " + err.message
+
+# A new try: everything of the last one is cleared.
+action fresh() = local
+    do
+        set n = n + 1
+        set call_id = ""
+        set follow_on = False
+        set started = False
+        set answer = ""
+        set attempt = ""
+        set failovers = []
+        set finished = False
+        set fail = ""
+        set embed_res = []
+        set rerank_res = []
+        set speak_res = []
+        set heard_res = []
+        set search_res = []
+        set fetch_res = []
+        set image_res = []
+        set progress = 0
+        set video_status = ""
+
+let syncing = chat_whole.running || embed.running || rerank.running || speak.running || transcribe.running || web_search.running || web_fetch.running
+let busy = syncing || (call_id != "" && !finished && fail == "")
+
+RouterFrame area="ai" tab="ai_try" crumbs=[{label="AI models", to="ai_providers"}, {label="Try it", to=""}]
+    AiHead "AI models"
+    Segmented ["chat", "embed", "rerank", "speak", "transcribe", "image", "video", "web"] labels=["Chat", "Embed", "Rerank", "Speak", "Transcribe", "Image", "Video", "Web"] value<=>kind
+        on change
+            fresh()
+            set pick = ""
+    LoadError of=roles title="Could not load the roles" method="hero_router.aimodels.ai_role_list" retry=true
+        on retry: reload roles
+    # Start a followed call once its stream is open (the router does not replay).
+    for t in [call_id].filter(x, x != "" && follow_on && !started && !finished && fail == "" && (chat.open || media.open)) key t max 1
+        Debounce t
+            on settle
+                set started = True
+                if kind == "chat": chat_start()
+                if kind == "image": image_start()
+                if kind == "video": video_start()
+    Row gap=4 align=start wrap=true
+        # The question.
+        Card (kind == "chat" ? "Ask" : kind == "embed" ? "Embed" : kind == "rerank" ? "Rerank with" : kind == "speak" ? "Speak with" : kind == "transcribe" ? "Transcribe with" : kind == "image" ? "Draw with" : kind == "video" ? "Film with" : "Search or read with")
+            Column gap=3 width="460px"
+                if options.size() == 0
+                    Alert ("No " + kind_word(kind_type) + " role yet: add one on Roles.") tone=info
+                        Button "Open Roles" size=sm
+                            on click: go ai_roles
+                else
+                    Field "Ask" hint=("only " + kind_word(kind_type) + " roles and models")
+                        Select options labels=labels value<=>pick placeholder=labels.first().orValue("Choose…")
+                if kind == "chat"
+                    Field "Question"
+                        TextArea value<=>question rows=4 placeholder="Explain in two sentences what hero_router does on a Hero."
+                    Field "System prompt" hint="optional"
+                        TextInput value<=>system placeholder="You are a helpful assistant" label="System prompt"
+                    Field "Longest answer" hint="tokens"
+                        NumberInput value<=>max_tokens min=16 max=32000 step=128 width="150px"
+                    Switch "Stream the answer" value<=>streamed
+                elif kind == "embed"
+                    Field "Texts" hint="one per line"
+                        TextArea value<=>texts rows=4
+                elif kind == "rerank"
+                    Field "Query"
+                        TextInput value<=>query_text label="Query"
+                    Field "Documents" hint="one per line"
+                        TextArea value<=>documents rows=6
+                elif kind == "speak"
+                    Field "Text"
+                        TextArea value<=>speak_text rows=3
+                    Field "Voice" hint="optional; empty is the model's own"
+                        TextInput value<=>voice placeholder="default" label="Voice"
+                elif kind == "transcribe"
+                    Text "Speak into the microphone, or choose an audio file: the whole recording is sent when it ends." tone=mut
+                    Row gap=2 align=center wrap=true
+                        MicButton "Record" stop="Stop and transcribe"
+                            on heard
+                                fresh()
+                                transcribe(audio=audio.data, filename="speech.wav")
+                        FilePicker "Choose an audio file" accept="audio/*"
+                            on files
+                                fresh()
+                                transcribe(audio=files.map(f, f.data).first().orValue(""), filename=files.map(f, f.name).first().orValue("audio"))
+                elif kind == "image" || kind == "video"
+                    Field "Prompt"
+                        TextArea value<=>prompt rows=3
+                else
+                    Field "Search words or an address" hint="an address starting with http reads that page"
+                        TextInput value<=>web_q placeholder="Search words or an address"
+                Row gap=2 align=center wrap=true
+                    if kind != "transcribe"
+                        Button (busy ? "Running…" : "Send") tone=primary disabled=(busy || target == "" || (kind == "chat" && question.trim() == "") || (kind == "web" && web_q.trim() == ""))
+                            on click
+                                fresh()
+                                if kind == "chat" && streamed: set call_id = "try_" + string(int(ui.now)) + "_" + string(n)
+                                if kind == "chat" && streamed: set follow_on = True
+                                if kind == "chat" && !streamed: chat_whole()
+                                if kind == "embed": embed()
+                                if kind == "rerank": rerank()
+                                if kind == "speak": speak()
+                                if kind == "image" || kind == "video": set call_id = "try_" + string(int(ui.now)) + "_" + string(n)
+                                if kind == "image" || kind == "video": set follow_on = True
+                                if kind == "web" && web_q.trim().startsWith("http"): web_fetch()
+                                if kind == "web" && !web_q.trim().startsWith("http"): web_search()
+                    Note "A real call: billed like any other"
+        # The answer.
+        Card (kind == "chat" ? "Answer" : "Result")
+            Column gap=3 width="560px"
+                if fail != ""
+                    Alert fail title="The call failed" tone=danger
+                if call_id == "" && fail == "" && !busy
+                    EmptyState ("Send asks " + (target == "" ? "a " + kind_word(kind_type) + " role" : target) + "; the answer, the model that gave it, the time and the cost show here.")
+                if kind == "chat"
+                    if attempt != ""
+                        Text (attempt + (busy ? "…" : "")) tone=mut size=14
+                    for f in failovers key f max 8
+                        Text ("failed over: " + f) tone=warn size=14
+                    if busy && answer == ""
+                        Spinner (streamed ? "waiting for the first word" : "asking")
+                    if answer != ""
+                        HeroTurn role="hero" text=answer
+                elif kind == "embed"
+                    for r in embed_res key r.call.call_id max 1
+                        Column gap=1
+                            El (string(r.?vectors.orValue([]).size()) + (r.?vectors.orValue([]).size() == 1 ? " vector of " : " vectors of ") + string(r.?dimensions.orValue(0)) + " numbers") tag="b"
+                            for i, v in r.?vectors.orValue([]) key i max 8
+                                El ("#" + string(i + 1) + "  " + v.?values.orValue([]).slice(0, v.?values.orValue([]).size() < 6 ? v.?values.orValue([]).size() : 6).map(x, string(x).substring(0, string(x).size() < 7 ? string(x).size() : 7)).join(", ") + " …") tag="code"
+                elif kind == "rerank"
+                    for r in rerank_res key r.call.call_id max 1
+                        Column gap=1
+                            Text "Scores, best first" tone=mut size=12
+                            for i, it in r.?results.orValue([]).sortBy(x, 0.0 - x.?score.orValue(0.0)) key i max 32
+                                Row gap=2 align=center
+                                    El string(i + 1) tag="b"
+                                    Column gap=0 grow=1
+                                        Text docs.slice(it.?index.orValue(0), it.?index.orValue(0) + 1).first().orValue("document " + string(it.?index.orValue(0)))
+                                        Progress (it.?score.orValue(0.0) * 100.0) max=100.0
+                                    Text ("%.2f".format([it.?score.orValue(0.0)]))
+                elif kind == "speak"
+                    for r in speak_res key r.call.call_id max 1
+                        AudioPlayer ("data:audio/" + (r.?format.orValue("") == "" ? "mpeg" : r.?format.orValue("") == "mp3" ? "mpeg" : r.?format.orValue("")) + ";base64," + r.?audio.orValue("")) filename=("speech." + (r.?format.orValue("") == "" ? "mp3" : r.?format.orValue("")))
+                            on error: toast error ("The audio could not be played here: " + message + ". Download keeps it.")
+                elif kind == "transcribe"
+                    if ui.listening
+                        Spinner "listening…"
+                    for r in heard_res key r.call.call_id max 1
+                        Column gap=1
+                            Text r.?text.orValue("")
+                            Text ((r.?language.orValue("") != "" ? "language " + r.?language.orValue("") + " · " : "") + "%.1f".format([r.?duration_s.orValue(0.0)]) + " s of audio") tone=mut size=14
+                elif kind == "image"
+                    if busy
+                        Spinner "drawing… the image arrives when it is done"
+                    for r in image_res key r.call.call_id max 1
+                        Column gap=2
+                            for i, im in r.?images.orValue([]) key i max 4
+                                Image (im.?data.orValue("") != "" ? "data:" + (im.?mime.orValue("") == "" ? "image/png" : im.?mime.orValue("")) + ";base64," + im.?data.orValue("") : im.?url.orValue("")) alt=prompt width="100%"
+                            if r.?text.orValue("") != ""
+                                Text r.?text.orValue("") tone=mut
+                elif kind == "video"
+                    if call_id != "" && fail == ""
+                        Column gap=1
+                            Text ((video_status == "" ? "queued" : video_status) + " · " + string(progress) + " %") tone=mut
+                            Progress double(progress) max=100.0
+                            if finished
+                                Button (video_fetch.running ? "Fetching…" : "Save the video") disabled=video_fetch.running
+                                    on click: video_fetch()
+                else
+                    if web_search.running || web_fetch.running
+                        Spinner (web_q.trim().startsWith("http") ? "reading the page…" : "searching…")
+                    for r in search_res key r.call.call_id max 1
+                        Column gap=2
+                            Text ("served by " + r.?connection.orValue("")) tone=mut size=14
+                            for h in r.?results.orValue([]) key h.url max 16
+                                Column gap=0
+                                    El h.?title.orValue(h.url) tag="b"
+                                    El h.url tag="code"
+                                    Text h.?snippet.orValue("") tone=mut size=14
+                            empty
+                                EmptyState "No hits"
+                    for r in fetch_res key r.call.call_id max 1
+                        Column gap=1
+                            El r.?title.orValue(r.url) tag="b"
+                            Text ("served by " + r.?connection.orValue("") + (r.?truncated.orValue(false) ? " · cut at 4 000 characters" : "")) tone=mut size=14
+                            Markdown r.?text.orValue("")
+                if finished && call_id != ""
+                    Divider
+                    match got
+                        loading
+                            Skeleton rows=2
+                        err e
+                            LoadError error=e title="Could not read the call's measurements" method="hero_router.aimodels.ai_call_get"
+                        ok c
+                            Column gap=2
+                                CallFacts c
+                                if c.?attempts.orValue([]).size() > 1 || string(c.status) == "failed"
+                                    CallTries c
+                                Link "Open this call in Activity ›"
+                                    on click: go ai_activity(call=call_id)

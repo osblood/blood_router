@@ -1,0 +1,384 @@
+# Nodes (ROUTER-DIR-S03): the machines this router puts stacks on, a server
+# over SSH, a peer router already named, or a container on a parent node. A
+# handful of rows, loaded whole (`deployer.deploy_node_list_full`) and filtered
+# in the app (UI-R04). Add node is the primary action (ROUTER-DEP-R06); every
+# row has a menu reachable by keyboard: Bootstrap, Probe, Repair, Log in and
+# out, Edit, then Stop its stack and Remove, last and in danger colour. A node
+# handed to its owner has only Stop its container and Remove.
+view nodes "Nodes"
+
+import "widgets/frame"
+import "widgets/deploy"
+
+use hero_router.deployer
+use hero_router.remoting
+use hero_router.router
+use hero_proc.ssh
+
+state find: string = "" route
+state show: string = "" route
+# Add node (S03 second drawing).
+state adding: bool = False
+state add_name: string = ""
+state add_how: string = "ssh"
+state add_target: string = ""
+state add_remote: string = ""
+state add_parent: string = "local"
+state add_pool: bool = False
+state add_key_new: bool = False
+state add_boot: bool = True
+state add_labels: [string] = []
+state add_pubkey: string = ""
+state add_error: string = ""
+# Edit labels and SSH.
+state editing: string = ""
+state edit_labels: [string] = []
+state edit_ssh: string = ""
+# Log in (S03.5): the URLs a login gave.
+state logins: [LoginInfo] = []
+
+query nodes = hero_router.deployer.deploy_node_list_full()
+    remote
+    refresh every 10s
+query me = hero_router.router.whoami()
+    remote
+query peers = hero_router.remoting.remote_view_list()
+    remote
+    when adding
+
+fn labels_of(xs: [string]) -> {string: string} = xs.filter(l, l.contains("=")).transformMapEntry(i, l, {l.substring(0, l.indexOf("=")): l.substring(l.indexOf("=") + 1)})
+
+fn label_list(n: DeployNode) -> [string] = n.?labels.orValue({}).transformList(k, v, k + "=" + v)
+
+# Handed to its owner (label `handed_to_owner`, not empty or 0): the server
+# only stops or removes its container here.
+fn handed(n: DeployNode) -> bool = !(n.?labels.orValue({})[?"handed_to_owner"].orValue("").trim() in ["", "0"])
+
+# It runs in a container on a parent of this router.
+fn contained(n: DeployNode) -> bool = n.?parent.orValue("") != "" && n.?container.hasValue()
+
+# A guest container has no stop on its parent.
+fn stoppable(n: DeployNode) -> bool = contained(n) && !n.?container.?guest.orValue(false)
+
+fn owners_line(n: DeployNode) -> string = "This Hero is its owner's: here you can only " + (stoppable(n) ? "stop or remove it." : "remove it.")
+
+fn reached(n: DeployNode) -> string = n.?ssh.hasValue() ? "ssh " + n.?ssh.?user.orValue("root") + "@" + n.?ssh.?host.orValue("") + (n.?ssh.?port.orValue(22) != 22 ? ":" + string(n.?ssh.?port.orValue(22)) : "") : n.?parent.orValue("") != "" ? "on " + n.?parent.orValue("") : "peer /" + n.?name.orValue("") + "/"
+
+# How long ago a moment was, in words, for a header line (UI-R13).
+fn ago_words(s: int) -> string = s < 60 ? string(math.greatest(0, s)) + " s ago" : s < 3600 ? string(s / 60) + " min ago" : s < 86400 ? string(s / 3600) + " h ago" : string(s / 86400) + " d ago"
+
+let peer = string(me.?value.?role.orValue("box")) == "peer"
+let all = nodes.?value.orValue([]).sortBy(n, n.?name.orValue(""))
+let names = all.map(n, n.?name.orValue(""))
+let kept = all.filter(n, !handed(n)).map(n, n.?name.orValue(""))
+let ready = all.filter(n, string(n.state) == "ready")
+let attention = all.filter(n, string(n.state) in ["failed", "unreachable"])
+# When a node was last looked at: its last probe (`probed_at`), else the
+# row's last change (ROUTER-DIR-S03.3).
+fn seen_at(n: DeployNode) -> int = n.?probed_at.orValue(0) > 0 ? n.?probed_at.orValue(0) : int(n.?updated_at.orValue("0"))
+let last_change = all.map(n, seen_at(n)).sortBy(t, 0 - t).first().orValue(0)
+let word = find.trim().lowerAscii()
+let shown = (show == "ready" ? ready : show == "attention" ? attention : all).filter(n, word == "" || n.?name.orValue("").lowerAscii().contains(word) || label_list(n).exists(l, l.lowerAscii().contains(word)))
+# The name, checked as typed (ROUTER-DEP-R16).
+let nm = add_name.trim()
+let name_error = nm == "" ? "" : nm == "local" ? "local is this router: choose another name" : !nm.matches("^[a-z0-9][a-z0-9_-]*$") ? "Lowercase letters, digits, _ and -, starting with a letter or digit" : nm in names ? "A node named " + nm + " exists" : ""
+let label_error = add_labels.exists(l, !l.matches("^[^=]+=.*$")) ? "A label is key=value" : ""
+let add_ready = nm != "" && name_error == "" && label_error == "" && (add_how == "ssh" ? add_target.trim() != "" : add_how == "remote" ? add_remote != "" : true)
+let parents = ["local"] + ready.filter(n, string(n.kind) == "host" && !handed(n)).map(n, n.?name.orValue(""))
+let peer_names = peers.?value.orValue([]).map(r, r.remote.name)
+let boots = add_how != "remote" && add_boot
+
+action add_node = call hero_router.deployer.deploy_node_add(req={name=nm, ssh=[add_target.trim()].filter(v, add_how == "ssh").first(), remote=[add_remote].filter(v, add_how == "remote").first(), parent=[add_parent].filter(v, add_how == "container").first(), ssh_key_new=(add_how == "ssh" && add_key_new), bootstrap=[boots].filter(v, add_how != "remote").first(), labels=labels_of(add_labels)})
+    remote
+    on ok
+        set add_pubkey = result.?public_key.orValue("")
+        set add_error = ""
+        if result.?public_key.orValue("") == "": set adding = False
+        toast ok ("Added " + nm + (result.?run.hasValue() ? ", bootstrapping" : ""))
+        reload nodes
+    on err: set add_error = "Could not add the node: " + err.message
+
+action claim_node = call hero_router.deployer.deploy_node_claim(req={name=nm, labels=labels_of(add_labels)})
+    remote
+    on ok
+        set adding = False
+        set add_error = ""
+        toast ok ((result.?claimed.orValue(false) ? "Took a warm node from the pool as " : "Created the container node ") + result.node.?name.orValue(nm))
+        reload nodes
+    on err: set add_error = "Could not take a node from the pool: " + err.message
+
+action bootstrap(name: string) = call hero_router.deployer.deploy_node_bootstrap(target={nodes=[name]})
+    remote
+    on ok
+        toast ok ("Bootstrapping " + name + (result.?already_running.orValue(false) ? " (already running)" : "")) action "Open the run": browse ("/local/hero_proc/ui/")
+        reload nodes
+    on err: toast error ("deployer.deploy_node_bootstrap: " + err.message)
+
+action repair(name: string) = call hero_router.deployer.deploy_node_repair(target={nodes=[name]})
+    remote
+    on ok
+        toast ok ("Repairing " + name + (result.?already_running.orValue(false) ? " (already running)" : "")) action "Open the run": browse ("/local/hero_proc/ui/")
+        reload nodes
+    on err: toast error ("deployer.deploy_node_repair: " + err.message)
+
+action probe(targets: [string]) = call hero_router.deployer.deploy_node_probe(target={nodes=targets})
+    remote
+    on ok
+        toast ok ("Probed " + (size(targets) == 1 ? targets.join("") : string(size(targets)) + " nodes") + ": " + result.map(n, n.?name.orValue("") + " " + string(n.state) + (n.?state_reason.orValue("") != "" ? " (" + n.?state_reason.orValue("") + ")" : "")).join(", "))
+        reload nodes
+    on err: toast error ("deployer.deploy_node_probe: " + err.message)
+
+action log_in(name: string, mode: LoginMode) = call hero_router.deployer.deploy_node_login(req={target={nodes=[name]}, mode=mode})
+    remote
+    on ok: set logins = result
+    on err: toast error ("deployer.deploy_node_login: " + err.message)
+
+action log_out(name: string, mode: LoginMode) = call hero_router.deployer.deploy_node_logout(req={target={nodes=[name]}, mode=mode})
+    remote
+    on ok: toast ok ("Logged out of " + name + " (" + string(mode) + ")")
+    on err: toast error ("deployer.deploy_node_logout: " + err.message)
+
+action save_node = call hero_router.deployer.deploy_node_update(req={name=editing, labels=labels_of(edit_labels)})
+    remote
+    on ok
+        set editing = ""
+        toast ok "Saved"
+        reload nodes
+    on err: toast error ("deployer.deploy_node_update: " + err.message)
+
+action stop_stack(name: string, stack: string) = call hero_router.deployer.deploy_stop(req={target={nodes=[name]}, stack=stack})
+    remote
+    confirm {title="Stop the stack " + stack + " on " + name + "?", effect="Every member of " + stack + " stops on " + name + ". The node and its files stay; deploy again to start them.", object=[["Node", name], ["Stack", stack]], verb="Stop", type=stack}
+    on ok: toast ok ("Stopping " + stack + " on " + name) action "Open the run": browse ("/local/hero_proc/ui/")
+    on err: toast error ("deployer.deploy_stop: " + err.message)
+
+# Only a node handed to its owner has this stop (`deploy_node_stop`).
+action stop_container(name: string) = call hero_router.deployer.deploy_node_stop(name=name)
+    remote
+    confirm {title="Stop the container of " + name + "?", effect=name + " was handed to its owner. Its container stops and the owner's Hero is offline; nothing is removed, and this router does not start it again.", object=[["Node", name]], verb="Stop", type=name}
+    on ok
+        toast ok (result ? "Stopped the container of " + name : "The container of " + name + " was stopped already")
+        reload nodes
+    on err: toast error ("deployer.deploy_node_stop: " + err.message)
+
+# The key Add node generated for a node (`deployer_<name>`) goes with it.
+action drop_key(name: string) = call hero_proc.ssh.ssh_key_delete(name=name)
+    remote
+    on ok: toast ("Deleted the key " + name)
+    on err: toast error ("hero_proc.ssh.ssh_key_delete: " + err.message)
+
+action remove(name: string, key: string) = call hero_router.deployer.deploy_node_remove(req={name=name, purge=false})
+    remote
+    confirm {title="Remove the node " + name + "?", effect="This router forgets " + name + ". Whatever runs on it keeps running; nothing on the machine is touched.", object=[["Node", name]], verb="Remove"}
+    on ok
+        if key != "": drop_key(name=key)
+        toast ok ("Removed " + name)
+        reload nodes
+    on err: toast error ("deployer.deploy_node_remove: " + err.message)
+
+action purge(name: string, key: string) = call hero_router.deployer.deploy_node_remove(req={name=name, purge=true})
+    remote
+    confirm {title="Remove and purge " + name + "?", effect="The node's Hero goes first: a container node's container is removed, a host runs hero_image's own removal over SSH, a peer router's stack stops. Then this router forgets " + name + ". This cannot be undone.", object=[["Node", name]], verb="Remove and purge", type=name}
+    on ok
+        if key != "": drop_key(name=key)
+        toast ok ("Purged and removed " + name)
+        reload nodes
+    on err: toast error ("deployer.deploy_node_remove: " + err.message)
+
+# The purge of a handed container node: without `keep_volume` the server keeps
+# the owner's data.
+action purge_handed(name: string) = call hero_router.deployer.deploy_node_remove(req={name=name, purge=true})
+    remote
+    confirm {title="Remove " + name + " and its container?", effect=name + " was handed to its owner. Its container is removed from its host, then this router forgets " + name + ". The owner's data (its /hero volume) is kept on that host.", object=[["Node", name]], verb="Remove its container", type=name}
+    on ok
+        toast ok ("Removed " + name + " and its container; the owner's data is kept")
+        reload nodes
+    on err: toast error ("deployer.deploy_node_remove: " + err.message)
+
+RouterFrame area="deploy" tab="nodes" crumbs=[{label="Run and deploy", to="directory"}, {label="Deploy", to=""}]
+    PageHead "Nodes" sub=(nodes.?value.hasValue() ? string(size(all)) + (size(all) == 1 ? " node" : " nodes") + " · " + string(size(ready)) + " ready" + (last_change > 0 ? " · last change " + ago_words(int(ui.now) - last_change) : "") : "Reading the nodes…")
+        if size(kept) > 0
+            Button "Probe all" disabled=(peer || probe.running)
+                on click: probe(targets=kept)
+        Button "Add node" tone=primary disabled=peer
+            on click
+                set add_name = ""
+                set add_how = "ssh"
+                set add_target = ""
+                set add_remote = ""
+                set add_parent = "local"
+                set add_pool = False
+                set add_key_new = False
+                set add_boot = True
+                set add_labels = []
+                set add_pubkey = ""
+                set add_error = ""
+                set adding = True
+    if peer
+        Note "You look at this router as a peer: only admins may change this."
+    if probe.running
+        Spinner "Asking every node…"
+    LoadError of=nodes title="Could not read the nodes" method="hero_router.deployer.deploy_node_list_full" retry=true
+        on retry: reload nodes
+    if nodes.loading && !nodes.?value.hasValue()
+        Skeleton rows=5
+    elif size(all) == 0
+        # The empty state says what a node is and offers the one action (S03 third drawing).
+        Column gap=3 align=center padding=6
+            EmptyState "No nodes yet" icon="server"
+            Text "A node is a machine this router puts stacks on: a server reached over SSH, a peer router you already named, or a container on this box." tone=mut center=true
+            Button "Add node" disabled=peer
+                on click
+                    set add_name = ""
+                    set add_how = "ssh"
+                    set add_target = ""
+                    set add_labels = []
+                    set add_pubkey = ""
+                    set add_error = ""
+                    set add_boot = True
+                    set adding = True
+            Note "Deploy, History and Stacks work once there is a node; lab's deployments are ready to use."
+    else
+        Row gap=2 align=center wrap=true
+            TextInput value<=>find placeholder="Find a node or label"
+            Chip ("All " + string(size(all))) on=(show == "")
+                on click: set show = ""
+            Chip ("Ready " + string(size(ready))) on=(show == "ready")
+                on click: set show = "ready"
+            Chip ("Need attention " + string(size(attention))) on=(show == "attention")
+                on click: set show = "attention"
+        Table shown as n key=n.?name.orValue("") search=false page_size=0
+            Col "Name"
+                Column gap=0
+                    El n.?name.orValue("") tag="b"
+                    Text (n.?platform.orValue("") == "" ? "—" : n.?platform.orValue("")) tone=mut size=14 mono=true
+                    if handed(n)
+                        Text owners_line(n) tone=mut size=14
+            Col "Kind" width="90px"
+                Text string(n.kind) tone=mut
+            Col "Reached by"
+                Text reached(n) mono=true size=14
+            Col "State" width="220px"
+                Column gap=0
+                    Row gap=1 align=center
+                        NodeStatePill string(n.state)
+                        Text (n.?probed_at.orValue(0) > 0 ? "probed" : "changed") tone=mut size=14
+                        Time seen_at(n)
+                    if n.?state_reason.orValue("") != ""
+                        Text n.?state_reason.orValue("") tone=mut size=14
+            Col "Stack"
+                Text (n.?stack.orValue("") == "" ? "—" : n.?stack.orValue(""))
+            Col "Labels"
+                TagList label_list(n) max=4
+            Col "" width="48px" sort=false
+                MenuButton icon="menu" size=sm title=("Actions for node " + n.?name.orValue(""))
+                    menu
+                        if handed(n)
+                            if stoppable(n)
+                                MenuItem "Stop its container…" tone=danger disabled=peer
+                                    on click: stop_container(name=n.?name.orValue(""))
+                            MenuItem "Remove…" tone=danger disabled=peer
+                                on click: remove(name=n.?name.orValue(""), key=(n.?ssh.?ssh_key.orValue("") == "deployer_" + n.?name.orValue("") ? "deployer_" + n.?name.orValue("") : ""))
+                            if contained(n)
+                                MenuItem "Remove its container too…" tone=danger disabled=peer
+                                    on click: purge_handed(name=n.?name.orValue(""))
+                        else
+                            if string(n.state) == "failed"
+                                MenuItem "Repair" disabled=peer
+                                    on click: repair(name=n.?name.orValue(""))
+                            MenuItem "Bootstrap" disabled=peer
+                                on click: bootstrap(name=n.?name.orValue(""))
+                            MenuItem "Probe" disabled=peer
+                                on click: probe(targets=[n.?name.orValue("")])
+                            if string(n.state) != "failed"
+                                MenuItem "Repair" disabled=peer
+                                    on click: repair(name=n.?name.orValue(""))
+                            MenuSeparator
+                            MenuItem "Log in through this router"
+                                on click: log_in(name=n.?name.orValue(""), mode="peer")
+                            MenuItem "Log in by an SSH forward" disabled=(!n.?ssh.hasValue())
+                                on click: log_in(name=n.?name.orValue(""), mode="forward")
+                            MenuItem "Log out (forward)" disabled=(!n.?ssh.hasValue())
+                                on click: log_out(name=n.?name.orValue(""), mode="forward")
+                            MenuItem "Edit labels and SSH…" disabled=peer
+                                on click
+                                    set edit_labels = label_list(n)
+                                    set edit_ssh = reached(n)
+                                    set editing = n.?name.orValue("")
+                            MenuSeparator
+                            if n.?stack.orValue("") != ""
+                                MenuItem "Stop its stack…" tone=danger disabled=peer
+                                    on click: stop_stack(name=n.?name.orValue(""), stack=n.?stack.orValue(""))
+                            MenuItem "Remove…" tone=danger disabled=peer
+                                on click: remove(name=n.?name.orValue(""), key=(n.?ssh.?ssh_key.orValue("") == "deployer_" + n.?name.orValue("") ? "deployer_" + n.?name.orValue("") : ""))
+                            MenuItem "Remove and purge…" tone=danger disabled=peer
+                                on click: purge(name=n.?name.orValue(""), key=(n.?ssh.?ssh_key.orValue("") == "deployer_" + n.?name.orValue("") ? "deployer_" + n.?name.orValue("") : ""))
+            empty
+                Column gap=2 align=center
+                    EmptyState "No node matches"
+                    Button "Show every node" size=sm
+                        on click
+                            set show = ""
+                            set find = ""
+    # Add a node (S03 second drawing, ROUTER-DEP-R02, R16, R19).
+    Modal "Add a node" open=adding width=620
+        on close: set adding = False
+        Column gap=3
+            Field "Name" error=(name_error != "" ? name_error : add_error) hint=(nm == "" ? "Becomes /<name>/ in addresses; lowercase, not local" : "Becomes /" + nm + "/ in addresses")
+                TextInput value<=>add_name mono=true placeholder="berlin1"
+            Field "How it is reached"
+                Segmented ["ssh", "remote", "container"] labels=["Over SSH", "A peer already named", "A container"] value<=>add_how
+            if add_how == "ssh"
+                Field "SSH target" hint="[user@]host[:port]"
+                    TextInput value<=>add_target mono=true placeholder="root@192.0.2.10:22"
+                Checkbox "Make a new SSH key for it" value<=>add_key_new
+            elif add_how == "remote"
+                Field "Peer" hint="A router already named in Access › Remotes: no bootstrap needed"
+                    Select peer_names value<=>add_remote placeholder="Choose a peer…"
+            else
+                Field "On" hint="On local: a warm one from the pool when one is ready, else created. On another node: created on its container engine."
+                    Select parents value<=>add_parent
+                if add_parent == "local"
+                    Checkbox "Take a warm one from the pool when one is ready (node_claim)" value<=>add_pool
+            Field "Labels" error=label_error hint="key=value, Enter to add; Deploy picks nodes by label"
+                TagInput value<=>add_labels placeholder="env=prod"
+            if add_how != "remote"
+                Checkbox "Bootstrap right away (the host runs hero_image's bootstrap and joins this router)" value<=>add_boot
+            if add_pubkey != ""
+                Alert add_pubkey title="Put this public key in the node's ~/.ssh/authorized_keys, then Bootstrap it:" tone=info
+                    CopyButton add_pubkey label="Copy" what="the public key"
+        slot actions
+            Button (add_pubkey != "" ? "Done" : "Cancel")
+                on click: set adding = False
+            if add_pubkey == ""
+                Button (boots ? "Add and bootstrap" : "Add") tone=primary disabled=(!add_ready || add_node.running || claim_node.running || peer)
+                    on click
+                        if add_how == "container" && add_parent == "local" && add_pool: claim_node()
+                        if !(add_how == "container" && add_parent == "local" && add_pool): add_node()
+    Modal ("Edit " + editing) open=(editing != "") width=520
+        on close: set editing = ""
+        Column gap=3
+            Field "Reached by" hint="To reach it another way, remove the node and add it again."
+                Text edit_ssh mono=true
+            Field "Labels" hint="key=value, Enter to add"
+                TagInput value<=>edit_labels placeholder="env=prod"
+        slot actions
+            Button "Cancel"
+                on click: set editing = ""
+            Button "Save" tone=primary disabled=save_node.running
+                on click: save_node()
+    Modal "Log in" open=(size(logins) > 0) width=620
+        on close: set logins = []
+        Column gap=2
+            for l in logins key l.url max 20
+                Row gap=2 align=center
+                    Pill string(l.mode)
+                    Text l.?node.orValue("") weight=bold
+                    Text l.url mono=true size=14
+                    Spacer
+                    CopyButton l.url size=sm what="the URL"
+                if l.?note.orValue("") != ""
+                    Note l.?note.orValue("")
+        slot actions
+            Button "Close"
+                on click: set logins = []

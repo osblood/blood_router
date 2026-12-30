@@ -1,0 +1,8 @@
+/// What the domain `intent` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.intent
+
+pub layer IntentApi.Live: IntentApi {
+    fn intent_match(args: IntentMatchArgs) -> std.Vec<IntentHit> fails { rpcbin.Fault } { rpcbin.not_made("intent_match")? }
+    fn intent_coverage() -> std.Vec<IntentCoverage> fails { rpcbin.Fault } { rpcbin.not_made("intent_coverage")? }
+    fn intent_reindex() -> u32 fails { rpcbin.Fault } { rpcbin.not_made("intent_reindex")? }
+}

@@ -1,0 +1,31 @@
+# hero_router.usage — in-memory recent bus callers (24h window, max 1000 callers)
+
+# One recent bus caller with request counts
+CallerSummary = {
+  id:          str    # 64-hex pubkey
+  surface:     str    # always "bus"
+  ip:          str    # overlay IPv6
+  pubkey:      str    # 64-hex
+  label:       str    # remoting label/name; ""=none
+  first_seen:  otime  # first request in the window
+  last_seen:   otime  # latest request
+  requests:    u64    # total requests
+  allowed:     u64    # non-401/403
+  denied:      u64    # 401/403
+  errors:      u64    # 5xx
+  bytes_in:    u64    # bytes
+  bytes_out:   u64    # bytes
+  top_targets: [str]  # up to 5 "<svc>/<dom>"
+}
+
+# One request by a recent bus caller
+CallerEvent = {
+  at:         otime  # request time
+  target:     str    # "<svc>/<dom>"
+  method:     str    # JSON-RPC method or HTTP verb
+  status:     u32    # HTTP status
+  latency_ms: u64    # ms
+  bytes_in:   u64    # bytes
+  bytes_out:  u64    # bytes
+  allowed:    bool   # false=401/403
+}

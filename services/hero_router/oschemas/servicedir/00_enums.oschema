@@ -1,0 +1,22 @@
+# hero_router.servicedir — shared enums
+
+# where a declaration was read: local=checkout under PATH_CODE, registry=forge snapshot
+ManifestSource = "local" | "registry"
+
+# running, stopped, failed, not_installed=no binary or web bundle here, unknown=no process to report (an installed web bundle)
+RunState = "running" | "stopped" | "failed" | "not_installed" | "unknown"
+
+# start/stop/restart/delete=hero_proc calls (delete=stop+deregister); start of a not_installed service
+# first installs its repo's latest build from the build farm; refresh=catalog_refresh job only;
+# ensure=ensure_run job only
+ActionKind = "start" | "stop" | "restart" | "delete" | "refresh" | "ensure"
+
+# current=in sync, behind=remote has newer commits, ahead=local commits unpushed, dirty=uncommitted changes, dirty_and_ahead=both, unknown=not fetched
+CurrencyVerdict =
+    "current" | "behind" | "ahead" | "dirty" | "dirty_and_ahead" | "unknown"
+
+# ours=built here | foreign=downloaded/external | unknown=missing binary
+InstalledOrigin = "ours" | "foreign" | "unknown"
+
+# queued, running, done, error
+JobPhase = "queued" | "running" | "done" | "error"

@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "deployer_container"
+title  = "Make a container node on its parent"
+line   = "Make a container node: the container from a hero image on the parent's engine, started"

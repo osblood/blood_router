@@ -1,0 +1,17 @@
+# hero_router.usage — admin-only 48h bus usage & recent callers RPCs
+
+service Usage {
+  version:     "0.1.0"
+  description: "48h mycelium bus usage per key/target and recent in-memory bus callers."
+
+  usage_keys(q: UsageQuery)         -> [UsageKey]     # recent first
+  usage_detail(q: UsageDetailQuery) -> UsageDetail    # admin; one key: top targets and 48 hourly points
+  usage_by_service(q: UsageQuery)   -> [UsageTarget]  # most calls first
+  usage_events(q: UsageQuery)       -> [UsageEvent]   # newest first
+  usage_clear()                                       # admin; wipes the 48h usage counters
+
+  caller_list()                     -> [CallerSummary]  # recent first
+  caller_get(id: str)               -> CallerSummary    # admin; one caller by pubkey id
+  caller_event_list(id: str)        -> [CallerEvent]    # newest first, max 200; [] if unknown
+  caller_clear()                                        # box/admin (refused over bus)
+}

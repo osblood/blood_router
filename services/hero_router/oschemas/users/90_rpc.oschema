@@ -1,0 +1,19 @@
+# hero_router.users — user-key device connection & admin user management RPCs
+
+service Users {
+  version:     "0.1.0"
+  description: "OpenPGP user-key access, connected device router keys and admin users."
+
+  user_connect(req: UserConnect) -> UserConnected  # open to any bus caller (box refused)
+  user_connect_out(name: str)    -> UserConnected  # admin, SLOW; connects to remote by remoting name
+  user_connect_to(router_key: str) -> UserConnected  # box or admin, SLOW; the same to any 64-hex router key, no row, no grant
+  user_device_remove(req: UserDeviceRemove) -> bool  # box, admin, or live device of user_key; drops device and grant, and user_connect refuses it until paired again
+  user_mine()                    -> UserMine       # open to any caller
+  user_of(router_key: str)       -> UserMine       # box or admin; user_mine answered for any 64-hex router key
+  user_caller_take(req: CallerAsk) -> CallerInfo   # box only; who is behind this call to this service, answered once
+  user_caller_set(req: CallerSet) -> bool          # box only; before a call made for an earlier caller; false=that source is no admin (any more)
+  user_guest_pass(user_key: str) -> GuestPass      # box or admin; a browser's pass to the person's guest Hero p_<8 hex>, for 1 h
+
+  user_view_list()               -> [UserView]  # admins first, then name
+  user_view_get(user_key: str)   -> UserView    # one user by 40-hex user_key
+}

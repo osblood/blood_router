@@ -1,0 +1,34 @@
+# The pieces of chapter 3's Deploy area (ROUTER-DIR-S03, S04, S05): node and
+# run states as words, and the live state of one deploy record joined from
+# its bootstrap run here and each node's install job
+# (`deployer.deploy_status`, S05.1).
+
+use hero_router.deployer
+
+# Where a node is in its life (S03.3).
+component NodeStatePill(state: string)
+    Pill state tone=(state == "ready" ? "success" : state == "bootstrapping" ? "info" : state == "failed" ? "danger" : state == "unreachable" ? "warning" : "neutral")
+
+# Where one node of a deploy is: its bootstrap, then its install job (S04 run.2).
+component ChainPill(state: string)
+    Pill state tone=(state == "ok" ? "success" : state == "failed" ? "danger" : state == "running" ? "info" : state == "skipped" ? "warning" : "neutral")
+
+# The state of a deploy, as the router joins it from its run and jobs.
+component RunStatePill(state: string)
+    Pill (state == "" ? "unknown" : state) tone=(state == "succeeded" || state == "ok" || state == "done" ? "success" : state == "failed" || state == "cancelled" || state == "error" ? "danger" : state == "gone" || state == "unknown" || state == "" ? "neutral" : "info")
+
+# The live state of one deploy record, read for its row from its run and the
+# nodes' jobs, never a copy kept in the record. A record whose run is gone
+# says so.
+component DeployRecordState(sid: string)
+    query st = hero_router.deployer.deploy_status(sid=sid)
+        remote
+        when sid != ""
+    Row gap=1 align=center
+        if st.?error.hasValue()
+            El tag="span" title=st.?error.?message.orValue("")
+                Pill "unknown · run gone" tone=neutral
+        elif !st.?value.hasValue()
+            Text "…" tone=mut
+        else
+            RunStatePill (st.?value.?state.hasValue() ? string(st.?value.?state.orValue("pending")) : "")

@@ -1,0 +1,29 @@
+/// What the domain `droppool` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.droppool
+
+pub layer DroppoolApi.Live: DroppoolApi {
+    fn pool_create(req: PoolCreate) -> Pool fails { rpcbin.Fault } { rpcbin.not_made("pool_create")? }
+    fn pool_introduce(req: PoolIntroduce) -> KnownPool fails { rpcbin.Fault } { rpcbin.not_made("pool_introduce")? }
+    fn pool_info(name: str) -> PoolInfo fails { rpcbin.Fault } { rpcbin.not_made("pool_info")? }
+    fn pool_destroy(pool: str) fails { rpcbin.Fault } { rpcbin.not_made("pool_destroy")? }
+    fn member_mine(pool: str) -> Roles fails { rpcbin.Fault } { rpcbin.not_made("member_mine")? }
+    fn member_view_list(pool: str) -> std.Vec<MemberView> fails { rpcbin.Fault } { rpcbin.not_made("member_view_list")? }
+    fn node_quota_set(req: NodeQuota) -> MemberView fails { rpcbin.Fault } { rpcbin.not_made("node_quota_set")? }
+    fn pool_invitation_accept(req: InvitationAccept) -> MemberView fails { rpcbin.Fault } { rpcbin.not_made("pool_invitation_accept")? }
+    fn pool_invitation_decline(pool: str) fails { rpcbin.Fault } { rpcbin.not_made("pool_invitation_decline")? }
+    fn drop_exists(req: DropRef) -> DropExists fails { rpcbin.Fault } { rpcbin.not_made("drop_exists")? }
+    fn drop_locate(req: DropRef) -> PoolDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_locate")? }
+    fn drop_write(req: DropWrite) -> DropWriteAck fails { rpcbin.Fault } { rpcbin.not_made("drop_write")? }
+    fn drop_delete(req: DropRef) fails { rpcbin.Fault } { rpcbin.not_made("drop_delete")? }
+    fn drop_get(req: DropGet) -> LocalState fails { rpcbin.Fault } { rpcbin.not_made("drop_get")? }
+    fn store_info() -> StoreInfo fails { rpcbin.Fault } { rpcbin.not_made("store_info")? }
+    fn drop_add(data: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_add")? }
+    fn drop_add_file(path: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_add_file")? }
+    fn drop_read(req: DropRead) -> str fails { rpcbin.Fault } { rpcbin.not_made("drop_read")? }
+    fn drop_local(hash: str) -> LocalState fails { rpcbin.Fault } { rpcbin.not_made("drop_local")? }
+    fn local_drop_get(hash: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("local_drop_get")? }
+    fn transfer_list() -> std.Vec<Transfer> fails { rpcbin.Fault } { rpcbin.not_made("transfer_list")? }
+    fn sync_status(pool: str) -> PoolSync fails { rpcbin.Fault } { rpcbin.not_made("sync_status")? }
+    fn sync_now(req: SyncNow) -> PoolSync fails { rpcbin.Fault } { rpcbin.not_made("sync_now")? }
+    fn log_read(req: LogRead) -> OpSegment fails { rpcbin.Fault } { rpcbin.not_made("log_read")? }
+}

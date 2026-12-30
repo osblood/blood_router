@@ -1,0 +1,58 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "uicache"
+summary = "UI bundles copied from remote routers: what is cached, and emptying it."
+source_hash = "sha256:ceab5b95727753f83662a553e239c10b47954521b3b81e79cf5044468d1fd88d"
+
+purposes = [
+  "Use the local UI bundles for a remote router instead of downloading them",
+  "Clear the UI bundles copied from remote routers",
+  "which remote UIs are cached on this box",
+  "how much space do the copied remote UIs take",
+  "the remote admin UI shows an old version, empty its copy",
+  "forget every UI copied from the router berlin",
+]
+
+[[method]]
+name    = "ui_cache_list"
+summary = "Every service with a copied bundle"
+purposes = [
+  "which remote UIs are cached here",
+  "list the copied UI bundles and their size",
+  "is the hero_router UI of berlin cached on this box",
+  "which remote UI bundles are cached here",
+  "how big is the copied UI cache",
+]
+[[method.not_for]]
+text = "clear the cache"
+see  = "hero_router.uicache.ui_cache_clear"
+
+[[method]]
+name    = "ui_cache_clear"
+summary = "Drop all cached remote UI bundles, or those of one service, so they are copied again; returns files removed"
+purposes = [
+  "empty the cached copy of hero_router",
+  "clear every copied remote UI",
+  "the cached UI is broken, drop it so it is fetched again",
+  "refetch the remote UI from scratch",
+  "delete all cached remote UI files",
+]
+[[method.not_for]]
+text = "drop only one remote"
+see  = "hero_router.uicache.ui_cache_clear_for"
+
+[[method]]
+name    = "ui_cache_clear_for"
+summary = "Drop the cached UI bundles copied from one remote router, optionally one service"
+purposes = [
+  "forget the UIs copied from the router berlin",
+  "drop the hero_router copy that came from berlin only",
+  "clear what we cached from a remote we no longer trust",
+  "drop the cached UI of one remote router",
+  "clear the cached hero_proc UI from node alpha",
+]
+[[method.not_for]]
+text = "drop everything"
+see  = "hero_router.uicache.ui_cache_clear"

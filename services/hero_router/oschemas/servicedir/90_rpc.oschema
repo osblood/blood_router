@@ -1,0 +1,42 @@
+# hero_router.servicedir — declared services, deployments, actions & jobs RPCs
+
+service Servicedir {
+  version:     "0.2.0"
+  description: "Declared services catalog, named deployments, service detail/currency, freshness against the build farm, ensure (build, install, start what is not the farm's latest), and start (installs from the build farm what is missing)/stop/restart/delete of services."
+
+  # ── catalog & deployments ──────────────────────────────────────────────────
+  catalog_get()                       -> CatalogResult      # prefer catalog_page for large catalogs
+  catalog_page(args: CatalogPageArgs) -> CatalogPage        # filtered page of declared services with per-state counts
+  entry_get(name: str)                -> DirEntry           # one declared service by name
+  tag_list()                          -> [str]              # sorted, unique
+  selector_resolve(selector: str)     -> [str]              # deployment | "all"/"*" | tag | service | repo
+  deployment_list()                   -> [DeploymentEntry]  # triggers background manifest_sync if unresolved
+  deployment_get(name: str)           -> DeploymentEntry    # one deployment with its resolved services
+  catalog_refresh()                   -> str                # admin, ASYNC→job_*; forge manifest sync + git fetch of every checkout; joins an active refresh
+
+  # ── detail & currency ──────────────────────────────────────────────────────
+  detail_get(name: str)               -> ServiceDetail      # SLOW (hero_proc + logs)
+  stat_list(name: str)                -> [StatSample]       # oldest first
+  currency_list(names: [str])         -> [ServiceCurrency]  # []=all catalog services
+
+  # ── actions & jobs (admin) ─────────────────────────────────────────────────
+  action_run(request: ActionRequest)  -> str          # admin, ASYNC→job_get/job_lines/job_watch; start (installs what is missing)/stop/restart/delete; joins matching active job
+  active_run_list(name: str)          -> [ActiveRun]  # admin; the active action jobs that cover this service
+  job_list()                          -> [JobStatus]  # admin; newest first (last 50 + active)
+  job_get(job_id: str)                -> JobStatus    # admin; phase, progress and exit code of an action job
+  job_wait(req: JobWaitArgs)          -> JobStatus    # admin, SLOW
+  job_cancel(job_id: str)                             # admin; stop a running action job
+  job_lines(cursor: JobCursor)        -> [str]        # admin; output lines of a job from the cursor position
+
+  # Events: servicedir.job.{line,phase,done}.
+  job_watch(job_id: str) @sse(emits = ["servicedir.job.line", "servicedir.job.phase", "servicedir.job.done"], filter = "job_id", done = "servicedir.job.done")
+
+  # ── farm freshness & ensure ──────────────────────────────────────────────
+  freshness_list(args: FreshnessArgs) -> [ServiceFreshness]  # SLOW, read-only: each service's installed build against the farm's latest-<channel> for this host
+  ensure_run(req: EnsureRequest)      -> str             # admin, ASYNC→ensure_get/ensure_wait; per repo, N at once: check, ask the farm to build what this platform lacks and wait, install, start, check again
+  ensure_get(job_id: str)             -> EnsureReport    # admin; every item of an ensure job
+  ensure_wait(req: JobWaitArgs)       -> EnsureReport    # admin, SLOW; until the job is finished or timeout_ms passed (max 25000 so a flow call fits its timeout)
+
+  # ── core dependencies (hero_system_sal, hero_reflex) ───────────────────────
+  core_deps_status()                  -> [CoreDepStatus]  # read-only health and currency of hero_system_sal & hero_reflex, with the command that makes each ready
+}

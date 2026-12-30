@@ -1,0 +1,75 @@
+# hero_router.deployer — deploy requests, runs, and DeployRecord
+
+# release channel (git branch)
+Channel = "development" | "integration" | "main"
+
+# Deploy a stack onto nodes: each node is asked to install it, and installs it itself
+DeployReq = {
+  target:    NodeSelector  # nodes to deploy to
+  stack:     str           # deployment, tag, list, or stored stack
+  reports?:  {str: str}    # owner/repo or repo -> 48-hex build drop id; pinned builds: the Hero keeps no self-update schedule
+  branch?:   Channel       # ?=development
+  reset?:    bool          # stop the stack's services first; ?=false
+  parallel?: u32           # nodes bootstrapped at once; ?=4
+}
+
+# A hero_reflex run that executes part of a node action (a container, a stop)
+FlowRun = {
+  node: str  # node name
+  on:   str  # node, parent, or "local"
+  run:  str  # hero_reflex run sid
+}
+
+# The install a node runs for a deploy: one job in the node's own hero_proc
+NodeJob = {
+  node: str  # node name
+  job:  str  # hero_proc job sid on the node
+}
+
+# Handle of a started deploy or node action
+DeployRun = {
+  run_sid?:        str        # hero_proc run sid on this box (bootstraps); ?=none
+  flow_runs:       [FlowRun]  # hero_reflex runs per node
+  node_jobs:       [NodeJob]  # the install job of each node asked so far
+  run_name:        str        # run label
+  url?:            str        # relative UI path; ?=no node asked yet
+  already_running: bool       # true=an identical run was already in progress
+  record?:         str        # DeployRecord sid
+}
+
+# per-node step state: pending, running, ok, failed, skipped=not run because an earlier step failed
+ChainState = "pending" | "running" | "ok" | "failed" | "skipped"
+
+# Deploy progress of one node
+NodeDeployState = {
+  node:      str         # node name
+  state:     ChainState  # step state
+  job:       str         # current/failed step, or why it failed; ""=none
+  node_run?: str         # the node's hero_install job sid
+  node_url?: str         # /<node>/hero_proc/ui/?tab=jobs&sel=<sid>
+}
+
+# DeployRecord [rootobject]
+# Mutated by deployer only (_set/_delete refused; use deploy_forget).
+DeployRecord = {
+  request: DeployReq     # what was asked
+  stack:   str @index    # stack name
+  nodes:   [str] @index  # target node names
+  run:     DeployRun     # run.record is None here
+}
+
+# pending, running, succeeded, failed, cancelled, gone=run no longer exists
+DeployState = "pending" | "running" | "succeeded" | "failed" | "cancelled" | "gone"
+
+# Record, overall state and per-node progress
+DeployStatus = {
+  record: DeployRecord       # stored deploy
+  state:  DeployState        # overall state
+  nodes:  [NodeDeployState]  # per-node progress
+}
+
+# Stop a stack's services on nodes
+DeployStop = {
+  target: NodeSelector  # nodes
+  stack:  str           # stops members (keeps hero_router up); nodes must be joined
+}

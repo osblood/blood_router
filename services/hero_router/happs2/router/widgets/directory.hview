@@ -1,0 +1,196 @@
+# The pieces of chapter 3's Directory area (ROUTER-DIR-S01, S02): a service's
+# run state and code currency as words, the action bar over a selection of
+# declared services, and the console of one action job.
+
+use hero_router.servicedir
+use hero_router.remoting
+
+# A run state as a word in its tone, with how often it restarted (UI-R14).
+component StatePill(state: string, restarts: int = 0)
+    Row gap=1 align=center
+        Pill (state == "not_installed" ? "not installed" : state) tone=(state == "running" ? "success" : state == "failed" ? "danger" : state == "not_installed" ? "neutral" : state == "stopped" ? "warning" : "neutral")
+        if restarts > 0
+            El ("×" + string(restarts)) tag="span" class="mut" title=(string(restarts) + " restarts") style="font-size:12px"
+
+# Where an action job is in its life.
+component PhasePill(phase: string)
+    Pill phase tone=(phase == "done" ? "success" : phase == "error" ? "danger" : phase == "running" ? "info" : phase == "gone" ? "warning" : "neutral")
+
+# How a service's code stands against its remote, explained on hover
+# (ROUTER-DIR-R05, S01.7).
+component CodeCell(c: ServiceCurrency)
+    let pull = string(c.pull)
+    let push = string(c.push)
+    # ahead and behind are None when the checkout was never fetched.
+    let fetched = c.?ahead.hasValue() || c.?behind.hasValue()
+    let label = !fetched ? "unfetched" : pull == "behind" ? "behind " + string(c.?behind.orValue(0)) : push == "dirty_and_ahead" ? "dirty +" + string(c.?ahead.orValue(0)) : push == "ahead" ? "ahead " + string(c.?ahead.orValue(0)) : push == "dirty" ? "dirty" : pull == "current" ? "current" : "unknown"
+    let why = !fetched ? "Never fetched from the forge here, so nobody knows whether it is current." : pull == "behind" ? "The remote has " + string(c.?behind.orValue(0)) + " newer commit" + (c.?behind.orValue(0) == 1 ? "" : "s") + " than this checkout: a pull brings them in." : push == "dirty_and_ahead" ? "Uncommitted files, and " + string(c.?ahead.orValue(0)) + " local commit(s) not pushed." : push == "ahead" ? string(c.?ahead.orValue(0)) + " local commit(s) not pushed to the forge." : push == "dirty" ? "Uncommitted files in the checkout." : pull == "current" ? "In step with the remote." : "Its standing is not known."
+    let origin = string(c.installed)
+    let tip = why + (c.?note.orValue("") != "" ? " (" + c.?note.orValue("") + ")" : "") + (origin == "foreign" ? " The installed binary is foreign: not built from this checkout (a release download or another machine)." : "")
+    El tag="span" title=tip style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap"
+        Pill label tone=(!fetched ? "neutral" : pull == "behind" ? "warning" : push != "current" ? "info" : "success")
+        if origin == "foreign"
+            El "foreign" tag="span" style="font-size:12px;color:var(--warn)"
+
+# The actions on the selected services (S01.4–S01.6): start, stop, restart
+# and deregister what is installed, offered only when they apply to every
+# selected row (ROUTER-DIR-R17). Every one that stops, restarts or removes
+# asks first (ROUTER-DIR-R13); a selection holding infrastructure asks twice;
+# a bulk action types the count, Deregister the name (ROUTER-DIR-R29). Each
+# ends in a toast that opens the job (UI-R08). The router installs nothing:
+# a service not installed here is the Hero's to install (a deploy).
+component DirActions(names: [string], installed_all: bool = true, none_installed: bool = false, running_all: bool = false, stopped_none: bool = true, running_any: bool = false, peer: bool = false)
+    event started(job_id: string)
+    event clear()
+    let n = size(names)
+    let infra = names.filter(x, x in ["hero_db", "hero_db_server", "hero_proc", "hero_proc_server", "hero_router", "hero_router_server"])
+    let core = infra.size() > 0
+    let what = n == 1 ? names.join("") : string(n) + " services"
+    let listed = names.slice(0, math.least(8, n)).join(", ") + (n > 8 ? " and " + string(n - 8) + " more" : "")
+    let core_words = core ? " " + infra.join(", ") + " " + (infra.size() == 1 ? "is" : "are") + " core: hero_proc logs, the router's own pages and every service that stores in hero_db fail until " + (infra.size() == 1 ? "it is" : "they are") + " started again." : ""
+    let typed = n > 1 ? string(n) : core ? names.join("") : ""
+    let off = n == 0 || peer
+    action start = call hero_router.servicedir.action_run(request={names=names, action="start"})
+        remote
+        on ok
+            emit started(job_id=result)
+            toast ok ("Starting " + what) action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run: " + err.message)
+    action stop = call hero_router.servicedir.action_run(request={names=names, action="stop"})
+        remote
+        confirm {title="Stop " + what + "?", effect=listed + " stop" + (n == 1 ? "s" : "") + "." + core_words + " Start " + (n == 1 ? "it" : "them") + " from this list afterwards.", object=[["Services", names.join(", ")]], verb=("Stop " + what), type=typed, twice=core}
+        on ok
+            emit started(job_id=result)
+            toast ok ("Stopping " + what) action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run: " + err.message)
+    action restart = call hero_router.servicedir.action_run(request={names=names, action="restart"})
+        remote
+        confirm {title="Restart " + what + "?", effect=listed + " stop and start again; " + (n == 1 ? "it drops its" : "they drop their") + " connections while " + (n == 1 ? "it comes" : "they come") + " back." + core_words, object=[["Services", names.join(", ")]], verb=("Restart " + what), type=typed, twice=core}
+        on ok
+            emit started(job_id=result)
+            toast ok ("Restarting " + what) action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run: " + err.message)
+    action deregister = call hero_router.servicedir.action_run(request={names=names, action="delete"})
+        remote
+        confirm {title="Deregister " + what + "?", effect="Stops " + listed + " and removes " + (n == 1 ? "it" : "them") + " from hero_proc. Installed files stay; the Hero registers " + (n == 1 ? "it" : "them") + " again when it installs " + (n == 1 ? "it" : "them") + "." + core_words, object=[["Services", names.join(", ")]], verb="Deregister", type=(n > 1 ? string(n) : names.join("")), twice=core}
+        on ok
+            emit started(job_id=result)
+            toast ok ("Deregistering " + what) action "Open the job": go jobs(open=result)
+        on err: toast error ("servicedir.action_run: " + err.message)
+    let busy = start.running || stop.running || restart.running || deregister.running
+    Row gap=2 align=center wrap=true
+        if installed_all && !running_all
+            Button "Start" size=sm disabled=(off || busy)
+                on click: start()
+        if installed_all && stopped_none
+            Button "Stop" size=sm disabled=(off || busy)
+                on click: stop()
+        if installed_all
+            Button "Restart" size=sm disabled=(off || busy)
+                on click: restart()
+        if n > 0 && none_installed
+            Text (n == 1 ? "Not installed here: the Hero installs it (a deploy)" : "Not installed here: the Hero installs them (a deploy)") tone=mut size=14
+        MenuButton "More" size=sm title="More actions on the selection"
+            menu
+                MenuItem "Deregister…" tone=danger disabled=(off || none_installed)
+                    on click: deregister()
+        if busy
+            Spinner "Starting…"
+        if peer
+            Text "only admins may change this" tone=mut size=12
+
+# The console of one action job (S02.3–S02.6, ROUTER-DIR-R14): its header from
+# `job_get`, the targets done, running or failed, and its output: the lines
+# already captured from `job_lines` (cursor 0), then each new one as
+# `servicedir.job_watch` sends it (UI-R05: followed, not polled). A phase
+# change reads the header again; `servicedir.job.done` ends the stream and
+# reads the whole output once more, so nothing sent between the two is lost.
+# Cancel asks first. A job the router no longer knows says it is gone.
+component JobConsole(job_id: string, peer: bool = false)
+    state follow: bool = true
+    query job = hero_router.servicedir.job_get(job_id=job_id)
+        remote
+        when job_id != ""
+    query backlog = hero_router.servicedir.job_lines(cursor={job_id=job_id, since=0})
+        remote
+        when job_id != ""
+    let phase = job.?error.hasValue() ? "gone" : string(job.?value.?phase.orValue("queued"))
+    let running = phase == "queued" || phase == "running"
+    stream live: {job_id: string, line_no: int, line: string, phase: string, exit_code: int, error: string} = hero_router.servicedir.job_watch(job_id=job_id)
+        when job_id != "" && job.?value.hasValue() && running
+        keep 5000
+        append servicedir.job.line
+        on servicedir.job.phase: reload job
+        on servicedir.job.done: reload job
+        on servicedir.job.done: reload backlog
+    let got = backlog.?value.orValue([])
+    let lines = got + live.items.filter(l, l.line_no >= size(got)).map(l, l.line)
+    let targets = job.?value.?targets.orValue([])
+    let current = job.?value.?current.orValue("")
+    let at = targets.indexOf(current)
+    let done_n = phase == "done" ? size(targets) : at >= 0 ? at : 0
+    let failure = job.?value.?error.orValue("")
+    let started = job.?value.?started_at.orValue(0)
+    let finished = job.?value.?finished_at.orValue(0)
+    let verb = job.?value.hasValue() ? string(job.?value.?action.orValue("start")) : "action"
+    action cancel = call hero_router.servicedir.job_cancel(job_id=job_id)
+        remote
+        confirm {title="Cancel " + verb + " of " + targets.join(", ") + "?", effect="The job stops before its next service. What it already did stays; run the action again to finish it.", object=[["Job", job_id], ["Targets", targets.join(", ")]], verb="Cancel job"}
+        on ok
+            toast ok ("Cancel asked for job " + job_id)
+            reload job
+        on err: toast error ("servicedir.job_cancel: " + err.message)
+    Column gap=3
+        if phase == "gone"
+            Alert "The router keeps jobs in memory only: it restarted since this job ran, or the job never existed here. Check the service's state in the Directory and run the action again if needed." title="This job is gone: the router restarted" tone=warning
+        else
+            Row gap=2 align=center wrap=true
+                PhasePill phase
+                Text (verb + " · " + (size(targets) == 1 ? targets.join("") : string(size(targets)) + " services")) weight=bold
+                if started > 0
+                    Row gap=1 align=center
+                        Text "started" tone=mut size=12
+                        Time started
+                if finished > 0 && started > 0
+                    Row gap=1 align=center
+                        Text "took" tone=mut size=12
+                        Duration (finished - started)
+                ShortId job_id keep=12
+                if job.?value.?exit_code.hasValue() && job.?value.?exit_code.orValue(0) != 0
+                    Pill ("exit " + string(job.?value.?exit_code.orValue(0))) tone=danger
+            if failure != ""
+                Alert failure title="The last error" tone=danger
+            # Per target: done, running or failed; the bar counts targets, not lines.
+            if size(targets) > 0
+                Row gap=2 align=center wrap=true
+                    for i, t in targets key t max 60
+                        Row gap=1 align=center
+                            Text t size=14
+                            Pill (phase == "done" || i < done_n ? "done" : t == current && phase == "error" ? "failed" : t == current ? "running" : "waiting") tone=(phase == "done" || i < done_n ? "success" : t == current && phase == "error" ? "danger" : t == current ? "info" : "neutral")
+                Row gap=2 align=center
+                    El style="flex:1"
+                        Progress done_n max=math.greatest(1, size(targets)) tone=(phase == "error" ? "danger" : "info")
+                    Text (string(done_n) + " of " + string(size(targets)) + (size(targets) == 1 ? " service" : " services")) tone=mut size=14
+            LoadError of=backlog title="Could not read the job's output" method="hero_router.servicedir.job_lines" retry=true
+                on retry: reload backlog
+            Row gap=2 align=center
+                Switch "Follow the end" value<=>follow
+                Spacer
+                if running
+                    Pill (live.open ? "running · following" : "running · connecting…") tone=info
+                Text (string(size(lines)) + " lines") tone=mut size=14
+            LoadError text=live.?error.?message.orValue("") title="Could not follow the job" method="hero_router.servicedir.job_watch" retry=true
+                on retry: reload live
+            if size(lines) == 0
+                Note (running ? "No output yet." : "This job wrote no output.")
+            else
+                El style="max-height:420px;overflow:auto"
+                    TermOutput ((follow ? lines.slice(math.greatest(0, size(lines) - 400), size(lines)) : lines).join("\n"))
+            Row gap=2 align=center wrap=true
+                if job.?value.?proc_run_sid.orValue("") != "" && !ui.embedded
+                    Link ("Open the run in hero_proc ↗")
+                        on click: browse ("/local/hero_proc/ui/")
+                Spacer
+                if running
+                    Button "Cancel job…" tone=danger disabled=(cancel.running || peer)
+                        on click: cancel()

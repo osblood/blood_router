@@ -1,0 +1,36 @@
+# hero_router.servicedir — installed builds against the build farm's latest
+
+# current=the installed commit is the farm's latest-<channel> for this host (or the same commit on another platform),
+# outdated=installed from the farm and the farm serves another commit, or built here from an older commit,
+# missing=not installed here, no_build=the farm has no latest-<channel> build for this host's platform
+# and what is here is older or absent, local=built here from a commit the farm's does not contain
+# (newer work, or one the checkout cannot place), unknown=the farm could not be asked
+FreshnessVerdict = "current" | "outdated" | "missing" | "no_build" | "local" | "unknown"
+
+# Which services to compare with the build farm
+FreshnessArgs = {
+  names:    [str]  # service, binary or repo names (bare or owner/repo); non-empty
+  channel?: str    # release channel; ?/""=the box's HERO_QUALITY_LEVEL (development when unset)
+  profile?: str    # release | debug: compare with the farm's build of this profile only; ?/""=the release build, a debug one where there is no release one
+}
+
+# How one service stands against the build farm
+ServiceFreshness = {
+  name:             str               # the name asked for
+  service:          str               # DirEntry.name it resolved to; ""=no declared service
+  repo:             str               # "<org>/<repo>"; ""=unresolved
+  platform:         str               # this host's platform, e.g. macos-arm64
+  channel:          str               # channel compared with
+  verdict:          FreshnessVerdict
+  installed:        bool              # binaries or web bundle here
+  running:          bool              # hero_proc runs it now
+  installed_commit: str               # commit of what is installed; ""=unknown
+  installed_from:   str               # farm=a farm install record, local=built here, ""=not installed
+  latest_commit:    str               # commit of the farm's latest for this host; ""=none
+  latest_report:    str               # its install report drop id; ""=none
+  latest_sid:       str               # its farm build id; ""=none
+  other_commit:     str               # commit of the farm's latest on another platform; ""=none
+  other_platforms:  [str]             # platforms the farm's latest has, when this host's is missing
+  relation:         str               # installed commit vs the farm's: same|older|newer|diverged|unknown; ""=not installed
+  note:             str               # ""=none; why, and what ensure_run would do
+}

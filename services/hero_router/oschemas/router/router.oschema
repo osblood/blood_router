@@ -1,0 +1,205 @@
+# hero_router.router — router process status, surfaces, MCP gateway & routing logs
+
+# Snapshot of the router process and its service counts
+RouterStatus = {
+  last_scan_at?:      otime  # ?=never scanned
+  uptime_secs:        u64    # s
+  services_total:     u32    # all discovered services
+  services_healthy:   u32    # answering their health probe
+  services_unhealthy: u32    # socket exists but probe fails
+  services_inactive:  u32    # socket gone or dead
+  services_manual:    u32    # pinned by hand
+  services_auto:      u32    # found by socket discovery
+  tcp_listeners:      [str]  # bound addresses, e.g. "0.0.0.0:9988"
+}
+
+# Identity and runtime metadata of the running router process
+RouterInfo = {
+  version:          str    # semantic version of the router
+  commit:           str    # build commit sha; ""=unknown
+  build_nr:         u64    # build number; 0=unknown
+  pid:              u32    # OS process id
+  started_at:       otime  # process start time
+  exe:              str    # path of the running binary
+  user:             str    # OS user running the router
+  os:               str    # operating system, e.g. "linux" or "macos"
+  arch:             str    # CPU architecture, e.g. "x86_64" or "aarch64"
+  can_self_upgrade: bool   # true on Linux when build-farm self-upgrade is supported
+  db_path:          str    # SQLite store path
+  db_bytes:         u64    # SQLite store size in bytes (including WAL)
+  carry_version?:   u32    # the version of the carry-over this router's store was carried over by; ?=never carried over
+  tcp_listeners:    [str]  # bound TCP addresses
+}
+
+# Request to upgrade hero_router or selected services via a hero_reflex flow
+UpgradeRequest = {
+  services:      [str]  # service names or owner/repo slugs; empty = self-upgrade hero_router
+  branch?:       str    # ?=development
+  force?:        bool   # ?=false; ignore cached farm builds
+  builder_node?: str    # ?=auto from HERO_BUILD_FARM
+}
+
+# Running hero_reflex upgrade flow handle
+UpgradeRun = {
+  run_sid:      str    # hero_reflex run sid
+  flow_name:    str    # router_self_upgrade or upgrade_services
+  reflex_url:   str    # relative URL to open the live flow graph in hero_reflex UI
+  builder_node: str    # build farm peer node used for remote build calls
+  platform:     str    # Linux musl platform target
+  branch:       str    # branch / quality level
+  repos:        [str]  # resolved owner/repo list
+}
+
+# Which faces a service exposes through the router (UI, web, admin, API)
+ServiceSurfaces = {
+  name:         str    # service name = socket dir
+  ui:           bool   # Dioxus bundle → <name>/ui
+  ui0:          bool   # web.sock → <name>/web
+  ui0_named:    [str]  # web_<x>.sock → <name>/web/<x>
+  admin:        bool   # Dioxus admin bundle → <name>/admin
+  admin0:       bool   # admin.sock → <name>/admin
+  api:          bool   # rpc.sock → <name>/api
+  domains:      [str]  # API domain names
+  server_types: [str]  # server type tags from the service manifest
+}
+
+# A placed page the caller may open here (router.pages_mine)
+PageMine = {
+  service: str  # service name
+  path:    str  # "<service>/ui", the page on this router
+}
+
+# ── caller identity ──────────────────────────────────────────────────────────
+
+# Caller identity as the router sees it
+Whoami = {
+  pubkey?: str                  # 64-hex; ?=local box or non-bus stranger
+  role:    remoting:CallerRole  # what the caller may do (box, admin, member, stranger)
+  name?:   str                  # remoting RemoteRouter.name; ?=none
+}
+
+# ── MCP gateway (in-memory, max 500) ─────────────────────────────────────────
+
+# Tool count of one domain behind an MCP endpoint
+McpDomainInfo = {
+  domain:      str  # "main" if single-domain
+  tools_count: u32  # MCP tools (RPC methods)
+}
+
+# One service's MCP gateway endpoint
+McpEndpoint = {
+  service_id:   str    # ""=none
+  service:      str    # URL segment
+  title:        str    # display title
+  url:          str    # e.g. "/local/hero_demo/mcp"
+  domains:      [str]  # [] if single-domain (legacy; prefer domain_tools)
+  domain_tools: [McpDomainInfo]
+  tools_count:  u32    # MCP tools across domains
+}
+
+# Full record of one proxied MCP request (in memory, newest 500)
+McpLogEntry = {
+  id:               u64   # increasing; use for mcp_log_get
+  timestamp:        otime
+  source_ip:        str   # caller address
+  service_name:     str   # target service
+  mcp_method:       str   # JSON-RPC method, e.g. "tools/call"
+  tool_name?:       str   # ?=not tools/call
+  request_body:     str   # raw JSON request
+  backend_request?: str   # ?=none forwarded
+  response_body:    str   # raw JSON response
+  duration_ms:      u64   # ms
+  is_error:         bool  # true=error response
+}
+
+# MCP request log row without bodies
+McpLogBrief = {
+  id:                     u64   # use with mcp_log_get for the full entry
+  timestamp:              otime
+  service_name:           str   # target service
+  mcp_method:             str   # JSON-RPC method, e.g. "tools/call"
+  tool_name?:             str   # ?=not tools/call
+  duration_ms:            u64   # ms
+  is_error:               bool  # true=error response
+  request_bytes:          u64   # bytes
+  backend_request_bytes?: u64   # bytes
+  response_bytes:         u64   # bytes
+}
+
+# ── routing failures (in-memory, max 500) ────────────────────────────────────
+
+# One request the router could not route (in memory, newest 500)
+RoutingFailure = {
+  id:           u64  # increasing
+  timestamp:    otime
+  source_ip:    str  # caller address
+  method:       str  # HTTP method
+  path:         str  # requested path
+  service_name: str  # ""=unparsed
+  webname:      str  # surface; ""=none
+  socket_name:  str  # ""=none tried
+  reason:       str  # why routing failed, e.g. unknown service or socket missing
+}
+
+# ── SSE multiplexer ──────────────────────────────────────────────────────────
+
+# upstream SSE connection state
+SseChannelState = "connecting" | "connected" | "reconnecting" | "error"
+
+# One live upstream SSE connection shared by subscribers
+SseUpstream = {
+  channel:      str  # "<service>/<domain>"
+  refcount:     u32  # subscribers sharing it
+  socket_path?: str  # ?=router virtual channel
+  status:       SseChannelState
+}
+
+# SSE multiplexer state
+SseStatus = {
+  discovered_channels: [str]  # "<service>/<domain>"
+  active_upstreams:    [SseUpstream]
+}
+
+# ── network drive ────────────────────────────────────────────────────────────
+
+# This Hero as a network drive: the file systems of its services (those with the domain vfs) as WebDAV, on this computer only
+DriveState = {
+  open:      bool
+  url?:      str    # http://127.0.0.1:<port>/dav/<key>/local/; then <service>/<file system>/<path>. The key is in it: whoever has it reads and writes the files; ?=closed, or the caller is on another machine
+  port?:     u16    # ?=closed
+  user_key?: str    # 40 hex: whose drive it is; ?=closed
+  services:  [str]  # the services in it
+  error?:    str    # why a drive that was open is not served
+}
+
+service Router {
+  version:     "0.1.0"
+  description: "Router process status, caller identity, SSE multiplexer, service surfaces, MCP logs, and routing failures."
+
+  router_status()                 -> RouterStatus  # process uptime, scan time and service counts by health
+  router_info()                   -> RouterInfo    # daemon version, commit, pid, start time, binary path, store size and carry-over version
+  router_upgrade(req: UpgradeRequest) -> UpgradeRun  # admin, Linux only; run hero_reflex flow to build/reuse on farm, download, install and restart
+  router_restart()                -> bool          # admin; flush store and restart the router process
+  router_shutdown()               -> bool          # admin; flush store and stop the router process
+  router_whoami()                 -> str           # OS user
+  whoami()                        -> Whoami        # open to any caller
+
+  drive_get()                     -> DriveState    # admin; url only to a caller on this machine
+  drive_open(user_key?: str)      -> DriveState    # admin; ?=the only admin user; the same drive when it is open for them already, and it stays open after a restart
+  drive_close()                   -> bool          # admin; ends the key: every program loses the drive; false=there was none
+
+  sse_status()                    -> SseStatus     # SSE channels discovered and upstream connections now open
+
+  surface_get(name: str)          -> ServiceSurfaces    # unknown→all false
+  surface_list()                  -> [ServiceSurfaces]  # surfaces of every service
+  pages_mine()                    -> [PageMine]         # bus key: the placed pages the gate opens to it; box/admin: all; no key: refused. Reached over the bus by a rule naming hero_router/router/pages_mine
+
+  mcp_endpoint_list()             -> [McpEndpoint]  # MCP endpoints, one per service with tools
+  mcp_log_list(limit?: u32)       -> [McpLogEntry]  # admin; ?=100; clamped 1..500
+  mcp_log_brief_list(limit?: u32) -> [McpLogBrief]  # admin; ?=100; clamped 1..500
+  mcp_log_get(id: u64)            -> McpLogEntry    # admin; one full MCP request/response record by id from mcp_log_brief_list
+  mcp_log_clear()                                   # admin; discard all recorded MCP requests
+
+  routing_log_list(limit?: u32)   -> [RoutingFailure]  # admin; ?=100; clamped 1..500
+  routing_log_clear()                                  # admin; discard all recorded routing failures
+}

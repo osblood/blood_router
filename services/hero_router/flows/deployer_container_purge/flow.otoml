@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "deployer_container_purge"
+title  = "Remove a container node's container and its /hero volume"
+line   = "Remove a container node's container on its parent, with its anonymous volumes, then its Hero's data: the named volume `<name>_hero` mounted at /hero"

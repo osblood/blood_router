@@ -1,0 +1,340 @@
+# The pieces of the Router app's chapter 4, Peers and Access by Key
+# (ROUTER-ACL-S01…S05): small cells, the dialogs, the rules editor with its
+# live test, and the per-peer figures. A dialog draws while it exists: the
+# view mounts it, and its drafts start from its parameters. It raises events;
+# the view does the writing and closes it.
+
+use hero_router.remoting
+use hero_router.usage
+
+# Bytes in, then bytes out, in human units (UI-R13).
+component TwoBytes(rx: int, tx: int)
+    El tag="span" style="white-space:nowrap"
+        Size rx
+        El " / " tag="span" class="mut"
+        Size tx
+
+# A small button named for what it acts on, so a list of them is told apart by
+# a screen reader and a scenario ("Delete the key test_acl_key").
+component RowButton(label: string, aria: string, tone: 'neutral' | 'danger' = 'neutral', disabled: bool = false)
+    event click()
+    El tag="span" style="display:inline-flex"
+        if disabled
+            El label tag="button" class="btn sm" label=aria disabled=true style="opacity:.5;cursor:default"
+        else
+            El label tag="button" class="btn sm" label=aria style=(tone == 'danger' ? "color:var(--danger)" : "")
+                on click: emit click()
+
+# 48 hours of calls, oldest first, stacked: allowed, denied, errors.
+component HourBars(hours: [hero_router/usage/UsageHour])
+    let peak = hours.map(h, h.counters.calls).sort().last().orValue(0)
+    let top = peak > 0 ? peak : 1
+    Column gap=1
+        El style="display:flex;align-items:flex-end;gap:1px;height:64px;max-width:576px;border-bottom:1px solid var(--line)"
+            for h in hours key h.hour max 48
+                El title=(string(timestamp(h.hour)) + ": " + string(h.counters.calls) + " calls, " + string(h.counters.denied) + " denied, " + string(h.counters.errors) + " errors") style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:64px;min-width:0"
+                    El style=("height:" + string(h.counters.errors * 62 / top) + "px;background:var(--danger)")
+                    El style=("height:" + string(h.counters.denied * 62 / top) + "px;background:var(--warn)")
+                    El style=("height:" + string((h.counters.calls - h.counters.denied - h.counters.errors) * 62 / top) + "px;background:var(--ok)")
+        Row gap=3
+            Text "Allowed" size=12 tone=ok
+            Text "Denied" size=12 tone=warn
+            Text "Errors" size=12 tone=danger
+
+# Name, description and location of this router (ROUTER-ACL-R02).
+component EditRouterDialog(name: string, description: string, location: string, error: string = "", busy: bool = false)
+    event close()
+    event save(name: string, description: string, location: string)
+    state d_name: string = name
+    state d_description: string = description
+    state d_location: string = location
+    Modal "Edit this router" open=true width=520
+        on close: emit close()
+        Column gap=3
+            Note "A field left empty is cleared."
+            Field "Name"
+                TextInput value<=>d_name placeholder="berlin-1"
+            Field "Description"
+                TextInput value<=>d_description
+            Field "Location"
+                TextInput value<=>d_location placeholder="Berlin, rack 3"
+            if error != ""
+                LoadError text=error title="Could not save the profile" method="hero_router.remoting.info_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Save" tone=primary disabled=busy
+                on click: emit save(name=d_name.trim(), description=d_description.trim(), location=d_location.trim())
+
+# Add a key that may call this router, or an admin (ROUTER-ACL-R03, R07). The
+# key is checked as typed; a key already known here (a row or a grant) is
+# named, and adding changes its grant and keeps its name and rules. A new key
+# gets a grant and a row with the name given; a name another row has is
+# refused by the router, and its message shows here (`error`).
+component AddKeyDialog(admin_only: bool, pubkey: string = "", rules: string = "", views: [hero_router/remoting/RemoteView] = [], error: string = "", busy: bool = false)
+    event close()
+    event add(key: string, name: string, admin: bool, text: string)
+    event merge(view: hero_router/remoting/RemoteView, admin: bool, text: string)
+    fn name_problem(n: string) -> string = n == "" ? "" : n != n.lowerAscii() ? "Lowercase only: " + n.lowerAscii() : !n.matches("^[a-z0-9]") ? "Starts with a lowercase letter or a digit." : !n.matches("^[a-z0-9][a-z0-9_.-]*$") ? "Only lowercase letters, digits, _ and -." : (n in ["local", "api", "docs", "js", "python", "mcp", "ui", "web", "admin", "admin0", "ui0", "health", "drops", "static", "mcp-logs"]) ? "This name is reserved by the router: " + n + " names " + (n == "local" ? "this router" : "a surface") + " in every address." : ""
+    state key: string = pubkey
+    state name: string = ""
+    state role: string = (admin_only ? "admin" : "peer")
+    state text: string = rules
+    let key_now = key.trim()
+    let name_now = name.trim()
+    let valid_key = key_now.matches("^[0-9a-f]{64}$")
+    let key_err = key_now == "" ? "" : key_now.matches("^[0-9a-fA-F]{64}$") && !valid_key ? "Lowercase hex only." : !key_now.matches("^[0-9a-fA-F]*$") ? "A key is hex: 0-9 and a-f, no spaces." : !valid_key ? "64 hex characters; this is " + string(size(key_now)) + "." : ""
+    let existing = views.filter(v, v.remote.pubkey == key_now && (v.remote.?sid.hasValue() || v.?grant.hasValue()))
+    let name_err = name_problem(name_now)
+    let ready = valid_key && name_now != "" && name_err == "" && !busy
+    Modal (admin_only ? "Add an admin" : "Add a key") open=true width=560
+        on close: emit close()
+        Column gap=3
+            Note (admin_only ? "An admin may do everything on this router, from its own." : "A key may call this router over Mycelium: an admin everything, a peer what its rules match.")
+            Field "Public key of that router (64 hex)" error=key_err
+                TextInput value<=>key mono=true placeholder="64-hex Mycelium public key of that router"
+            if valid_key && key_err == ""
+                Text "✓ 64 lowercase hex: valid" tone=ok size=12
+            for e in existing key e.remote.pubkey max 1
+                Alert ("Adding it " + (admin_only ? "as admin" : "") + " keeps its name and its rules.") title=("This key is known here" + (e.remote.name != "" ? ": " + e.remote.name : "") + (e.admin ? " (an admin)." : " (a peer).")) tone=info
+            if existing.size() == 0
+                Field "Name" error=name_err hint="Fixed once added: it names the router in addresses /<name>/…. Lowercase letters, digits, _ and -."
+                    TextInput value<=>name mono=true placeholder="vast"
+            if !admin_only
+                Field "Role"
+                    Segmented ["peer", "admin"] labels=["Peer: rules below", "Admin: everything"] value<=>role
+                if role == "peer"
+                    Field "May call, one rule per line" hint="service/domain/method. * any text, ? one character, !x excludes. A missing part is *."
+                        TextArea value<=>text rows=4 mono=true placeholder="hero_proc/jobs/*_get"
+            if error != ""
+                LoadError text=error title="The router refused the key" method="hero_router.remoting.access_grant_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            for e in existing key e.remote.pubkey max 1
+                Button (admin_only ? "Make admin" : "Update") tone=primary disabled=busy
+                    on click: emit merge(view=e, admin=(role == "admin"), text=text)
+            if existing.size() == 0
+                Button (admin_only ? "Add as admin" : "Add this key") tone=primary disabled=(!ready)
+                    on click: emit add(key=key_now, name=name_now, admin=(role == "admin"), text=(role == "admin" ? "" : text))
+
+# Name another router as a peer (ROUTER-ACL-R17): naming grants it nothing here.
+component AddRemoteDialog(views: [hero_router/remoting/RemoteView] = [], pubkey: string = "", error: string = "", busy: bool = false)
+    event close()
+    event add(key: string, name: string, label: string, services: string)
+    fn name_problem(n: string) -> string = n == "" ? "" : n != n.lowerAscii() ? "Lowercase only: " + n.lowerAscii() : !n.matches("^[a-z0-9]") ? "Starts with a lowercase letter or a digit." : !n.matches("^[a-z0-9][a-z0-9_.-]*$") ? "Only lowercase letters, digits, _ and -." : (n in ["local", "api", "docs", "js", "python", "mcp", "ui", "web", "admin", "admin0", "ui0", "health", "drops", "static", "mcp-logs"]) ? "This name is reserved by the router: " + n + " names " + (n == "local" ? "this router" : "a surface") + " in every address." : ""
+    state key: string = pubkey
+    state name: string = ""
+    state label: string = ""
+    state services: string = ""
+    let key_now = key.trim()
+    let name_now = name.trim()
+    let valid_key = key_now.matches("^[0-9a-f]{64}$")
+    let existing = views.filter(v, v.remote.pubkey == key_now && v.remote.?sid.hasValue())
+    let name_err = name_problem(name_now)
+    let key_err = key_now != "" && !valid_key ? "A key is 64 lowercase hex characters." : existing.size() > 0 ? "This key already has a row, named " + existing.map(v, v.remote.name).first().orValue("") + ": open it instead." : ""
+    let ready = valid_key && existing.size() == 0 && name_now != "" && name_err == "" && !busy
+    Modal "Add a peer" open=true width=560
+        on close: emit close()
+        Column gap=3
+            Note "Naming a router lets this one call it under /<name>/; it grants it nothing here."
+            Field "Public key (64 hex)" error=key_err
+                TextInput value<=>key mono=true placeholder="64-hex Mycelium public key of that router"
+            Field "Name" error=name_err hint="Fixed once added: it names the router in addresses. Lowercase letters, digits, _ and -."
+                TextInput value<=>name mono=true placeholder="vast"
+            Field "Label (optional)"
+                TextInput value<=>label placeholder="Vast Box"
+            Field "Services (optional)" hint="Comma-separated. Empty means every service it grants us."
+                TextInput value<=>services mono=true
+            if error != ""
+                LoadError text=error title="The router refused the peer" method="hero_router.remoting.remote_router_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Add this peer" tone=primary disabled=(!ready)
+                on click: emit add(key=key_now, name=name_now, label=label.trim(), services=services)
+
+# Name a key seen in Usage (ROUTER-ACL-R42): a row with a name and no rights.
+component NameKeyDialog(pubkey: string, error: string = "", busy: bool = false)
+    event close()
+    event save(name: string)
+    fn name_problem(n: string) -> string = n == "" ? "" : n != n.lowerAscii() ? "Lowercase only: " + n.lowerAscii() : !n.matches("^[a-z0-9][a-z0-9_.-]*$") ? "Lowercase letters, digits, _ and -, starting with a letter or digit." : (n in ["local", "api", "docs", "js", "python", "mcp", "ui", "web", "admin", "admin0", "ui0", "health", "drops", "static", "mcp-logs"]) ? "This name is reserved by the router." : ""
+    state name: string = ""
+    let err = name_problem(name.trim())
+    Modal "Name this key" open=true width=520
+        on close: emit close()
+        Column gap=3
+            Row gap=2 align=center
+                Text "Key" tone=mut
+                ShortId pubkey keep=20
+            Note "The key gets a row with this name and no rights: it may call nothing more than before."
+            Field "Name" error=err
+                TextInput value<=>name mono=true placeholder="ops_laptop"
+            if error != ""
+                LoadError text=error title="The router refused the name" method="hero_router.remoting.remote_router_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Name it" tone=primary disabled=(name.trim() == "" || err != "" || busy)
+                on click: emit save(name=name.trim())
+
+# The rules of one key, one per line, checked as typed, with a test of a call
+# against the rules as typed and the router's own verdict on the saved ones
+# (ROUTER-ACL-R12…R15). `text` is the draft, edited in the TextArea the caller
+# draws above it (RulesArea).
+component RulesEditor(pubkey: string, text: string, admin: bool = false)
+    fn star(s: string) -> string = s == "" ? "*" : s
+    fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+    fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+    fn part_s(line: string) -> string = star(nth(cut(line), 0))
+    fn part_d(line: string) -> string = star(nth(cut(line), 1))
+    fn part_m(line: string) -> string = cut(line).size() > 2 ? star(cut(line).slice(2, cut(line).size()).join("/")) : "*"
+    fn norm(line: string) -> string = part_s(line) + "/" + part_d(line) + "/" + part_m(line)
+    fn rx(g: string) -> string = "^" + g.replace("\\", "\\\\").replace(".", "\\.").replace("+", "\\+").replace("(", "\\(").replace(")", "\\)").replace("[", "\\[").replace("]", "\\]").replace("^", "\\^").replace("$", "\\$").replace("|", "\\|").replace("*", ".*").replace("?", ".") + "$"
+    fn glob(g: string, s: string) -> bool = s.lowerAscii().matches(rx(g.lowerAscii()))
+    fn items(expr: string) -> [string] = expr.split(",").map(p, p.trim()).filter(p, p != "")
+    fn passes(expr: string, s: string) -> bool = items(expr).filter(p, p.startsWith("!")).all(p, !glob(p.substring(1), s)) && (items(expr).filter(p, !p.startsWith("!")).size() == 0 || items(expr).filter(p, !p.startsWith("!")).exists(p, glob(p, s)))
+    fn hits(rule: string, call: string) -> bool = passes(part_s(rule), part_s(call)) && passes(part_d(rule), part_d(call)) && passes(part_m(rule), part_m(call))
+    fn part_ok(p: string) -> bool = p.matches("^!?[A-Za-z0-9_.*?-]+(,!?[A-Za-z0-9_.*?-]+)*$")
+    fn problem(l: string) -> string = cut(l).size() > 3 ? "more than three parts: a rule is service/domain/method" : !cut(l).all(p, part_ok(p)) ? "a part is a comma-separated list of names, * or ?, each may start with !" : ""
+    fn caution(l: string) -> string = cut(l).size() == 1 ? "no domain or method part; it is read as " + norm(l) + " (the whole service)" : cut(l).size() == 2 ? "no method part; it is read as " + norm(l) + " (any method)" : part_s(l) == "*" && part_d(l) == "*" && part_m(l) == "*" ? "grants every service here, writes too" : part_d(l) == "*" && part_m(l) == "*" ? "grants the whole of " + part_s(l) + ", write methods too" : ""
+    fn closed(call: string) -> bool = part_s(call) == "hero_router" && (part_d(call) in ["remoting", "sshkeys", "mycelium"])
+    state probe: string = ""
+    let lines = text.split("\n").map(l, l.trim())
+    let numbered = lines.map(l, l).filter(l, l != "")
+    let checks = lines.filter(l, l != "").map(l, {line=l, problem=problem(l), caution=caution(l)})
+    let bad_lines = checks.filter(c, c.problem != "").map(c, c.line)
+    let good = checks.filter(c, c.problem == "").map(c, norm(c.line))
+    let call = probe.trim()
+    let first_hit = good.filter(l, hits(l, call)).first().orValue("")
+    let hit_no = good.filter(l, hits(l, call)).size()
+    query verdict = hero_router.remoting.access_check(req=(part_m(call) == "*" ? {pubkey=pubkey, service=part_s(call), domain=part_d(call)} : {pubkey=pubkey, service=part_s(call), domain=part_d(call), method=part_m(call)}))
+        remote
+        when call != "" && pubkey != "" && cut(call).size() >= 2
+    Column gap=2
+        if admin
+            Alert "An admin may do everything: its rules are kept, and count again once it is a peer." tone=info
+        if size(checks) > 0
+            Column gap=1
+                for i, c in checks key string(i) + c.line max 40
+                    Row gap=2 align=center
+                        Text string(i + 1) tone=faint size=14 mono=true
+                        Text c.line mono=true size=14
+                        if c.problem != ""
+                            Pill "✗ error" tone=danger
+                        elif c.caution != ""
+                            Pill "! check" tone=warning
+                        else
+                            Pill "✓ ok" tone=success
+                for i, c in checks.filter(x, x.problem != "" || x.caution != "") key "n" + string(i) + c.line max 40
+                    Text ("Line " + c.line + ": " + (c.problem != "" ? c.problem : c.caution)) size=14 tone=(c.problem != "" ? "danger" : "warn")
+        Note "* any text, ? one character, !x excludes; each part is a comma-separated list; a missing part is *. This router's own remoting, sshkeys and mycelium domains stay closed to peers."
+        TextInput value<=>probe mono=true placeholder="hero_proc/jobs/job_list" label="Test a call against the rules as typed (not saved yet)"
+        if call != ""
+            Column gap=1
+                if admin
+                    Row gap=2 align=center
+                        Pill "allowed" tone=success
+                        Text "As typed: an admin may call everything." tone=mut size=14
+                elif closed(call)
+                    Row gap=2 align=center
+                        Pill "refused" tone=danger
+                        Text ("As typed: " + part_s(call) + "/" + part_d(call) + " is this router's own admin domain, closed to peers whatever the rules say.") tone=mut size=14
+                elif first_hit != ""
+                    Row gap=2 align=center
+                        Pill "allowed" tone=success
+                        Text ("As typed: rule " + first_hit + " allows " + part_m(call)) tone=mut size=14
+                else
+                    Row gap=2 align=center
+                        Pill "refused" tone=danger
+                        Text ("As typed: no rule matches " + part_m(call) + (size(good) > 0 ? " (rules: " + good.join(", ") + ")" : "")) tone=mut size=14
+                if verdict.?value.hasValue()
+                    Row gap=2 align=center
+                        Text "As saved, the router's gate:" tone=mut size=12
+                        Pill (verdict.?value.?allowed.orValue(false) ? "allowed" : "refused") tone=(verdict.?value.?allowed.orValue(false) ? "success" : "danger")
+                        Text verdict.?value.?reason.orValue("") tone=mut size=14
+                LoadError of=verdict title="Could not ask the gate" method="hero_router.remoting.access_check"
+
+# The rules of one key in a dialog: Grant… from a refusal, with the refused
+# target filled in (ROUTER-ACL-R29). Cancel saves nothing.
+component RulesDialog(title: string, pubkey: string, rules: string, offered: string = "", admin: bool = false, error: string = "", busy: bool = false)
+    event close()
+    event save(text: string)
+    state text: string = (offered == "" ? rules : (rules == "" ? offered : rules + "\n" + offered))
+    Modal title open=true width=640
+        on close: emit close()
+        Column gap=3
+            if offered != ""
+                Note ("The refused target " + offered + " is added as the last line. Save grants it; Cancel saves nothing.")
+            Field "May call, one rule per line: service/domain/method"
+                TextArea value<=>text rows=5 mono=true placeholder="hero_proc/jobs/*_get"
+            RulesEditor pubkey=pubkey admin=admin text=text
+            if error != ""
+                LoadError text=error title="The router refused the rules" method="hero_router.remoting.access_grant_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Save rules" tone=primary disabled=busy
+                on click: emit save(text=text)
+
+# What a peer lets this router do there, from its last answer to access_mine
+# (ROUTER-ACL-R21): the role, the rules, and service/domain/methods per target.
+component GrantedTable(v: hero_router/remoting/RemoteView, max_rows: int = 12)
+    fn star(s: string) -> string = s == "" ? "*" : s
+    let known = v.?state.?granted.hasValue()
+    let lines = v.?state.?granted.?rules.orValue([]).map(r, star(r.service) + "/" + star(r.domain) + "/" + star(r.method))
+    let reach = v.?state.?granted.?services.orValue([]).map(s, s.?domains.orValue([]).map(d, {id=s.?service.orValue("") + "/" + d.?domain.orValue(""), service=s.?service.orValue(""), domain=d.?domain.orValue(""), methods=d.?methods.orValue([]).join(", ")})).flatten()
+    let role = string(v.?state.?granted.?role.orValue("stranger"))
+    Column gap=2
+        if known
+            Text ("role there: " + role + " · " + string(v.?state.?granted.?services.orValue([]).size()) + " services" + (size(lines) > 0 ? " · rules " + lines.join(", ") : "")) weight=medium
+            Table reach.slice(0, size(reach) < max_rows ? size(reach) : max_rows) as x key=x.id search=false page_size=0
+                Col "Service"
+                    Text x.service mono=true size=14
+                Col "Domain"
+                    Text x.domain mono=true size=14
+                Col "Methods"
+                    Text x.methods tone=mut size=14
+                empty
+                    Text "It grants us nothing there." tone=mut
+            if size(reach) > max_rows
+                Text ("… " + string(size(reach) - max_rows) + " more") tone=mut size=14
+        else
+            Text ("Unknown: that router never told us" + (v.?state.?reachable.orValue(false) ? ". It answers but has no access report: update that router." : ", because it did not answer.")) tone=mut
+
+# Failed calls to one peer over 48 h, the access refresh failures apart
+# (ROUTER-ACL-R19, R41): every failure of hero_router/remoting/access_mine is
+# the periodic refresh, counted as expected; the figure is the others.
+component PeerErrors(pubkey: string)
+    event click()
+    query detail = hero_router.usage.usage_detail(q={pubkey=pubkey, direction="out"})
+        remote
+    let targets = detail.?value.?targets.orValue([])
+    let failed = math.sum(targets.filter(t, t.?target.orValue("") != "hero_router/remoting/access_mine").map(t, t.counters.errors + t.counters.denied) + [0])
+    let expected = math.sum(targets.filter(t, t.?target.orValue("") == "hero_router/remoting/access_mine").map(t, t.counters.errors + t.counters.denied) + [0])
+    El tag="button" class="ib" label=("Failed calls to this peer: " + string(failed)) style="display:flex;flex-direction:column;align-items:flex-end;background:none;border:0;cursor:pointer;padding:0"
+        on click: emit click()
+        if detail.loading && !detail.?value.hasValue()
+            Text "…" tone=faint
+        else
+            Text string(failed) tone=(failed > 0 ? "danger" : "text")
+            if expected > 0
+                El (string(expected) + " expected") tag="span" style="font-size:12px;white-space:nowrap;color:var(--faint)"
+
+# Reachable with its round trip, or unreachable since when (ROUTER-ACL-R16,
+# UI-R14): the word and a dot, never colour alone. "Since" is the router's
+# own `unreachable_since` (RemoteState), the first failed refresh in a row.
+component PeerStatus(v: hero_router/remoting/RemoteView, asking: bool = false)
+    let down_at = v.?state.?unreachable_since.orValue(0)
+    let gone = int(ui.now) - down_at
+    let since = down_at == 0 ? "" : gone >= 86400 ? " since " + string(gone / 86400) + " d" : gone >= 3600 ? " since " + string(gone / 3600) + " h" : gone >= 60 ? " since " + string(gone / 60) + " min" : " since under 1 min"
+    Row gap=1 align=center
+        if asking
+            Spinner "asking…"
+        elif v.?state.?reachable.orValue(false)
+            Pill ("reachable · " + string(v.?state.?rtt_ms.orValue(0)) + " ms") tone=success
+        elif v.?state.hasValue()
+            El tag="span" title=v.?state.?error.orValue("")
+                Pill ("unreachable" + since) tone=danger
+        else
+            Pill "never asked" tone=neutral

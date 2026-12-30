@@ -1,0 +1,127 @@
+# hero_router.aimodels — chat, resolve, test, call log & catalog args/results
+
+# Benchmark settings for ai_model_test (paid calls)
+AiModelTestArgs = {
+  model:         str  # AiModel.name
+  provider:      str  # ""=every route
+  samples:       u32  # 0=3; max 10
+  prompt_tokens: u32  # 0=4000; max 100000
+  output_tokens: u32  # 0=400; max 8000
+}
+
+# Which alias/model to resolve and whether to benchmark first
+AiResolveArgs = {
+  name:      str   # AiAlias or AiModel name
+  test:      bool  # true=run ai_model_test on untested/stale/error (SLOW, admin)
+  max_age_s: u32   # s; 0=86400
+}
+
+# pass=meets alias bounds, fail=too slow or failing, untested=no data, stale=data older than max_age_s, error=last test errored
+AiCandidateVerdict = "pass" | "fail" | "untested" | "stale" | "error"
+
+# where the numbers come from: live=recent real calls, benchmark=ai_model_test, mixed=both
+AiVerdictSource = "live" | "benchmark" | "mixed"
+
+# One route (model or model@provider) considered for an alias with its verdict
+AiCandidate = {
+  route:             str                 # "<model>" or "<model>@<provider>"
+  model:             str
+  provider:          str                 # ""=unpinned
+  verdict:           AiCandidateVerdict  # pass/fail against alias bounds
+  reason:            str                 # ""=pass
+  source?:           AiVerdictSource     # ?=none
+  benchmark_at?:     otime               # when the benchmark ran
+  latency_ms:        u32                 # ms (live if >=3 samples else fresh bench); 0=none
+  throughput_prompt: u32                 # tok/s; 0=none
+  throughput_output: u32                 # tok/s (completion only); 0=none
+  sticky:            str                 # preferred upstream tag for prompt cache; ""=none
+}
+
+# Result of ai_resolve
+AiResolution = {
+  name:       str
+  alias:      bool           # false=single model
+  chain:      [str]          # failover order (pass→untested/stale→fail→error; outage last; disabled omitted)
+  candidates: [AiCandidate]  # alias/provider order
+}
+
+# Chat request: alias/model, messages and sampling options
+AiChatArgs = {
+  name:          str              # AiAlias or AiModel name
+  messages:      [AiChatMessage]  # min 1
+  max_tokens:    u32              # 0=unlimited
+  temperature:   f64              # 0=deterministic
+  json:          bool             # JSON object mode (schema wins if set)
+  call_id:       str              # ""=auto; max 64 [A-Za-z0-9_-]; set before ai_chat_follow
+  top_p:         f64              # 0=model default
+  thinking:      str              # ""=default | "off" | "low" | "medium" | "high"
+  body:          str              # JSON object merged into provider request; ""=none
+  timeout_s:     u32              # s per attempt; 0=600 (60s TTFT/inter-token stall failover)
+  schema:        str              # JSON schema {"name":..., "schema":{...}}; ""=none
+  tools:         [AiTool]         # functions the model may call
+  tool_choice:   str              # "" | "auto" | "none" | "required" | <tool_name>
+  stop?:         [str]            # max 16
+  top_k?:        u32              # ?/0=model default
+  context_name?: str              # caller label; ?=untagged
+  context_path?: str              # ?=untagged
+}
+
+# Chat answer with the call record
+AiChatResult = {
+  call:          AiCallRecord  # call record with tokens, cost and attempts
+  text:          str           # "" if tool_calls only or failure
+  tool_calls:    [AiToolCall]  # calls the model wants executed
+  reasoning:     str           # ""=none
+  finish_reason: str           # "stop" | "length" | "tool_calls" | "content_filter" | ""
+  citations:     [AiCitation]  # sources, if the provider reports them
+}
+
+# Filters for call log queries
+AiCallListArgs = {
+  name:    str           # alias/model filter; ""=all
+  model:   str           # model or "<model>@<provider>"; ""=all
+  limit:   u32           # 0=100 (ignored by count/totals)
+  offset?: u32           # ?=0 (ignored by count/totals)
+  status?: AiCallStatus  # ?=all
+  since?:  otime         # ?=any (5000-row log cap)
+  caller?: str           # ?/""=all
+}
+
+# Cost of one alias or model
+AiCostShare = {
+  name:     str
+  cost_usd: f64  # USD
+}
+
+# Aggregates over the filtered call log
+AiCallTotals = {
+  calls:           u64            # matching calls
+  failed:          u64            # calls with status failed
+  input_tokens:    u64            # tokens
+  output_tokens:   u64            # tokens
+  cached_tokens:   u64            # tokens served from prompt cache
+  cost_usd:        f64            # USD
+  top_cost:        [AiCostShare]  # top 2 with cost > 0
+  ttft_median_ms:  u32            # ms; 0=none
+  total_median_ms: u32            # ms; 0=none
+}
+
+# One externally measured call, fed into the live health window
+AiCallReportArgs = {
+  route:         str  # "<model>" or "<model>@<provider>"
+  ok:            bool
+  error:         str  # "" when ok
+  input_tokens:  u32  # 0=unknown
+  output_tokens: u32  # 0=unknown
+  cached_tokens: u32  # 0=none/unknown
+  upstream:      str  # reported provider (updates sticky); ""=unreported
+  ttft_ms:       u32  # ms; 0=non-streamed
+  total_ms:      u32  # ms; 0=unknown
+}
+
+# Create a model profile from a catalog entry
+AiCatalogAddArgs = {
+  connection: str  # AiConnection.name
+  id:         str  # AiCatalogModel.id (must be usable)
+  name:       str  # ""=auto from id
+}

@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "person_hero_activate"
+title  = "Activate a person's Hero with the approval of its key"
+line   = "Activate a person's Hero with an approval of its key: the certificate the person's master made for the enrollment person_hero_start gave back"

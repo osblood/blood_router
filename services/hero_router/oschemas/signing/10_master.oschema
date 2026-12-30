@@ -1,0 +1,112 @@
+# hero_router.signing — OpenPGP master identities & trusted remote masters
+
+# Argon2id parameters and unlock window for a master secret
+UnlockPolicy = {
+  kdf_memory_kib:   u32   # Argon2id KiB (default 65536)
+  kdf_iterations:   u32   # Argon2id iterations (default 3, >=1)
+  kdf_parallelism:  u32   # Argon2id lanes (default 4)
+  default_ttl_secs: u32   # s (default 300)
+  max_ttl_secs:     u32   # s ceiling (default 900)
+  require_presence: bool  # OS presence (Touch ID / PIN)
+}
+
+# An OpenPGP master identity held on this box (full detail)
+MasterIdentity = {
+  id:                  str    # SmartId string
+  profile_ids:         [str]  # policy profiles bound to it
+  public_fingerprint:  str    # 40-hex
+  status:              MasterStatus
+  user_ids:            [str]  # "Name <email>"
+  has_unlocked_secret: bool   # true=unlocked now
+  unlock_ttl_secs:     u32    # s remaining; 0=locked
+  created_at:          str    # RFC-3339
+}
+
+# List row of a master identity
+MasterSummary = {
+  id:                 str           # master id
+  public_fingerprint: str           # 40-hex
+  status:             MasterStatus  # lifecycle status
+  label:              str           # ""=none
+  unlocked:           bool          # true=unlocked now
+}
+
+# New master from a random key
+MasterCreateParams = {
+  label:      str           # display name
+  user_ids:   [str]         # "Name <email>"
+  passphrase: str           # secret; never logged
+  kdf:        UnlockPolicy  # passphrase hardening parameters
+}
+
+# A master from a BIP39 phrase: same phrase -> same key, fingerprint and id on
+# every machine (fixed creation time; own SLIP-10 path m/13'/0'/0').
+MasterCreated = {
+  id:       str  # master id (fingerprint, uppercase)
+  mnemonic: str  # 12 words, returned ONCE and never stored; never logged
+}
+
+# Restore a master from its 12-word BIP39 phrase
+MasterImportMnemonicParams = {
+  label:      str           # display name
+  user_ids:   [str]         # "Name <email>"
+  mnemonic:   str           # pasted BIP39 phrase; never logged
+  passphrase: str           # protects it on this machine; never logged
+  kdf:        UnlockPolicy  # passphrase hardening parameters
+}
+
+# Open the administration window of a master
+MasterUnlockParams = {
+  id:         str  # master id
+  passphrase: str  # secret; never logged
+  ttl_secs:   u32  # s; 0=default 300; clamped to UnlockPolicy.max_ttl_secs
+  reason:     str  # audited
+}
+
+# Export a master as an encrypted envelope string
+MasterExportParams = {
+  id:         str  # master id
+  secret:     str  # envelope secret (>=12 chars); never logged
+  passphrase: str  # needed only when locked; ""=unlocked
+}
+
+# Import a master from an exported envelope string
+MasterImportParams = {
+  envelope_b64: str  # base64 encrypted envelope
+  secret:       str  # never logged
+}
+
+# Export a master to a .hero-master file
+MasterExportFileParams = {
+  id:     str  # master id
+  secret: str  # >=12 chars; never logged
+  dir:    str  # ""=~/Downloads
+}
+
+# Import a master from a .hero-master file
+MasterImportFileParams = {
+  dir:    str  # ""=~/Downloads
+  file:   str  # filename from master_import_list
+  secret: str  # never logged
+}
+
+# Where to look for .hero-master files
+MasterImportListParams = {
+  dir: str  # ""=~/Downloads
+}
+
+# A trusted master of another person, known by public certificate only
+RemoteMaster = {
+  fingerprint:   str  # 40-hex lowercase
+  label:         str  # ""=none
+  certificate:   str  # armored OpenPGP public cert
+  added_at:      str  # RFC-3339
+  router_pubkey: str  # 64-hex; ""=unknown
+}
+
+# Trust a remote master
+RemoteMasterAddParams = {
+  label:         str  # display name
+  certificate:   str  # public armored cert (secret refused)
+  router_pubkey: str  # 64-hex; ""=keep stored
+}

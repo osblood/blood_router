@@ -1,0 +1,116 @@
+# hero_router.mycelium — embedded mycelium bus status, runtime config & diagnostics
+
+# embedded=router runs the mycelium node, off=no bus
+MyceliumMode = "embedded" | "off"
+
+# Runtime config of the embedded mycelium node
+MyceliumConfig = {
+  mode:               MyceliumMode  # default "embedded"
+  peers:              [str]         # replaces bootstrap list; []=ThreeFold bootstrap peers
+  extra_peers:        [str]         # dialled in addition to peers/bootstrap
+  tcp_port:           u32           # 0=kernel picks once and persists
+  reply_timeout_secs: u64           # s outbound RPC reply timeout (default 600)
+  push_timeout_secs:  u64           # s outbound message retry window (default 60)
+  max_body_bytes:     u64           # bytes; >cap→413 (default 2097152)
+  discovery:          bool          # LAN multicast discovery (default false)
+}
+
+# Bus node state
+MyceliumStatus = {
+  enabled:      bool  # true=node running
+  node_pubkey?: str   # 64-hex; ?=disabled
+  node_subnet?: str   # /64; ?=disabled
+  node_ip?:     str   # 400::/7; ?=disabled
+  peer_count:   u32   # peers connected now
+  listen_port?: u32   # underlay TCP port the node listens on, for a router on this host to peer over loopback; ?=disabled
+}
+
+# static=configured, discovered=LAN multicast, inbound=dialled us
+MyceliumPeerType = "static" | "discovered" | "inbound"
+
+# alive=link up, connecting=dialling, dead=down
+MyceliumPeerState = "alive" | "connecting" | "dead"
+
+# One mycelium peer link
+MyceliumPeer = {
+  endpoint:        str                # display form, e.g. "Tcp 1.2.3.4:9651"
+  peer_type:       MyceliumPeerType   # how found
+  state:           MyceliumPeerState  # link state
+  tx_bytes:        u64                # bytes sent
+  rx_bytes:        u64                # bytes received
+  discovered_secs: u64                # age in s
+  connected_secs?: u64                # age in s; ?=never
+}
+
+# Target of an end-to-end bus reachability test
+NetTestRequest = {
+  destination:   str       # 64-hex pubkey or IPv6 of another hero_router
+  payload_bytes: u32 = 64  # bytes; 1..max_body_bytes
+}
+
+# Outcome of net_test
+NetTestResult = {
+  destination:      str   # tested peer
+  reachable:        bool  # false=see error
+  rtt_ms?:          u64   # ms
+  payload_bytes?:   u32   # bytes
+  throughput_mbps?: f64   # Mbps
+  error?:           str   # ?=ok
+}
+
+# One Babel route to a subnet
+MyceliumRoute = {
+  subnet:       str   # destination subnet
+  pubkey:       str   # 64-hex origin key
+  router_id:    str   # Babel router id
+  next_hop:     str   # neighbour to forward to
+  metric:       u32   # 65535=retracted
+  link_cost:    u32   # ms RTT
+  seqno:        u32   # Babel sequence number
+  selected:     bool  # true=chosen route
+  feasible:     bool  # true=meets Babel feasibility condition
+  fd_seqno:     u32   # feasibility distance seqno
+  fd_metric:    u32   # 65535=∞
+  fd_known:     bool  # true=feasibility distance recorded
+  expires_secs: u64   # s
+  age_secs:     u64   # s
+}
+
+# Pending Babel sequence-number request (diagnostic)
+MyceliumSeqnoRequest = {
+  subnet:         str   # subnet it asks about
+  pubkey:         str   # 64-hex origin key
+  seqno:          u32   # requested seqno
+  local:          bool  # true=originated here
+  sources:        u32   # neighbours that asked
+  targets:        u32   # neighbours forwarded to
+  age_secs:       u64   # s
+  last_sent_secs: u64   # s
+  resends_left:   u32   # retries remaining
+  given_up:       bool  # true=abandoned
+  given_up_secs:  u64   # s
+}
+
+# Routing table with pending queries (diagnostic)
+MyceliumRouteTable = {
+  routes:         [MyceliumRoute]         # all routes
+  queried:        [str]                   # subnets with a route query in flight
+  seqno_requests: [MyceliumSeqnoRequest]  # pending sequence-number requests
+}
+
+service Mycelium {
+  version:     "0.1.0"
+  description: "Embedded mycelium bus transport status, config, and diagnostics."
+
+  node_status()                      -> MyceliumStatus  # bus node on/off, pubkey, overlay address, peer count
+  node_enable()                      -> MyceliumStatus  # admin; sets mode="embedded"
+  node_disable()                     -> MyceliumStatus  # admin; sets mode="off" + restarts router
+  config_get()                       -> MyceliumConfig  # current transport config
+  config_set(config: MyceliumConfig) -> MyceliumStatus  # admin; restarts router (~0.5s) if running
+
+  peer_list()                        -> [MyceliumPeer]      # [] if disabled
+  echo(payload: str)                 -> str                 # returns payload unchanged
+  net_test(req: NetTestRequest)      -> NetTestResult       # SLOW; failures in result
+  route_list()                       -> MyceliumRouteTable  # empty if disabled
+  address_resolve(ip: str)           -> str                 # 64-hex owner pubkey for 400::/7 IPv6
+}

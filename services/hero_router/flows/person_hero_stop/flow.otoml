@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "person_hero_stop"
+title  = "Remove a person's Hero"
+line   = "Remove a person's Hero: the container hero_router's deployer started for them with person_hero_start"

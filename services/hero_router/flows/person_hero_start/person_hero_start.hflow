@@ -1,0 +1,537 @@
+# Start a person's Hero: a container on this box's engine, from the shared
+# hero_os_core image with no volume, made a node of this router by the deployer
+# (`p_<first 8 hex of the person>`), with the person stack on it. Its router key
+# is registered here as the remote of that name, so the person's browser is
+# served from `/<node>/…` under the site's own address. my_metal on it gets this
+# box as its broker; then the person's master (unlocked on this box) approves the
+# signing key the container's own router made (hero_router.signing) as a guest
+# key, for one hour, and the container makes the person an admin user of its router: it
+# acts as the person towards other Heroes through users.user_connect_out.
+#
+# A running Hero is kept. A node that is ready, holds a live approved key of the
+# person and has them as admin user is handed back as it is (route `have`). A
+# node whose router answers but holds no such key, or any answering node when
+# `again` is set, is renewed in place (route `renew`): nothing is stopped, the
+# node enrolls a new guest key beside the ones it holds and it is approved and
+# installed as for a new node; `started` is false. Only a node that is missing
+# or whose router does not answer is removed and made again (route `make`,
+# `started` true). A sign-in runs this (the service that signs the person in, on
+# this box's hero_reflex); person_hero_stop removes it.
+#
+# The person's master in their browser instead of on this box: start with
+# approve=false and the person's public certificate. The node makes its
+# working key (asking for the guest mark) and the run gives back its
+# enrollment and an expiry one hour ahead; the browser approves it as a guest
+# key with the master (hero_signing_web's approve_enrollment), and person_hero_activate (person_hero_activate.hflow) installs that approval on the node
+# and makes the person its admin user. Until then the node is not ready. The
+# same holds for a renewed node: the run gives back the new key's enrollment.
+flow person_hero_start "Start a person's Hero"
+folder hero_router
+on_failure fail_fast
+
+# The person: their master's fingerprint, 40 hex (any case).
+input person: string
+# What to deploy on the node: a lab deployment, stored stack or list; '' = none.
+# Default none: hero_os_core carries and starts the person's services
+# (my_metal) at boot.
+input stack: string = ''
+# Approve the node's working key with the person's master and make the person
+# an admin user of its router (the master must be unlocked on this box).
+input approve: bool = true
+# The person's public certificate, when their master is in their browser
+# (approve=false): the node enrolls a working key for it and the run outputs
+# the enrollment for the browser to approve. '' = none.
+input certificate: string = ''
+# The container image to start from; '' = the deployer's default (hero_os_core).
+# `hero_os_minimal:<channel>` is the trimmed one (hero_image core/bases/minimal).
+input image: string = ''
+# false: go on when the deploy run failed only at its verify job (its stack job
+# succeeded). Only matters when `stack` is not ''.
+input strict: bool = true
+# true: make a key to approve even when the node holds a live approved one (a
+# sign-in whose proof is the approval). The node and the keys it holds stay as
+# they are.
+input again: bool = false
+
+# The container node of a person: p_ and the first 8 hex of the fingerprint.
+fn node_of(p: string) -> string = 'p_' + p.substring(0, 8).lowerAscii()
+
+name = node_of(person)
+
+# Is there a node for this person already?
+nodes = hero_router.deployer.deploy_node_list_full()
+mine: [DeployNode] = nodes.filter(n, has(n.name) && n.name == name)
+
+# Its router key, '' when there is none.
+mine_key: string = mine.filter(n, has(n.pubkey)).map(n, n.pubkey).join('')
+
+# Is the node joined and answering?
+up = branch
+    yes: mine.exists(n, n.state == 'ready')
+    no: else
+
+# Does its router answer, and does it hold a live approved key of this person
+# (at least 10 min left) and have the person as admin user? Asked on the node
+# itself.
+probe = person_probe(node=name, person=person, script=probe_script)
+    when up.yes
+
+probed = join up
+    yes: probe.ready
+    no: false
+
+answering = join up
+    yes: probe.answers
+    no: false
+
+# Ready, keyed and bound to this person: hand it back as it is. Answering but
+# not ready, or asked again: a new key on the running node. Neither: made anew.
+route = branch
+    have: probed && !again
+    renew: answering && (!probed || again)
+    make: else
+
+# A running node renewed in place: a new guest key, approved and installed;
+# nothing stopped, the keys it holds kept.
+renewed = node_keys(person=person, name=name, approve=approve, person_cert=certificate)
+    when route.renew
+
+# A node left half made (a failed start, keys never published, a removed
+# container) is cleared first.
+cleared = person_hero_stop(person=person)
+    when route.make
+
+made = start_fresh(person=person, name=name, stack=stack, approve=approve, person_cert=certificate, strict=strict, image=image)
+    when route.make
+    after cleared
+
+# Its router key: the remote this router reaches it as.
+key = join route
+    have: mine_key
+    renew: mine_key
+    make: made.router_key
+
+started = join route
+    have: false
+    renew: false
+    make: true
+
+enrollment_out = join route
+    have: ''
+    renew: renewed.enrollment
+    make: made.enrollment
+
+expires_out = join route
+    have: ''
+    renew: renewed.expires_at
+    make: made.expires_at
+
+# Which way it went: have, renew or make.
+taken = join route
+    have: 'have'
+    renew: 'renew'
+    make: 'make'
+
+output node = name
+output router_key = key
+# true only when a new container was made (route make).
+output started
+output route = taken
+# approve=false with a certificate: the node's enrollment (JSON) and when its
+# approval should run out; '' otherwise.
+output enrollment = enrollment_out
+output expires_at = expires_out
+
+# On the node: prints answers=1 when its router answers on its socket, and
+# ready=1 when its router's signing domain holds an active working key approved
+# by this person (remote:<fingerprint>) with more than 10 minutes left, and the
+# person is an admin user of its router.
+probe_script = """sh
+    set -u
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    rpc() { curl -sS --max-time 30 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' "http://localhost/api/$1/rpc" -d "$2"; }
+    P=$(printf '%s' "$PERSON" | tr 'A-F' 'a-f')
+    now=$(date +%s)
+    list=$(rpc signing "$(jq -nc --arg m "remote:$P" '{jsonrpc:"2.0",id:1,method:"working_list",params:{master_id:$m}}')") || list=""
+    if printf '%s' "$list" | jq -e 'has("result") or has("error")' >/dev/null 2>&1; then echo "answers=1"; fi
+    keys=$(printf '%s' "$list" \
+      | jq -r --argjson now "$now" '[.result[]? | select(.status == "active" and .expires_at != "" and ((.expires_at | sub("[.][0-9]+"; "") | fromdateiso8601) > ($now + 600)))] | length' 2>/dev/null) || keys=0
+    adm=$(rpc users '{"jsonrpc":"2.0","id":1,"method":"user_list_full","params":{}}' \
+      | jq -r --arg p "$P" '[.result[]? | select((.user_key | ascii_downcase) == $p and .admin == true)] | length' 2>/dev/null) || adm=0
+    if [ "${keys:-0}" -gt 0 ] && [ "${adm:-0}" -gt 0 ]; then echo "ready=1"; fi
+    echo "done=1"
+    """
+
+# ── a new node ──────────────────────────────────────────────────────────────
+# node_claim (a ready warm pool node renamed to this person's node name, else a
+# new container on `local`, image hero_os_core), the person stack, the broker
+# row, the keys.
+flow start_fresh
+
+# The person's fingerprint.
+input person: string
+# The node name, p_<8 hex>.
+input name: string
+# The stack to deploy.
+input stack: string
+# Approve and bind the node's keys.
+input approve: bool
+# The person's public certificate when the browser approves ('' = none).
+input person_cert: string
+# The container image; '' = the default.
+input image: string
+# Require the deploy's verify to pass.
+input strict: bool
+
+# A node of the warm pool, renamed to this person's node name: it holds no key
+# of the person yet. One kept ready (PERSON_HERO_POOL) is taken at once; one
+# started when the person asked for their sign-in code (node_warm) may still be
+# on its way, and the claim waits for it. Without either, the container on this
+# box's engine: start, fresh identity, trust, join, verify (one hero_proc run).
+# No image named: the deployer's default hero_os_core.
+added = hero_router.deployer.deploy_node_claim(req={name=name, container=(image != '' ? {name=name, image=image} : {name=name})})
+    timeout 150s
+
+sid: string = has(added.node.sid) ? added.node.sid : ''
+
+# Wait until the bootstrap run has made it a joined node (or failed). A
+# claimed node is ready already.
+nd = hero_router.deployer.deploy_node_get(sid=sid)
+
+loop
+    max 1200
+    delay 250ms
+nd = hero_router.deployer.deploy_node_get(sid=sid)
+until nd.state == 'ready' or nd.state == 'failed'
+
+joined = validate nd.state as 'ready'
+
+# What to deploy: the stack asked for, else what the claim was for and the
+# node does not run yet (a fresh node, or a bare one, when no stocked node of
+# the box's guest pool was ready: a sign-in names no stack).
+claimed_stack: [string] = has(added.stack) ? added.stack : []
+wanted: [string] = has(added.wants) ? added.wants : []
+todo: string = stack != '' ? stack : (size(claimed_stack) > 0 ? '' : wanted.join(','))
+
+# The person stack on it (one run), waited for; none when `todo` is ''.
+route = branch
+    yes: todo != ''
+    no: else
+
+dep = hero_router.deployer.deploy(req={target={nodes=[name]}, stack=todo})
+    when route.yes
+    after joined
+
+waited = person_deploy_wait(record=has(dep.record) ? dep.record : '', strict=strict)
+    when route.yes
+
+deployed = join route
+    yes: waited.state
+    no: 'none'
+
+# This box: my_metal on the node buys from this box's my_broker_metal.
+me = hero_router.remoting.info_get()
+host_key: string = has(me.pubkey) ? me.pubkey : ''
+
+# A pool node got its broker row while it waited.
+brokering = branch
+    yes: !(has(added.brokered) && added.brokered)
+    no: else
+
+broker_run = person_on_node(node=name, label='person_hero:' + name + ':broker', script=broker_script, env={HOST_KEY=host_key})
+    when brokering.yes
+    after deployed, joined
+
+broker = join brokering
+    yes: broker_run
+    no: {lines=['done=1'], status='succeeded'}
+
+# The door's markets: what this box's hero_cloud_marketplace answers on
+# market_door, handed to the node's (market_door_set), so the guest lists those
+# markets and no published one. Nothing to hand without the service here or a
+# market of its own; a pool node got them with its broker row.
+here = hero_router.services.service_list()
+
+door_asks = branch
+    yes: !(has(added.brokered) && added.brokered) && here.exists(s, has(s.service_id) && s.service_id == 'hero_cloud_marketplace')
+    no: else
+
+door_answer = hero_cloud_marketplace.market.market_door()
+    when door_asks.yes
+
+door_value = join door_asks
+    yes: string(door_answer).trim()
+    no: ''
+
+door_route = branch
+    yes: door_value != ''
+    no: else
+
+door_run = person_on_node(node=name, label='person_hero:' + name + ':market_door', script=door_script, env={DOOR=door_value})
+    when door_route.yes
+    after deployed, joined
+
+door = join door_route
+    yes: door_run
+    no: {lines=['done=1'], status='succeeded'}
+
+# ── the keys: approved by the person's master as a guest key, one hour ─────
+# Beside the broker row, not after it: the keys need only the joined node.
+keyed = node_keys(person=person, name=name, approve=approve, person_cert=person_cert)
+    after deployed, joined
+
+router_key: string = has(nd.pubkey) ? nd.pubkey : ''
+
+# On the node: add this box (its router key, under the name the node's router
+# already gives it since the deployer joined it) as my_metal's broker.
+broker_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    rpc() { curl -sS --max-time 30 --unix-socket "$S/$1/rpc.sock" -H 'content-type: application/json' "http://localhost/api/$2/rpc" -d "$3"; }
+    # A fresh container's router may list this box a moment after the join.
+    name=""
+    for _ in $(seq 30); do
+      name=$(rpc hero_router remoting '{"jsonrpc":"2.0","id":1,"method":"remote_router_list_full","params":{}}' | jq -r --arg k "$HOST_KEY" '[.result[]? | select(.pubkey == $k) | .name][0] // empty')
+      [ -n "$name" ] && break
+      sleep 1
+    done
+    [ -n "$name" ] || { echo "this box's key '$HOST_KEY' is not in the node's remoting list: $(rpc hero_router remoting '{"jsonrpc":"2.0","id":1,"method":"remote_router_list_full","params":{}}' | jq -r '[.result[]? | .name] | join(" ")')"; exit 1; }
+    have=$(rpc my_metal brokers '{"jsonrpc":"2.0","id":1,"method":"broker_list","params":{}}' | jq -r --arg k "$HOST_KEY" '[.result[]? | select(.key == $k) | .name][0] // empty')
+    if [ -n "$have" ]; then echo "broker=$have"; echo "done=1"; exit 0; fi
+    out=$(rpc my_metal brokers "$(jq -nc --arg k "$HOST_KEY" --arg n "$name" '{jsonrpc: "2.0", id: 1, method: "broker_add", params: {req: {key: $k, name: $n}}}')")
+    echo "$out" | jq -e .result >/dev/null || { echo "broker_add refused: $out"; exit 1; }
+    echo "broker=$name"
+    echo "role=$(echo "$out" | jq -r .result.role)"
+    echo "done=1"
+    """
+
+# On the node: its hero_cloud_marketplace lists the markets of this box's door
+# (DOOR). A node without the service has none to list: done. The service may
+# still be starting on a fresh node: asked for up to 30 s.
+door_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    req=$(jq -nc --arg v "$DOOR" '{jsonrpc: "2.0", id: 1, method: "market_door_set", params: {value: $v}}')
+    for i in $(seq 30); do
+      out=$(curl -sS --max-time 30 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' http://localhost/local/hero_cloud_marketplace/api/market/rpc -d "$req" 2>&1) || out=""
+      case "$out" in *unknown_service*) echo "markets=none"; echo "done=1"; exit 0;; esac
+      echo "$out" | jq -e .result >/dev/null 2>&1 && break
+      sleep 1
+    done
+    echo "$out" | jq -e .result >/dev/null 2>&1 || { echo "market_door_set refused: $out"; exit 1; }
+    echo "markets=$(echo "$out" | jq -r '[.result[]? | .name] | join(",")')"
+    echo "done=1"
+    """
+
+output router_key
+output stack_run = deployed
+output broker = broker.lines
+output markets = door.lines
+output bound = keyed.bound
+output enrollment = keyed.enrollment
+output expires_at = keyed.expires_at
+
+# ── the keys of a node: a new guest key, approved and installed ───────────
+# For a new node and for a running one renewed in place. The node first drops
+# this person's keys that wait for an approval or have run out (never a live
+# approved one), then enrolls a new key under a name of its own, beside any
+# key it holds: the signer signs with the default while it holds and falls
+# back to the new key after.
+flow node_keys
+
+# The person's fingerprint.
+input person: string
+# The node name, p_<8 hex>.
+input name: string
+# Approve with the person's master on this box and install the approval.
+input approve: bool
+# The person's public certificate when the browser approves ('' = none).
+input person_cert: string
+
+keys = branch
+    yes: approve
+    browser: person_cert != ''
+    no: else
+
+certificate = hero_router.signing.master_certificate(id=person)
+    when keys.yes
+
+enroll = person_on_node(node=name, label='person_hero:' + name + ':enroll', script=enroll_script, env={CERT=certificate, NODE=name, PERSON=person})
+    when keys.yes
+
+enrollment = line_value(enroll.lines, 'enrollment')
+    when keys.yes
+expires_at = line_value(enroll.lines, 'expires_at')
+    when keys.yes
+
+approved = hero_router.signing.working_approve_remote(req={master=person, enrollment=enrollment, expires_at=expires_at, guest=true})
+    when keys.yes
+
+# The master in the browser: only the enrollment, for the browser to approve.
+enroll_b = person_on_node(node=name, label='person_hero:' + name + ':enroll', script=enroll_script, env={CERT=person_cert, NODE=name, PERSON=person})
+    when keys.browser
+
+# The approval installed on the node and the person made its admin user.
+activated = person_hero_activate(person=person, certificate=has(approved.certificate) ? approved.certificate : '')
+    when keys.yes
+
+# The keys are the container router's own (hero_router.signing on the node);
+# nothing is published: the Hero acts as the person towards other Heroes through
+# users.user_connect_out, with the key just approved.
+bound_ok = join keys
+    yes: activated.bound
+    browser: false
+    no: false
+
+enrollment_made = join keys
+    yes: ''
+    browser: line_value(enroll_b.lines, 'enrollment')
+    no: ''
+
+expires_made = join keys
+    yes: ''
+    browser: line_value(enroll_b.lines, 'expires_at')
+    no: ''
+
+# The value of `key=value` in a job's output lines, '' when absent.
+fn line_value(lines: [string], key: string) -> string = lines.filter(l, l.startsWith(key + '=')).map(l, l.substring(size(key) + 1)).join('')
+
+# On the node: revoke this person's keys (remote:<fingerprint>) that wait for
+# an approval or have run out, never a live approved one (a router that refuses
+# the revoke keeps the key: the new key's name is its own either way); then its router's
+# signing domain makes a signing key for the person whose certificate this is,
+# named for the node and the moment, asking to be approved as a guest key;
+# prints the enrollment (one line of JSON), the key's fingerprint and the
+# expiry (one hour ahead: the longest a guest key is approved).
+enroll_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    rpc() { curl -sS --max-time 60 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' http://localhost/api/signing/rpc -d "$1"; }
+    P=$(printf '%s' "$PERSON" | tr 'A-F' 'a-f')
+    now=$(date +%s)
+    old=$(rpc "$(jq -nc --arg m "remote:$P" '{jsonrpc:"2.0",id:1,method:"working_list",params:{master_id:$m}}')" \
+      | jq -r --argjson now "$now" '.result[]? | select(.status == "pending_approval" or .status == "expired" or (.status == "active" and .expires_at != "" and ((.expires_at | sub("[.][0-9]+"; "") | fromdateiso8601) <= $now))) | .id')
+    for id in $old; do
+      out=$(rpc "$(jq -nc --arg i "$id" '{jsonrpc:"2.0",id:1,method:"working_revoke",params:{req:{id:$i,reason:"retired"}}}')")
+      if echo "$out" | jq -e .result >/dev/null; then echo "revoked=$id"; else echo "kept=$id: $(echo "$out" | jq -c '.error.message // .')"; fi
+    done
+    req=$(jq -nc --arg c "$CERT" --arg l "hero $NODE $now" '{jsonrpc: "2.0", id: 1, method: "working_enroll_remote", params: {req: {certificate: $c, label: $l, provider: "", guest: true}}}')
+    out=$(rpc "$req")
+    echo "$out" | jq -e .result >/dev/null || { echo "working_enroll_remote refused: $out"; exit 1; }
+    echo "enrollment=$(echo "$out" | jq -r .result.enrollment | jq -c .)"
+    echo "sign_fingerprint=$(echo "$out" | jq -r '.result.sign_fingerprint // empty')"
+    echo "expires_at=$(date -u -d "@$(( now + 3600 ))" +%Y-%m-%dT%H:%M:%SZ)"
+    echo "done=1"
+    """
+
+output bound = bound_ok
+output enrollment = enrollment_made
+output expires_at = expires_made
+
+# ── run a script on a node, through its router, and wait for it ───────────
+flow person_on_node
+
+# The node (a remote of this router).
+input node: string
+# The job's name in hero_proc.
+input label: string
+# A bash script.
+input script: string
+# Its environment.
+input env: {string: string}
+
+created = hero_proc.jobs.job_create(req={spec={name=label, interpreter='bash', script=script, env=env, target={kind='router', node=node}, timeout_ms=300000}})
+
+# A short poll: a start runs three or four of these in a row, and each one
+# waited a whole poll interval before.
+job = hero_proc.jobs.job_get(sid=created)
+
+loop
+    max 1200
+    delay 250ms
+job = hero_proc.jobs.job_get(sid=created)
+until job.status == 'succeeded' or job.status == 'failed' or job.status == 'cancelled'
+
+# A router job's output reaches this box shortly after its status: read it
+# until the script's last line (`done=1`) is there.
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+
+loop
+    max 100
+    delay 200ms
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+until job.status != 'succeeded' or logs.exists(l, has(l.line) && l.line == 'done=1')
+
+# A job that did not succeed fails here with its cause: hflow has no "fail"
+# step, so the failure is a conversion that cannot succeed, its message the
+# job's status, error and last lines.
+ok = job.status == 'succeeded' ? job.status : string(int('job ' + created + ' ' + string(job.status) + ': ' + (has(job.error) ? job.error : '') + '\n' + lines.join('\n')))
+    after logs
+
+lines: [string] = logs.filter(l, has(l.line)).map(l, l.line)
+
+output lines
+output status = ok
+
+# ── wait for the deploy ─────────────────────────────────────────────────────
+flow person_deploy_wait
+
+# The deploy's record, as `deploy` answered it: the deployer knows whether
+# its run is a hero_proc run on this box or a flow on the node.
+input record: string
+# Require every job, verify included.
+input strict: bool
+
+first = hero_router.deployer.deploy_status(sid=record)
+
+loop
+    max 1800
+    delay 1s
+first = hero_router.deployer.deploy_status(sid=record)
+until first.state == 'succeeded' or first.state == 'failed' or first.state == 'cancelled' or first.state == 'gone'
+
+# Not strict: a node whose stack installed and only its verify failed counts.
+nodes: [NodeDeployState] = has(first.nodes) ? first.nodes : []
+stack_ok = size(nodes) > 0 && !nodes.exists(n, !(n.state == 'ok' || (n.state == 'failed' && ((has(n.job) ? n.job : '') == 'verify' || (has(n.job) ? n.job : '') == 'verify_stack'))))
+verdict = first.state == 'succeeded' || (!strict && stack_ok) ? 'ok' : 'failed'
+
+ok = validate verdict as 'ok'
+
+output state = first.state
+output accepted = ok
+
+# ── ask a node whether it is this person's ───────────────────────────────
+flow person_probe
+
+# The node (a remote of this router).
+input node: string
+# The person's fingerprint.
+input person: string
+# The probe script.
+input script: string
+
+created = hero_proc.jobs.job_create(req={spec={name='person_hero:' + node + ':probe', interpreter='bash', script=script, env={PERSON=person}, target={kind='router', node=node}, timeout_ms=60000}})
+
+job = hero_proc.jobs.job_get(sid=created)
+
+loop
+    max 240
+    delay 250ms
+job = hero_proc.jobs.job_get(sid=created)
+until job.status == 'succeeded' or job.status == 'failed' or job.status == 'cancelled'
+
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=50})
+
+loop
+    max 50
+    delay 200ms
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=50})
+until job.status != 'succeeded' or logs.exists(l, has(l.line) && l.line == 'done=1')
+
+# A failed probe is an answer: not ready, and not answering (the job reaches
+# the node through its router).
+ready = job.status == 'succeeded' && logs.exists(l, has(l.line) && l.line == 'ready=1')
+answers = job.status == 'succeeded' && logs.exists(l, has(l.line) && l.line == 'answers=1')
+
+output ready
+output answers

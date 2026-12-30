@@ -1,0 +1,18 @@
+# hero_router.droppool — PoolInvitation and InvitationAccept
+
+# PoolInvitation [rootobject]
+# Local only; _set refused (created by inbound invite frames).
+PoolInvitation = {
+  pool:     str @index @unique  # pool name
+  from:     str                 # 64-hex sender pool node key
+  by:       str                 # 64-hex inviting admin key
+  info:     PoolInfo            # pool settings offered
+  received: otime               # when received
+  expires:  otime               # invitation expiry
+}
+
+# Accept an invitation and offer storage
+InvitationAccept = {
+  pool:         str  # pool name
+  quota_mbytes: u64  # MiB; 0=index only
+}

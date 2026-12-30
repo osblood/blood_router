@@ -1,0 +1,14 @@
+# hero_router.router — internal KvTable storage types
+
+# Storage format marker (internal)
+RouterMeta = {
+  format:     u32  # 2=single OSIS SQLite per router
+  written_at: i64  # epoch s
+}
+
+# The network drive that is open (internal); its key is a secret
+RouterDrive = {
+  user_key: str    # 40 hex: whose it is
+  port:     u16    # on 127.0.0.1
+  made_at:  otime
+}

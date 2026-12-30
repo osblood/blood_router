@@ -1,0 +1,47 @@
+# hero_router.servicedir — ensure: bring services to the farm's latest build and running
+
+# queued=waiting for a slot, checking=comparing with the farm, building=a farm build for this
+# platform was asked for and is followed, installing=the box's lab installs the build,
+# starting=hero_proc starts it, done, failed, skipped=left as it is (see detail)
+EnsureStep = "queued" | "checking" | "building" | "installing" | "starting" | "done" | "failed" | "skipped"
+
+# Bring every named service to the farm's latest build for this host and start it
+EnsureRequest = {
+  names:            [str]  # service, binary or repo names (bare or owner/repo); non-empty, max 64
+  channel?:         str    # ?/""=the box's HERO_QUALITY_LEVEL (development when unset)
+  profile?:         str    # release | debug: install the farm's newest build of this profile (asked for when missing); ?/""=the release build, a debug one where there is no release one
+  parallel?:        u32    # repos worked on at once; ?/0=4; max 16
+  build_missing?:   bool   # ask the farm to build for this platform when it has no build; ?=true
+  start?:           bool   # start every service once installed or found current; ?=true
+  replace_local?:   bool   # replace a binary built on this box by the farm's; ?=false
+  timeout_s?:       u32    # deadline of the whole job, s; ?/0=3600; max 14400. At it the job is cancelled: an install in progress is stopped, every unfinished item fails as timed out; a farm build goes on on the farm
+}
+
+# Progress and outcome of one name of an ensure job
+EnsureItem = {
+  name:         str               # the name asked for
+  service:      str               # DirEntry.name; ""=unresolved
+  repo:         str               # "<org>/<repo>"; ""=unresolved
+  step:         EnsureStep
+  before?:      FreshnessVerdict  # at the first check; ?=not checked yet
+  after?:       FreshnessVerdict  # at the last check; ?=not rechecked yet
+  commit:       str               # commit the service runs at the end; ""=unknown
+  build_sid:    str               # farm build asked for; ""=none
+  running:      bool              # hero_proc runs it at the end
+  detail:       str               # ""=none; the last thing that happened, or why it failed
+  started_at?:  otime
+  finished_at?: otime
+}
+
+# One ensure job: its phase and every item
+EnsureReport = {
+  job_id:   str           # also a servicedir job: job_lines / job_watch / job_cancel
+  phase:    JobPhase
+  channel:  str
+  platform: str           # this host's platform
+  parallel: u32
+  total:    u32
+  done:     u32           # items done or skipped
+  failed:   u32           # items failed
+  items:    [EnsureItem]  # in request order
+}

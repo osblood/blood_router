@@ -1,0 +1,231 @@
+# Catalog (ROUTER-MCP-S03): the router's own index of every service, domain
+# and method, for itself and each peer it scanned (`catalog`). One row
+# per location with its state, counts, size and scan; the ⋯ menu maintains
+# the index. Below, a location browsed service › domain › method, down to one
+# method's description, schemas and intent sentences. The lists are bounded
+# (25 services, one domain's methods) and filtered here (UI-R04).
+view catalog "Catalog"
+
+import "widgets/frame"
+
+use hero_router.catalog
+use hero_router.remoting
+use hero_router.router
+
+state loc: string = "local" route
+state svc: string = "" route
+state dom: string = "" route
+state m: string = "" route
+state declared: bool = False route
+
+query locs = hero_router.catalog.location_list()
+    remote
+query live = hero_router.catalog.catalog_service_list(loc={location=loc})
+    remote
+query everything = hero_router.catalog.catalog_service_list_all(loc={location=loc})
+    when declared
+    remote
+query doms = hero_router.catalog.catalog_domain_list(svc={location=loc, service=svc})
+    when svc != ""
+    remote
+query methods = hero_router.catalog.catalog_method_list(dom={location=loc, service=svc, domain=dom})
+    when svc != "" && dom != ""
+    remote
+query method = hero_router.catalog.catalog_method_get(m={location=loc, service=svc, domain=dom, method=m})
+    when svc != "" && dom != "" && m != ""
+    remote
+query me = hero_router.router.whoami()
+    remote
+
+# One field per line, for a schema stored on one line.
+fn lines(t: string) -> string = t.contains("\n") ? t : t.replace(",\"", ",\n  \"").replace("{\"", "{\n  \"")
+fn mib(b: int) -> string = b >= 1048576 ? string(double(b * 10 / 1048576) / 10.0) + " MiB" : string(b / 1024) + " KiB"
+
+let peer_viewer = string(me.?value.?role.orValue("box")) == "peer"
+let rows = locs.?value.orValue([])
+let scanned = rows.filter(l, string(l.state) != "empty")
+let here = rows.filter(l, l.?location.orValue("") == loc)
+let here_state = here.map(l, string(l.state)).first().orValue("")
+let live_rows = live.?value.orValue([])
+let all_rows = everything.?value.orValue([])
+let services = declared ? all_rows : live_rows
+let extra = size(all_rows) - size(live_rows)
+let dom_rows = doms.?value.orValue([])
+let method_rows = methods.?value.orValue([])
+
+action rescan(l: string) = call hero_router.catalog.location_rescan(loc={location=l})
+    remote
+    on ok
+        toast ok ("Rescanned " + l + ": generation " + string(result.?generation.orValue(0)) + ", " + string(result.?services.orValue(0)) + " services, " + string(result.?methods.orValue(0)) + " methods")
+        reload locs
+        reload live
+    on err: toast error ("catalog.location_rescan: " + err.message)
+
+action read_repos(l: string) = call hero_router.catalog.location_rescan_repos(loc={location=l})
+    remote
+    on ok
+        toast ok ("Read the repos' oschema for " + l + ": " + string(result.?declared.orValue(0)) + " declared services")
+        reload locs
+    on err: toast error ("catalog.location_rescan_repos: " + err.message)
+
+action forget_repos(l: string) = call hero_router.catalog.location_repos_drop(loc={location=l})
+    remote
+    confirm {title="Forget the repos' index of " + l + "?", effect="The services known only from the repos' schemas leave the catalog of " + l + ". Running services stay; Reading the repos again builds it back.", object=[["Location", l]], verb="Forget"}
+    on ok
+        toast ok ("Forgot the repos' index of " + l)
+        reload locs
+    on err: toast error ("catalog.location_repos_drop: " + err.message)
+
+action drop(l: string, what: string, size_text: string) = call hero_router.catalog.location_drop(loc={location=l})
+    remote
+    confirm {title="Drop the catalog of " + l + "?", effect="The router deletes its index of " + l + " (" + size_text + "). The peer is not touched; a rescan builds the index again.", object=[["Location", what]], verb="Drop catalog", type=l}
+    on ok
+        toast ok ("Dropped the catalog of " + l)
+        reload locs
+    on err: toast error ("catalog.location_drop: " + err.message)
+
+RouterFrame area="mcp" tab="catalog" crumbs=[{label="MCP and catalog", to="mcp"}, {label="Catalog", to=""}]
+    PageHead "Catalog" sub="What every location's services, domains and methods are, indexed by the router"
+    if peer_viewer
+        Note "Rescan and Drop: only admins may change this."
+    LoadError of=locs title="Could not list the catalog's locations" method="hero_router.catalog.location_list" retry=true
+        on retry: reload locs
+    if locs.loading && !locs.?value.hasValue()
+        Skeleton rows=5
+    else
+        Table rows as l key=l.?location.orValue("") page_size=0 search=false selected=loc
+            on select
+                set loc = key
+                set svc = ""
+                set dom = ""
+                set m = ""
+            Col "Location"
+                El l.?location.orValue("") tag="b"
+            Col "State" width="190px" by=string(l.state)
+                if string(l.state) == "empty"
+                    Pill "never scanned" tone=neutral
+                elif l.?error.orValue("") != ""
+                    Tooltip l.?error.orValue("")
+                        Pill "error" tone=danger
+                elif size(l.?skipped.orValue([])) > 0
+                    Tooltip ("Skipped: " + l.?skipped.orValue([]).join(" · "))
+                        Pill (string(l.state) + " · " + string(size(l.?skipped.orValue([]))) + " skipped") tone=warning
+                else
+                    Pill string(l.state) tone=(string(l.state) == "ready" ? "success" : "info")
+            Col "Services" width="80px" align=right by=l.?services.orValue(0)
+                Text (string(l.state) == "empty" ? "—" : string(l.?services.orValue(0)))
+            Col "Domains" width="80px" align=right by=l.?domains.orValue(0)
+                Text (string(l.state) == "empty" ? "—" : string(l.?domains.orValue(0)))
+            Col "Methods" width="80px" align=right by=l.?methods.orValue(0)
+                Text (string(l.state) == "empty" ? "—" : string(l.?methods.orValue(0)))
+            Col "Size" width="90px" align=right by=l.?db_bytes.orValue(0)
+                if string(l.state) == "empty"
+                    Text "—"
+                else
+                    Size l.?db_bytes.orValue(0)
+            Col "Scanned" width="110px" by=l.?scanned_at.orValue("")
+                Time iso=l.?scanned_at.orValue("") never="—"
+            Col "Scan" width="70px" align=right by=l.?scan_ms.orValue(0)
+                if string(l.state) == "empty"
+                    Text "—"
+                else
+                    Duration l.?scan_ms.orValue(0) unit=ms
+            Col "" width="96px" sort=false
+                if string(l.state) == "empty"
+                    Button "Rescan" size=sm disabled=(peer_viewer || rescan.running)
+                        on click: rescan(l=l.?location.orValue(""))
+                else
+                    MenuButton icon="menu" size=sm title=("Actions for location " + l.?location.orValue(""))
+                        menu
+                            MenuItem "Rescan" disabled=peer_viewer
+                                on click: rescan(l=l.?location.orValue(""))
+                            if string(l.kind) == "local"
+                                MenuItem "Read the repos' oschema" disabled=peer_viewer
+                                    on click: read_repos(l=l.?location.orValue(""))
+                                MenuItem "Forget the repos' index…" disabled=peer_viewer
+                                    on click: forget_repos(l=l.?location.orValue(""))
+                            MenuSeparator
+                            MenuItem "Drop…" tone=danger disabled=peer_viewer
+                                on click: drop(l=l.?location.orValue(""), what=l.?location.orValue("") + " · " + string(l.?services.orValue(0)) + " services · " + string(l.?methods.orValue(0)) + " methods", size_text=mib(l.?db_bytes.orValue(0)))
+            empty
+                if !locs.?error.hasValue()
+                    EmptyState "No location in the catalog yet" sub="The router indexes this Hero and each peer it scans. Rescan local fills it now."
+                    Row justify=center
+                        Button "Rescan local" tone=primary disabled=(peer_viewer || rescan.running) busy=rescan.running
+                            on click: rescan(l="local")
+        Text (string(size(scanned)) + " of " + string(size(rows)) + " locations scanned" + (size(rows) > size(scanned) ? " · never scanned: " + rows.filter(l, string(l.state) == "empty").map(l, l.?location.orValue("")).join(", ") : "")) tone=faint size=14
+    Card ("Browse " + loc)
+        Column gap=3
+            if here_state == "empty"
+                Column gap=2 align=center
+                    EmptyState (loc + " has never been scanned")
+                    Button "Rescan" tone=primary disabled=(peer_viewer || rescan.running)
+                        on click: rescan(l=loc)
+            else
+                if here_state == "scanning"
+                    Note "Scanning: what is shown is the previous generation."
+                Checkbox ("Include declared, not running" + (everything.?value.hasValue() ? " (" + string(extra) + ")" : "")) value<=>declared
+                LoadError of=live title=("Could not list the services of " + loc) method="hero_router.catalog.catalog_service_list" retry=true
+                    on retry: reload live
+                Grid columns=3 gap=3 min=220
+                    Column gap=1
+                        Text ("Services " + string(size(services))) weight=bold size=14
+                        Table services as s key=s.?service.orValue("") page_size=12 search=true selected=svc placeholder="Find a service"
+                            on select
+                                set svc = key
+                                set dom = ""
+                                set m = ""
+                            Col "Service"
+                                if s.?live.orValue(true)
+                                    Text s.?service.orValue("")
+                                else
+                                    Text (s.?service.orValue("") + " · not live") tone=faint
+                            empty
+                                Text (live.loading ? "Reading…" : declared ? "No service indexed here." : "No live service indexed here: tick Include declared, or Rescan.") tone=mut size=14
+                    Column gap=1
+                        Text ("Domains " + string(size(dom_rows))) weight=bold size=14
+                        if svc == ""
+                            Text "Pick a service" tone=mut
+                        else
+                            Table dom_rows as d key=d.?domain.orValue("") page_size=12 search=true selected=dom placeholder="Find a domain"
+                                on select
+                                    set dom = key
+                                    set m = ""
+                                Col "Domain"
+                                    Text d.?domain.orValue("")
+                    Column gap=1
+                        Text ("Methods " + string(size(method_rows))) weight=bold size=14
+                        if dom == ""
+                            Text "Pick a domain" tone=mut
+                        else
+                            Table method_rows as x key=x.?method.orValue("") page_size=12 search=true selected=m placeholder="Find a method"
+                                on select: set m = key
+                                Col "Method"
+                                    Text x.?method.orValue("") strike=x.?deprecated.orValue(false)
+    if m != ""
+        Card (dom + "." + m)
+            Column gap=3
+                LoadError of=method title=("Could not read " + svc + " " + dom + "." + m) method="hero_router.catalog.catalog_method_get" retry=true
+                    on retry: reload method
+                if method.loading && !method.?value.hasValue()
+                    Skeleton rows=6
+                Text method.?value.?description.orValue(method.?value.?summary.orValue(""))
+                Text method.?value.?route.orValue("") mono=true tone=mut size=14
+                # The method's intent sentences (ROUTER-CAT-R17), when the service has them.
+                if size(method.?value.?purposes.orValue([])) > 0
+                    Column gap=1
+                        Text "Intent sentences" weight=bold size=12
+                        for p in method.?value.?purposes.orValue([]) key p max 20
+                            Text ("“" + p + "”") tone=mut
+                Grid columns=2 gap=3 min=320
+                    Column gap=1
+                        Text "Input" weight=bold size=12
+                        CodeEditor value=lines(method.?value.?input_schema.orValue("")) lang="json" readonly=true height="220px"
+                    Column gap=1
+                        Text "Output" weight=bold size=12
+                        CodeEditor value=lines(method.?value.?output_schema.orValue("")) lang="json" readonly=true height="220px"
+                Row gap=2
+                    Button "Try in the Playground" tone=primary
+                        on click: go service_playground(name=svc, method=dom + "." + m)
+                    Button ("Docs of " + dom)
+                        on click: go service_docs(name=svc, method=dom + ".")

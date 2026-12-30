@@ -1,0 +1,10 @@
+/// The rules of `deployer` that its schema cannot say. This file is yours: `oschema` made it once.
+///
+/// `fn before(mut x: Self) fails { rpcbin.Fault }` looks at a row before it is written: it refuses
+/// the row, or puts it right. `store.Rules` has the others. Without them a type has only the rules of the schema.
+namespace router.deployer
+
+impl store.Rules for DeployNode {}
+impl store.Rules for DeployPool {}
+impl store.Rules for DeployRecord {}
+impl store.Rules for DeployStack {}

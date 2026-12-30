@@ -1,0 +1,11 @@
+/// The rules of `droppool` that its schema cannot say. This file is yours: `oschema` made it once.
+///
+/// `fn before(mut x: Self) fails { rpcbin.Fault }` looks at a row before it is written: it refuses
+/// the row, or puts it right. `store.Rules` has the others. Without them a type has only the rules of the schema.
+namespace router.droppool
+
+impl store.Rules for KnownPool {}
+impl store.Rules for Member {}
+impl store.Rules for Pool {}
+impl store.Rules for PoolInvitation {}
+impl store.Rules for StoreConfig {}

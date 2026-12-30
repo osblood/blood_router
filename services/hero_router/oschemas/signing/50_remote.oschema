@@ -1,0 +1,71 @@
+# hero_router.signing — remote working-key approval over X25519 + ML-KEM-768 (15m session)
+
+# First message of a remote working-key session (X25519 + ML-KEM-768 initiator)
+RemoteHello = {
+  v:       str  # protocol version tag
+  sid:     str  # hex session id
+  ts:      u64  # epoch s
+  nonce_i: str  # hex
+  e_i:     str  # hex X25519 pubkey
+  ek_i:    str  # base64 ML-KEM-768 encaps key
+}
+
+# Responder reply that completes the key exchange
+RemoteHelloReply = {
+  sid:     str  # hex
+  ts:      u64  # epoch s
+  nonce_r: str  # hex
+  e_r:     str  # hex X25519 pubkey
+  ct_r:    str  # base64 ML-KEM-768 ciphertext
+  conf_r:  str  # hex key confirmation
+}
+
+# Encrypted call or reply inside an established remote session
+RemoteCallMsg = {
+  sid:   str  # hex
+  seq:   u64  # monotonic per direction
+  nonce: str  # 24-byte hex
+  ct:    str  # base64 XChaCha20-Poly1305
+}
+
+# Create a working key on this device to be approved by a remote master
+RemoteDeviceCreateParams = {
+  master_fingerprint: str  # 40-hex master of the approver
+  provider:           str  # KeyProvider name
+  label:              str  # key label
+  tags:               [str]
+  validity_secs:      u32  # s; 0=no expiry
+}
+
+# State of a device-side enrollment
+RemoteDeviceStatus = {
+  working_id: str  # local working key id
+  status:     str  # pending_approval | active | revoked | …
+  sas:        str  # verification code; ""=not sent
+  message:    str
+}
+
+# An enrollment request from a remote device awaiting a decision here
+RemoteIncoming = {
+  id:                 str  # request id
+  peer:               str  # 64-hex router pubkey
+  master_fingerprint: str
+  working_public_key: str  # base64
+  provider:           str  # KeyProvider name
+  label:              str  # requested key label
+  tags:               [str]
+  validity_secs:      u32  # s; 0=no expiry
+  sas:                str  # short authentication string to compare out of band
+  created_at:         str  # RFC-3339
+  status:             str  # pending | approved | refused
+  decided_at:         str  # RFC-3339; ""=pending
+  reason:             str  # ""=none
+}
+
+# Approve or refuse an incoming enrollment
+RemoteDecideParams = {
+  id:      str
+  approve: bool  # false=refuse
+  reason:  str   # audited
+  confirm: bool  # explicit user confirmation
+}

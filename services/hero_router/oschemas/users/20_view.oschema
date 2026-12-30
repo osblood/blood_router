@@ -1,0 +1,68 @@
+# hero_router.users — device connect, caller identity and UserView
+
+# Signed proof that a device belongs to a user key
+UserConnect = {
+  certificate: str  # armored OpenPGP master + bound working subkey
+  statement:   str  # "hero-connect v1\n<device_key>\n<router_key>\n<ts>"
+  signature:   str  # armored detached OpenPGP signature (purpose=connect)
+}
+
+# Result of a connect attempt
+UserConnected = {
+  user_key: str    # 40-hex master fingerprint (lowercase)
+  admitted: bool   # false=valid proof but no User row (removes prior device binding)
+  admin:    bool   # true=user is admin
+  until:    otime  # 0=no expiry or !admitted
+  guest:    bool = false  # true=the proving key is a guest key
+}
+
+# Request to remove one connected device from a user
+UserDeviceRemove = {
+  user_key:   str  # 40-hex master fingerprint (lowercase)
+  router_key: str  # 64-hex mycelium pubkey (lowercase)
+}
+
+# What the router knows about the calling device
+UserMine = {
+  router_key?:     str                    # 64-hex; ?=local box
+  user_key?:       str                    # 40-hex; ?=unknown
+  connected:       bool                   # connected device of a User row
+}
+
+# Who is behind one call the router delivered here
+CallerInfo = {
+  known:           bool                   # false=not a call from outside, or already asked: the service's own
+  router_key?:     str                    # 64-hex source; ?=this box
+  user_key?:       str                    # 40-hex person it acts for; ?=nobody
+  admin:           bool                   # the source has every right here, now
+}
+
+# The call a service asks about
+CallerAsk = {
+  flow:            str                    # its X-Hero-Flow
+  service:         str                    # the asking service, as it is routed
+}
+
+# A service works on for its caller: the source of its next call with this id
+CallerSet = {
+  flow:            str                    # X-Hero-Flow of that call
+  service:         str                    # the service that call goes to
+  router_key:      str                    # 64-hex source, as the router gave it
+  user_key?:       str                    # 40-hex; ?=whoever the key acts for
+}
+
+# A user
+UserView = {
+  user: User
+}
+
+# A browser's pass to a person's guest Hero on this router: the page keeps
+# `token` in the cookie `cookie` with `Path=/<node>`; without it an anonymous
+# visitor's request to /<node>/… is a 404, like an unknown name.
+GuestPass = {
+  person:     str    # 40-hex user_key, upper case
+  node:       str    # p_ + first 8 hex of person, lower case
+  cookie:     str    # cookie name the router reads: hero_guest
+  token:      str    # the cookie's value; opaque, never logged
+  expires_at: otime  # after this the router refuses it; ask again
+}

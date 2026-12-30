@@ -1,0 +1,370 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "servicedir"
+summary = "Declared services catalog, named deployments, service detail/currency, freshness against the build farm, ensure (build, install, start what is not the farm's latest), and start (installs from the build farm what is missing)/stop/restart/delete of services."
+source_hash = "sha256:8d09966f188de2445080c449f3073f284319356a17ee721d288e4e6d39e25633"
+
+purposes = [
+  "Show me all declared services in the catalog",
+  "List the deployments we have",
+  "Pull up the detail page for hero_indexer",
+  "See the freshness of all services against the build farm",
+  "How many catalog services are currently running",
+  "Are any catalog services behind the farm",
+  "Can I see the git currency of all services",
+  "Why does the catalog entry for hero_indexer say failed",
+  "The catalog refresh job is taking too long",
+  "The deployment has unresolved service names",
+  "Ensure all catalog services are at the farm's latest build",
+  "Restart all failed services in the catalog",
+  "What tags do installed services have",
+  "Show active runs for all running services",
+  "deployment status for lab3",
+  "give me the core deps health",
+  "Look up freshness for hero_indexer",
+  "Run the ensure job for hero_indexer and hero_proc",
+  "The CI script needs to check hero_indexer freshness against the farm",
+  "Ensure all services are running and current after deploy",
+]
+
+[[method]]
+name    = "catalog_get"
+summary = "Prefer catalog_page for large catalogs"
+purposes = [
+  "Are there any catalog warnings",
+  "The catalog shows no services, list any manifest warnings",
+  "Include warnings in the catalog output",
+]
+[[method.not_for]]
+text = "one page of the catalog"
+see  = "hero_router.servicedir.catalog_page"
+
+[[method]]
+name    = "catalog_page"
+summary = "Filtered page of declared services with per-state counts"
+purposes = [
+  "Show page 2 of catalog with tag core",
+  "The catalog page filter shows no results",
+  "I need a filtered catalog page by tag",
+]
+[[method.not_for]]
+text = "the whole catalog at once"
+see  = "hero_router.servicedir.catalog_get"
+
+[[method]]
+name    = "entry_get"
+summary = "One declared service by name"
+purposes = [
+  "Get the entry for hero_indexer",
+  "Show the error message for hero_proc",
+  "Look up the entry for hero_proc",
+  "I need the catalog entry for hero_indexer",
+]
+[[method.not_for]]
+text = "git and binary currency"
+see  = "hero_router.servicedir.currency_list"
+
+[[method]]
+name    = "tag_list"
+summary = "Sorted, unique"
+purposes = [
+  "List all tags in the catalog",
+  "Catalog tags: what are they",
+  "Tag list is missing expected tags",
+  "What tags are defined in the catalog",
+  "What tags exist in the service catalog",
+]
+[[method.not_for]]
+text = "services with a tag"
+see  = "hero_router.servicedir.catalog_page"
+
+[[method]]
+name    = "selector_resolve"
+summary = 'Deployment | "all"/"*" | tag | service | repo'
+purposes = [
+  "Resolve selector all",
+  "What services match tag core",
+  "Selector all returns empty list",
+  "I need the services matching selector prod",
+  "Resolve selector deployment lab3",
+]
+[[method.not_for]]
+text = "a named deployment with details"
+see  = "hero_router.servicedir.deployment_get"
+
+[[method]]
+name    = "deployment_list"
+summary = "Triggers background manifest_sync if unresolved"
+purposes = [
+  "List all deployments",
+  "Which deployments exist",
+  "Why is the deployment list empty",
+  "I need the complete deployment list",
+  "Get the deployments from the automation script",
+]
+[[method.not_for]]
+text = "one deployment"
+see  = "hero_router.servicedir.deployment_get"
+
+[[method]]
+name    = "deployment_get"
+summary = "One deployment with its resolved services"
+purposes = [
+  "Full definition of deployment lab3",
+  "Which services does deployment prod contain",
+  "Deployment staging shows unresolved service names",
+  "Show the deployment config for dev",
+  "Retrieve the deployment configuration for prod",
+]
+[[method.not_for]]
+text = "list all deployments"
+see  = "hero_router.servicedir.deployment_list"
+
+[[method]]
+name    = "catalog_refresh"
+summary = "Admin, ASYNC→job_*"
+purposes = [
+  "Refresh the catalog from forge now",
+  "Has the catalog refresh finished",
+  "The catalog is stale it needs a refresh",
+  "Sync the catalog with the forge",
+  "Update the catalog from the forge",
+]
+[[method.not_for]]
+text = "rescan live service sockets"
+see  = "hero_router.services.discovery_scan"
+[[method.not_for]]
+text = "the current catalog"
+see  = "hero_router.servicedir.catalog_page"
+
+[[method]]
+name    = "detail_get"
+summary = "SLOW (hero_proc + logs)"
+purposes = [
+  "Show full detail for hero_indexer",
+  "Display the sockets of hero_indexer",
+  "Show what hero_indexer is blocked on",
+  "I need the complete service detail for hero_indexer",
+  "Get detail for hero_indexer with logs",
+]
+[[method.not_for]]
+text = "cpu and memory over time"
+see  = "hero_router.servicedir.stat_list"
+
+[[method]]
+name    = "stat_list"
+summary = "Oldest first"
+purposes = [
+  "Show CPU and memory stats for hero_indexer",
+  "What are the recent resource stats of hero_indexer",
+  "Memory stats for hero_indexer are high",
+  "I need the stat samples for hero_indexer",
+  "Get stat list for hero_indexer from monitoring",
+]
+[[method.not_for]]
+text = "the full service detail"
+see  = "hero_router.servicedir.detail_get"
+
+[[method]]
+name    = "currency_list"
+summary = "[]=all catalog services"
+purposes = [
+  "Check git currency for hero_indexer and hero_proc",
+  "What is the git currency of all services",
+  "Currency check shows hero_indexer is behind",
+  "Which services have dirty git trees",
+  "Inspect the git status of hero_indexer",
+]
+[[method.not_for]]
+text = "restart the service"
+see  = "hero_router.servicedir.action_run"
+
+[[method]]
+name    = "action_run"
+summary = "Admin, ASYNC→job_get/job_lines/job_watch"
+purposes = [
+  "Restart hero_indexer service now",
+  "Start hero_indexer and install it if missing",
+  "Restart the hero_proc service now",
+  "I need the hero_indexer service started again",
+  "Start the hero_indexer service from my build script",
+]
+[[method.not_for]]
+text = "the status of a job"
+see  = "hero_router.servicedir.job_get"
+
+[[method]]
+name    = "active_run_list"
+summary = "Admin"
+purposes = [
+  "Show active jobs for hero_indexer",
+  "What jobs are currently running for hero_indexer",
+  "Get active runs for hero_proc",
+  "I need to see which jobs are still covering hero_indexer",
+  "List active runs for hero_indexer from CI job",
+]
+[[method.not_for]]
+text = "all jobs"
+see  = "hero_router.servicedir.job_list"
+
+[[method]]
+name    = "job_list"
+summary = "Admin"
+purposes = [
+  "List recent action jobs",
+  "What jobs have run recently",
+  "I want to see the action jobs log",
+  "Fetch the action jobs",
+  "Action job history",
+]
+[[method.not_for]]
+text = "one job"
+see  = "hero_router.servicedir.job_get"
+
+[[method]]
+name    = "job_get"
+summary = "Admin"
+purposes = [
+  "Get status of job abc-123",
+  "What is the current step of job abc-123",
+  "Error status of job abc-123",
+  "Check the progress of job abc-123",
+  "See job abc-123 from the pipeline",
+]
+[[method.not_for]]
+text = "wait until it finishes"
+see  = "hero_router.servicedir.job_wait"
+
+[[method]]
+name    = "job_wait"
+summary = "Admin, SLOW"
+purposes = [
+  "Wait for job abc-123 to finish",
+  "Is job abc-123 done yet",
+  "Block on job abc-123 until done",
+  "Hang until job abc-123 completes",
+  "Hold the script until job abc-123 finishes",
+]
+[[method.not_for]]
+text = "the status right now"
+see  = "hero_router.servicedir.job_get"
+
+[[method]]
+name    = "job_cancel"
+summary = "Admin"
+purposes = [
+  "Cancel job abc-123",
+  "Kill job abc-123",
+  "Frozen job abc-123 kill it",
+  "Stop job abc-123",
+  "Terminate job abc-123 from the automation script",
+]
+[[method.not_for]]
+text = "read the output"
+see  = "hero_router.servicedir.job_lines"
+
+[[method]]
+name    = "job_lines"
+summary = "Admin"
+purposes = [
+  "Show output of job abc-123 from line 10",
+  "Fetch the job output from abc-123",
+  "Job abc-123 output is missing",
+  "Fetch the log lines from job abc-123",
+  "Get job lines for abc-123 from build script",
+]
+[[method.not_for]]
+text = "stream live"
+see  = "hero_router.servicedir.job_watch"
+
+[[method]]
+name    = "job_watch"
+summary = "Events: servicedir.job.{line,phase,done}"
+purposes = [
+  "Watch job abc-123 for output",
+  "Watch the output of job abc-123 in real time",
+  "I need to see the live output of job abc-123",
+  "I need to monitor job abc-123 in real time",
+  "Monitor job abc-123 from the CI pipeline",
+]
+[[method.not_for]]
+text = "the lines so far"
+see  = "hero_router.servicedir.job_lines"
+
+[[method]]
+name    = "freshness_list"
+summary = "SLOW, read-only: each service's installed build against the farm's latest-<channel> for this host"
+purposes = [
+  "Check freshness of hero_indexer against stable channel",
+  "Is hero_indexer current compared to the farm",
+  "Freshness check shows hero_indexer is outdated",
+  "I need to know if hero_indexer is behind the farm",
+  "Determine if hero_indexer is current on stable",
+]
+[[method.not_for]]
+text = "git state of the local checkouts"
+see  = "hero_router.servicedir.currency_list"
+[[method.not_for]]
+text = "update the services that are behind"
+see  = "hero_router.servicedir.ensure_run"
+
+[[method]]
+name    = "ensure_run"
+summary = "Admin, ASYNC→ensure_get/ensure_wait"
+purposes = [
+  "Run ensure for hero_indexer",
+  "Start an ensure for hero_indexer with a 300-second timeout",
+  "Initiate ensure for hero_proc",
+  "Launch ensure for hero_indexer with 10-minute deadline",
+  "Trigger ensure for hero_indexer with channel stable",
+]
+[[method.not_for]]
+text = "only see which services are behind"
+see  = "hero_router.servicedir.freshness_list"
+[[method.not_for]]
+text = "restart a service without updating it"
+see  = "hero_router.servicedir.action_run"
+
+[[method]]
+name    = "ensure_get"
+summary = "Admin"
+purposes = [
+  "Get ensure report for job def-456",
+  "Print the ensure job def-456 items",
+  "The ensure job def-456 has failed items",
+  "Print the ensure job def-456 steps",
+  "Download the ensure job def-456 summary",
+]
+[[method.not_for]]
+text = "wait for the update to finish"
+see  = "hero_router.servicedir.ensure_wait"
+
+[[method]]
+name    = "ensure_wait"
+summary = "Admin, SLOW"
+purposes = [
+  "Wait for ensure job def-456 to finish",
+  "Is the ensure job def-456 done yet",
+  "Hang until ensure job def-456 finishes",
+  "Pause the script until ensure job def-456 finishes",
+  "Block on ensure job def-456 from deploy script",
+]
+[[method.not_for]]
+text = "the state right now"
+see  = "hero_router.servicedir.ensure_get"
+
+[[method]]
+name    = "core_deps_status"
+summary = "Read-only health and currency of hero_system_sal & hero_reflex, with the command that makes each"
+purposes = [
+  "Check health of core services",
+  "Are the core services healthy",
+  "Core dep hero_system_sal shows error",
+  "Is hero_system_sal healthy in core deps",
+  "Get core deps status for hero_system_sal",
+]
+[[method.not_for]]
+text = "start an installed service"
+see  = "hero_router.servicedir.action_run"

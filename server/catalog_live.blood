@@ -1,0 +1,37 @@
+/// What the domain `catalog` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.catalog
+
+pub layer CatalogApi.Live: CatalogApi {
+    fn location_list() -> std.Vec<CatalogLocation> fails { rpcbin.Fault } { rpcbin.not_made("location_list")? }
+    fn location_get(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_get")? }
+    fn location_rescan(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_rescan")? }
+    fn location_check(req: LocationCheckArgs) -> std.Vec<CatalogCheck> fails { rpcbin.Fault } { rpcbin.not_made("location_check")? }
+    fn location_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } { rpcbin.not_made("location_drop")? }
+    fn location_rescan_repos(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("location_rescan_repos")? }
+    fn catalog_service_declare(req: ServiceDeclare) -> CatalogLocation fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_declare")? }
+    fn catalog_purge_remotes() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("catalog_purge_remotes")? }
+    fn location_repos_drop(loc: LocationRef) -> bool fails { rpcbin.Fault } { rpcbin.not_made("location_repos_drop")? }
+    fn catalog_service_list(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_list")? }
+    fn catalog_service_list_all(loc: LocationRef) -> std.Vec<CatalogService> fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_list_all")? }
+    fn catalog_service_get(svc: ServiceRef) -> CatalogService fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_get")? }
+    fn catalog_service_wait(req: ServiceWaitArgs) -> CatalogService fails { rpcbin.Fault } { rpcbin.not_made("catalog_service_wait")? }
+    fn catalog_domain_list(svc: ServiceRef) -> std.Vec<CatalogDomain> fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_list")? }
+    fn catalog_domain_get(dom: DomainRef) -> CatalogDomain fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_get")? }
+    fn catalog_domain_openrpc(dom: DomainRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_openrpc")? }
+    fn catalog_domain_openrpc_expanded(dom: DomainRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_domain_openrpc_expanded")? }
+    fn catalog_find(req: CatalogFind) -> CatalogHits fails { rpcbin.Fault } { rpcbin.not_made("catalog_find")? }
+    fn catalog_method_by_id(req: MethodIdRef) -> CatalogMethod fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_by_id")? }
+    fn catalog_version_list(req: CatalogVersionFind) -> std.Vec<CatalogVersion> fails { rpcbin.Fault } { rpcbin.not_made("catalog_version_list")? }
+    fn catalog_version_compare(req: CatalogCompare) -> CatalogChanges fails { rpcbin.Fault } { rpcbin.not_made("catalog_version_compare")? }
+    fn catalog_method_shape(m: MethodRef) -> CatalogShape fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_shape")? }
+    fn catalog_type_list(req: CatalogTypeFind) -> std.Vec<CatalogType> fails { rpcbin.Fault } { rpcbin.not_made("catalog_type_list")? }
+    fn catalog_query(req: CatalogSql) -> CatalogRows fails { rpcbin.Fault } { rpcbin.not_made("catalog_query")? }
+    fn catalog_method_list(dom: DomainRef) -> std.Vec<CatalogMethodBrief> fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_list")? }
+    fn catalog_method_get(m: MethodRef) -> CatalogMethod fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_get")? }
+    fn catalog_method_input_schema(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_input_schema")? }
+    fn catalog_method_output_schema(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_output_schema")? }
+    fn catalog_method_description(m: MethodRef) -> str fails { rpcbin.Fault } { rpcbin.not_made("catalog_method_description")? }
+    fn catalog_modules() -> std.Vec<ModuleIntentInfo> fails { rpcbin.Fault } { rpcbin.not_made("catalog_modules")? }
+    fn catalog_module(module: str) -> ModuleIntentInfo fails { rpcbin.Fault } { rpcbin.not_made("catalog_module")? }
+    fn catalog_module_domain(args: IntentDomainArgs) -> DomainIntentInfo fails { rpcbin.Fault } { rpcbin.not_made("catalog_module_domain")? }
+}

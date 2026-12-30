@@ -1,0 +1,165 @@
+# Sockets (ROUTER-NET-S02): every Unix socket the router found, by socket:
+# the service, the socket file and where it lives, what it speaks, its status
+# and last probe. Rows are the light `services.service_brief_find` (the one
+# source of "running", UI-R06), searched by the server and filtered here.
+# Evict is offered where it helps: a button on inactive and unhealthy
+# sockets, only in the row menu with the service name typed on healthy ones,
+# never on hero_router's own (ROUTER-SOCK-R05…R09).
+view sockets "Sockets"
+
+import "widgets/frame"
+
+use hero_router.services
+use hero_router.router
+use hero_router.remoting
+
+state run: string = "running" route
+state status: string = "" route
+state find: string = "" route
+state page: int = 0 route
+
+query entries = hero_router.services.service_brief_find(filter={query=find.trim()})
+    refresh every 30s
+    remote
+    debounce 300ms
+query router = hero_router.router.router_status()
+    refresh every 30s
+    remote
+query me = hero_router.router.whoami()
+    remote
+# The socket files nothing listens on: what Evict all would unlink (the dry
+# run of `discovery_clean`). The scan itself never unlinks a socket.
+query stale = hero_router.services.discovery_stale_list()
+    refresh every 30s
+    remote
+
+# The folder a socket lives in under $PATH_SOCKETS/<node>/ names its service.
+fn folder(p: string) -> string = p.split("/").size() >= 2 ? p.split("/").slice(p.split("/").size() - 2, p.split("/").size() - 1).first().orValue("") : ""
+fn file(p: string) -> string = p.split("/").last().orValue("")
+
+let peer_viewer = string(me.?value.?role.orValue("box")) == "peer"
+let all = entries.?value.orValue([]).filter(s, string(s.source_kind) == "socket")
+let running = all.filter(s, string(s.status) != "inactive")
+let stopped = all.filter(s, string(s.status) == "inactive")
+let by_run = run == "running" ? running : run == "stopped" ? stopped : all
+let rows = status == "" ? by_run : by_run.filter(s, string(s.status) == status)
+let statuses = all.map(s, string(s.status)).distinct().sort()
+let last_scan = router.?value.?last_scan_at.orValue(0)
+let with_sockets = running.map(s, folder(s.?source.orValue(""))).distinct().size()
+let dead = stale.?value.orValue([])
+let dead_n = dead.size()
+
+action rescan = call hero_router.services.discovery_scan()
+    remote
+    on ok
+        toast ok "Rescanned the sockets"
+        reload entries
+        reload router
+    on err: toast error ("services.discovery_scan: " + err.message)
+
+action evict(id: string, path: string) = call hero_router.services.service_kill(service_id=id)
+    remote
+    confirm {title="Evict the socket of " + folder(path) + "?", effect="Nobody answers on it. The socket file is unlinked and the entry leaves the router.", object=[["Socket", path]], verb="Evict socket"}
+    on ok
+        toast ok ("Evicted " + path)
+        reload entries
+        reload stale
+    on err: toast error ("services.service_kill: " + err.message)
+
+action evict_healthy(id: string, path: string) = call hero_router.services.service_kill(service_id=id)
+    remote
+    confirm {title="Evict the socket of " + folder(path) + "?", effect=folder(path) + " is healthy and answers on this socket. The socket file is unlinked; " + folder(path) + " keeps running but cannot be reached until it is restarted.", object=[["Socket", path]], verb="Evict socket", type=folder(path)}
+    on ok
+        toast ok ("Evicted " + path)
+        reload entries
+        reload stale
+    on err: toast error ("services.service_kill: " + err.message)
+
+action clean = call hero_router.services.discovery_clean()
+    remote
+    confirm {title="Evict " + string(dead_n) + (dead_n == 1 ? " dead socket?" : " dead sockets?"), effect="Nothing listens on these socket files (services.discovery_stale_list). Each is unlinked and its entry leaves the router. Running services are not touched.", object=[["Sockets", dead_n <= 8 ? dead.join(", ") : dead.slice(0, 8).join(", ") + " and " + string(dead_n - 8) + " more"]], verb="Evict all", type=string(dead_n)}
+    on ok
+        toast ok ("Evicted " + string(result) + (result == 1 ? " dead socket" : " dead sockets"))
+        reload entries
+        reload stale
+    on err: toast error ("services.discovery_clean: " + err.message)
+
+RouterFrame area="network" tab="sockets" crumbs=[{label="Network", to="mycelium"}, {label="Sockets", to=""}]
+    PageHead "Sockets" sub=(entries.?value.hasValue() ? string(with_sockets) + " services with sockets · " + string(size(running)) + " sockets · " + string(size(stopped)) + " not running" + (run == "running" ? " hidden" : "") : "Reading the sockets…")
+        Button "Rescan" disabled=(peer_viewer || rescan.running)
+            on click: rescan()
+    if peer_viewer
+        Note "Evict and Rescan: only admins may change this."
+    LoadError of=entries title="Could not list the sockets" method="hero_router.services.service_brief_find" retry=true
+        on retry: reload entries
+    Row gap=2 align=center wrap=true
+        Chip ("Running " + string(size(running))) on=(run == "running")
+            on click
+                set run = "running"
+                set page = 0
+        Chip ("Stopped " + string(size(stopped))) on=(run == "stopped")
+            on click
+                set run = "stopped"
+                set page = 0
+        Chip ("All " + string(size(all))) on=(run == "all")
+            on click
+                set run = "all"
+                set page = 0
+        Select ([""] + statuses) labels=(["Any status"] + statuses) value=status width="160px"
+            on change
+                set status = value
+                set page = 0
+        TextInput value<=>find placeholder="Service or socket"
+            on input: set page = 0
+        if last_scan > 0
+            Row gap=1 align=center
+                Text "last scan" tone=mut size=12
+                Time last_scan
+    if entries.loading && !entries.?value.hasValue()
+        Skeleton rows=8
+    else
+        Table rows as s key=s.service_id page_size=20 page<=>page search=false
+            Col "Service" by=folder(s.?source.orValue(""))
+                Column gap=0
+                    El folder(s.?source.orValue("")) tag="b"
+                    Text (s.?version.orValue("") == "" ? "—" : "v" + s.?version.orValue("")) tone=faint size=14
+            Col "Socket" width="90px"
+                Text file(s.?source.orValue("")) mono=true
+            Col "Path"
+                Tooltip s.?source.orValue("")
+                    Text ("…/" + folder(s.?source.orValue("")) + "/" + file(s.?source.orValue(""))) mono=true tone=mut size=14
+            Col "Protocol" width="90px"
+                Text s.?protocols.orValue([]).map(p, string(p)).join(", ")
+            Col "Status" width="100px" by=string(s.status)
+                Pill string(s.status) tone=(string(s.status) == "healthy" ? "success" : string(s.status) == "inactive" ? "neutral" : "danger")
+            Col "Last probe" width="140px" by=s.last_checked_at
+                Row gap=1 align=center
+                    Time s.last_checked_at
+                    if last_scan > 0 && last_scan - s.last_checked_at > 120
+                        Pill "stale" tone=warning
+            Col "" width="110px" sort=false
+                if folder(s.?source.orValue("")) == "hero_router"
+                    Text "own: no evict" tone=faint size=12
+                elif string(s.status) == "healthy"
+                    MenuButton icon="menu" size=sm title=("Actions for the socket " + s.?source.orValue(""))
+                        menu
+                            MenuItem ("Open " + folder(s.?source.orValue("")))
+                                on click: go service(name=s.service_id)
+                            MenuSeparator
+                            MenuItem "Evict…" tone=danger disabled=peer_viewer
+                                on click: evict_healthy(id=s.service_id, path=s.?source.orValue(""))
+                else
+                    Button "Evict…" size=sm tone=danger disabled=(peer_viewer || evict.running)
+                        on click: evict(id=s.service_id, path=s.?source.orValue(""))
+            empty
+                Column gap=2 align=center
+                    EmptyState ("No socket matches " + (find.trim() == "" ? "these filters" : find.trim()))
+                    Button "Clear filters" size=sm
+                        on click
+                            set find = ""
+                            set status = ""
+                            set run = "all"
+    Row gap=2 align=center wrap=true
+        Button ("Evict all dead (" + string(dead_n) + ")…") tone=danger disabled=(peer_viewer || dead_n == 0 || clean.running)
+            on click: clean()
+        Note "Paths are under $PATH_SOCKETS; hover a path for the full one."

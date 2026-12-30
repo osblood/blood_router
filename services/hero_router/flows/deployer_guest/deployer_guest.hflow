@@ -1,0 +1,84 @@
+# Make a guest container node: the container from a hero_os_minimal image on
+# the parent's engine, started, through the parent's narrow `guest` domain of
+# hero_system_sal. The deployer runs it placed on the parent (run_flow node =
+# the parent), for a parent that is not this box: a warm pool kept on a host
+# node by a Hero without a container engine of its own.
+#
+# The `guest` domain builds the container itself, never as the caller asks:
+# not privileged, no mounts but its `<name>_hero` volume at /hero and the
+# parent's builds view ($PATH_VAR/install/builds, read only, at
+# /hero/var/install/builds, when the parent has one), no devices but
+# /dev/net/tun, no capability but NET_ADMIN, memory and CPU capped. Its
+# ADMINS is the CALLER's router key (no owner input), its HERO_LABEL and
+# engine label the token, HERO_BUS_PEERS the bus peer, HERO_AUTOUPDATE on or
+# off. It acts only on guests the caller made. Once this run succeeded the
+# deployer reads the Hero's router key from guest_inspect's `ready_key` and
+# joins it, as for any container node; this flow runs nothing inside the
+# container. A stack pool's node then gets its stack from the deployer's
+# install job in the node's own hero_proc, which runs every build the view
+# holds in place (deployer/install.rs).
+# Run again it keeps what is there: an existing guest is started as it is.
+flow deployer_guest "Make a guest container node on its parent"
+folder hero_router
+on_failure fail_fast
+
+# The container's name on the parent's engine (hero_w_<hex> or p_<hex>).
+input name: string
+# The hero_os_minimal:<channel> image it starts from.
+input image: string
+# The container's hostname.
+input hostname: string
+# A one-time token: the container's announcement label, and an engine label.
+input token: string
+# This router's bus endpoint as the container reaches it; '' = none.
+input bus_peer: string = ''
+# Whether the Hero keeps itself current on its channel.
+input autoupdate: bool = true
+# The container's memory limit in bytes; 0 = the guest domain's own.
+input memory_bytes: u64 = 0
+# The container's CPU limit in cores; 0 = the guest domain's own.
+input cpus: u32 = 0
+
+# The parent's engine answers (read-only).
+engine = hero_system_sal.guest.guest_engine_info()
+    label "Check container engine"
+    no retry
+
+# Made, or kept as it is: guest_create on a guest this router made already
+# succeeds with the warning 'exists' and changes nothing (a run again, a
+# stopped node). It creates; guest_start below starts.
+made = hero_system_sal.guest.guest_create(req={name=name, image=image, hostname=hostname, token=token, bus_peer=bus_peer, autoupdate=autoupdate, memory_bytes=memory_bytes, cpus=cpus})
+    after engine
+
+# The create runs as a SAL operation: waited for, not polled.
+soon = hero_system_sal.guest.guest_op_wait(req={op_id=made.op_id, timeout_ms=60000})
+    timeout 75s
+    no retry
+    expect soon.state != 'queued' && soon.state != 'running' && soon.state != 'cancelling'
+
+# Not final after a minute: looked at again, less often. (The guest domain
+# pulls no image: the parent holds hero_os_minimal:<channel> already.)
+late = hero_system_sal.guest.guest_op_get(op_id=made.op_id)
+    when soon.failed
+    retry 20 backoff 2s max 30s
+    expect late.state != 'queued' && late.state != 'running' && late.state != 'cancelling'
+
+created = join soon
+    ok: soon
+    failed: late
+
+there = created.state != 'succeeded' ? int('creating ' + name + ' failed: ' + (has(created.error) && has(created.error.message) ? created.error.message : created.state)) : 0
+
+# Started either way: false = it was running already.
+started = hero_system_sal.guest.guest_start(req={name=name})
+    after there
+
+# Running, as the engine sees it: looked at again soon, then less often.
+running = hero_system_sal.guest.guest_inspect(req={name=name})
+    after started
+    retry 20 backoff 250ms max 2s
+    expect has(running.running) && running.running
+
+output container = name
+output volume = name + '_hero'
+output state = running.state

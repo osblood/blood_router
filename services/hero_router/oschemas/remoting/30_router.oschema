@@ -1,0 +1,16 @@
+# hero_router.remoting — RouterProfile and RouterInfo
+
+# RouterProfile [rootobject]
+# Single row; mutated via info_set only (_set/_delete refused).
+RouterProfile = {
+  name?:        str  # display name
+  description?: str  # free text
+  location?:    str  # free text, e.g. city
+}
+
+# This router's key, profile and admin keys
+RouterInfo = {
+  pubkey:  str            # 64-hex mycelium pubkey
+  profile: RouterProfile  # advertised profile
+  admins:  [str]          # ADMINS + admin AccessGrant subjects
+}

@@ -1,0 +1,42 @@
+# hero_router.vault — what a vault offers: collections and OSIS instances
+
+# kind=<type> of the .collection_<type> marker; name=marker content, else dir name
+Collection = {
+  kind: str
+  name: str
+  repo: VaultRepo
+  path: str   # rel: repo root; ""=root
+}
+
+OsisInstance = {
+  vid:      u16
+  category: str
+  instance: str
+  repo:     VaultRepo  # the vault's entry that holds it
+  path:     str        # _osis/<category>/<instance>
+}
+
+# per repository entry: can this Hero read it
+VaultRepoStatus = {
+  repo:      VaultRepo
+  available: bool
+  note:      str        # ""=ok; why not, or what is not read yet
+}
+
+VaultContents = {
+  collections: [Collection]
+  osis:        [OsisInstance]  # at most one per category
+  conflicts:   [str]           # categories with 2+ instances
+  conflicting: [OsisInstance]  # every instance of a conflicting category
+  repos:       [VaultRepoStatus]
+}
+
+# does the router of a key answer; reachable also when it answered with a refusal
+RouterCheck = {
+  key:       str   # 64-hex, lowercase
+  own:       bool  # this Hero's own router key
+  reachable: bool
+  rtt_ms:    u64   # 0=own or unreachable
+  name:      str   # the remote's name on this Hero; ""=not named here
+  error:     str   # ""=ok; why it did not answer
+}

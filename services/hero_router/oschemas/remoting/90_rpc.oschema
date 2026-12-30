@@ -1,0 +1,34 @@
+# hero_router.remoting — outbound remotes, inbound access, invites & pairing RPCs
+
+service Remoting {
+  version:     "0.2.0"
+  description: "Mycelium remoting: inbound access grants, admin invites, Noise pairing, outbound remote routers, and local port forwards."
+
+  info_get()                               -> RouterInfo  # key, profile and admin keys of this router
+  info_set(profile: RouterProfile)         -> RouterInfo  # ?/"" clears field
+
+  # ── pairing ────────────────────────────────────────────────────────────────
+  pairing_begin(req: PairingBeginReq)      -> PairingBegun     # open to bus callers (box refused)
+  pairing_finish(req: PairingFinishReq)    -> PairingFinished  # open to bus callers; grants admin
+  pairing_connect(req: PairingConnectReq)  -> RemoteView       # SLOW; pairs outbound & adds row (ui_source_local=false)
+  pairing_code_new()                       -> PairingCode      # admin bus peer only (box refused); 30m TTL
+  pairing_code_show()                      -> PairingCode      # admin bus peer only (box refused)
+  pairing_last()                           -> PairingLast      # most recent pairing or empty
+  pairing_history()                        -> [PairingUse]     # last 20
+
+  # ── admin invites ──────────────────────────────────────────────────────────
+  admin_invite_new(req: AdminInviteNew)    -> AdminInviteMade  # max 16 open
+  admin_invite_revoke(sid: str)            -> AdminInvite      # keeps granted AccessGrants
+
+  # ── access & remotes ───────────────────────────────────────────────────────
+  access_list()                            -> [AccessGrant]  # active grants + ADMINS stubs; admins first
+  remote_view_list()                       -> [RemoteView]   # admins first, then name, then key
+  remote_view_get(pubkey: str)             -> RemoteView     # one remote by key; error if unknown
+
+  connection_open(name: str)               -> Connection    # assigns/binds 127.0.0.1:<19000..19899>
+  connection_list()                        -> [Connection]  # active local forwards to remotes
+
+  access_check(req: AccessCheck)           -> AccessVerdict  # dry-run gate check
+  access_mine()                            -> AccessMine     # open to any caller
+  access_refresh(pubkey: str)              -> RemoteState    # SLOW; queries remote access_mine
+}

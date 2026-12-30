@@ -1,0 +1,10 @@
+# Service (ROUTER-API-S01): one service at a glance. Whether it runs, what
+# it uses, where it comes from, what runs against it, and the process
+# actions, for a running service and for one that is only declared.
+view service "Service"
+
+import "widgets/service"
+
+state name: string = "" route
+
+ServicePage name tab="service"

@@ -1,0 +1,142 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "messages"
+summary = "Pub/sub application messaging over the router's embedded mycelium bus: publish to a destination on a topic, subscribe to topics, and poll or stream matching inbound traffic."
+source_hash = "sha256:0b298f8a9e52bb8a96864b8f15b9ba6cd51143b60a2d7874c8105cd56fda5980"
+
+purposes = [
+  "publish a message to another router on the telemetry topic",
+  "subscribe this router to the alerts topic",
+  "send a reply back to the message I just got",
+  "stop listening on the debug topic",
+  "how do I follow a topic live as messages come in",
+  "can I check whether a message I sent actually arrived",
+  "which topics is this router currently subscribed to",
+  "messages on the orders topic never show up in my subscriber",
+  "my sent message still says pending after ten minutes",
+  "the stream of incoming messages stopped after the router restarted",
+  "get application messages flowing between two routers over the bus",
+  "have incoming messages pushed to my UI as they arrive",
+  "my dashboard needs to exchange messages with a remote router over a topic",
+  "after a reboot the router forgot which topics it was listening on",
+  "pub to node b on topic sync, fire and forget",
+  "unsub the noisy topic, it's flooding my queue",
+  "publish the payload to the 64-hex key on topic hero.rpc",
+  "what is the maximum payload size for a single message",
+  "script needs to publish a job result to the build topic and wait for an ack",
+  "CI job subscribes to the deploy topic and polls for the next message",
+]
+
+[[method]]
+name    = "message_publish"
+summary = "Send one message to a destination on a topic"
+purposes = [
+  "publish this payload to the other router on the status topic",
+  "how long does a published message keep being retried before it gives up",
+  "my published message to that router never gets acknowledged",
+  "fire off a message and don't wait around for an answer",
+  "send the base64 blob to the 64-hex key on topic orders and wait 30 seconds for a reply",
+]
+[[method.not_for]]
+text = "read a queued message"
+see  = "hero_router.messages.message_receive"
+
+[[method]]
+name    = "message_receive"
+summary = "Pull the next queued inbound message, optionally filtered by topic and long-polled up to timeout_secs"
+purposes = [
+  "pull the next queued message on the alerts topic",
+  "is there anything waiting for me on the orders topic",
+  "my subscriber queue is empty even though messages were sent",
+  "wait a few seconds for the next inbound message instead of returning empty",
+  "grab the next message on topic build-events with a 10 second wait",
+]
+[[method.not_for]]
+text = "send a message"
+see  = "hero_router.messages.message_publish"
+
+[[method]]
+name    = "message_reply"
+summary = "Answer a message previously received, correlated by its id"
+purposes = [
+  "send an answer back for the message I just received",
+  "did the router accept my answer to that message for sending",
+  "the sender never got an answer to the message it sent me",
+  "let the other side know the job finished by answering its message",
+  "reply to the message with id 7f3a9c on the deploy topic",
+]
+[[method.not_for]]
+text = "publish a new message"
+see  = "hero_router.messages.message_publish"
+
+[[method]]
+name    = "message_status"
+summary = "Delivery status of a message previously returned by message_publish"
+purposes = [
+  "check the delivery state of the message I sent",
+  "has the other router acknowledged every byte of my message yet",
+  "the message I published is stuck in sending",
+  "know for sure whether the other router received my message",
+  "look up message id 9c1f2e and tell me if it was read",
+]
+[[method.not_for]]
+text = "read the reply"
+see  = "hero_router.messages.message_receive"
+
+[[method]]
+name    = "topic_list"
+summary = "Topics this node currently has a subscription on (see topic_subscribe)"
+purposes = [
+  "list every topic this router is subscribed to",
+  "what topics am I currently listening on",
+  "I can't tell which topics this node is still signed up for",
+  "did the alerts topic get removed from this router's subscriptions",
+  "show the topic subscriptions this router kept after the restart",
+]
+[[method.not_for]]
+text = "subscribe"
+see  = "hero_router.messages.topic_subscribe"
+
+[[method]]
+name    = "topic_subscribe"
+summary = "Register interest in a topic"
+purposes = [
+  "subscribe to the telemetry topic on this router",
+  "how do I start receiving messages on a new topic",
+  "incoming alerts get dropped because no one signed up for that topic",
+  "get inbound traffic on the orders topic queued up for reading",
+  "add the build-events topic so deploy notifications land here",
+]
+[[method.not_for]]
+text = "stop listening"
+see  = "hero_router.messages.topic_unsubscribe"
+
+[[method]]
+name    = "topic_unsubscribe"
+summary = "Drop interest in a topic"
+purposes = [
+  "unsubscribe from the debug topic",
+  "can I drop a topic I no longer care about",
+  "the chatty topic keeps filling my queue with junk",
+  "stop new messages on the noisy topic from being queued",
+  "drop the build-events topic once the deploy finishes",
+]
+[[method.not_for]]
+text = "start listening"
+see  = "hero_router.messages.topic_subscribe"
+
+[[method]]
+name    = "topic_watch"
+summary = "Subscribes implicitly; emits message.received (ReceivedMessage)."
+purposes = [
+  "open a live stream of messages on the alerts topic",
+  "is there a way to get messages pushed to my UI live",
+  "my event stream shows nothing even though messages are arriving",
+  "watch a topic continuously instead of polling for new messages",
+  "keep a live stream of messages open on the build-events topic during the deploy",
+]
+[[method.not_for]]
+text = "take one message"
+see  = "hero_router.messages.message_receive"

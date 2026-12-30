@@ -1,0 +1,12 @@
+# hero_router.mycelium — internal KvTable storage types
+
+# Persisted mycelium node secret (internal)
+MyceliumNodeKey = {
+  secret:     str  # 64-hex X25519 secret (32 bytes)
+  created_at: i64  # epoch s
+}
+
+# Persisted mycelium runtime state (internal)
+MyceliumNodeState = {
+  bus_port: u16  # persisted underlay TCP port when tcp_port=0; 0=none yet
+}

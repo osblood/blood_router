@@ -1,0 +1,30 @@
+# hero_router.sshkeys — SSH authorized_keys management (admin only)
+
+# key type from the authorized_keys line; other=unrecognised
+SshKeyAlgorithm =
+    "ssh-ed25519"
+  | "ssh-ed448"
+  | "ssh-rsa"
+  | "ssh-dss"
+  | "ecdsa-sha2-nistp256"
+  | "ecdsa-sha2-nistp384"
+  | "ecdsa-sha2-nistp521"
+  | "other"
+
+# One entry of ~/.ssh/authorized_keys on the box
+SshKey = {
+  id:          str  # 16-hex sha256 prefix of key blob
+  algorithm:   SshKeyAlgorithm
+  fingerprint: str  # SHA256:<b64>
+  comment:     str  # ""=none
+  line:        str  # full authorized_keys line
+}
+
+service SshKeys {
+  version:     "0.1.0"
+  description: "Manage SSH public keys in ~/.ssh/authorized_keys."
+
+  sshkey_list()        -> [SshKey]  # admin; keys in authorized_keys
+  sshkey_add(key: str) -> SshKey    # admin; key=one full authorized_keys line; gives SSH login to the box; rejects malformed or duplicate
+  sshkey_delete(id: str)            # admin; removes login; id from sshkey_list; error if unknown
+}

@@ -1,0 +1,208 @@
+# Messages (ROUTER-NET-S03): the topics this router listens to on the
+# Mycelium bus, the arrivals of one topic live (`messages.topic_watch`, a
+# stream: nothing is polled, and the router keeps nothing once delivered),
+# and a test message to another router followed by its delivery status.
+# The reserved topics of the router are shown greyed and refused before any
+# call (ROUTER-CAT-R20).
+view messages "Messages"
+
+import "widgets/frame"
+
+use hero_router.messages
+use hero_router.mycelium
+use hero_router.remoting
+use hero_router.router
+
+state topic: string = "" route
+state subscribing: bool = False
+state new_topic: string = ""
+state to: string = ""
+state to_key: string = ""
+state pub_topic: string = "my_topic"
+state text: string = "test"
+state wait_secs: int = 0
+state msg_id: string = ""
+state sent_self: bool = False
+state arrivals: [{at: int, id: string, from: string, payload: string}] = []
+
+query topics = hero_router.messages.topic_list()
+    refresh every 30s
+    remote
+query node = hero_router.mycelium.node_status()
+    remote
+query remotes = hero_router.remoting.remote_view_list()
+    remote
+query myinfo = hero_router.remoting.info_get()
+    remote
+query me = hero_router.router.whoami()
+    remote
+query status = hero_router.messages.message_status(message_id=msg_id)
+    when msg_id != ""
+    refresh every 5s
+    remote
+
+stream live: hero_router/messages/ReceivedMessage = hero_router.messages.topic_watch(topic=topic)
+    when topic != ""
+    keep 200
+    on message.received: set arrivals = [{at=int(ui.now), id=data.message_id, from=data.?source_pubkey.orValue(""), payload=data.?payload.orValue("")}] + (size(arrivals) >= 200 ? arrivals.slice(0, 199) : arrivals)
+
+# Base64, as the bus carries payloads, for text a person types or reads.
+# Only printable ASCII is drawn as text; anything else is shown by its size.
+fn b64v(c: string) -> int = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".indexOf(c) < 0 ? 0 : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".indexOf(c)
+fn b64c(n: int) -> string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".charAt(n % 64)
+fn code(c: string) -> int = c == "\n" ? 10 : " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".indexOf(c) >= 0 ? " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".indexOf(c) + 32 : 63
+fn enc3(a: int, b: int, c: int, k: int) -> string = b64c((a * 65536 + b * 256 + c) / 262144) + b64c((a * 65536 + b * 256 + c) / 4096) + (k > 1 ? b64c((a * 65536 + b * 256 + c) / 64) : "=") + (k > 2 ? b64c(a * 65536 + b * 256 + c) : "=")
+fn b64(t: string) -> string = lists.range((size(t) + 2) / 3).map(g, enc3(code(t.charAt(3 * g)), 3 * g + 1 < size(t) ? code(t.charAt(3 * g + 1)) : 0, 3 * g + 2 < size(t) ? code(t.charAt(3 * g + 2)) : 0, math.least(3, size(t) - 3 * g))).join("")
+fn dec4(s: string) -> [int] = [(b64v(s.charAt(0)) * 262144 + b64v(s.charAt(1)) * 4096 + b64v(s.charAt(2)) * 64 + b64v(s.charAt(3))) / 65536, (b64v(s.charAt(0)) * 262144 + b64v(s.charAt(1)) * 4096 + b64v(s.charAt(2)) * 64 + b64v(s.charAt(3))) / 256 % 256, (b64v(s.charAt(0)) * 262144 + b64v(s.charAt(1)) * 4096 + b64v(s.charAt(2)) * 64 + b64v(s.charAt(3))) % 256].slice(0, 3 - s.count("="))
+fn bytes_of(p: string) -> [int] = lists.range(size(p) / 4).map(g, dec4(p.substring(4 * g, 4 * g + 4))).flatten()
+fn byte_size(p: string) -> int = size(p) / 4 * 3 - p.count("=")
+fn is_text(p: string) -> bool = size(p) > 0 && size(p) <= 2732 && bytes_of(p).all(b, b == 10 || (b >= 32 && b < 127))
+fn text_of(p: string) -> string = bytes_of(p).map(b, b == 10 ? " " : " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".charAt(b - 32)).join("")
+fn short(k: string) -> string = size(k) > 12 ? k.substring(0, 4) + "…" + k.substring(size(k) - 4, size(k)) : k
+
+let reserved = ["hero.rpc", "hero.droppool", "hero.drop"]
+let peer_viewer = string(me.?value.?role.orValue("box")) == "peer"
+let names = topics.?value.orValue([]).map(t, t.topic)
+let rows = remotes.?value.orValue([])
+let mycelium_off = node.?value.hasValue() && !node.?value.?enabled.orValue(true)
+let typed = new_topic.trim()
+let refused = typed in reserved
+let my_key = myinfo.?value.?pubkey.orValue("")
+let destination = to_key.trim() != "" ? to_key.trim() : to == "__self" ? my_key : rows.filter(r, r.remote.name == to).map(r, r.remote.pubkey).first().orValue("")
+let who = rows.map(r, {key=r.remote.pubkey, name=r.remote.name})
+
+action subscribe = call hero_router.messages.topic_subscribe(topic=typed)
+    remote
+    on ok
+        set subscribing = False
+        set topic = typed
+        set new_topic = ""
+        toast ok ("Subscribed to " + typed)
+        reload topics
+    on err: toast error ("messages.topic_subscribe: " + err.message)
+
+action unsubscribe(t: string) = call hero_router.messages.topic_unsubscribe(topic=t)
+    remote
+    confirm {title="Unsubscribe from " + t + "?", effect="Messages on " + t + " are no longer queued here. You can subscribe again at any time.", object=[["Topic", t]], verb="Unsubscribe"}
+    on ok
+        set topic = ""
+        set arrivals = []
+        toast ok ("Unsubscribed from " + t)
+        reload topics
+    on err: toast error ("messages.topic_unsubscribe: " + err.message)
+
+action publish = call hero_router.messages.message_publish(req={destination=destination, topic=pub_topic.trim(), payload=b64(text), reply_timeout_secs=wait_secs})
+    remote
+    on ok
+        set msg_id = result.message_id
+        set sent_self = destination == my_key
+        toast ok ("Published " + result.message_id + " on " + pub_topic.trim())
+    on err: toast error ("messages.message_publish: " + err.message)
+
+RouterFrame area="network" tab="messages" crumbs=[{label="Network", to="mycelium"}, {label="Messages", to=""}]
+    PageHead "Messages" sub="Topics this router listens to on the Mycelium bus · nothing is kept once delivered"
+        Button "Subscribe…" tone=primary disabled=peer_viewer
+            on click
+                set new_topic = ""
+                set subscribing = True
+    if peer_viewer
+        Note "Subscribe, Unsubscribe and Publish: only admins may change this."
+    if mycelium_off
+        Alert "Messages need the Mycelium node; it is off." tone=warning
+            Button "Open Network › Mycelium" size=sm
+                on click: browse "mycelium"
+    LoadError of=topics title="Could not list the topics" method="hero_router.messages.topic_list" retry=true
+        on retry: reload topics
+    Grid columns=2 gap=4 min=420
+        Card ("Topics " + string(size(names)))
+            Column gap=2
+                if topics.loading && !topics.?value.hasValue()
+                    Skeleton rows=3
+                for t in names key t max 100
+                    El tag="button" class=(t == topic ? "ni on" : "ni") label=t
+                        on click
+                            set topic = t
+                            set arrivals = []
+                        El t tag="span" title=t style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+                        if t == topic
+                            Pill "watching" tone=info
+                empty
+                    Column gap=2
+                        Text "This router listens to no topic. Services subscribe to the topics they use; you can subscribe to one to watch it." tone=mut
+                        Button "Subscribe…" size=sm disabled=peer_viewer
+                            on click: set subscribing = True
+                Text "Reserved, the router's own:" tone=faint size=12
+                Row gap=1 wrap=true
+                    for r in reserved key r max 3
+                        Text r tone=faint mono=true size=14
+        Card (topic == "" ? "Pick a topic" : topic)
+            Column gap=2
+                if topic == ""
+                    EmptyState "Pick a topic to watch what arrives on it"
+                else
+                    Row gap=2 align=center
+                        Pill (live.open ? "live" : "connecting…") tone=(live.open ? "success" : "neutral")
+                        Text (string(size(arrivals)) + " arrived while watching") tone=mut
+                        Spacer
+                        Button "Unsubscribe…" size=sm tone=danger disabled=peer_viewer
+                            on click: unsubscribe(t=topic)
+                    if live.?error.hasValue()
+                        LoadError text=live.?error.?message.orValue("") title=("Could not watch " + topic) method="hero_router.messages.topic_watch" retry=true
+                            on retry: reload live
+                    Table arrivals as a key=a.id page_size=10 search=false
+                        Col "Arrived" width="100px" by=a.at
+                            Time a.at
+                        Col "From" width="150px"
+                            Column gap=0
+                                Text who.filter(w, w.key == a.from).map(w, w.name).first().orValue("unnamed key")
+                                Text short(a.from) mono=true tone=faint size=14
+                        Col "Size" width="80px" align=right
+                            Size byte_size(a.payload)
+                        Col "Payload"
+                            if is_text(a.payload)
+                                Text text_of(a.payload) mono=true size=14
+                            else
+                                Text ("binary, " + string(byte_size(a.payload)) + " bytes") tone=faint
+                        empty
+                            EmptyState "Nothing arrived yet. The router keeps nothing once delivered: only what arrives while this is open is shown."
+    Card "Publish a test message"
+        Column gap=3
+            Row gap=2 align=end wrap=true
+                Field "To"
+                    Select (["", "__self"] + rows.map(r, r.remote.name)) labels=(["Pick a peer…", "this router (" + short(my_key) + ")"] + rows.map(r, r.remote.name + " (" + short(r.remote.pubkey) + ")")) value=to width="260px"
+                        on change: set to = value
+                Field "or a key"
+                    TextInput value<=>to_key placeholder="64-hex key or overlay address"
+                Field "Topic"
+                    TextInput value<=>pub_topic placeholder="my_topic"
+            Row gap=2 align=end wrap=true
+                Field "Text"
+                    TextInput value<=>text placeholder="test"
+                Field "Wait for reply" hint="0 = do not wait"
+                    NumberInput value<=>wait_secs min=0 max=60 width="120px"
+                Button "Publish" disabled=(peer_viewer || destination == "" || pub_topic.trim() == "" || pub_topic.trim() in reserved || publish.running)
+                    on click: publish()
+            if pub_topic.trim() in reserved
+                Text (pub_topic.trim() + " is a reserved topic of the router") tone=danger
+            if msg_id != ""
+                Row gap=2 align=center wrap=true
+                    Text ("Last: msg " + short(msg_id)) mono=true
+                    if status.?value.hasValue()
+                        Pill string(status.?value.?state.orValue("pending")) tone=(string(status.?value.?state.orValue("pending")) in ["received", "read"] ? "success" : string(status.?value.?state.orValue("pending")) == "aborted" ? "danger" : "info")
+                        Text (string(status.?value.?bytes_acked.orValue(0)) + " of " + string(status.?value.?bytes_total.orValue(0)) + " bytes acknowledged") tone=mut
+                    LoadError of=status title="Could not read the message's status" method="hero_router.messages.message_status"
+                if sent_self && string(status.?value.?state.orValue("pending")) == "pending"
+                    Note "Sent to this router's own key it may stay pending: self-delivery does not loop back over Mycelium."
+                if publish.?result.?replied.orValue(false)
+                    Text ("reply: " + (is_text(publish.?result.?reply.orValue("")) ? text_of(publish.?result.?reply.orValue("")) : string(byte_size(publish.?result.?reply.orValue(""))) + " bytes")) mono=true
+    Modal "Subscribe to a topic" open=subscribing width=460
+        on close: set subscribing = False
+        Column gap=3
+            Field "Topic" error=(refused ? typed + " is a reserved topic of the router: it reads it itself" : "")
+                TextInput value<=>new_topic placeholder="my_topic"
+            Note "Messages on it start queueing here; watching one shows what arrives."
+        slot actions
+            Button "Cancel"
+                on click: set subscribing = False
+            Button "Subscribe" tone=primary disabled=(typed == "" || refused || subscribe.running)
+                on click: subscribe()

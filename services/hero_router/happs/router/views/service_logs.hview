@@ -1,0 +1,16 @@
+# Logs (ROUTER-API-S07): the log lines of the service from hero_proc,
+# filtered by level and job, followed live, and explained when there are
+# none. The level, the job and a chosen source are in the address.
+view service_logs "Logs"
+
+import "widgets/service"
+import "widgets/service_api"
+
+state name: string = "" route
+state level: string = "all" route
+state job: string = "" route
+state src: string = "" route
+state q: string = "" route
+
+ServicePage name tab="service_logs"
+    ServiceLogs (name.endsWith("_server") ? name.substring(0, size(name) - 7) : name) level<=>level job<=>job src<=>src q<=>q

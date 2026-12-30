@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "deployer_guest"
+title  = "Make a guest container node on its parent"
+line   = "Make a guest container node: the container from a hero_os_minimal image on the parent's engine, started, through the parent's narrow `guest` domain of hero_system_sal"

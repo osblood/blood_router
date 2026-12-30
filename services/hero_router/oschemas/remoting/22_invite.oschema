@@ -1,0 +1,47 @@
+# hero_router.remoting — AdminInvite and invite secret derivation
+
+# open=usable, expired, used_up=max_uses reached, revoked, replaced=superseded by a newer pairing code
+InviteState = "open" | "expired" | "used_up" | "revoked" | "replaced"
+
+# invite=named admin invite, pairing=short-lived pairing code
+InviteKind = "invite" | "pairing"
+
+# AdminInvite [rootobject]
+# Created only by admin_invite_new and pairing code minting (_set refused).
+AdminInvite = {
+  name:            str @index @unique  # [a-z0-9][a-z0-9_-]* (max 64) or "pairing-<id>"
+  kind:            InviteKind          # invite or pairing code
+  note?:           str                 # free text
+  made_by:         str                 # "box" | <64-hex> | "command line" | "first start" | "admin"
+  ttl_secs:        u64                 # s from created_at
+  expires_at:      otime               # expiry
+  max_uses?:       u32                 # ?=unlimited until expires_at
+  grant_ttl_secs?: u64                 # s admin grant duration per use; ?=never expires
+  uses:            u32                 # times used
+  last_used_at?:   otime               # ?=never used
+  last_key?:       str                 # 64-hex
+  last_device?:    str
+  revoked_at?:     otime               # ?=not revoked
+  state:           InviteState         # computed on read
+}
+
+# Name, lifetime, use limit and optional secret of a new admin invite
+AdminInviteNew = {
+  name:            str  # [a-z0-9][a-z0-9_-]*, max 64, unique
+  ttl_secs:        u64  # s; 60..2592000
+  max_uses?:       u32  # >=1; ?=unlimited
+  grant_ttl_secs?: u64  # s; >=60; ?=never expires
+  secret?:         str  # >=16 chars, no leading/trailing space; ?=auto 27-char code
+  note?:           str
+}
+
+# New invite with its secret, shown once
+AdminInviteMade = {
+  invite: AdminInvite
+  secret: str  # shown once
+}
+
+# Internal KvTable remoting.invite_key (key=AdminInvite.sid).
+AdminInviteKey = {
+  psk: str  # 64-hex Noise PSK (32 bytes)
+}

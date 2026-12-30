@@ -1,0 +1,47 @@
+# hero_router.sessions — who is behind a call of the binary protocol
+
+# Who is behind a session, now
+SessionInfo = {
+  rpc_session: obin   # 16 bytes
+  box:         bool   # this Hero itself: all rights
+  router_key?: str    # 64 hex: the source; ?=this Hero
+  user_key?:   str    # 40 hex: the person; ?=nobody
+  access_key?: str    # id of the access key it came in with, never the secret; ?=no key
+  admin:       bool   # this session has every right here
+  anonymous:   bool   # a visitor nobody knows
+  vid:         u64    # the vault
+  flow:        str    # the flow on this Hero, for the logs
+  lang?:       str
+  ends_at:     otime
+}
+
+GroupQuestion = {
+  rpc_session: obin
+  group:       str   # its id, never its name
+}
+
+MayQuestion = {
+  rpc_session: obin
+  service:     str
+  domain:      str
+  method:      str
+}
+
+# A service a program calls, and the version of its client
+ClientVersion = {
+  service: str
+  commit:  obin   # the commit the client was made from
+}
+
+# A session for calls on this Hero
+LocalSession = {
+  service:     str              # who asks
+  hero?:       str              # call services on this other Hero; ?=here
+  clients:     [ClientVersion]  # the services it will call
+  flow:        str
+  vid:         u64
+  lang?:       str
+  user_key?:   str              # act for this user; ?=the service itself
+  router_key?: str              # act for this machine; ?=no
+  anonymous:   bool             # act for a visitor nobody knows
+}

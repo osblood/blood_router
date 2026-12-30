@@ -1,0 +1,255 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "codegen"
+summary = "Generate Python / JavaScript clients and interface stubs, and hflow / jsflow / pyflow interfaces, guides and reference documents, from a service's OpenRPC spec."
+source_hash = "sha256:324e453adee2a06b1432ae9429c9690e10b864806a032c7ca0c59bb37a778ec4"
+
+purposes = [
+  "generate a python client for the billing service",
+  "give me the javascript client for the search service",
+  "write the hflow guide for the jobs domain",
+  "print the openrpc spec for the users service",
+  "how do I get a client library for a service that only publishes its spec",
+  "can you produce flow code for just one domain of a service",
+  "which languages can you generate clients in from a service spec",
+  "the generated client they gave me doesn't match the service spec",
+  "make the pyflow stub for the node service so our scripts type-check",
+  "our pipeline needs the hflow interface of hero_proc regenerated",
+  "we want a typed interface so the editor autocompletes js calls",
+  "I need the whole service covered in a single hflow document",
+  "I need a way to get code that talks to another service",
+  "something that turns a service description into code I can run",
+  "point the generator at the chat domain only",
+  "pass me the jsflow type declarations of hero_db again",
+  "render the python interface for hero_proc's jobs domain",
+  "hand me the pyflow instructions for the search domain as markdown",
+  "grab the flow files for every service before the nightly release",
+  "regenerate the javascript interface stub when the service spec changes",
+]
+
+[[method]]
+name    = "python_client"
+summary = "Python client source for the service's OpenRPC API"
+purposes = [
+  "generate the python client for the users service",
+  "can I get a python client that covers every domain of a service",
+  "ship us a python module that talks to all domains of the billing service",
+  "our nightly job needs python code to call the users service",
+  "python client for hero_indexer",
+  "generate a python module to call this service",
+]
+[[method.not_for]]
+text = "an interface stub for an LLM"
+see  = "hero_router.codegen.python_interface"
+
+[[method]]
+name    = "python_interface"
+summary = "Python interface stub (LLM-friendly)"
+purposes = [
+  "what does the python interface look like for a single domain",
+  "show me the python signatures for the users domain",
+  "give me python stubs of the hero_proc API for a model prompt",
+  "signatures of a service in python for an LLM",
+  "a python interface file for code generation",
+]
+[[method.not_for]]
+text = "the full runnable client"
+see  = "hero_router.codegen.python_client"
+
+[[method]]
+name    = "js_client"
+summary = "Full JavaScript ES-module client"
+purposes = [
+  "create the javascript client for the search service",
+  "is there a javascript client I can import as a module",
+  "hand over the javascript bundle so my node script can call the search service",
+  "give me a module I can import to call the node service from a script",
+  "generate a javascript client module for the indexer",
+]
+[[method.not_for]]
+text = "python client code"
+see  = "hero_router.codegen.python_client"
+
+[[method]]
+name    = "js_interface"
+summary = "JavaScript interface stub (LLM-friendly)"
+purposes = [
+  "how do I read the javascript interface for a service",
+  "the js interface stub for the users service is missing its method list",
+  "typescript style interface of a service for an LLM",
+  "javascript signatures of hero_db for a prompt",
+  "js interface stub for code generation",
+]
+[[method.not_for]]
+text = "the runnable ES module"
+see  = "hero_router.codegen.js_client"
+
+[[method]]
+name    = "hflow_interface"
+summary = "Dense hflow interface: every call signature and type, one line each"
+purposes = [
+  "what does the hflow interface of a service look like",
+  "the hflow interface we got is missing half the call signatures",
+  "the hflow signatures for hero_db changed after the last release",
+  "our review found the hflow type list for hero_db incomplete",
+  "the dense method list of hero_proc for writing a flow",
+]
+[[method.not_for]]
+text = "a guide with usage instructions"
+see  = "hero_router.codegen.hflow_instructions"
+
+[[method]]
+name    = "hflow_instructions"
+summary = "Markdown guide: hflow essentials, every method and type, how to run it on hero_reflex"
+purposes = [
+  "give me the hflow guide for the users service",
+  "how do I run an hflow flow on hero_reflex",
+  "the hflow guide skips how to run anything on hero_reflex",
+  "I need a markdown guide to writing hflow for one service",
+  "explain the hflow essentials and every call of hero_db in markdown",
+]
+[[method.not_for]]
+text = "only the signatures"
+see  = "hero_router.codegen.hflow_interface"
+
+[[method]]
+name    = "hflow_instructions_naked"
+summary = "The guide's domain-specific part only (purposes, methods, types): glue several under one primer"
+purposes = [
+  "strip the primer off the hflow guide and give me just the domain part",
+  "can you give me only the service-specific part of the hflow guide",
+  "the hflow guide has a primer I already loaded twice",
+  "I want the domain-specific half of the hflow guide so I can glue it under mine",
+  "give me the jobs part of the hflow writeup without the general intro",
+]
+[[method.not_for]]
+text = "the guide with the common preamble"
+see  = "hero_router.codegen.hflow_instructions"
+
+[[method]]
+name    = "hflow_code"
+summary = "Hflow reference document: one commented call step per method"
+purposes = [
+  "the reference sheet for the billing service has every call annotated in hflow",
+  "where do I find the hflow code with one commented step per method",
+  "someone stripped the commentary from our hflow method-by-method doc",
+  "we want an hflow reference listing every method as a commented call step",
+  "starter hflow code that calls hero_proc",
+]
+[[method.not_for]]
+text = "the signatures for the model"
+see  = "hero_router.codegen.hflow_interface"
+
+[[method]]
+name    = "jsflow_interface"
+summary = "TypeScript declarations (interface.d.ts): every method and type, one line each"
+purposes = [
+  "our ide can't resolve jsflow types when editing a flow",
+  "is there a typescript declaration file for jsflow calls",
+  "our jsflow interface file is empty of types",
+  "we want typescript types for every jsflow method and type",
+  "interface.d.ts for the hero_db service",
+]
+[[method.not_for]]
+text = "hflow signatures"
+see  = "hero_router.codegen.hflow_interface"
+
+[[method]]
+name    = "jsflow_instructions"
+summary = "Markdown guide: jsflow essentials, every method and type, how to run it on hero_reflex"
+purposes = [
+  "write the jsflow guide for the node service",
+  "how do I run a jsflow flow on hero_reflex",
+  "the jsflow guide never explains how to run it on hero_reflex",
+  "I need a markdown walkthrough for writing jsflow against one service",
+  "explain the jsflow basics to the new hire working on the billing service",
+]
+[[method.not_for]]
+text = "hflow guide"
+see  = "hero_router.codegen.hflow_instructions"
+
+[[method]]
+name    = "jsflow_instructions_naked"
+summary = "The guide's domain-specific part only (purposes, methods, types)"
+purposes = [
+  "cut the shared primer from the jsflow guide",
+  "can I get only the domain part of the jsflow guide",
+  "the jsflow guide repeats the same intro every time we glue two together",
+  "we want the service-specific bit of the jsflow guide on its own",
+  "grab the naked jsflow instructions for the users domain",
+]
+[[method.not_for]]
+text = "jsflow guide with preamble"
+see  = "hero_router.codegen.jsflow_instructions"
+
+[[method]]
+name    = "jsflow_code"
+summary = "Jsflow reference document (code.jsflow): one commented call step per method"
+purposes = [
+  "our jsflow script for hero_db has no notes on the steps",
+  "where is the jsflow code listing one commented call per method",
+  "our jsflow reference has no comments between the call steps",
+  "I want a jsflow reference with every method as one commented step",
+  "why does the jsflow step list for hero_db have no descriptions",
+]
+[[method.not_for]]
+text = "pyflow code"
+see  = "hero_router.codegen.pyflow_code"
+
+[[method]]
+name    = "pyflow_interface"
+summary = "Python stub (interface.pyi): every method and type, one line each"
+purposes = [
+  "generate the pyflow stub for the jobs domain",
+  "what are the pyflow type stubs for a service",
+  "the pyflow interface file has no types in it",
+  "we want a python stub for every pyflow method and type",
+  "my checker rejects the pyflow type hints for hero_db",
+]
+[[method.not_for]]
+text = "jsflow declarations"
+see  = "hero_router.codegen.jsflow_interface"
+
+[[method]]
+name    = "pyflow_instructions"
+summary = "Markdown guide: pyflow essentials, every method and type, how to run it on hero_reflex"
+purposes = [
+  "give me the pyflow guide for the search service",
+  "how do I run a pyflow flow on hero_reflex",
+  "the pyflow guide leaves out how to run it on hero_reflex",
+  "I want a markdown guide to writing pyflow for one service",
+  "starting on pyflow, i need the writing guide for hero_db",
+]
+[[method.not_for]]
+text = "jsflow guide"
+see  = "hero_router.codegen.jsflow_instructions"
+
+[[method]]
+name    = "pyflow_instructions_naked"
+summary = "The guide's domain-specific part only (purposes, methods, types)"
+purposes = [
+  "drop the primer and keep only the pyflow service-specific part",
+  "is there a way to get just the domain part of the pyflow guide",
+  "strip the generic intro, hand me only the hero_db pyflow section",
+  "we need the domain-specific portion of the pyflow guide alone",
+  "I only want the parts of the flow writeup that mention the billing domain",
+]
+[[method.not_for]]
+text = "pyflow guide with preamble"
+see  = "hero_router.codegen.pyflow_instructions"
+
+[[method]]
+name    = "pyflow_code"
+summary = "Pyflow reference document (code.pyflow): one commented call step per method"
+purposes = [
+  "produce the pyflow reference document for the node service",
+  "where do I find the pyflow reference with commented call steps",
+  "our pyflow reference document is missing its comments",
+  "we want one commented pyflow call step per method",
+  "write a python flow script where every method call has a note above it",
+]
+[[method.not_for]]
+text = "jsflow code"
+see  = "hero_router.codegen.jsflow_code"

@@ -1,0 +1,309 @@
+# This router (ROUTER-ACL-S01): the key other routers name this one by, its
+# profile, who the viewer is to it, its admins and its admin invites. Another
+# router is let in by its key (its grant, in Admins here or in Keys), or by
+# proving an admin invite's secret.
+view access "This router"
+
+import "widgets/frame"
+import "widgets/access"
+
+use hero_router.remoting
+use hero_router.router
+
+state dialog: string = ""
+state form_error: string = ""
+# An invite's secret, shown once right after admin_invite_new.
+state new_secret: string = ""
+state new_invite: string = ""
+
+query info = hero_router.remoting.info_get()
+    remote
+query me = hero_router.router.whoami()
+    remote
+query views = hero_router.remoting.remote_view_list()
+    remote
+    refresh every 60s
+query invites = hero_router.remoting.admin_invite_list_full()
+    remote
+
+fn star(s: string) -> string = s == "" ? "*" : s
+fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+fn method_of(xs: [string]) -> string = xs.size() > 2 ? star(xs.slice(2, xs.size()).join("/")) : "*"
+fn rules_of(text: string) -> [hero_router/remoting/AccessRule] = text.split("\n").map(l, l.trim()).filter(l, l != "").map(l, {service=star(nth(cut(l), 0)), domain=star(nth(cut(l), 1)), method=method_of(cut(l))})
+fn rule_line(r: hero_router/remoting/AccessRule) -> string = star(r.service) + "/" + star(r.domain) + "/" + star(r.method)
+# What a key may do here is its grant (access_grant_set writes the whole
+# grant). A stored grant keeps its sid, device and expiry; the router sets
+# who granted it. A key's row (remote_router_set) only names it and grants nothing.
+fn grant_of(v: hero_router/remoting/RemoteView) -> hero_router/remoting/AccessGrant = v.?grant.orValue({subject=v.remote.pubkey, admin=false, access=[]})
+fn regrant(g: hero_router/remoting/AccessGrant, admin: bool, rules: [hero_router/remoting/AccessRule]) -> hero_router/remoting/AccessGrant = has(g.sid) ? (has(g.expires_at) ? {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), expires_at=g.expires_at, note=g.?note.orValue("")} : {sid=g.sid, subject=g.subject, admin=admin, access=rules, invite_sid=g.?invite_sid.orValue(""), device=g.?device.orValue(""), note=g.?note.orValue("")}) : {subject=g.subject, admin=admin, access=rules, note=g.?note.orValue("")}
+fn merged(g: hero_router/remoting/AccessGrant, rules: [hero_router/remoting/AccessRule]) -> hero_router/remoting/AccessGrant = regrant(g, true, g.access + rules.filter(a, !(rule_line(a) in g.access.map(x, rule_line(x)))))
+
+let rows = views.?value.orValue([])
+let role = me.?value.hasValue() ? string(me.?value.?role.orValue("stranger")) : ""
+let can_write = role == "box" || role == "admin"
+let pubkey = info.?value.?pubkey.orValue("")
+let profile_name = info.?value.?profile.?name.orValue("")
+let profile_description = info.?value.?profile.?description.orValue("")
+let profile_location = info.?value.?profile.?location.orValue("")
+let admin_keys = info.?value.?admins.orValue([])
+let admins = admin_keys.map(k, {pubkey=k, name=rows.filter(v, v.remote.pubkey == k).map(v, v.remote.name).first().orValue(""), env=rows.exists(v, v.remote.pubkey == k && v.from_env), has_grant=rows.exists(v, v.remote.pubkey == k && v.?grant.hasValue()), gsid=rows.filter(v, v.remote.pubkey == k).map(v, has(v.grant) ? (has(v.grant.sid) ? string(v.grant.sid) : "") : "").first().orValue(""), source=rows.filter(v, v.remote.pubkey == k).map(v, v.?grant.?invite_sid.orValue("") != "" ? "invite" : v.?grant.?granted_by.orValue("") == "router" ? "pairing" : "manual").first().orValue("env"), added=rows.filter(v, v.remote.pubkey == k).map(v, int(v.?grant.?created_at.orValue(v.remote.?created_at.orValue("0")))).first().orValue(0)})
+let keys_count = rows.filter(v, v.from_env || v.admin || v.?grant.hasValue()).size()
+let remotes_count = rows.filter(v, v.remote.name != "").size()
+let invite_rows = invites.?value.orValue([]).filter(i, string(i.kind) == "invite")
+
+action save_profile(name: string, description: string, location: string) = call hero_router.remoting.info_set(profile={name=name, description=description, location=location})
+    remote
+    on ok
+        set dialog = ""
+        toast ok ("Profile saved · location " + (location == "" ? "not set" : location))
+        reload info
+    on err: set form_error = err.message
+
+# Naming grants nothing; it lets this router call that one under /<name>/.
+action name_key(data: hero_router/remoting/RemoteRouter) = call hero_router.remoting.remote_router_set(data=data)
+    remote
+    on ok
+        set dialog = ""
+        reload views
+    on err: set form_error = err.message
+
+# Granting admin is not destructive: the dialog says what it means, no confirm.
+# A new key also gets a row with the name given, so it is told apart here.
+action add_admin(data: hero_router/remoting/AccessGrant, name: string) = call hero_router.remoting.access_grant_set(data=data)
+    remote
+    on ok
+        toast ok ((name != "" ? name : data.subject.substring(0, 8)) + " is an admin of this router")
+        reload info
+        reload views
+        if name != "": name_key(data={pubkey=data.subject, name=name, ui_source_local=true})
+        if name == "": set dialog = ""
+    on err: set form_error = err.message
+
+action make_peer(g: hero_router/remoting/AccessGrant, name: string) = call hero_router.remoting.access_grant_set(data=regrant(g, false, g.access))
+    remote
+    confirm {title="Stop " + name + " being an admin?", effect="It keeps its name and its rules, and may then call only what its rules match.", object=[["Admin", name], ["Key", g.subject.substring(0, 4) + "…" + g.subject.substring(size(g.subject) - 4)]], verb="Make peer"}
+    on ok
+        toast ok (name + " is a peer now")
+        reload info
+        reload views
+    on err: toast error err.message
+
+action remove_grant(sid: string, name: string) = call hero_router.remoting.access_grant_delete(sid=sid)
+    remote
+    confirm {title="Remove the admin " + name + "?", effect="Its grant goes: it may no longer administer this router, nor call anything here. Its name in Remotes, if it has one, stays.", object=[["Admin", name]], verb="Remove"}
+    on ok
+        toast ok ("Removed " + name)
+        reload info
+        reload views
+    on err: toast error err.message
+
+# An admin invite: anyone proving its secret before the deadline becomes an
+# admin here (22_invite). The secret is shown once, here, and never again.
+action invite_new(name: string, hours: int, uses: int, note: string) = call hero_router.remoting.admin_invite_new(req=(uses > 0 ? {name=name, ttl_secs=hours * 3600, max_uses=uses, note=note} : {name=name, ttl_secs=hours * 3600, note=note}))
+    remote
+    on ok
+        set dialog = "secret"
+        set new_invite = result.invite.name
+        set new_secret = result.secret
+        reload invites
+    on err: set form_error = err.message
+
+action invite_revoke(sid: string, name: string) = call hero_router.remoting.admin_invite_revoke(sid=sid)
+    remote
+    confirm {title="Revoke the invite " + name + "?", effect="Its secret admits nobody from now on. The admins it already made stay admins: remove them above.", object=[["Invite", name]], verb="Revoke", tone="danger"}
+    on ok
+        toast ok ("Revoked " + name)
+        reload invites
+    on err: toast error err.message
+
+# A new admin invite: name, deadline, how many keys may use it.
+component InviteDialog(error: string = "", busy: bool = false)
+    event close()
+    event make(name: string, hours: int, uses: int, note: string)
+    state name: string = ""
+    state hours: string = "24"
+    state uses: string = ""
+    state note: string = ""
+    let name_now = name.trim()
+    let name_err = name_now == "" ? "" : !name_now.matches("^[a-z0-9][a-z0-9_-]{0,63}$") ? "Lowercase letters, digits, _ and -, starting with a letter or digit." : ""
+    let hours_ok = hours.trim().matches("^[0-9]+$") && int(hours.trim()) >= 1 && int(hours.trim()) <= 720
+    let uses_ok = uses.trim() == "" || (uses.trim().matches("^[0-9]+$") && int(uses.trim()) >= 1)
+    Modal "New admin invite" open=true width=520
+        on close: emit close()
+        Column gap=3
+            Note "Anyone who connects to this router and proves the invite's secret before it expires becomes an admin here. You see the secret once."
+            Field "Name" error=name_err
+                TextInput value<=>name mono=true placeholder="berlin-team"
+            Field "Valid for, in hours (1 to 720)" error=(hours_ok ? "" : "A whole number of hours, 1 to 720.")
+                TextInput value<=>hours mono=true
+            Field "Uses (empty = any number until it expires)" error=(uses_ok ? "" : "A whole number, at least 1.")
+                TextInput value<=>uses mono=true
+            Field "Note (who it is for)"
+                TextInput value<=>note
+            if error != ""
+                LoadError text=error title="The router refused the invite" method="hero_router.remoting.admin_invite_new"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Make invite" tone=primary disabled=(busy || name_now == "" || name_err != "" || !hours_ok || !uses_ok)
+                on click: emit make(name=name_now, hours=int(hours.trim()), uses=(uses.trim() == "" ? 0 : int(uses.trim())), note=note.trim())
+
+RouterFrame area="access" tab="access" crumbs=[{label="Access", to="access"}, {label="This router", to=""}]
+    PageHead "This router" sub=("How other routers see this one · you are " + (role == "" ? "…" : role) + (role == "box" ? " (this machine)" : "") + " · " + string(keys_count) + (keys_count == 1 ? " key · " : " keys · ") + string(remotes_count) + (remotes_count == 1 ? " peer" : " peers"))
+        if !can_write && role != ""
+            Text "only admins may change this" tone=mut size=12
+        Button "Add admin" tone=primary disabled=(!can_write)
+            on click
+                set form_error = ""
+                set dialog = "admin"
+    LoadError of=info title="Could not read this router" method="hero_router.remoting.info_get" retry=true
+        on retry: reload info
+    Row gap=4 align=start wrap=true
+        Card title="Identity"
+            if info.loading && !info.?value.hasValue()
+                Skeleton rows=4
+            else
+                Column gap=2
+                    Row gap=2 align=center wrap=true
+                        Text "Public key" tone=mut
+                        ShortId pubkey keep=24
+                        CopyButton pubkey label="Copy key" what="this router's public key" size=sm
+                    Row gap=2 align=center
+                        Text "Name" tone=mut
+                        Text (profile_name != "" ? profile_name : "not set") tone=(profile_name != "" ? "text" : "faint")
+                    Row gap=2 align=center
+                        Text "Description" tone=mut
+                        Text (profile_description != "" ? profile_description : "not set") tone=(profile_description != "" ? "text" : "faint")
+                    Row gap=2 align=center
+                        Text "Location" tone=mut
+                        Text (profile_location != "" ? profile_location : "not set") tone=(profile_location != "" ? "text" : "faint")
+                    Note "Same key as this router's Mycelium node. Give it to the routers that should reach this one: they name this router by it."
+                    Row gap=2 align=center
+                        Button "Edit profile" icon="edit" size=sm disabled=(!can_write || !info.?value.hasValue())
+                            on click
+                                set form_error = ""
+                                set dialog = "profile"
+                        if !can_write && role != ""
+                            Text "only admins may change this" tone=mut size=12
+        Card title="You, to this router"
+            LoadError of=me title="Could not ask who you are" method="hero_router.router.whoami" retry=true
+                on retry: reload me
+            Column gap=2
+                Row gap=2 align=center
+                    Pill (role == "" ? "…" : role) tone=(role == "peer" ? "warning" : role == "stranger" ? "danger" : "primary")
+                    Text (role == "box" ? "this machine: may do everything" : role == "admin" ? "a key in Admins: may do everything" : role == "peer" ? "a key with a grant or a name: may call what its rules match" : role == "stranger" ? "anyone else: may call nothing" : "") tone=mut
+                Text "Roles a caller can have here" size=12 tone=mut weight=medium
+                KeyValue [["box", "this machine"], ["admin", "a key in Admins (ADMINS, or its grant says admin)"], ["peer", "a key with rules (Keys)"], ["stranger", "anyone else: nothing"]]
+    Card title=("Admins " + string(size(admins)))
+        if info.loading && !info.?value.hasValue()
+            Skeleton rows=3
+        elif size(admins) == 0
+            Column gap=2
+                Text "Administered from this machine only" weight=medium
+                Text "Add the key of a router you own to administer this one from there. Keys set at start in ADMINS appear here too, marked set at start." tone=mut
+                Row gap=2
+                    Button "Add admin" disabled=(!can_write)
+                        on click
+                            set form_error = ""
+                            set dialog = "admin"
+        else
+            Table admins as a key=a.pubkey search=false page_size=0
+                Col "Name"
+                    Column gap=0
+                        Text (a.name != "" ? a.name : "no row") weight=medium
+                        if a.name != "" && !a.env
+                            Link "also a peer in Remotes"
+                                on click: go remotes(open=a.name)
+                Col "Key" width="170px"
+                    ShortId a.pubkey keep=12
+                Col "Source" width="130px"
+                    Pill (a.env ? "set at start" : a.source == "invite" ? "by invite" : a.source == "pairing" ? "paired" : a.source == "owner" ? "the owner" : "added here") tone=(a.env ? "info" : "neutral")
+                Col "Added" width="120px" by=a.added
+                    if a.env
+                        Text "at start" tone=mut
+                    else
+                        Time a.added
+                Col "" width="140px" sort=false
+                    if a.env || a.gsid == ""
+                        Text "cannot remove" tone=faint size=12
+                    else
+                        for v in rows.filter(x, x.remote.pubkey == a.pubkey) key v.remote.pubkey max 1
+                            MenuButton "⋯" size=sm title=("Actions for admin " + a.name)
+                                menu
+                                    MenuItem "Open in Keys"
+                                        on click: go keys(open=a.pubkey)
+                                    MenuItem "Copy key"
+                                        on click
+                                            copy a.pubkey
+                                            toast ("Copied the key of " + a.name)
+                                    MenuSeparator
+                                    MenuItem "Make peer…" disabled=(!can_write)
+                                        on click: make_peer(g=grant_of(v), name=(a.name != "" ? a.name : a.pubkey.substring(0, 8)))
+                                    MenuItem "Remove…" tone=danger disabled=(!can_write)
+                                        on click: remove_grant(sid=a.gsid, name=(a.name != "" ? a.name : a.pubkey.substring(0, 8)))
+    Card title=("Admin invites " + string(size(invite_rows)))
+        LoadError of=invites title="Could not read the invites" method="hero_router.remoting.admin_invite_list_full" retry=true
+            on retry: reload invites
+        Row gap=2 align=center
+            Text "A secret with a deadline: each key that proves it becomes an admin here." tone=mut
+            Spacer
+            Button "New invite" disabled=(!can_write)
+                on click
+                    set form_error = ""
+                    set dialog = "invite"
+        if invites.loading && !invites.?value.hasValue()
+            Skeleton rows=2
+        else
+            Table invite_rows as i key=i.name search=false page_size=0
+                Col "Name"
+                    Column gap=0
+                        Text i.name weight=medium
+                        if i.?note.orValue("") != ""
+                            Text i.?note.orValue("") tone=mut size=14
+                Col "State" width="110px" by=string(i.state)
+                    Pill string(i.state) tone=(string(i.state) == "open" ? "success" : "neutral")
+                Col "Uses" width="90px" by=i.uses
+                    Text (string(i.uses) + (i.?max_uses.hasValue() ? " / " + string(i.?max_uses.orValue(0)) : ""))
+                Col "Expires" width="120px" by=i.expires_at
+                    Time i.expires_at
+                Col "Last used" width="120px"
+                    if i.?last_used_at.hasValue()
+                        Time i.?last_used_at.orValue(0)
+                    else
+                        Text "never" tone=faint
+                Col "" width="110px" sort=false
+                    if string(i.state) == "open"
+                        Button "Revoke…" size=sm tone=danger disabled=(!can_write)
+                            on click: invite_revoke(sid=(has(i.sid) ? string(i.sid) : ""), name=i.name)
+                empty
+                    Text "No invites. Make one to let several keys become admins with one secret." tone=mut
+    if dialog == "profile"
+        EditRouterDialog name=profile_name description=profile_description location=profile_location error=form_error busy=save_profile.running
+            on close: set dialog = ""
+            on save: save_profile(name=name, description=description, location=location)
+    if dialog == "admin"
+        AddKeyDialog admin_only=true views=rows error=form_error busy=(add_admin.running || name_key.running)
+            on close: set dialog = ""
+            on add: add_admin(data={subject=key, admin=true, access=[]}, name=name)
+            on merge: add_admin(data=merged(grant_of(view), rules_of(text)), name="")
+    if dialog == "invite"
+        InviteDialog error=form_error busy=invite_new.running
+            on close: set dialog = ""
+            on make: invite_new(name=name, hours=hours, uses=uses, note=note)
+    if dialog == "secret"
+        Modal ("Invite " + new_invite) open=true width=560
+            on close
+                set dialog = ""
+                set new_secret = ""
+            Column gap=3
+                Alert "Copy the secret now: the router does not keep it and never shows it again." tone=warning
+                Row gap=2 align=center wrap=true
+                    Text new_secret mono=true
+                    CopyButton new_secret label="Copy secret" what=("the secret of the invite " + new_invite) size=sm
+                Note "Give it, with this router's key, to the people or routers invited: a browser pairs with it, another router uses pairing_connect."
+            slot actions
+                Button "Done" tone=primary
+                    on click
+                        set dialog = ""
+                        set new_secret = ""

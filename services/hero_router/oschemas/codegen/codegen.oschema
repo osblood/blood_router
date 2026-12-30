@@ -1,0 +1,35 @@
+# hero_router.codegen — Python/JS clients and hflow/jsflow/pyflow code generation
+
+# Which service (and domain) to generate for; the service must be live
+CodegenArgs = {
+  service: str  # service_id, name, or title (via services.service_list)
+  domain?: str  # ?=all domains aggregated
+}
+
+service Codegen {
+  version:     "0.1.0"
+  description: "Generate Python/JS clients and hflow/jsflow/pyflow interfaces, guides, and code from OpenRPC specs."
+
+  python_client(req: CodegenArgs)             -> str  # Python client source for the service's OpenRPC API
+  python_interface(req: CodegenArgs)          -> str  # LLM stub
+  js_client(req: CodegenArgs)                 -> str  # ES module
+  js_interface(req: CodegenArgs)              -> str  # LLM stub
+
+  # ── hflow ──────────────────────────────────────────────────────────────────
+  hflow_interface(req: CodegenArgs)           -> str  # dense hflow signatures and types with the oschema comments; what hero_reflex gives the model to pick methods; domain ""/absent=all
+  hflow_instructions(req: CodegenArgs)        -> str  # full markdown guide
+  hflow_instructions_naked(req: CodegenArgs)  -> str  # domain section only
+  hflow_code(req: CodegenArgs)                -> str  # hflow code skeleton for calling the service; set domain when the service has several
+
+  # ── jsflow ─────────────────────────────────────────────────────────────────
+  jsflow_interface(req: CodegenArgs)          -> str  # interface.d.ts
+  jsflow_instructions(req: CodegenArgs)       -> str  # full jsflow guide plus interface
+  jsflow_instructions_naked(req: CodegenArgs) -> str  # jsflow guide section for the domain only
+  jsflow_code(req: CodegenArgs)               -> str  # requires domain if multi-domain
+
+  # ── pyflow ─────────────────────────────────────────────────────────────────
+  pyflow_interface(req: CodegenArgs)          -> str  # interface.pyi
+  pyflow_instructions(req: CodegenArgs)       -> str  # full pyflow guide plus interface
+  pyflow_instructions_naked(req: CodegenArgs) -> str  # pyflow guide section for the domain only
+  pyflow_code(req: CodegenArgs)               -> str  # requires domain if multi-domain
+}

@@ -1,0 +1,992 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "aimodels"
+summary = "AI connection and model profiles, model aliases with speed requirements, a performance test, and a measured chat completion interface that moves slow or failing models behind faster ones."
+source_hash = "sha256:c755b5fda44a199a62a1e2542f99d84f3d15d02fc5e5d1dbd577d045f026e754"
+
+purposes = [
+  "add an AI connection pointing at our internal gateway",
+  "switch the fast alias over to the new model profile",
+  "run the speed test on every model in the smart alias",
+  "delete the old openrouter model profile nobody calls",
+  "how do I point the router at a different AI provider",
+  "can I make the fast alias fall back to a cheaper model",
+  "which model actually answered my last chat call",
+  "my chat calls keep landing on the slow model",
+  "the same model keeps failing and nothing moves on to the next one",
+  "the model list for our connection looks out of date",
+  "make sure the quickest model answers whenever I ask for the fast alias",
+  "keep a record of how long every AI answer took",
+  "I want to talk to an AI model from my app",
+  "trace which AI model profile served the answer I just got",
+  "fast alias is picking the slow provider again",
+  "the fast alias is picking models from measurements that are out of date",
+  "add the gpt-sol model on the openrouter connection",
+  "set the fast alias first token limit to 800 ms",
+  "after the deploy, refresh the model catalog for every connection",
+  "in CI, check that the smart alias resolves to a working model",
+]
+
+[[method]]
+name    = "ai_catalog_get"
+summary = "Catalog: every model a connection offers, downloaded from its /models endpoint and kept"
+purposes = [
+  "what models can we reach through the anthropic connection",
+  "I cannot see which models are usable on our anthropic connection",
+  "fetch the groq connection's model list with context lengths",
+  "for the groq connection, show what models it lists",
+  "which models does the openrouter connection offer",
+]
+[[method.not_for]]
+text = "force a fresh model list from the provider"
+see  = "hero_router.aimodels.ai_catalog_refresh"
+[[method.not_for]]
+text = "list the models I configured"
+see  = "hero_router.aimodels.ai_model_list"
+
+[[method]]
+name    = "ai_catalog_refresh"
+summary = "Download the connection's model list now"
+purposes = [
+  "download the latest model list from our provider",
+  "can I pull the provider's model list again, it is out of date",
+  "re-download the connection's model list, the new model is missing",
+  "I want the current models from the connection, fetched fresh",
+  "fetch the anthropic model list again before I choose one",
+]
+[[method.not_for]]
+text = "read the cached model list"
+see  = "hero_router.aimodels.ai_catalog_get"
+
+[[method]]
+name    = "ai_catalog_add"
+summary = "Make one catalog model a model profile (a known model)"
+purposes = [
+  "turn the deepseek model from the catalog into a model profile",
+  "add a listed model as a profile without typing its id",
+  "make the catalog entry for deepseek callable as a model profile",
+  "turn the mistral entry we downloaded into a model profile",
+  "pick the xiaomi model off the openrouter list and save it as a profile",
+]
+[[method.not_for]]
+text = "list available models"
+see  = "hero_router.aimodels.ai_catalog_get"
+
+[[method]]
+name    = "ai_role_list"
+summary = "Every alias with the kind of its models"
+purposes = [
+  "list every AI role and whether it is chat, embedding or speech",
+  "does this router have an embed role and an stt role",
+  "check that the roles my service needs exist before I start",
+  "which AI roles and aliases can I call right now",
+  "list the model aliases with their failover order",
+]
+[[method.not_for]]
+text = "check whether the roles are healthy"
+see  = "hero_router.aimodels.ai_roles_health"
+
+[[method]]
+name    = "ai_roles_health"
+summary = "Per alias: is its first model answering, from the live window, without calling it"
+purposes = [
+  "which AI roles have a first model that does not answer",
+  "is the fast role's preferred model failing right now",
+  "health of every AI role without spending a call",
+  "show the roles whose first model has a switched-off connection",
+  "is the fast alias answering or failing",
+]
+[[method.not_for]]
+text = "list roles without health"
+see  = "hero_router.aimodels.ai_role_list"
+[[method.not_for]]
+text = "measure real latency of a model"
+see  = "hero_router.aimodels.ai_model_test"
+
+[[method]]
+name    = "ai_defaults_plan"
+summary = "What a reset to the published AI defaults would change, record by record, without writing anything"
+purposes = [
+  "what would a reset of the AI setup to the defaults change",
+  "show the difference between our AI config and the published defaults",
+  "which providers, models and roles would the AI defaults reset touch",
+  "dry run of the AI defaults reset",
+  "what would resetting the AI defaults change",
+]
+[[method.not_for]]
+text = "apply the defaults"
+see  = "hero_router.aimodels.ai_defaults_reset"
+
+[[method]]
+name    = "ai_defaults_reset"
+summary = "Download the published AI defaults and merge them into the setup: every record they name comes back as published"
+purposes = [
+  "merge the shipped AI defaults over our local config",
+  "restore the standard AI setup but keep the benchmarks",
+  "our local AI setup drifted and we want the standard one back",
+  "bring our AI setup back to the shipped defaults",
+  "reset our AI config to the published one, keeping the call log",
+]
+[[method.not_for]]
+text = "preview the changes first"
+see  = "hero_router.aimodels.ai_defaults_plan"
+
+[[method]]
+name    = "ai_model_test"
+summary = "Run the performance test against a model profile, one benchmark per route (provider)"
+purposes = [
+  "run the speed test against the mimo model profile",
+  "measure the mimo model on every provider it is pinned to",
+  "check the speed of the smart profile before we rely on it",
+  "test the mimo model on the makora provider with five samples",
+  "benchmark the latency of a model before relying on it",
+]
+[[method.not_for]]
+text = "see recent real-call performance"
+see  = "hero_router.aimodels.ai_model_live"
+
+[[method]]
+name    = "ai_benchmark_list"
+summary = "Benchmarks of one model profile, newest first"
+purposes = [
+  "show the test results of the mimo model profile",
+  "when was the fast model last measured and how did it do",
+  "pull up the last few test runs for the mimo profile",
+  "want the history of speed measurements for one model",
+  "list recent benchmarks for mimo",
+]
+[[method.not_for]]
+text = "run a new benchmark"
+see  = "hero_router.aimodels.ai_model_test"
+
+[[method]]
+name    = "ai_resolve"
+summary = "Which models fill an alias now, in failover order, and why the others do not"
+purposes = [
+  "work out which models would answer the fast alias right now",
+  "why is the slow model ahead of the quick one in the fast alias",
+  "show me the failover order the fast alias will use next call",
+  "tell me the order the smart alias would try its models",
+  "check the failover order of the smart alias, re-testing anything whose numbers are a day old",
+]
+[[method.not_for]]
+text = "run a chat completion"
+see  = "hero_router.aimodels.ai_chat"
+
+[[method]]
+name    = "ai_chat"
+summary = "One chat completion through an alias or model profile, answered in full; no model answering is an error"
+purposes = [
+  "send a question to the fast alias and get the full answer",
+  "ask the smart alias for a JSON answer matching my schema",
+  "run my question through the cheap alias and give me the full text",
+  "get a complete answer from the fast alias in one call",
+  "put a long question to the smart alias with no token limit",
+]
+[[method.not_for]]
+text = "stream the answer token by token"
+see  = "hero_router.aimodels.ai_chat_start"
+[[method.not_for]]
+text = "check which model would answer"
+see  = "hero_router.aimodels.ai_resolve"
+
+[[method]]
+name    = "ai_chat_start"
+summary = "Start a streamed completion"
+purposes = [
+  "start a streamed answer from the fast alias",
+  "kick off a streamed answer from the smart alias and read it live",
+  "start a streaming answer from the cheap alias and give me its id",
+  "stream a completion under a call id I pick so I can follow it",
+  "begin a streamed call with my own identifier so I can follow it",
+]
+[[method.not_for]]
+text = "wait for the whole answer in one reply"
+see  = "hero_router.aimodels.ai_chat"
+
+[[method]]
+name    = "ai_call_get"
+summary = "The measurements and attempts of one call"
+purposes = [
+  "which routes were tried for AI request 4f7c9a1b and why each one gave up",
+  "what was the time to first token for call 3c9f21",
+  "what were the token counts and per-attempt timings of AI request 2b8e44",
+  "did AI request 7d3e55 stop early because it hit the output token limit",
+  "show the full record of AI call chat_ab12",
+]
+[[method.not_for]]
+text = "list many calls"
+see  = "hero_router.aimodels.ai_call_list"
+
+[[method]]
+name    = "ai_call_list"
+summary = "Recent calls, newest first"
+purposes = [
+  "list the recent AI calls this router has served",
+  "which models handled the last fifty AI requests sent from this box",
+  "give me the AI requests made against the fast alias since midnight",
+  "want a trail of recent calls for one alias with their timings",
+  "show every AI completion served through the mimo route today",
+]
+[[method.not_for]]
+text = "count the calls only"
+see  = "hero_router.aimodels.ai_call_count"
+
+[[method]]
+name    = "ai_call_count"
+summary = "How many calls match the filters of ai_call_list"
+purposes = [
+  "how many AI calls has this router served",
+  "count the failed AI requests against the fast alias",
+  "how many completions did the mimo route answer",
+  "total number of AI calls so I can page through them",
+  "how many AI calls were made in the last hour",
+  "count the failed AI calls since this morning",
+]
+[[method.not_for]]
+text = "total cost and tokens"
+see  = "hero_router.aimodels.ai_call_totals"
+
+[[method]]
+name    = "ai_call_totals"
+summary = "Totals of every AI call the filters select: calls, failures, tokens, cost, median times"
+purposes = [
+  "how much did AI calls cost in the last day",
+  "total tokens used by the fast role this week",
+  "which roles cost the most",
+  "median time to first word of the AI calls of the last hour",
+  "how much did AI calls cost in total today",
+]
+[[method.not_for]]
+text = "list the individual calls"
+see  = "hero_router.aimodels.ai_call_list"
+
+[[method]]
+name    = "ai_model_live"
+summary = "Each route's recent real-call performance"
+purposes = [
+  "show how each route of the fast model has performed lately",
+  "how is the makora-pinned mimo route holding up in real traffic",
+  "real users are hitting timeouts on the mimo route this afternoon",
+  "want the recent real-call numbers for every route of a model",
+  "I want today's call statistics for every route in the fleet",
+]
+[[method.not_for]]
+text = "stored benchmark results"
+see  = "hero_router.aimodels.ai_benchmark_list"
+
+[[method]]
+name    = "ai_call_report"
+summary = "A caller's own attempt on a route (not through ai_chat), into its live window"
+purposes = [
+  "Log a call I made myself on the mimo route as failed",
+  "should my own failed attempt on the makora route pull its health down",
+  "the mimo route still looks healthy even though my own calls to it keep timing out",
+  "I want my own timings on the mimo route to count in its live window",
+  "tell the router my mimo@makora/fp8 attempt answered in two seconds with 900 prompt tokens",
+]
+[[method.not_for]]
+text = "read the call log"
+see  = "hero_router.aimodels.ai_call_list"
+
+[[method]]
+name    = "ai_chat_follow"
+summary = "Subscribe before ai_chat_start. Events: chat.{attempt,delta,reasoning,failover,done}."
+purposes = [
+  "Stream me the answer text of chat call id chat-42 as it is generated",
+  "How do I watch a chat call's answer arrive piece by piece while it runs",
+  "my streaming chat call is running but no answer text ever shows up",
+  "follow the live stream of call id 7a2d and print each text piece",
+  "subscribe to stream 9d0c12 and print every piece of text it produces",
+]
+[[method.not_for]]
+text = "start a chat call"
+see  = "hero_router.aimodels.ai_chat_start"
+
+[[method]]
+name    = "ai_embed"
+summary = "Vectors for texts, with the full model id that made them"
+purposes = [
+  "embed these three paragraphs with the embed role",
+  "get vectors for my documents and tell me which embedding model made them",
+  "embed this text with the same model my workspace was built with",
+  "turn these sentences into embedding vectors",
+  "embed a list of documents with the embedding alias",
+]
+[[method.not_for]]
+text = "rank documents against a query"
+see  = "hero_router.aimodels.ai_rerank"
+
+[[method]]
+name    = "ai_rerank"
+summary = "Relevance scores of documents for a query, best first"
+purposes = [
+  "rerank these search hits for my question",
+  "score ten documents against a query and keep the best three",
+  "rank these passages by relevance to my question",
+  "rerank search results with the rerank model",
+  "which of these documents best answers the query",
+]
+[[method.not_for]]
+text = "produce embedding vectors"
+see  = "hero_router.aimodels.ai_embed"
+
+[[method]]
+name    = "ai_transcribe"
+summary = "Speech to text, a whole recording"
+purposes = [
+  "transcribe this voice note with the stt role",
+  "turn an uploaded recording into text and tell me its language",
+  "transcribe this audio file to text",
+  "convert a recorded meeting wav to a transcript",
+  "speech to text for a voice note in base64",
+]
+[[method.not_for]]
+text = "live streaming transcription"
+see  = "hero_router.aimodels.ai_listen_start"
+
+[[method]]
+name    = "ai_listen_start"
+summary = "Start a live transcription"
+purposes = [
+  "start transcribing my microphone live",
+  "open a live speech to text session at 16 kHz",
+  "start live speech recognition on a microphone stream",
+  "open a streaming transcription session",
+  "I want partial transcripts while someone speaks",
+]
+[[method.not_for]]
+text = "transcribe a finished recording"
+see  = "hero_router.aimodels.ai_transcribe"
+
+[[method]]
+name    = "ai_listen_push"
+summary = "Add audio to a live transcription"
+purposes = [
+  "send the next half second of microphone audio to the live transcription",
+  "push another chunk of recorded speech into my open listen session",
+  "send the next chunk of microphone audio",
+  "feed more PCM audio into the live transcription",
+  "push audio to the open listening session",
+]
+[[method.not_for]]
+text = "start the session"
+see  = "hero_router.aimodels.ai_listen_start"
+
+[[method]]
+name    = "ai_listen_end"
+summary = "End a live transcription and get the transcript"
+purposes = [
+  "stop the live transcription and give me the full text",
+  "I stopped talking, finish the dictation and return what was heard",
+  "finish live transcription and get the final text",
+  "close the listening session",
+  "stop the microphone stream and return the transcript",
+]
+[[method.not_for]]
+text = "send more audio"
+see  = "hero_router.aimodels.ai_listen_push"
+
+[[method]]
+name    = "ai_speak"
+summary = "Text to speech, the audio whole"
+purposes = [
+  "read this sentence aloud with the tts role and give me a wav",
+  "turn my reply into speech",
+  "read this text aloud and give me the audio",
+  "convert a paragraph to speech as mp3",
+  "text to speech with a chosen voice",
+]
+[[method.not_for]]
+text = "stream audio while it is generated"
+see  = "hero_router.aimodels.ai_speak_start"
+
+[[method]]
+name    = "ai_speak_start"
+summary = "Text to speech streamed as audio frames"
+purposes = [
+  "speak this paragraph and stream the audio as it is ready",
+  "start playing the spoken answer before the whole audio is generated",
+  "start speech synthesis and stream audio chunks as they arrive",
+  "speak a long text without waiting for all the audio",
+  "begin text to speech in the background",
+]
+[[method.not_for]]
+text = "get the full audio in one reply"
+see  = "hero_router.aimodels.ai_speak"
+
+[[method]]
+name    = "ai_image"
+summary = "Generate images, answered in full"
+purposes = [
+  "draw a mountain lake at dawn with the image role",
+  "make a high quality 16:9 wallpaper with imagepro",
+  "generate a picture from a prompt",
+  "make a 16:9 illustration of a mountain village",
+  "create an image and wait for it",
+]
+[[method.not_for]]
+text = "start in the background"
+see  = "hero_router.aimodels.ai_image_start"
+
+[[method]]
+name    = "ai_image_start"
+summary = "Generate images in the background"
+purposes = [
+  "start generating a poster and tell me when it is done",
+  "queue an image generation job and let me poll for the result",
+  "start generating an image in the background",
+  "kick off image generation and follow it by call id",
+  "draw a logo concept without blocking",
+]
+[[method.not_for]]
+text = "wait for the finished image"
+see  = "hero_router.aimodels.ai_image"
+
+[[method]]
+name    = "ai_video_start"
+summary = "Start a video generation job and return its call id; follow with ai_video_get or ai_media_follow"
+purposes = [
+  "make an eight second clip of waves on a beach with the video role",
+  "generate a short video from this prompt in the background",
+  "generate a short video from a prompt",
+  "animate this first frame into a five second clip",
+  "start a video generation job",
+]
+[[method.not_for]]
+text = "check the job"
+see  = "hero_router.aimodels.ai_video_get"
+
+[[method]]
+name    = "ai_video_get"
+summary = "Where a video job stands"
+purposes = [
+  "is my video job finished yet",
+  "how far along is video call video_42",
+  "is my video finished yet",
+  "check progress of video job vid_9",
+  "did the video generation fail",
+]
+[[method.not_for]]
+text = "download the finished file"
+see  = "hero_router.aimodels.ai_video_content"
+
+[[method]]
+name    = "ai_video_content"
+summary = "The finished video, fetched through the router"
+purposes = [
+  "download the finished video of my job",
+  "give me the mp4 file of the completed video job",
+  "download the finished video",
+  "get the mp4 of video job vid_9",
+  "fetch the generated video content",
+]
+[[method.not_for]]
+text = "check progress"
+see  = "hero_router.aimodels.ai_video_get"
+
+[[method]]
+name    = "ai_realtime_start"
+summary = "Open a realtime voice session with the provider"
+purposes = [
+  "start a live voice conversation with the realtime role",
+  "open a speech to speech session so I can talk to the model",
+  "start a realtime voice conversation with a model",
+  "create a realtime session for a browser",
+  "open a live voice chat session",
+]
+[[method.not_for]]
+text = "send the WebRTC offer"
+see  = "hero_router.aimodels.ai_realtime_connect"
+
+[[method]]
+name    = "ai_realtime_connect"
+summary = "Pass the browser's WebRTC offer for a realtime session"
+purposes = [
+  "connect my browser's WebRTC offer to the realtime session",
+  "hand the SDP offer from my page to the live voice session and get the answer",
+  "connect the browser WebRTC offer to the realtime session",
+  "exchange the SDP offer for the provider answer",
+  "finish setting up a realtime voice call",
+]
+[[method.not_for]]
+text = "create the session"
+see  = "hero_router.aimodels.ai_realtime_start"
+
+[[method]]
+name    = "ai_web_search"
+summary = "Search the web through the router's web alias: title, url and snippet per hit, no key needed"
+purposes = [
+  "search the web for rust tokio select macro",
+  "look up current information without handling an AI broker key",
+  "find pages about a topic and tell me which connection answered",
+  "search the web for the latest news on a topic",
+  "look up pages about rust async runtimes",
+]
+[[method.not_for]]
+text = "read one specific page"
+see  = "hero_router.aimodels.ai_web_fetch"
+
+[[method]]
+name    = "ai_web_fetch"
+summary = "Read one web page as text, with its final url, through the router's web alias"
+purposes = [
+  "fetch https://www.rust-lang.org and give me the readable text",
+  "read this page for me without a broker key",
+  "download an article and return its text and final address",
+  "read the text of this web page",
+  "fetch an article url and return its text",
+]
+[[method.not_for]]
+text = "search the web for pages"
+see  = "hero_router.aimodels.ai_web_search"
+
+[[method]]
+name    = "ai_media_follow"
+summary = "Subscribe before start. Events: speak.{audio,done}, listen.{partial,done}, image.done, video.{progress,done}."
+purposes = [
+  "stream the audio of my speak call as it arrives",
+  "show the partial transcript of my live transcription",
+  "tell me when my video job makes progress",
+  "stream the audio or image events of my AI call",
+  "follow the progress of a video generation by call id",
+]
+[[method.not_for]]
+text = "follow chat tokens"
+see  = "hero_router.aimodels.ai_chat_follow"
+
+[[method]]
+name    = "ai_connection_set"
+summary = "Create or replace a connection (by sid, or by name when it has none); the references are checked"
+purposes = [
+  "register a fresh connection for the new provider with its base URL and key name",
+  "our gateway speaks the openai protocol, save it as a connection",
+  "create a new ai connection",
+  "update the ai connection record",
+  "save changes to a ai connection",
+]
+[[method.not_for]]
+text = "read a stored record"
+see  = "hero_router.aimodels.ai_connection_get"
+
+[[method]]
+name    = "ai_connection_get"
+summary = "One connection by sid or by name"
+purposes = [
+  "tell me the secret name holding the key for the anthropic connection",
+  "remind me of the base URL stored for the local connection",
+  "give me the stored details of the groq connection so I can replicate it",
+  "print the anthropic connection exactly as it is stored",
+  "show the ai connection with this sid",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_connection_set"
+
+[[method]]
+name    = "ai_connection_list_full"
+summary = "Every connection, whole, by name"
+purposes = [
+  "I need to see all our AI connections before I pick one",
+  "count the AI connections configured here",
+  "enumerate the AI endpoints available to this router",
+  "name every AI connection, including the disabled ones",
+  "list every ai connection with full details",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.aimodels.ai_connection_list"
+
+[[method]]
+name    = "ai_connection_list"
+summary = "The sids of every connection"
+purposes = [
+  "give me the ids of every connection so I can fetch them one by one",
+  "how many connections are stored, ids only",
+  "list the connection sids without their settings",
+  "list every ai connection",
+  "show all ai connection records",
+]
+[[method.not_for]]
+text = "list with every field filled"
+see  = "hero_router.aimodels.ai_connection_list_full"
+
+[[method]]
+name    = "ai_connection_find"
+summary = "The sids of the connections that match a filter"
+purposes = [
+  "find the connection named openrouter",
+  "which connections have a name starting with test",
+  "look up the sid of the connection openrouter by its name",
+  "find ai connection records where a field matches",
+  "search ai connection by value",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.aimodels.ai_connection_page"
+
+[[method]]
+name    = "ai_connection_exists"
+summary = "Whether a connection exists, by sid or by name"
+purposes = [
+  "is there a connection called openrouter already",
+  "check that the connection openrouter is still configured before I use it",
+  "does a connection with this sid exist",
+  "does this ai connection exist",
+  "is there a ai connection with this sid",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.aimodels.ai_connection_get"
+
+[[method]]
+name    = "ai_connection_page"
+summary = "One window of connection sids"
+purposes = [
+  "page through the connection ids ten at a time",
+  "give me the next window of connection sids",
+  "walk all connections in pages, ids only",
+  "page through the ai connection records",
+  "next page of ai connection",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_connection_find"
+
+[[method]]
+name    = "ai_connection_page_full"
+summary = "One window of whole connections"
+purposes = [
+  "show the next page of connections with their settings",
+  "page through every connection with its fields, twenty at a time",
+  "list connections a page at a time, whole records",
+  "page through ai connection with full details",
+  "next page of complete ai connection records",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_connection_find"
+
+[[method]]
+name    = "ai_connection_delete"
+summary = "Delete a connection (by sid or name); refused while a model profile uses it"
+purposes = [
+  "drop the together connection, no model profile points at it",
+  "will deleting the anthropic connection break a model profile",
+  "deleting the groq connection fails while a model profile references it",
+  "take out the groq connection from our setup",
+  "delete the ai connection",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_connection_set"
+
+[[method]]
+name    = "ai_model_set"
+summary = "Create or replace a model profile (by sid, or by name when it has none); the references are checked"
+purposes = [
+  "create a model profile called mimo on the openrouter connection",
+  "set the provider order on the mimo model profile",
+  "our embedding profile sits on a connection that cannot do embeddings",
+  "give the gpt-sol model a short profile name and pin its providers",
+  "save the model as an embedding profile on the openai connection",
+]
+[[method.not_for]]
+text = "read a stored record"
+see  = "hero_router.aimodels.ai_model_get"
+
+[[method]]
+name    = "ai_model_get"
+summary = "One model profile by sid or by name"
+purposes = [
+  "show me the settings of the model profile named mimo",
+  "which model id and connection does our fast profile use",
+  "I cannot tell which connection behind a model profile is in use",
+  "what provider order is stored on the mimo model profile",
+  "print the mimo model profile as stored",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_model_set"
+
+[[method]]
+name    = "ai_model_list_full"
+summary = "Every model profile, whole, by name"
+purposes = [
+  "list every model profile we have configured",
+  "which model profiles are configured on the router",
+  "tell me every model profile name I can call",
+  "want the full set of model profiles in front of me",
+  "show all model profiles including the ones on groq",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.aimodels.ai_model_list"
+
+[[method]]
+name    = "ai_model_list"
+summary = "The sids of every model profile"
+purposes = [
+  "give me the ids of every model profile so I can fetch them one by one",
+  "how many model profiles are stored, ids only",
+  "list the model profile sids without their settings",
+  "list every ai model",
+  "show all ai model records",
+]
+[[method.not_for]]
+text = "list with every field filled"
+see  = "hero_router.aimodels.ai_model_list_full"
+
+[[method]]
+name    = "ai_model_find"
+summary = "The sids of the model profiles that match a filter"
+purposes = [
+  "find the model profile named mimo",
+  "which model profiles have a name starting with test",
+  "look up the sid of the model profile mimo by its name",
+  "find ai model records where a field matches",
+  "search ai model by value",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.aimodels.ai_model_page"
+
+[[method]]
+name    = "ai_model_exists"
+summary = "Whether a model profile exists, by sid or by name"
+purposes = [
+  "is there a model profile called mimo already",
+  "check that the model profile mimo is still configured before I use it",
+  "does a model profile with this sid exist",
+  "does this ai model exist",
+  "is there a ai model with this sid",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.aimodels.ai_model_get"
+
+[[method]]
+name    = "ai_model_page"
+summary = "One window of model profile sids"
+purposes = [
+  "page through the model profile ids ten at a time",
+  "give me the next window of model profile sids",
+  "walk all model profiles in pages, ids only",
+  "page through the ai model records",
+  "next page of ai model",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_model_find"
+
+[[method]]
+name    = "ai_model_page_full"
+summary = "One window of whole model profiles"
+purposes = [
+  "show the next page of model profiles with their settings",
+  "page through every model profile with its fields, twenty at a time",
+  "list model profiles a page at a time, whole records",
+  "page through ai model with full details",
+  "next page of complete ai model records",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_model_find"
+
+[[method]]
+name    = "ai_model_delete"
+summary = "Delete a model profile (by sid or name) and its benchmarks; refused while an alias lists it"
+purposes = [
+  "delete the old gpt-sol model profile",
+  "which alias is keeping this model profile from being removed",
+  "the model refuses to delete because an alias still lists it",
+  "remove the gpt-sol profile and its stored test results",
+  "wipe the mimo model profile and its benchmarks",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_model_set"
+
+[[method]]
+name    = "ai_alias_set"
+summary = "Create or replace a alias (by sid, or by name when it has none); the references are checked"
+purposes = [
+  "set up a fast alias with two models and a latency limit",
+  "can I give an alias a minimum output speed requirement",
+  "the cheap alias has no speed limits so it keeps the slow model",
+  "define the smart alias so the fastest model wins",
+  "give the fast alias two models and a first token deadline",
+]
+[[method.not_for]]
+text = "read a stored record"
+see  = "hero_router.aimodels.ai_alias_get"
+
+[[method]]
+name    = "ai_alias_get"
+summary = "One alias by sid or by name"
+purposes = [
+  "show me how the fast alias is defined",
+  "how strict are the speed limits on the cheap alias",
+  "read back the fast alias with its models and limits",
+  "print the fast alias as configured",
+  "show the ai alias with this sid",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_alias_set"
+
+[[method]]
+name    = "ai_alias_list_full"
+summary = "Every alias, whole, by name"
+purposes = [
+  "list the aliases I can pass when calling a model",
+  "name every alias the router knows about",
+  "I do not know what alias to pass, nothing tells me the names",
+  "want to see every alias so I pick the right one",
+  "show the aliases, including fast and smart",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.aimodels.ai_alias_list"
+
+[[method]]
+name    = "ai_alias_list"
+summary = "The sids of every alias"
+purposes = [
+  "give me the ids of every alias so I can fetch them one by one",
+  "how many aliass are stored, ids only",
+  "list the alias sids without their settings",
+  "list every ai alias",
+  "show all ai alias records",
+]
+[[method.not_for]]
+text = "list with every field filled"
+see  = "hero_router.aimodels.ai_alias_list_full"
+
+[[method]]
+name    = "ai_alias_find"
+summary = "The sids of the aliass that match a filter"
+purposes = [
+  "find the alias named fast",
+  "which aliass have a name starting with test",
+  "look up the sid of the alias fast by its name",
+  "find ai alias records where a field matches",
+  "search ai alias by value",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.aimodels.ai_alias_page"
+
+[[method]]
+name    = "ai_alias_exists"
+summary = "Whether a alias exists, by sid or by name"
+purposes = [
+  "is there a alias called fast already",
+  "check that the alias fast is still configured before I use it",
+  "does a alias with this sid exist",
+  "does this ai alias exist",
+  "is there a ai alias with this sid",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.aimodels.ai_alias_get"
+
+[[method]]
+name    = "ai_alias_page"
+summary = "One window of alias sids"
+purposes = [
+  "page through the alias ids ten at a time",
+  "give me the next window of alias sids",
+  "walk all aliass in pages, ids only",
+  "page through the ai alias records",
+  "next page of ai alias",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_alias_find"
+
+[[method]]
+name    = "ai_alias_page_full"
+summary = "One window of whole aliass"
+purposes = [
+  "show the next page of aliass with their settings",
+  "page through every alias with its fields, twenty at a time",
+  "list aliass a page at a time, whole records",
+  "page through ai alias with full details",
+  "next page of complete ai alias records",
+]
+[[method.not_for]]
+text = "search records matching a field value"
+see  = "hero_router.aimodels.ai_alias_find"
+
+[[method]]
+name    = "ai_alias_delete"
+summary = "Delete one model alias by sid; models it listed are untouched"
+purposes = [
+  "remove the smart alias from the router",
+  "is anything still wired to ask for this alias if I remove it",
+  "the old alias lingers and nobody dares delete it",
+  "delete the cheap alias so nobody can call it",
+  "take the cheap alias out of the router",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.aimodels.ai_alias_set"
+
+[[method]]
+name    = "apply"
+summary = "Apply a declared set of aimodels records, creating, updating or removing to match it"
+purposes = [
+  "make the aimodels records match this definition",
+  "make the aimodels records match this file",
+  "sync the aimodels store to a declared state",
+  "write the planned aimodels changes",
+  "reconcile aimodels records with a declaration",
+]
+[[method.not_for]]
+text = "preview first without writing"
+see  = "hero_router.aimodels.plan"
+
+[[method]]
+name    = "export"
+summary = "Export every aimodels record as one portable bundle"
+purposes = [
+  "dump all aimodels records to a file",
+  "back up the aimodels data",
+  "dump the aimodels store to a file",
+  "take a copy of every aimodels record to move elsewhere",
+  "save the whole aimodels dataset",
+]
+[[method.not_for]]
+text = "load records back in"
+see  = "hero_router.aimodels.apply"
+
+[[method]]
+name    = "plan"
+summary = "Preview what apply would change in the aimodels store without writing anything"
+purposes = [
+  "what would applying these aimodels records change",
+  "dry run a aimodels apply",
+  "preview the aimodels changes",
+  "show me the diff before I apply aimodels records",
+  "check an apply of aimodels records first",
+]
+[[method.not_for]]
+text = "really write the changes"
+see  = "hero_router.aimodels.apply"
+
+[[method]]
+name    = "seed"
+summary = "Load initial aimodels records from a seed definition"
+purposes = [
+  "load the default aimodels records",
+  "load starting data into the aimodels store",
+  "populate aimodels from a starting data file",
+  "initialise the aimodels records on a fresh box",
+  "insert the shipped aimodels defaults",
+]
+[[method.not_for]]
+text = "change one record"
+see  = "hero_router.aimodels.apply"

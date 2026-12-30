@@ -1,0 +1,22 @@
+# hero_router.servicedir — internal KvTable repo-declared specs
+
+# Specs declared by repos, cached (internal)
+DeclaredRepos = {
+  read_at:  str  # RFC-3339
+  services: [DeclaredRepo]
+}
+
+# One repo-declared service (internal)
+DeclaredRepo = {
+  service:     str
+  title:       str  # ""=service id
+  version:     str  # ""=absent
+  description: str  # ""=absent
+  domains:     [DeclaredRepoDomain]
+}
+
+# One repo-declared domain (internal)
+DeclaredRepoDomain = {
+  domain:    str
+  spec_hash: str
+}

@@ -1,0 +1,995 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "droppool"
+source_hash = "sha256:e78099a5d4b6268c612454157672c6fa26f70d9fede49084beb23cfa6c82be42"
+summary = "Droppools: groups of routers that store blobs by hash and know where each one is. Create and join pools, manage who may write and who stores, add and fetch drops, and see the local drop store."
+
+purposes = [
+  "Create a droppool called media_eu on this router",
+  "Create a pool on SSD for small hot files",
+  "Join the pool media_eu through the router berlin",
+  "Make this key a pool node of media_eu",
+  "Allow this router to write drops to media_eu",
+  "Store this file in media_eu with two copies",
+  "Does media_eu have the drop with this hash",
+  "Fetch this drop from media_eu",
+  "How full is my local drop store",
+  "Set the drop store limit to 50000 MB",
+  "Delete this drop from the pool",
+  "Is the pool index in sync on this node",
+]
+
+[[method]]
+name    = "pool_create"
+summary = "Create a pool; this router becomes founder and first admin"
+purposes = [
+  "create a new blob pool and become its admin",
+  "start a pool called builds on ssd",
+  "make a shared storage pool with two copies per drop",
+  "set up a pool for build artifacts",
+  "create a pool that only indexes and stores nothing locally",
+]
+[[method.not_for]]
+text = "add someone else's pool"
+see  = "hero_router.droppool.pool_introduce"
+
+[[method]]
+name    = "pool_introduce"
+summary = "Add a remote router's pool by one of its pool nodes so this router can read its drops; slow, up to 30 s"
+purposes = [
+  "add the builds pool of another router",
+  "learn about a remote pool from one of its nodes",
+  "let me read drops from a pool I do not run",
+  "register a known pool under a local alias",
+  "join the network pool through a contact key",
+]
+[[method.not_for]]
+text = "create my own pool"
+see  = "hero_router.droppool.pool_create"
+
+[[method]]
+name    = "pool_info"
+summary = "Settings and pool nodes of a pool, local or known"
+purposes = [
+  "show the settings and nodes of pool builds",
+  "which nodes store this pool",
+  "how many copies does the pool keep",
+  "max drop size of a pool",
+  "when were pool nodes last seen",
+]
+[[method.not_for]]
+text = "my role in the pool"
+see  = "hero_router.droppool.member_mine"
+
+[[method]]
+name    = "pool_destroy"
+summary = "Destroys across all nodes; leaves Tombstone"
+purposes = [
+  "delete the pool everywhere",
+  "tear down pool builds on all nodes",
+  "I am done with this pool, destroy it",
+  "remove a pool I founded",
+  "wipe the pool and leave a tombstone",
+]
+[[method.not_for]]
+text = "just leave the pool"
+see  = "hero_router.droppool.pool_invitation_decline"
+
+[[method]]
+name    = "member_mine"
+summary = "Roles of the calling router in the pool"
+purposes = [
+  "what is my role in pool builds",
+  "am I allowed to write drops in this pool",
+  "am I an admin of the pool",
+  "do I store data for this pool",
+  "check my pool permissions",
+]
+[[method.not_for]]
+text = "list all members"
+see  = "hero_router.droppool.member_view_list"
+
+[[method]]
+name    = "member_view_list"
+summary = "All members with quota and usage"
+purposes = [
+  "who are the members of pool builds",
+  "which pool nodes offer how much storage",
+  "list admins and writers of a pool",
+  "how much does each node store",
+  "show pending invitations of the pool",
+]
+[[method.not_for]]
+text = "only my own role"
+see  = "hero_router.droppool.member_mine"
+
+[[method]]
+name    = "node_quota_set"
+summary = "Set how many MiB this pool node offers to a pool; pool nodes only"
+purposes = [
+  "give the pool 50 GiB on this node",
+  "change my storage quota for a pool",
+  "stop storing new drops for this pool",
+  "become index only for a pool",
+  "raise how much this node offers",
+]
+[[method.not_for]]
+text = "change pool settings"
+see  = "hero_router.droppool.pool_set"
+
+[[method]]
+name    = "pool_invitation_accept"
+summary = "Accept an invitation to become a pool node, pulling the pool log and joining; slow"
+purposes = [
+  "accept the invitation to pool builds",
+  "join the pool as a storage node with 20 GiB",
+  "agree to become a pool node",
+  "take the pool invite and start syncing",
+  "I was invited to a pool, join it",
+]
+[[method.not_for]]
+text = "refuse the invite"
+see  = "hero_router.droppool.pool_invitation_decline"
+
+[[method]]
+name    = "pool_invitation_decline"
+summary = "Refuse a received invitation"
+purposes = [
+  "reject the invitation to pool builds",
+  "I do not want to join this pool",
+  "decline a pool invite",
+  "discard the pending pool invitation",
+  "say no to the pool",
+]
+[[method.not_for]]
+text = "accept the invite"
+see  = "hero_router.droppool.pool_invitation_accept"
+
+[[method]]
+name    = "drop_exists"
+summary = "Whether the pool index lists the blob"
+purposes = [
+  "is this blob in the pool",
+  "does the pool already have hash 3fa9",
+  "check whether a drop is stored and how many holders it has",
+  "is the build report already uploaded",
+  "test for a blob before uploading",
+]
+[[method.not_for]]
+text = "find which nodes hold it"
+see  = "hero_router.droppool.drop_locate"
+
+[[method]]
+name    = "drop_locate"
+summary = "Index entry with holders; error if unknown"
+purposes = [
+  "which nodes hold this blob",
+  "where is drop 3fa9 stored",
+  "how many copies of a drop exist",
+  "list holders of a hash",
+  "find a drop in the pool index",
+]
+[[method.not_for]]
+text = "check existence only"
+see  = "hero_router.droppool.drop_exists"
+
+[[method]]
+name    = "drop_write"
+summary = "Drop_add first; SLOW if wait=true"
+purposes = [
+  "replicate my local blob into the pool",
+  "store this drop with three copies",
+  "publish a local file to pool builds",
+  "upload the artifact to the pool and wait for placement",
+  "push a blob to a chosen node",
+]
+[[method.not_for]]
+text = "put data into the local store first"
+see  = "hero_router.droppool.drop_add"
+
+[[method]]
+name    = "drop_delete"
+summary = "Remove the blob from the pool index; needs writer or admin"
+purposes = [
+  "remove a blob from the pool",
+  "delete drop 3fa9 from builds",
+  "unpublish a drop",
+  "drop the artifact from the pool index",
+  "clean up a stale blob",
+]
+[[method.not_for]]
+text = "evict only the local copy"
+see  = "hero_router.droppool.store_info"
+
+[[method]]
+name    = "drop_get"
+summary = "Fetch a blob into the local cache from the pool's holders and report its local state; slow"
+purposes = [
+  "download this blob from the pool",
+  "fetch drop 3fa9 into my cache",
+  "pull a remote drop onto this box",
+  "get the build report blob",
+  "make a pool drop available locally",
+]
+[[method.not_for]]
+text = "read bytes of a local blob"
+see  = "hero_router.droppool.drop_read"
+
+[[method]]
+name    = "store_info"
+summary = "Usage and caps of the local drop store"
+purposes = [
+  "how full is the local drop store",
+  "how many drops are cached here",
+  "local drop cache usage",
+  "are there partial downloads",
+  "show the store limits",
+]
+[[method.not_for]]
+text = "transfers in progress"
+see  = "hero_router.droppool.transfer_list"
+
+[[method]]
+name    = "drop_add"
+summary = "Store base64 data (up to 16 MiB) in the local drop store and return its hash"
+purposes = [
+  "store this data as a drop and give me the hash",
+  "put a blob in the local drop store",
+  "hash and keep a small file",
+  "add base64 content to the cache",
+  "create a drop from text",
+]
+[[method.not_for]]
+text = "add a file by path"
+see  = "hero_router.droppool.drop_add_file"
+
+[[method]]
+name    = "drop_add_file"
+summary = "Moves file at abs path into cache"
+purposes = [
+  "move this file into the drop store",
+  "add a build artifact to the local cache by path",
+  "make a drop from a big file",
+  "import a local file as a blob",
+  "register the file under its hash",
+]
+[[method.not_for]]
+text = "add inline data"
+see  = "hero_router.droppool.drop_add"
+
+[[method]]
+name    = "drop_read"
+summary = "Read a byte range of a complete local blob as base64"
+purposes = [
+  "read the first megabyte of a drop",
+  "get a range of bytes from a stored blob",
+  "download part of a local blob",
+  "read drop contents as base64",
+  "fetch a slice of an artifact",
+]
+[[method.not_for]]
+text = "download from the pool first"
+see  = "hero_router.droppool.drop_get"
+
+[[method]]
+name    = "drop_local"
+summary = "State of the blob in the local store"
+purposes = [
+  "is the blob fully here",
+  "is the download of drop 3fa9 complete",
+  "do I have this hash locally",
+  "is it partial or absent",
+  "check local state of a drop",
+]
+[[method.not_for]]
+text = "metadata of the local drop"
+see  = "hero_router.droppool.local_drop_get"
+
+[[method]]
+name    = "local_drop_get"
+summary = "Metadata of a local blob; error if absent"
+purposes = [
+  "how big is local drop 3fa9",
+  "when did the drop arrive and is it pinned",
+  "which pins keep this blob",
+  "show local drop metadata",
+  "is the blob evictable",
+]
+[[method.not_for]]
+text = "local state only"
+see  = "hero_router.droppool.drop_local"
+
+[[method]]
+name    = "transfer_list"
+summary = "Blob transfers running now"
+purposes = [
+  "which blob transfers are running",
+  "how fast is the download",
+  "who am I serving blobs to",
+  "list active pool transfers",
+  "show transfer progress",
+]
+[[method.not_for]]
+text = "local store usage"
+see  = "hero_router.droppool.store_info"
+
+[[method]]
+name    = "sync_status"
+summary = "Replication state of a pool on this node: version vector, peers and buffered ops; pool nodes only"
+purposes = [
+  "is the pool index in sync",
+  "when did the pool last sync with peers",
+  "which peer failed to sync",
+  "show the version vector of the pool",
+  "are ops waiting out of order",
+]
+[[method.not_for]]
+text = "force a sync"
+see  = "hero_router.droppool.sync_now"
+
+[[method]]
+name    = "sync_now"
+summary = "Run an index sync with one peer now (random recent peer if none named); pool nodes only, slow"
+purposes = [
+  "sync the pool index with a peer now",
+  "pull missing ops from the pool nodes",
+  "force replication of the pool log",
+  "catch up the pool right now",
+  "refresh the pool index",
+]
+[[method.not_for]]
+text = "look at the sync state"
+see  = "hero_router.droppool.sync_status"
+
+[[method]]
+name    = "log_read"
+summary = "Read up to 1000 operation-log entries of one origin starting at a sequence number; pool nodes only"
+purposes = [
+  "read the operation log of a pool origin",
+  "page through pool ops from sequence 100",
+  "what operations did node X record",
+  "export pool log entries",
+  "audit membership and drop changes",
+]
+[[method.not_for]]
+text = "sync state summary"
+see  = "hero_router.droppool.sync_status"
+[[method]]
+name    = "apply"
+summary = "Apply a declared set of droppool records, creating, updating or removing to match it"
+purposes = [
+  "make the droppool records match this definition",
+  "make the droppool records match this file",
+  "sync the droppool store to a declared state",
+  "write the planned droppool changes",
+  "reconcile droppool records with a declaration",
+]
+[[method.not_for]]
+text = "preview first without writing"
+see  = "hero_router.droppool.plan"
+[[method]]
+name    = "export"
+summary = "Export every droppool record as one portable bundle"
+purposes = [
+  "dump all droppool records to a file",
+  "back up the droppool data",
+  "dump the droppool store to a file",
+  "take a copy of every droppool record to move elsewhere",
+  "save the whole droppool dataset",
+]
+[[method.not_for]]
+text = "load records back in"
+see  = "hero_router.droppool.apply"
+[[method]]
+name    = "known_pool_delete"
+summary = "Delete one known pool record by sid"
+purposes = [
+  "delete the known pool",
+  "remove a known pool record",
+  "drop this known pool entry",
+  "erase the known pool with this sid",
+  "get rid of a known pool",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.droppool.known_pool_set"
+[[method]]
+name    = "known_pool_exists"
+summary = "Cheap check whether a known pool record exists by sid"
+purposes = [
+  "does this known pool exist",
+  "is there a known pool with this sid",
+  "check for a known pool without loading it",
+  "test whether the known pool record is present",
+  "verify a known pool id is known",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.droppool.known_pool_get"
+[[method]]
+name    = "known_pool_find"
+summary = "Find known pool records matching field values, up to 10000"
+purposes = [
+  "find known pool records where a field matches",
+  "search known pool by value",
+  "filter known pool records",
+  "which known pool has this name",
+  "look up known pool by attribute",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.droppool.known_pool_page"
+[[method]]
+name    = "known_pool_get"
+summary = "Load one known pool record by its sid"
+purposes = [
+  "show the known pool with this sid",
+  "load one known pool record",
+  "get the details of a known pool",
+  "read a single known pool by id",
+  "fetch known pool by sid",
+]
+[[method.not_for]]
+text = "list all known pool records"
+see  = "hero_router.droppool.known_pool_list"
+[[method]]
+name    = "known_pool_list"
+summary = "List all known pool records in a short form"
+purposes = [
+  "list every known pool",
+  "show all known pool records",
+  "which known pool records exist",
+  "overview of the known pool entries",
+  "enumerate known pool",
+]
+[[method.not_for]]
+text = "see all fields of every known pool"
+see  = "hero_router.droppool.known_pool_list_full"
+[[method]]
+name    = "known_pool_list_full"
+summary = "List all known pool records with every field filled"
+purposes = [
+  "list every known pool with full details",
+  "dump all known pool records completely",
+  "show known pool entries with all fields",
+  "full export-style listing of known pool",
+  "read all known pool records in detail",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.droppool.known_pool_list"
+[[method]]
+name    = "known_pool_page"
+summary = "Page through known pool records, up to 1000 per page"
+purposes = [
+  "page through the known pool records",
+  "next page of known pool",
+  "browse known pool in pages",
+  "show the first 100 known pool records",
+  "list known pool with an offset and limit",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.known_pool_find"
+[[method]]
+name    = "known_pool_page_full"
+summary = "Page through known pool records with all fields, up to 200 per page"
+purposes = [
+  "page through known pool with full details",
+  "next page of complete known pool records",
+  "browse known pool in detail by pages",
+  "show 50 full known pool records",
+  "list known pool fully with an offset",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.known_pool_find"
+[[method]]
+name    = "known_pool_set"
+summary = "Create (empty sid) or fully replace one known pool record"
+purposes = [
+  "create a new known pool",
+  "update the known pool record",
+  "save changes to a known pool",
+  "replace a known pool with new values",
+  "store a known pool entry",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.droppool.known_pool_get"
+[[method]]
+name    = "member_delete"
+summary = "Delete one member record by sid"
+purposes = [
+  "delete the member",
+  "remove a member record",
+  "drop this member entry",
+  "erase the member with this sid",
+  "get rid of a member",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.droppool.member_set"
+[[method]]
+name    = "member_exists"
+summary = "Cheap check whether a member record exists by sid"
+purposes = [
+  "does this member exist",
+  "is there a member with this sid",
+  "check for a member without loading it",
+  "test whether the member record is present",
+  "verify a member id is known",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.droppool.member_get"
+[[method]]
+name    = "member_find"
+summary = "Find member records matching field values, up to 10000"
+purposes = [
+  "find member records where a field matches",
+  "search member by value",
+  "filter member records",
+  "which member has this name",
+  "look up member by attribute",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.droppool.member_page"
+[[method]]
+name    = "member_get"
+summary = "Load one member record by its sid"
+purposes = [
+  "show the member with this sid",
+  "load one member record",
+  "get the details of a member",
+  "read a single member by id",
+  "fetch member by sid",
+]
+[[method.not_for]]
+text = "list all member records"
+see  = "hero_router.droppool.member_list"
+[[method]]
+name    = "member_list"
+summary = "List all member records in a short form"
+purposes = [
+  "list every member",
+  "show all member records",
+  "which member records exist",
+  "overview of the member entries",
+  "enumerate member",
+]
+[[method.not_for]]
+text = "see all fields of every member"
+see  = "hero_router.droppool.member_list_full"
+[[method]]
+name    = "member_list_full"
+summary = "List all member records with every field filled"
+purposes = [
+  "list every member with full details",
+  "dump all member records completely",
+  "show member entries with all fields",
+  "full export-style listing of member",
+  "read all member records in detail",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.droppool.member_list"
+[[method]]
+name    = "member_page"
+summary = "Page through member records, up to 1000 per page"
+purposes = [
+  "page through the member records",
+  "next page of member",
+  "browse member in pages",
+  "show the first 100 member records",
+  "list member with an offset and limit",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.member_find"
+[[method]]
+name    = "member_page_full"
+summary = "Page through member records with all fields, up to 200 per page"
+purposes = [
+  "page through member with full details",
+  "next page of complete member records",
+  "browse member in detail by pages",
+  "show 50 full member records",
+  "list member fully with an offset",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.member_find"
+[[method]]
+name    = "member_set"
+summary = "Create (empty sid) or fully replace one member record"
+purposes = [
+  "create a new member",
+  "update the member record",
+  "save changes to a member",
+  "replace a member with new values",
+  "store a member entry",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.droppool.member_get"
+[[method]]
+name    = "plan"
+summary = "Preview what apply would change in the droppool store without writing anything"
+purposes = [
+  "what would applying these droppool records change",
+  "dry run a droppool apply",
+  "preview the droppool changes",
+  "show me the diff before I apply droppool records",
+  "check an apply of droppool records first",
+]
+[[method.not_for]]
+text = "really write the changes"
+see  = "hero_router.droppool.apply"
+[[method]]
+name    = "pool_delete"
+summary = "Delete one pool record by sid"
+purposes = [
+  "delete the pool",
+  "remove a pool record",
+  "drop this pool entry",
+  "erase the pool with this sid",
+  "get rid of a pool",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.droppool.pool_set"
+[[method]]
+name    = "pool_exists"
+summary = "Cheap check whether a pool record exists by sid"
+purposes = [
+  "does this pool exist",
+  "is there a pool with this sid",
+  "check for a pool without loading it",
+  "test whether the pool record is present",
+  "verify a pool id is known",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.droppool.pool_get"
+[[method]]
+name    = "pool_find"
+summary = "Find pool records matching field values, up to 10000"
+purposes = [
+  "find pool records where a field matches",
+  "search pool by value",
+  "filter pool records",
+  "which pool has this name",
+  "look up pool by attribute",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.droppool.pool_page"
+[[method]]
+name    = "pool_get"
+summary = "Load one pool record by its sid"
+purposes = [
+  "show the pool with this sid",
+  "load one pool record",
+  "get the details of a pool",
+  "read a single pool by id",
+  "fetch pool by sid",
+]
+[[method.not_for]]
+text = "list all pool records"
+see  = "hero_router.droppool.pool_list"
+[[method]]
+name    = "pool_invitation_delete"
+summary = "Refused: pool invitation records change only through the service actions, not by direct delete"
+purposes = [
+  "delete the pool invitation",
+  "remove a pool invitation record",
+  "drop this pool invitation entry",
+  "erase the pool invitation with this sid",
+  "get rid of a pool invitation",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.droppool.pool_invitation_set"
+[[method]]
+name    = "pool_invitation_exists"
+summary = "Cheap check whether a pool invitation record exists by sid"
+purposes = [
+  "does this pool invitation exist",
+  "is there a pool invitation with this sid",
+  "check for a pool invitation without loading it",
+  "test whether the pool invitation record is present",
+  "verify a pool invitation id is known",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.droppool.pool_invitation_get"
+[[method]]
+name    = "pool_invitation_find"
+summary = "Find pool invitation records matching field values, up to 10000"
+purposes = [
+  "find pool invitation records where a field matches",
+  "search pool invitation by value",
+  "filter pool invitation records",
+  "which pool invitation has this name",
+  "look up pool invitation by attribute",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.droppool.pool_invitation_page"
+[[method]]
+name    = "pool_invitation_get"
+summary = "Load one pool invitation record by its sid"
+purposes = [
+  "show the pool invitation with this sid",
+  "load one pool invitation record",
+  "get the details of a pool invitation",
+  "read a single pool invitation by id",
+  "fetch pool invitation by sid",
+]
+[[method.not_for]]
+text = "list all pool invitation records"
+see  = "hero_router.droppool.pool_invitation_list"
+[[method]]
+name    = "pool_invitation_list"
+summary = "List all pool invitation records in a short form"
+purposes = [
+  "list every pool invitation",
+  "show all pool invitation records",
+  "which pool invitation records exist",
+  "overview of the pool invitation entries",
+  "enumerate pool invitation",
+]
+[[method.not_for]]
+text = "see all fields of every pool invitation"
+see  = "hero_router.droppool.pool_invitation_list_full"
+[[method]]
+name    = "pool_invitation_list_full"
+summary = "List all pool invitation records with every field filled"
+purposes = [
+  "list every pool invitation with full details",
+  "dump all pool invitation records completely",
+  "show pool invitation entries with all fields",
+  "full export-style listing of pool invitation",
+  "read all pool invitation records in detail",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.droppool.pool_invitation_list"
+[[method]]
+name    = "pool_invitation_page"
+summary = "Page through pool invitation records, up to 1000 per page"
+purposes = [
+  "page through the pool invitation records",
+  "next page of pool invitation",
+  "browse pool invitation in pages",
+  "show the first 100 pool invitation records",
+  "list pool invitation with an offset and limit",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.pool_invitation_find"
+[[method]]
+name    = "pool_invitation_page_full"
+summary = "Page through pool invitation records with all fields, up to 200 per page"
+purposes = [
+  "page through pool invitation with full details",
+  "next page of complete pool invitation records",
+  "browse pool invitation in detail by pages",
+  "show 50 full pool invitation records",
+  "list pool invitation fully with an offset",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.pool_invitation_find"
+[[method]]
+name    = "pool_invitation_set"
+summary = "Refused: pool invitation records change only through the service actions, not by direct write"
+purposes = [
+  "create a new pool invitation",
+  "update the pool invitation record",
+  "save changes to a pool invitation",
+  "replace a pool invitation with new values",
+  "store a pool invitation entry",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.droppool.pool_invitation_get"
+[[method]]
+name    = "pool_list"
+summary = "List all pool records in a short form"
+purposes = [
+  "list every pool",
+  "show all pool records",
+  "which pool records exist",
+  "overview of the pool entries",
+  "enumerate pool",
+]
+[[method.not_for]]
+text = "see all fields of every pool"
+see  = "hero_router.droppool.pool_list_full"
+[[method]]
+name    = "pool_list_full"
+summary = "List all pool records with every field filled"
+purposes = [
+  "list every pool with full details",
+  "dump all pool records completely",
+  "show pool entries with all fields",
+  "full export-style listing of pool",
+  "read all pool records in detail",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.droppool.pool_list"
+[[method]]
+name    = "pool_page"
+summary = "Page through pool records, up to 1000 per page"
+purposes = [
+  "page through the pool records",
+  "next page of pool",
+  "browse pool in pages",
+  "show the first 100 pool records",
+  "list pool with an offset and limit",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.pool_find"
+[[method]]
+name    = "pool_page_full"
+summary = "Page through pool records with all fields, up to 200 per page"
+purposes = [
+  "page through pool with full details",
+  "next page of complete pool records",
+  "browse pool in detail by pages",
+  "show 50 full pool records",
+  "list pool fully with an offset",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.pool_find"
+[[method]]
+name    = "pool_set"
+summary = "Create (empty sid) or fully replace one pool record"
+purposes = [
+  "create a new pool",
+  "update the pool record",
+  "save changes to a pool",
+  "replace a pool with new values",
+  "store a pool entry",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.droppool.pool_get"
+[[method]]
+name    = "seed"
+summary = "Load initial droppool records from a seed definition"
+purposes = [
+  "load the default droppool records",
+  "load starting data into the droppool store",
+  "populate droppool from a starting data file",
+  "initialise the droppool records on a fresh box",
+  "insert the shipped droppool defaults",
+]
+[[method.not_for]]
+text = "change one record"
+see  = "hero_router.droppool.apply"
+[[method]]
+name    = "store_config_delete"
+summary = "Delete one store config record by sid"
+purposes = [
+  "delete the store config",
+  "remove a store config record",
+  "drop this store config entry",
+  "erase the store config with this sid",
+  "get rid of a store config",
+]
+[[method.not_for]]
+text = "create or change a record"
+see  = "hero_router.droppool.store_config_set"
+[[method]]
+name    = "store_config_exists"
+summary = "Cheap check whether a store config record exists by sid"
+purposes = [
+  "does this store config exist",
+  "is there a store config with this sid",
+  "check for a store config without loading it",
+  "test whether the store config record is present",
+  "verify a store config id is known",
+]
+[[method.not_for]]
+text = "load the whole record"
+see  = "hero_router.droppool.store_config_get"
+[[method]]
+name    = "store_config_find"
+summary = "Find store config records matching field values, up to 10000"
+purposes = [
+  "find store config records where a field matches",
+  "search store config by value",
+  "filter store config records",
+  "which store config has this name",
+  "look up store config by attribute",
+]
+[[method.not_for]]
+text = "walk through all records page by page"
+see  = "hero_router.droppool.store_config_page"
+[[method]]
+name    = "store_config_get"
+summary = "Load one store config record by its sid"
+purposes = [
+  "show the store config with this sid",
+  "load one store config record",
+  "get the details of a store config",
+  "read a single store config by id",
+  "fetch store config by sid",
+]
+[[method.not_for]]
+text = "list all store config records"
+see  = "hero_router.droppool.store_config_list"
+[[method]]
+name    = "store_config_list"
+summary = "List all store config records in a short form"
+purposes = [
+  "list every store config",
+  "show all store config records",
+  "which store config records exist",
+  "overview of the store config entries",
+  "enumerate store config",
+]
+[[method.not_for]]
+text = "see all fields of every store config"
+see  = "hero_router.droppool.store_config_list_full"
+[[method]]
+name    = "store_config_list_full"
+summary = "List all store config records with every field filled"
+purposes = [
+  "list every store config with full details",
+  "dump all store config records completely",
+  "show store config entries with all fields",
+  "full export-style listing of store config",
+  "read all store config records in detail",
+]
+[[method.not_for]]
+text = "a short listing only"
+see  = "hero_router.droppool.store_config_list"
+[[method]]
+name    = "store_config_page"
+summary = "Page through store config records, up to 1000 per page"
+purposes = [
+  "page through the store config records",
+  "next page of store config",
+  "browse store config in pages",
+  "show the first 100 store config records",
+  "list store config with an offset and limit",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.store_config_find"
+[[method]]
+name    = "store_config_page_full"
+summary = "Page through store config records with all fields, up to 200 per page"
+purposes = [
+  "page through store config with full details",
+  "next page of complete store config records",
+  "browse store config in detail by pages",
+  "show 50 full store config records",
+  "list store config fully with an offset",
+]
+[[method.not_for]]
+text = "search by a field value"
+see  = "hero_router.droppool.store_config_find"
+[[method]]
+name    = "store_config_set"
+summary = "Create (empty sid) or fully replace one store config record"
+purposes = [
+  "create a new store config",
+  "update the store config record",
+  "save changes to a store config",
+  "replace a store config with new values",
+  "store a store config entry",
+]
+[[method.not_for]]
+text = "read it back"
+see  = "hero_router.droppool.store_config_get"

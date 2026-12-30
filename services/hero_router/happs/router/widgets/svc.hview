@@ -1,0 +1,146 @@
+# The pieces of the chapter *Services and Their Health* (area SVC): a
+# service's status as a word, its surfaces as chips, its sleep state as one
+# pill, the card of the Overview, and the two sleep dialogs (Wake now with
+# its plan, Sleep now asking first) that Services and Sleep share.
+
+use hero_router.lazy
+use hero_router.router
+
+# The router's probe status as a word and a colour (UI-R14): healthy,
+# unhealthy, inactive (said "not running"), non_rpc (said "static"), unknown.
+component SvcStatus(status: string)
+    Pill (status == "non_rpc" ? "static" : status == "inactive" ? "not running" : status) tone=(status == "healthy" ? "success" : status == "unhealthy" ? "danger" : status == "inactive" ? "neutral" : status == "non_rpc" ? "info" : "warning")
+
+# Every surface the router routes for a service: api, ui, web, admin, mcp and
+# the socket servers its manifest declares (webdav, scratchpads, …). The
+# generated ones every RPC service has (docs, js, python, html and the flow
+# interfaces) are left out: they say nothing about this service. `ui` is a
+# link to its bundle.
+component SurfaceChips(name: string, api: bool = false, has_ui: bool = false, admin: bool = false, types: [string] = [])
+    let node = ui.node == "" ? "local" : ui.node
+    let generic = ["api", "docs", "js", "python", "html", "hflow", "jsflow", "pyflow", "mcp", "web", "ui", "admin"]
+    let extra = types.filter(t, !(t in generic))
+    Row gap=1 align=center wrap=true
+        if api
+            Pill "api"
+        if has_ui
+            El "ui ›" tag="span" class="pill" label=("Open the UI of " + name + " in your web browser") title=("/" + node + "/" + name + "/ui/") style="cursor:pointer;color:var(--info);text-decoration:underline" stop=true
+                on click: browse ("/" + node + "/" + name + "/ui/")
+        if "web" in types
+            Pill "web"
+        if admin
+            Pill "admin"
+        if "mcp" in types
+            Pill "mcp"
+        for t in extra key t max 6
+            Pill t tone=accent
+        if !api && !has_ui && !admin && size(types) == 0
+            Text "—" tone=faint
+
+# The sleep pill of a service, with the reason on hover.
+# The sleep state as one word or phrase (ROUTER-SVC-S02.4, ROUTER-SLP-R04):
+# busy with the requests open, the countdown (from the last request: the
+# router's `sleeps_in_secs` is the same number at the moment it was read),
+# never sleeps, core, stays awake, asleep, not installed (the router's
+# `unknown`).
+component SleepPill(s: hero_router/lazy/LazyService)
+    let now = int(ui.now)
+    let left = s.?last_request.orValue(0) > 0 ? s.?last_request.orValue(0) + s.?idle_secs.orValue(0) - now : s.?sleeps_in_secs.orValue(0)
+    let span = left >= 3600 ? string(left / 3600) + " h " + string((left % 3600) / 60) + " min" : left >= 60 ? string(left / 60) + " min" : string(left < 0 ? 0 : left) + " s"
+    let policy = string(s.policy)
+    let st = string(s.state)
+    let word = policy == "never" ? (s.reason.contains("core service") ? "core · awake" : "never sleeps") : policy == "awake" ? "stays awake" : st == "unknown" ? "not installed" : st == "sleeping" ? "asleep" : st == "waking" ? "waking…" : st == "stopped" ? "stopped" : s.in_flight > 0 ? "busy · " + string(s.in_flight) + " open" : size(s.held_awake_by) > 0 ? "held awake" : "sleeps in " + span
+    Tooltip (s.reason + (string(s.state) == "unknown" ? " · not registered with hero_proc: declared, not installed" : "") + (size(s.held_awake_by) > 0 ? " · held awake by " + s.held_awake_by.join(", ") : ""))
+        Pill word tone=(policy != "idle" ? "neutral" : st == "sleeping" ? "info" : st == "unknown" ? "neutral" : st == "stopped" ? "warning" : s.in_flight > 0 ? "warning" : "success")
+
+# A running service on the Overview: its title, the id beneath it (so "DB" is
+# found as hero_db), the version and method count, the surfaces, and Open UI
+# where it has one (ROUTER-SVC-S01.4, .5).
+component SvcCard(id: string, title: string, version: string = "", methods: int = 0, running: bool = true, api: bool = false, has_ui: bool = false, admin: bool = false, types: [string] = [])
+    event open()
+    let node = ui.node == "" ? "local" : ui.node
+    El tag="div" class="card" label=("Open " + id) style="padding:14px 16px;display:flex;flex-direction:column;gap:8px;cursor:pointer;min-width:0"
+        on click: emit open()
+        El style="display:flex;align-items:center;gap:10px;min-width:0"
+            StatusDot running
+            El tag="span" style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1"
+                El (title != "" ? title : id) tag="b" title=title style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+                El (id + (running ? " · v" + version + " · " + string(methods) + " methods" : " · Not running")) tag="span" class="mut" title=id style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+            Icon "chevron"
+        # As tall as the Open in browser button, with it or not, so the chips
+        # of every card in a row are on one line; they wrap in the room left
+        # of the button and never under it.
+        El style="display:flex;align-items:center;gap:8px;min-width:0;min-height:34px"
+            El style="flex:1;min-width:0"
+                SurfaceChips id api=api has_ui=false admin=admin types=types
+            if has_ui
+                El "Open in browser" tag="button" class="btn sm" label=("Open the UI of " + id + " in your web browser") stop=true
+                    on click: browse ("/" + node + "/" + id + "/ui/")
+
+# Wake now (ROUTER-SLP-R07, R13): the plan first, from `lazy.wake_plan`,
+# dependencies first and what is awake already; waking undoes nothing, so it
+# is a plain dialog with Wake now as primary. The result is a toast with the
+# time it took and a link to the History.
+component WakeDialog(service: string, awake: [string] = [], average: string = "")
+    event done()
+    event cancel()
+    query plan = hero_router.lazy.wake_plan(service=service)
+        remote
+        when service != ""
+    action wake = call hero_router.lazy.lazy_wake(service=service)
+        remote
+        on ok
+            toast ok (service + (string(result.kind) == "wake_failed" ? " did not wake: " + result.detail : " is awake · took " + string(result.latency_ms / 1000) + "." + string((result.latency_ms % 1000) / 100) + " s")) action "History": browse ("sleep?tab=history&find=" + service)
+            emit done()
+        on err
+            toast error ("Wake " + service + " (lazy.lazy_wake): " + err.message)
+            emit done()
+    let members = plan.?value.?members.orValue([])
+    Modal ("Wake " + service + "?") open=(service != "") width=520
+        on close: emit cancel()
+        Column gap=3
+            Text "The wake plan, dependencies first (lazy.wake_plan):" tone=mut
+            LoadError of=plan title="Could not read the wake plan" method="hero_router.lazy.wake_plan" retry=true
+                on retry: reload plan
+            if plan.loading && !plan.?value.hasValue()
+                Skeleton rows=2
+            for i, m in members key m.service max 20
+                Row gap=2 align=center
+                    El string(i + 1) tag="b" style="width:20px"
+                    Text m.service mono=true
+                    if m.?routed.orValue("") != "" && m.?routed.orValue("") != m.service
+                        Text ("(" + m.?routed.orValue("") + ")") tone=faint
+                    Spacer
+                    if m.?routed.orValue("") in awake
+                        Pill "awake already" tone=success
+                    else
+                        Pill "starts" tone=info
+            empty
+                if plan.?value.hasValue()
+                    Note "The router knows no plan for this service."
+            Text ((average != "" ? "Average wake of " + service + ": " + average + ". " : "") + "Requests that arrive meanwhile are held, not refused.") tone=mut
+            if wake.running
+                Spinner ("Waking " + service + "…")
+        slot actions
+            Button "Cancel"
+                on click: emit cancel()
+            Button "Wake now" tone=primary disabled=(wake.running || !plan.?value.hasValue())
+                on click: wake()
+
+# Sleep now (ROUTER-SLP-R06): the one confirmation, saying how many open
+# requests are cut and how long the next wake takes. No typing: the service
+# wakes on the next request.
+component SleepDialog(service: string, open_requests: int = 0, supervised: string = "", average: string = "")
+    event done()
+    event cancel()
+    action sleep = call hero_router.lazy.lazy_sleep(service=service)
+        remote
+        on ok
+            toast ok (service + " is asleep · stopped in " + string(result.latency_ms) + " ms") action "History": browse ("sleep?tab=history&find=" + service)
+            emit done()
+        on err
+            toast error ("Sleep " + service + " (lazy.lazy_sleep): " + err.message)
+            emit done()
+    Confirm ("Put " + service + " to sleep?") open=(service != "") effect=((supervised != "" ? supervised : service) + " stops now. " + (open_requests > 0 ? "Its " + string(open_requests) + " open requests are cut; " : "No request is open; ") + "the next request wakes it again" + (average != "" ? " (about " + average + ")." : ".")) object=[["Service", service + (supervised != "" ? " (" + supervised + ")" : "")], ["Call", "lazy.lazy_sleep"]] verb="Sleep now"
+        on confirm: sleep()
+        on cancel: emit cancel()

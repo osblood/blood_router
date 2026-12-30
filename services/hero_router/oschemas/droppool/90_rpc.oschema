@@ -1,0 +1,42 @@
+# hero_router.droppool — local box/admin RPCs (errors: -32040..-32049)
+
+service Droppool {
+  version:     "0.1.0"
+  description: "Distributed content-addressed blob pools: manage pools, members, drops, local cache, and index sync."
+
+  # ── pools ──────────────────────────────────────────────────────────────────
+  pool_create(req: PoolCreate)              -> Pool       # create a pool; this router becomes founder and first admin
+  pool_introduce(req: PoolIntroduce)        -> KnownPool  # SLOW (<=30s)
+  pool_info(name: str)                      -> PoolInfo   # settings and pool nodes of a pool, local or known
+  pool_destroy(pool: str)                                 # destroys across all nodes; leaves Tombstone
+
+  # ── members ────────────────────────────────────────────────────────────────
+  member_mine(pool: str)                    -> Roles         # roles of the calling router in the pool
+  member_view_list(pool: str)               -> [MemberView]  # all members with quota and usage
+  node_quota_set(req: NodeQuota)            -> MemberView    # pool node only (-32048 otherwise)
+
+  # ── invitations ────────────────────────────────────────────────────────────
+  pool_invitation_accept(req: InvitationAccept) -> MemberView  # SLOW; pulls log & joins
+  pool_invitation_decline(pool: str)                           # refuse a received invitation
+
+  # ── drops in a pool ────────────────────────────────────────────────────────
+  drop_exists(req: DropRef)                 -> DropExists    # whether the pool index lists the blob
+  drop_locate(req: DropRef)                 -> PoolDrop      # index entry with holders; error if unknown
+  drop_write(req: DropWrite)                -> DropWriteAck  # drop_add first; SLOW if wait=true
+  drop_delete(req: DropRef)                                  # remove the blob from the pool index; needs writer or admin
+  drop_get(req: DropGet)                    -> LocalState    # SLOW; fetches into local cache
+
+  # ── local store ────────────────────────────────────────────────────────────
+  store_info()                              -> StoreInfo   # usage and caps of the local drop store
+  drop_add(data: str)                       -> LocalDrop   # base64, <=16 MiB
+  drop_add_file(path: str)                  -> LocalDrop   # moves file at abs path into cache
+  drop_read(req: DropRead)                  -> str         # base64 range
+  drop_local(hash: str)                     -> LocalState  # state of the blob in the local store
+  local_drop_get(hash: str)                 -> LocalDrop   # metadata of a local blob; error if absent
+  transfer_list()                           -> [Transfer]  # blob transfers running now
+
+  # ── index sync ─────────────────────────────────────────────────────────────
+  sync_status(pool: str)                    -> PoolSync   # pool node only (-32048)
+  sync_now(req: SyncNow)                    -> PoolSync   # pool node only, SLOW
+  log_read(req: LogRead)                    -> OpSegment  # pool node only, max 1000 ops
+}

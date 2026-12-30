@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "deployer_stop"
+title  = "Stop a stack's members on a node"
+line   = "Stop a stack's members on one node, through its router (servicedir stop: hero_proc stops each, in the order given)"

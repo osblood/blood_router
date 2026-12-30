@@ -1,0 +1,21 @@
+/// What the domain `codegen` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.codegen
+
+pub layer CodegenApi.Live: CodegenApi {
+    fn python_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("python_client")? }
+    fn python_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("python_interface")? }
+    fn js_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("js_client")? }
+    fn js_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("js_interface")? }
+    fn hflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_interface")? }
+    fn hflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions")? }
+    fn hflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions_naked")? }
+    fn hflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_code")? }
+    fn jsflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_interface")? }
+    fn jsflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_instructions")? }
+    fn jsflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_instructions_naked")? }
+    fn jsflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_code")? }
+    fn pyflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_interface")? }
+    fn pyflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_instructions")? }
+    fn pyflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_instructions_naked")? }
+    fn pyflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_code")? }
+}

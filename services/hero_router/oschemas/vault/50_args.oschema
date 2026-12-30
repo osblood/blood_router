@@ -1,0 +1,110 @@
+# hero_router.vault — method inputs
+
+VaultCreateReq = {
+  name:  str          # [a-z0-9_]; fixed after create
+  label: str          # ""=name
+  about: str
+  repos: [VaultRepo]
+  vid:   u16          # 0=next free
+}
+
+# absent=unchanged; name and vid never change
+VaultUpdateReq = {
+  vid:    u16
+  label?: str
+  about?: str
+  repos?: [VaultRepo]
+}
+
+# a new Foundry repository on this Hero
+VaultFoundryCreateReq = {
+  name:  str  # [a-z0-9_]
+  about: str  # the repository's description
+}
+
+VaultRepoAddReq = {
+  vid:  u16  # not 0
+  name: str  # [a-z0-9_]; a Foundry repository of this Hero, made when it is not there
+}
+
+# what a reset took away
+VaultReset = {
+  repos:  [str]  # Foundry repositories deleted, by name
+  vaults: u32    # vaults removed, beside This Hero
+}
+
+VaultOsisReq = {
+  vid:      u16
+  category: str
+}
+
+VaultCollectionsReq = {
+  vid:  u16
+  kind: str  # ""=all
+}
+
+VaultInstanceReq = {
+  vid:      u16
+  category: str
+  instance: str  # ""=vault name (system for vid 0)
+}
+
+VaultShareReq = {
+  vid:  u16
+  peer: Peer
+}
+
+VaultFollowReq = {
+  id:    str
+  name?: str  # ?=the owner's name
+}
+
+VaultCopyReq = {
+  id:    str  # incoming id; ""=copy vault vid
+  vid:   u16
+  name:  str
+  label: str  # ""=name
+}
+
+# errors: Refused -32000, Forbidden -32001, NotFound -32002, Conflict -32003,
+# VaultNone -32004, VaultUnknown -32005, VaultArchived -32006, VaultConflict -32007
+
+# rule refusal; "not yet" for sharing between Heros
+Refused = {
+  message: str
+}
+
+# admin only
+Forbidden = {
+  message: str
+}
+
+# no such repository or incoming vault
+NotFound = {
+  message: str
+}
+
+# name or vid taken
+Conflict = {
+  message: str
+}
+
+# the vault offers no OSIS instance of this category
+VaultNone = {
+  message: str
+}
+
+# no vault with this vid or name
+VaultUnknown = {
+  message: str
+}
+
+# a write through an archived vault
+VaultArchived = {
+  message: str
+}
+
+# the vault's selection gives 2+ instances of one category
+VaultConflict = {
+  message: str
+}

@@ -1,0 +1,110 @@
+# hero_router.signing — hardware-backed working keys & remote enrollment
+
+# A working signing or encryption subkey of a master, bound to a provider
+WorkingKey = {
+  id:                     str            # SmartId string
+  master_id:              str            # ""=unbound
+  subkey_fingerprint:     str            # hex
+  purpose:                KeyPurpose     # sign or encrypt
+  provider:               KeyProvider    # where the private key lives
+  public_key:             str            # base64 raw bytes
+  status:                 WorkingStatus  # lifecycle status
+  label:                  str            # unique per purpose among live keys
+  tags:                   [str]          # free labels
+  is_default:             bool           # true=default key for its purpose
+  valid_from:             str            # RFC-3339
+  expires_at:             str            # RFC-3339; ""=no expiry
+  approved_at:            str            # RFC-3339; ""=pending
+  revoked_at:             str            # RFC-3339; ""=active
+  revocation_reason:      str            # ""=none
+  source_device:          str            # mycelium peer id; ""=unknown
+  subkey_binding_armored: str            # ""=unbound
+  guest:                  bool = false   # true=approved as a guest key (critical guest@hero-sign.io mark on its binding)
+}
+
+# A pending request from a device to get a working key approved by a master
+EnrollmentRequest = {
+  id:                      str         # SmartId string
+  master_id:               str         # master that should approve
+  requested_working_key:   str         # base64 raw bytes
+  requested_purpose:       KeyPurpose  # sign or encrypt
+  requested_validity_secs: u32         # s
+  source_device:           str         # mycelium peer id
+  proof_of_possession:     str         # armored detached signature
+  enrollment_nonce:        str         # 32-byte hex
+  label:                   str         # requested key label
+  tags:                    [str]       # requested labels
+  created_at:              str         # RFC-3339
+}
+
+# Create a working key for a master
+WorkingCreateParams = {
+  master_id:     str          # master id
+  purpose:       KeyPurpose   # sign or encrypt
+  provider:      KeyProvider  # software_test_only for tests only
+  label:         str          # unique per purpose
+  tags:          [str]        # free labels
+  validity_secs: u32          # s; 0=no expiry (sign: 365 days, the longest a working key is approved)
+}
+
+# Add and remove tags
+WorkingTagParams = {
+  id:     str    # working key id
+  add:    [str]  # tags to add
+  remove: [str]  # tags to remove
+}
+
+# Revoke a working key
+WorkingRevokeParams = {
+  id:     str  # working key id
+  reason: RevocationReason
+}
+
+# Approve a pending enrollment with an unlocked master
+WorkingApproveParams = {
+  enrollment_id: str   # EnrollmentRequest id
+  confirm:       bool  # explicit user confirmation
+  remember:      bool  # auto-approve future enrollments
+  guest:         bool = false  # approve as a guest key: one hour at most, orders and connect only
+}
+
+# Approve a remote device's enrollment
+WorkingApproveRemoteParams = {
+  master:     str  # 40-hex fingerprint or master id (must be unlocked)
+  enrollment: str  # JSON from working_enroll_remote
+  expires_at: str  # RFC-3339 (future): at most one hour ahead for a guest key, 365 days for any other
+  guest:      bool = false  # approve as a guest key; an enrollment asking for it is one whatever this says
+}
+
+# Enroll this box's working key to a remote master
+WorkingEnrollRemoteParams = {
+  certificate: str  # armored public cert
+  label:       str  # ""="person-<8 hex>"
+  provider:    str  # ""="software_vault"
+  guest:       bool = false  # ask to be approved as a guest key (a guest Hero)
+}
+
+# Certificate returned by the approving master
+WorkingApproveRemoteResult = {
+  certificate: str  # armored OpenPGP cert with bound subkey
+}
+
+# Enrollment to hand to the remote master
+WorkingEnrollRemoteResult = {
+  working_id:       str
+  sign_fingerprint: str  # lowercase hex
+  enrollment:       str  # JSON (hero-identity-enrollment-v1)
+}
+
+# Keys activated from an approved certificate
+WorkingActivateRemoteResult = {
+  working_ids:      [str]
+  sign_fingerprint: str
+  expires_at:       str  # RFC-3339; ""=none
+}
+
+# The read check of a person's key copy
+KeyCopyCheckParams = {
+  user_key: str  # 40-hex master fingerprint
+  secret:   str  # the copy's secret, 12 characters at least
+}

@@ -1,0 +1,11 @@
+# hero_router.remoting — internal KvTable storage types
+
+# Stored pairing session (internal)
+PairingSession = {
+  id:         str  # invite name suffix ("pairing-<id>")
+  code:       str
+  created_at: i64  # epoch s
+  expires_at: i64  # epoch s
+  minted_by:  str
+  claim?:     bool  # true=a claim link: the first person who pairs becomes an admin user (the Hero's owner)
+}

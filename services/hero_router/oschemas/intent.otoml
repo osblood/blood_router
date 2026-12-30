@@ -1,0 +1,37 @@
+O:
+format  = "hero.intent/1"
+level   = "module"
+module  = "hero_router"
+summary = "Single TCP entry point, service discovery proxy, and MCP gateway for the Hero stack"
+source_hash = "sha256:3df84136eea630a3d2248ca7e4c546a645c7457d728c821d78e7ae74ba094a49"
+keywords = ["router", "routing", "proxy", "gateway", "mcp", "openrpc", "discovery", "mycelium", "bus", "remote", "node", "acl", "admin", "owner", "ssh key", "codegen", "catalog", "usage", "ui cache", "client", "hflow", "jsflow", "pyflow", "flow"]
+
+purposes = [
+  "configure a vault for my service via hero_router",
+  "subscribe to mycelium messages via hero_router",
+  "add SSH key via hero_router",
+  "generate a JavaScript client for my service from hero_router",
+  "why is my AI model alias failing over slowly",
+  "how do I find services by intent on hero_router?",
+  "who are the users on hero_router?",
+  "look up the service catalog for my location",
+  "my service is sleeping and not waking via hero_router",
+  "generate a Python client from the OpenRPC spec of my service",
+  "I want to clear the UI cache on hero_router",
+  "check if my intent phrase matches any service",
+  "schedule a wake time for my sleeping service",
+  "poll for unread messages on the mycelium bus via hero_router",
+  "view usage statistics on hero_router",
+  "update my service to the latest build from the farm",
+  "show me the git repos in my vault",
+  "bootstrap a node through hero_router",
+  "manage blob pools through hero_router",
+  "sign a request using hero_router signing",
+]
+
+[[not_for]]
+text = "start, stop or restart a supervised process and read its logs"
+see  = "hero_proc"
+[[not_for]]
+text = "store or query application data"
+see  = "hero_db"

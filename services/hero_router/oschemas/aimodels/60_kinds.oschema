@@ -1,0 +1,224 @@
+# hero_router.aimodels — non-chat AI kinds (embed, rerank, stt, tts, image, video, realtime, web)
+
+# ── Embeddings ───────────────────────────────────────────────────────────────
+
+# Embedding request
+AiEmbedArgs = {
+  name:       str    # embedding alias or model
+  texts:      [str]  # min 1
+  model:      str    # pin provider-native model_id; ""=alias choice
+  dimensions: u32    # 0=model default
+  call_id:    str    # ""=auto; max 64 [A-Za-z0-9_-]
+}
+
+# One embedding vector
+AiVector = {
+  values: [f64]
+}
+
+# Embeddings with call record
+AiEmbedResult = {
+  call:       AiCallRecord
+  model_id:   str  # provider-native id
+  dimensions: u32
+  vectors:    [AiVector]
+}
+
+# ── Rerank ───────────────────────────────────────────────────────────────────
+
+# Rerank request
+AiRerankArgs = {
+  name:      str    # rerank alias or model
+  query:     str
+  documents: [str]  # min 1
+  top_n:     u32    # 0=all
+  call_id:   str    # ""=auto
+}
+
+# One reranked document
+AiRerankItem = {
+  index: u32  # 0-based into documents
+  score: f64  # higher=more relevant
+}
+
+# Rerank answer, best first
+AiRerankResult = {
+  call:     AiCallRecord
+  model_id: str
+  results:  [AiRerankItem]  # best first
+}
+
+# ── Speech to text ───────────────────────────────────────────────────────────
+
+# Speech-to-text request for a complete audio file
+AiTranscribeArgs = {
+  name:     str  # stt alias or model
+  audio:    str  # base64, non-empty (wav/mp3/ogg/webm/m4a/flac)
+  filename: str  # extension hints container; ""="audio.wav"
+  language: str  # ISO 639-1; ""=detect
+  prompt:   str  # spelling/context hint; ""=none
+  call_id:  str  # ""=auto
+}
+
+# Transcript with call record
+AiTranscribeResult = {
+  call:       AiCallRecord
+  model_id:   str
+  text:       str  # ""=no speech
+  language:   str  # ISO 639-1; ""=unreported
+  duration_s: f64  # s; 0=unreported
+}
+
+# Session cap: 2h @ 16kHz, 1h idle drop.
+AiListenArgs = {
+  name:        str  # stt alias or model
+  sample_rate: u32  # Hz 16-bit LE mono PCM; 0=16000
+  language:    str  # ISO 639-1; ""=detect
+  partial_ms:  u32  # ms between listen.partial; 0=3000
+  call_id:     str  # ""=auto; must be free
+}
+
+# One audio chunk for a listen session
+AiListenPushArgs = {
+  call_id: str  # from ai_listen_start
+  audio:   str  # base64 16-bit LE mono PCM
+}
+
+# ── Text to speech ───────────────────────────────────────────────────────────
+
+# Text-to-speech request
+AiSpeakArgs = {
+  name:    str  # tts alias or model
+  text:    str  # non-blank
+  voice:   str  # ""=default
+  format:  str  # "wav" | "mp3" | "flac" | "opus" | "aac" | "pcm"; ""="wav"
+  speed:   f64  # rate multiplier; 0=1.0
+  call_id: str  # ""=auto
+}
+
+# Synthesized audio with call record
+AiSpeakResult = {
+  call:     AiCallRecord
+  model_id: str
+  format:   str
+  audio:    str  # base64; "" on failure
+}
+
+# ── Image generation ─────────────────────────────────────────────────────────
+
+# Image generation request
+AiImageArgs = {
+  name:          str    # image alias or model
+  prompt:        str    # non-blank
+  aspect_ratio:  str    # "1:1" | "16:9" | "9:16" | …; ""=default
+  size:          str    # "0.5K" | "1K" | "2K" | "4K"; ""=default
+  references:    [str]  # http(s), data: URLs or base64 (as image/png)
+  timeout_s:     u32    # s per attempt; 0=300
+  call_id:       str    # ""=auto
+  context_name?: str    # ?=untagged
+  context_path?: str    # ?=untagged
+}
+
+# One generated media item
+AiMedia = {
+  mime: str  # ""=unreported
+  data: str  # base64; "" if URL-only
+  url:  str  # ""=none (always for video)
+}
+
+# Generated images with call record
+AiImageResult = {
+  call:     AiCallRecord
+  model_id: str
+  images:   [AiMedia]
+  text:     str  # ""=none
+}
+
+# ── Video generation ─────────────────────────────────────────────────────────
+
+# Video generation request (async job)
+AiVideoArgs = {
+  name:      str  # video alias or model
+  prompt:    str  # non-blank
+  seconds:   u32  # s; 0=default
+  size:      str  # e.g. "1280x720"; ""=default
+  reference: str  # first-frame data:/http(s) URL; ""=none
+  call_id:   str  # ""=auto
+}
+
+# job state; completed=content ready via ai_video_content
+AiVideoStatus = "queued" | "in_progress" | "completed" | "failed" | "cancelled" | "expired"
+
+# In-memory only; auto-failed after 3h.
+AiVideoJob = {
+  call:        AiCallRecord
+  model_id:    str
+  upstream_id: str
+  status:      AiVideoStatus
+  progress:    u32  # 0..100
+  error:       str  # ""=ok
+}
+
+# ── Realtime voice ───────────────────────────────────────────────────────────
+
+# Realtime voice session request
+AiRealtimeArgs = {
+  name:    str  # realtime alias or model
+  session: str  # JSON config without model; ""=defaults
+  call_id: str  # ""=auto
+}
+
+# Created realtime session
+AiRealtimeSession = {
+  call:        AiCallRecord
+  model_id:    str
+  expires_at?: otime  # ?=no limit
+}
+
+# WebRTC offer for a realtime session
+AiRealtimeConnectArgs = {
+  call_id: str  # from ai_realtime_start
+  sdp:     str  # browser WebRTC offer SDP, non-empty
+}
+
+# ── Web search & fetch ───────────────────────────────────────────────────────
+
+# One web search hit
+AiWebHit = {
+  title:   str
+  url:     str
+  snippet: str  # ""=none
+}
+
+# Web search request
+AiWebSearchArgs = {
+  name:    str  # web alias or model; ""="web"
+  query:   str  # non-empty
+  limit:   u32  # 0=10; max 50
+  call_id: str  # ""=auto
+}
+
+# Search hits with call record
+AiWebSearchResult = {
+  connection: str
+  results:    [AiWebHit]
+  call:       AiCallRecord
+}
+
+# Page fetch request
+AiWebFetchArgs = {
+  name:      str  # web alias or model; ""="web"
+  url:       str  # public http(s) URL (no loopback/private/link-local/creds)
+  max_chars: u32  # 0=100000; max 1000000
+  call_id:   str  # ""=auto
+}
+
+# Fetched page text with call record
+AiWebFetchResult = {
+  connection: str
+  url:        str  # final URL after redirects
+  title:      str  # ""=none
+  text:       str
+  truncated:  bool
+  call:       AiCallRecord
+}

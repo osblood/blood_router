@@ -1,0 +1,85 @@
+# Activate a person's Hero with an approval of its key: the certificate the
+# person's master made for the enrollment person_hero_start gave back. On the
+# node (p_<first 8 hex of the person>) its router's signing domain activates the
+# working key the certificate binds, only when that binding carries the guest
+# mark (working_activate_guest): an approval without it is refused, the key
+# stays waiting and the run fails saying so. A node just started runs the
+# router of its image until its first self-update: one that does not know
+# working_activate_guest yet (method not found) installs the approval with
+# working_activate_remote, which checks everything but the mark. Then the person becomes an admin
+# user of that router (users domain, by user key; their row kept when there is one).
+# There is no owner: every admin user is equal. The Hero's router then connects
+# out to its remotes as them.
+#
+# person_hero_start runs this after its own approval (approve=true, the master
+# unlocked on this box). When the master is in the person's browser, the
+# sign-in service runs it as the box with the certificate the browser made
+# (person_hero_start with approve=false and the person's certificate gave the
+# enrollment to approve).
+flow person_hero_activate "Activate a person's Hero with the approval of its key"
+folder hero_router
+on_failure fail_fast
+
+# The person: their master's fingerprint, 40 hex (any case).
+input person: string
+# The certificate the person's master made for the node's enrollment.
+input certificate: string
+
+# The container node of a person: p_ and the first 8 hex of the fingerprint.
+fn node_of(p: string) -> string = 'p_' + p.substring(0, 8).lowerAscii()
+
+name = node_of(person)
+
+created = hero_proc.jobs.job_create(req={spec={name='person_hero:' + name + ':activate', interpreter='bash', script=activate_script, env={CERT=certificate, PERSON=person}, target={kind='router', node=name}, timeout_ms=300000}})
+
+job = hero_proc.jobs.job_get(sid=created)
+
+loop
+    max 1200
+    delay 250ms
+job = hero_proc.jobs.job_get(sid=created)
+until job.status == 'succeeded' or job.status == 'failed' or job.status == 'cancelled'
+
+# A router job's output reaches this box shortly after its status: read it
+# until the script's last line (`done=1`) is there.
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+
+loop
+    max 100
+    delay 200ms
+logs = hero_proc.jobs.job_logs(req={sid=created, lines=200})
+until job.status != 'succeeded' or logs.exists(l, has(l.line) && l.line == 'done=1')
+
+# A job that did not succeed fails here with its cause: hflow has no "fail"
+# step, so the failure is a conversion that cannot succeed, its message the
+# job's status, error and last lines.
+ok = job.status == 'succeeded' ? job.status : string(int('job ' + created + ' ' + string(job.status) + ': ' + (has(job.error) ? job.error : '') + '\n' + lines.join('\n')))
+    after logs
+
+lines: [string] = logs.filter(l, has(l.line)).map(l, l.line)
+
+activate_script = """sh
+    set -eu
+    S="${PATH_SOCKETS:-$HOME/hero/var/sockets}/local"
+    rpc() { curl -sS --max-time 60 --unix-socket "$S/hero_router/rpc.sock" -H 'content-type: application/json' "http://localhost/api/$1/rpc" -d "$2"; }
+    how=working_activate_guest
+    out=$(rpc signing "$(jq -nc --arg c "$CERT" '{jsonrpc: "2.0", id: 1, method: "working_activate_guest", params: {certificate: $c}}')")
+    if [ "$(echo "$out" | jq -r '.error.code // empty')" = "-32601" ]; then
+      how=working_activate_remote
+      echo "older=this node's router does not know working_activate_guest yet"
+      out=$(rpc signing "$(jq -nc --arg c "$CERT" '{jsonrpc: "2.0", id: 1, method: "working_activate_remote", params: {certificate: $c}}')")
+    fi
+    echo "$out" | jq -e .result >/dev/null || { echo "$how refused: $out"; exit 1; }
+    echo "activated=$(echo "$out" | jq -c .result)"
+    P=$(printf '%s' "$PERSON" | tr 'A-F' 'a-f')
+    U=$(rpc users '{"jsonrpc":"2.0","id":1,"method":"user_list_full","params":{}}' \
+      | jq -c --arg p "$P" '[.result[]? | select((.user_key | ascii_downcase) == $p)][0] // {user_key:$p,access:[],devices:[],note:"person_hero_start: the person this Hero is bound to"}')
+    out=$(rpc users "$(jq -cn --argjson u "$U" '{jsonrpc:"2.0",id:1,method:"user_set",params:{data:($u + {admin:true})}}')")
+    echo "$out" | jq -e .result >/dev/null || { echo "user_set (admin) refused: $out"; exit 1; }
+    echo "admin=$P"
+    echo "done=1"
+    """
+
+output node = name
+output lines
+output bound = ok == 'succeeded'

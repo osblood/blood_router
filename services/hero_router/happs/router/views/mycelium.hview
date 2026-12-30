@@ -1,0 +1,291 @@
+# Mycelium (ROUTER-NET-S01): the router's embedded Mycelium node, its key
+# and overlay address, its overlay peers grouped by host, the route test to
+# another router, and its configuration in a drawer. Turn off asks with the
+# node name typed and a second time (ROUTER-MYC-R17), and is never offered
+# while the app looks at a peer, which it reaches through this very network
+# (ROUTER-MYC-R04); there the configuration is read-only (ROUTER-MYC-R18).
+view mycelium "Mycelium"
+
+import "widgets/frame"
+
+use hero_router.mycelium
+use hero_router.remoting
+use hero_router.router
+
+state state: string = "" route
+state configuring: bool = False route
+state dest: string = ""
+state dest_text: string = ""
+state payload: string = "65536"
+state echo_text: string = ""
+state ip_text: string = ""
+# The configuration form, filled from `config_get` when the drawer opens.
+state f_peers: string = ""
+state f_extra: string = ""
+state f_port: int = 0
+state f_reply: int = 600
+state f_push: int = 60
+state f_body: int = 2097152
+state f_discovery: bool = False
+
+query node = hero_router.mycelium.node_status()
+    refresh every 10s
+    remote
+query peers = hero_router.mycelium.peer_list()
+    refresh every 10s
+    remote
+query config = hero_router.mycelium.config_get()
+    remote
+query remotes = hero_router.remoting.remote_view_list()
+    remote
+query myinfo = hero_router.remoting.info_get()
+    remote
+query me = hero_router.router.whoami()
+    remote
+
+# A length of time as a person says it: "38 min", "2 h 4 min", "never".
+fn human(secs: int) -> string = secs <= 0 ? "never" : secs < 60 ? string(secs) + " s" : secs < 3600 ? string((secs + 30) / 60) + " min" : secs < 86400 ? string(secs / 3600) + " h " + string((secs % 3600) / 60) + " min" : string(secs / 86400) + " d " + string((secs % 86400) / 3600) + " h"
+fn short(k: string) -> string = size(k) > 12 ? k.substring(0, 4) + "…" + k.substring(size(k) - 4, size(k)) : k
+# An endpoint line of the configuration: tcp:// or quic://, a host, a port.
+fn good_endpoint(l: string) -> bool = l.trim() == "" || l.trim().matches("^(tcp|quic)://[^\\s]+:[0-9]+$")
+fn lines_of(t: string) -> [string] = t.split("\n").map(l, l.trim()).filter(l, l != "")
+
+let node_name = ui.node == "" ? "local" : ui.node
+let on_peer = node_name != "local"
+let peer_viewer = string(me.?value.?role.orValue("box")) == "peer"
+let read_only = on_peer || peer_viewer
+let on_now = node.?value.?enabled.orValue(false)
+let key = node.?value.?node_pubkey.orValue("")
+let ip = node.?value.?node_ip.orValue("")
+let subnet = node.?value.?node_subnet.orValue("")
+let all = peers.?value.orValue([])
+let alive = all.filter(p, string(p.state) == "alive")
+let tcp = all.filter(p, p.?endpoint.orValue("").startsWith("Tcp"))
+let quic = all.filter(p, p.?endpoint.orValue("").startsWith("Quic"))
+let tcp_alive = tcp.filter(p, string(p.state) == "alive").size()
+let quic_alive = quic.filter(p, string(p.state) == "alive").size()
+let picked = state == "" ? all : all.filter(p, string(p.state) == state)
+let hosts = picked.map(p, p.?endpoint.orValue("").split(" ").last().orValue("")).distinct()
+let host_rows = hosts.map(h, {host=h, kind=picked.filter(p, p.?endpoint.orValue("").endsWith(" " + h)).map(p, string(p.peer_type)).first().orValue(""), tcp=picked.filter(p, p.?endpoint.orValue("") == "Tcp " + h).map(p, string(p.state)).first().orValue("—"), quic=picked.filter(p, p.?endpoint.orValue("") == "Quic " + h).map(p, string(p.state)).first().orValue("—"), tx=picked.filter(p, p.?endpoint.orValue("") == "Tcp " + h).map(p, p.?tx_bytes.orValue(0)).first().orValue(0) + picked.filter(p, p.?endpoint.orValue("") == "Quic " + h).map(p, p.?tx_bytes.orValue(0)).first().orValue(0), rx=picked.filter(p, p.?endpoint.orValue("") == "Tcp " + h).map(p, p.?rx_bytes.orValue(0)).first().orValue(0) + picked.filter(p, p.?endpoint.orValue("") == "Quic " + h).map(p, p.?rx_bytes.orValue(0)).first().orValue(0), up=math.greatest(picked.filter(p, p.?endpoint.orValue("") == "Tcp " + h).map(p, p.?connected_secs.orValue(0)).first().orValue(0), picked.filter(p, p.?endpoint.orValue("") == "Quic " + h).map(p, p.?connected_secs.orValue(0)).first().orValue(0))})
+let sent = all.map(p, p.?tx_bytes.orValue(0))
+let recv = all.map(p, p.?rx_bytes.orValue(0))
+let rows = remotes.?value.orValue([])
+let peer_names = rows.map(r, r.remote.name)
+let same_key = key != "" && key == myinfo.?value.?pubkey.orValue("")
+let destination = dest_text.trim() != "" ? dest_text.trim() : rows.filter(r, r.remote.name == dest).map(r, r.remote.pubkey).first().orValue("")
+let bad_lines = lines_of(f_peers).filter(l, !good_endpoint(l)) + lines_of(f_extra).filter(l, !good_endpoint(l))
+let c_peers = config.?value.?peers.orValue([])
+let c_extra = config.?value.?extra_peers.orValue([])
+let nothing = [""].filter(x, x != "")
+let changes = (lines_of(f_peers) != c_peers ? ["peers: " + (size(lines_of(f_peers)) == 0 ? "(public bootstrap)" : lines_of(f_peers).join(", ")) + " (was " + (size(c_peers) == 0 ? "public bootstrap" : c_peers.join(", ")) + ")"] : nothing) + (lines_of(f_extra) != c_extra ? ["extra peers: " + lines_of(f_extra).join(", ") + " (was " + (size(c_extra) == 0 ? "none" : c_extra.join(", ")) + ")"] : nothing) + (f_port != config.?value.?tcp_port.orValue(0) ? ["TCP port " + string(f_port)] : nothing) + (f_reply != config.?value.?reply_timeout_secs.orValue(0) ? ["reply timeout " + human(f_reply)] : nothing) + (f_push != config.?value.?push_timeout_secs.orValue(0) ? ["push timeout " + human(f_push)] : nothing) + (f_body != config.?value.?max_body_bytes.orValue(0) ? ["max body " + string(f_body / 1024) + " KiB"] : nothing) + (f_discovery != config.?value.?discovery.orValue(false) ? ["LAN discovery " + (f_discovery ? "on" : "off")] : nothing)
+
+action enable = call hero_router.mycelium.node_enable()
+    remote
+    on ok
+        toast ok "Mycelium is on"
+        reload node
+        reload peers
+    on err: toast error ("mycelium.node_enable: " + err.message)
+
+action disable = call hero_router.mycelium.node_disable()
+    remote
+    confirm {title="Turn Mycelium off on " + node_name + "?", effect="Every peer loses this machine: " + (size(peer_names) == 0 ? "no peer is named yet" : peer_names.join(", ")) + (size(peer_names) == 0 ? "" : " can no longer call it") + ", and calls to peers from here fail. A console opened on this router from a peer disconnects.", object=[["Node", node_name]], verb="Turn off", type=node_name, twice=true}
+    on ok
+        toast error "Mycelium is off"
+        reload node
+    on err: toast error ("mycelium.node_disable: " + err.message)
+
+action save = call hero_router.mycelium.config_set(config={mode=config.?value.?mode.orValue("embedded"), peers=lines_of(f_peers), extra_peers=lines_of(f_extra), tcp_port=f_port, reply_timeout_secs=f_reply, push_timeout_secs=f_push, max_body_bytes=f_body, discovery=f_discovery})
+    remote
+    confirm {title="Save the Mycelium configuration and restart the node?", effect="The embedded node restarts to match; peers reconnect within a minute. " + (size(changes) == 0 ? "Nothing changed." : "Changes: " + changes.join("; ") + ".") + " Everything else is kept as it is.", object=[["Node", node_name], ["Changes", size(changes) == 0 ? "none" : string(size(changes))]], verb="Save, restart", tone="primary"}
+    on ok
+        set configuring = False
+        toast ok "Saved; the node restarts"
+        reload config
+        reload node
+    on err: toast error ("mycelium.config_set: " + err.message)
+
+action test = call hero_router.mycelium.net_test(req={destination=destination, payload_bytes=int(payload)})
+    remote
+    on ok: reload node
+    on err: toast error ("mycelium.net_test: " + err.message)
+
+action echo = call hero_router.mycelium.echo(payload=echo_text)
+    remote
+    on err: toast error ("mycelium.echo: " + err.message)
+
+action resolve = call hero_router.mycelium.address_resolve(ip=ip_text.trim())
+    remote
+    on err: toast error ("mycelium.address_resolve: " + err.message)
+
+RouterFrame area="network" tab="mycelium" crumbs=[{label="Network", to="mycelium"}, {label="Mycelium", to=""}]
+    PageHead "Mycelium" sub=(on_peer ? node_name + "'s Mycelium node, seen from here · you are " + string(me.?value.?role.orValue("box")) + " there" : "The router's embedded Mycelium node: how this machine reaches other routers")
+        Button (read_only ? "Configuration" : "Configure…")
+            on click
+                set f_peers = c_peers.join("\n")
+                set f_extra = c_extra.join("\n")
+                set f_port = config.?value.?tcp_port.orValue(0)
+                set f_reply = config.?value.?reply_timeout_secs.orValue(600)
+                set f_push = config.?value.?push_timeout_secs.orValue(60)
+                set f_body = config.?value.?max_body_bytes.orValue(2097152)
+                set f_discovery = config.?value.?discovery.orValue(false)
+                set configuring = True
+    LoadError of=node title="Could not read the Mycelium node" method="hero_router.mycelium.node_status" retry=true
+        on retry: reload node
+    if node.loading && !node.?value.hasValue()
+        Skeleton rows=6
+    else
+        Grid columns=2 gap=4 min=380
+            Card "Node"
+                Column gap=2
+                    Row gap=2 align=center
+                        Pill (on_now ? "on" : "off") tone=(on_now ? "success" : "danger")
+                        Text ("Inbound " + (on_now ? "active" : "inactive")) tone=mut
+                    Row gap=2 align=center
+                        Text "Public key" tone=mut
+                        Tooltip key
+                            Text short(key) mono=true
+                        CopyButton key label="Copy the key" what="the node's public key" size=sm
+                    Row gap=2 align=center
+                        Text "Overlay address" tone=mut
+                        Tooltip ip
+                            Text (ip.split(":").first().orValue("") + ":…:" + ip.split(":").last().orValue("")) mono=true
+                        CopyButton ip label="Copy the address" what="the node's overlay address" size=sm
+                    Row gap=2 align=center
+                        Text "Subnet" tone=mut
+                        Tooltip subnet
+                            Text ("/" + subnet.split("/").last().orValue("")) mono=true
+                    if same_key
+                        Note "Same key as this router (Access › This router)"
+                    if !on_peer
+                        Row gap=2
+                            if on_now
+                                Button "Turn off…" tone=danger disabled=(peer_viewer || disable.running)
+                                    on click: disable()
+                            else
+                                Button "Turn on" tone=primary disabled=(peer_viewer || enable.running)
+                                    on click: enable()
+                    if peer_viewer
+                        Note "Turn off and the configuration: only admins may change this."
+            Card "Overlay peers"
+                Column gap=2
+                    Row gap=2 align=end
+                        Heading string(size(alive)) size=28
+                        Text ("of " + string(size(all)) + " alive") tone=mut
+                    Text ("TCP: " + string(tcp_alive) + " of " + string(size(tcp)) + " alive") tone=mut
+                    Text ("QUIC: " + string(quic_alive) + " of " + string(size(quic)) + " alive") tone=mut
+                    if size(quic) > 0 && quic_alive == 0
+                        Alert "QUIC may be blocked from this network." tone=warning
+                    Row gap=1 align=center wrap=true
+                        Text "Sent" tone=mut
+                        Size (size(sent) == 0 ? 0 : math.sum(sent))
+                        Text "· received" tone=mut
+                        Size (size(recv) == 0 ? 0 : math.sum(recv))
+                        Text "since start" tone=mut
+    if !on_now && node.?value.hasValue()
+        Alert "Mycelium is off: peers cannot reach this machine, Messages and Drop pools are idle." tone=warning
+    else
+        Card "Overlay peers by host"
+            Column gap=2
+                LoadError of=peers title="Could not list the overlay peers" method="hero_router.mycelium.peer_list" retry=true
+                    on retry: reload peers
+                Row gap=2 align=center wrap=true
+                    Chip ("All " + string(size(all))) on=(state == "")
+                        on click: set state = ""
+                    Chip ("Alive " + string(size(alive))) on=(state == "alive")
+                        on click: set state = "alive"
+                    Chip ("Dead " + string(all.filter(p, string(p.state) == "dead").size())) on=(state == "dead")
+                        on click: set state = "dead"
+                    Note "one line per host: TCP and QUIC side by side"
+                Table host_rows as h key=h.host page_size=10 search=false
+                    Col "Host"
+                        Text h.host mono=true
+                    Col "Type" width="90px"
+                        Text h.kind tone=mut
+                    Col "TCP" width="90px" by=h.tcp
+                        Pill h.tcp tone=(h.tcp == "alive" ? "success" : h.tcp == "dead" ? "danger" : "neutral")
+                    Col "QUIC" width="90px" by=h.quic
+                        Pill h.quic tone=(h.quic == "alive" ? "success" : h.quic == "dead" ? "danger" : "neutral")
+                    Col "Sent" width="100px" align=right by=h.tx
+                        Size h.tx
+                    Col "Received" width="100px" align=right by=h.rx
+                        Size h.rx
+                    Col "Connected for" width="120px" by=h.up
+                        Text human(h.up)
+                    empty
+                        Column gap=2 align=center
+                            EmptyState "No peer in this state"
+                            Button "Show all" size=sm
+                                on click: set state = ""
+                Note (string(size(hosts)) + " hosts (" + string(size(picked)) + " endpoints)")
+        Card "Test the route to another router"
+            Column gap=3
+                Row gap=2 align=end wrap=true
+                    Field "Destination"
+                        Select ([""] + peer_names) labels=(["Pick a peer…"] + rows.map(r, r.remote.name + " (" + short(r.remote.pubkey) + ")")) value=dest width="280px"
+                            on change: set dest = value
+                    Field "or a key or overlay address"
+                        TextInput value<=>dest_text placeholder="64-hex key or overlay address"
+                    Field "Payload"
+                        Select ["1024", "65536", "1048576"] labels=["1 KiB", "64 KiB", "1 MiB"] value=payload width="120px"
+                            on change: set payload = value
+                    Button "Test route" tone=primary disabled=(destination == "" || test.running || !on_now)
+                        on click: test()
+                if test.running
+                    Text "Testing… up to the reply timeout" tone=mut
+                elif test.?result.hasValue()
+                    Row gap=2 align=center wrap=true
+                        Pill (test.?result.?reachable.orValue(false) ? "reachable" : "unreachable") tone=(test.?result.?reachable.orValue(false) ? "success" : "danger")
+                        if test.?result.?reachable.orValue(false)
+                            Text ("round trip " + string(test.?result.?rtt_ms.orValue(0)) + " ms · " + string(double(int(test.?result.?throughput_mbps.orValue(0.0) * 10.0)) / 10.0) + " Mbit/s · " + string(test.?result.?payload_bytes.orValue(0) / 1024) + " KiB") tone=mut
+                        else
+                            Text test.?result.?error.orValue("no reply") tone=danger
+                Row gap=2 align=end wrap=true
+                    Field "Echo (checks the local bus)"
+                        TextInput value<=>echo_text placeholder="anything"
+                    Button "Echo" disabled=(echo.running)
+                        on click: echo()
+                    if echo.?result.hasValue()
+                        Text ("echo returned: " + echo.?result.orValue("")) mono=true
+                Row gap=2 align=end wrap=true
+                    Field "Who owns an overlay address?"
+                        TextInput value<=>ip_text placeholder="overlay IPv6 address"
+                    Button "Resolve" disabled=(ip_text.trim() == "" || resolve.running)
+                        on click: resolve()
+                    if resolve.?result.hasValue()
+                        Row gap=1 align=center
+                            Text short(resolve.?result.orValue("")) mono=true
+                            CopyButton resolve.?result.orValue("") icon=true label="Copy the key"
+    Drawer (read_only ? "Mycelium configuration (read-only)" : "Mycelium configuration") open=configuring width=520
+        on close: set configuring = False
+        Column gap=3
+            if read_only
+                Note (on_peer ? "This is " + node_name + "'s node, reached through it: its configuration is shown, not changed." : "Only admins may change this.")
+                KeyValue [["Peers", size(c_peers) == 0 ? "(empty = public bootstrap peers)" : c_peers.join(", ")], ["Extra peers", size(c_extra) == 0 ? "none" : c_extra.join(", ")], ["TCP port", config.?value.?tcp_port.orValue(0) == 0 ? "0 (any)" : string(config.?value.?tcp_port.orValue(0))], ["Reply timeout", human(config.?value.?reply_timeout_secs.orValue(0))], ["Push timeout", human(config.?value.?push_timeout_secs.orValue(0))], ["Max body", string(config.?value.?max_body_bytes.orValue(0) / 1024) + " KiB"], ["LAN discovery", config.?value.?discovery.orValue(false) ? "on" : "off"]]
+            else
+                Alert "Saving restarts the embedded node; peers reconnect within a minute." tone=info
+                Field "Peers, one endpoint per line (empty = public bootstrap peers)"
+                    TextArea value<=>f_peers rows=4 mono=true placeholder="tcp://host:9651"
+                Field "Extra peers, dialled in addition"
+                    TextArea value<=>f_extra rows=3 mono=true placeholder="quic://host:9651"
+                if size(bad_lines) > 0
+                    Text ("“" + bad_lines.first().orValue("") + "” needs tcp:// or quic:// and a port") tone=danger
+                Field "TCP port" hint="0 = any"
+                    NumberInput value<=>f_port min=0 max=65535 width="140px"
+                Field "Reply timeout"
+                    DurationInput value<=>f_reply units=["seconds", "minutes", "hours"]
+                Field "Push timeout"
+                    DurationInput value<=>f_push units=["seconds", "minutes", "hours"]
+                Field "Max body"
+                    SizeInput value<=>f_body units=["KB", "MB"]
+                Switch "LAN discovery (IPv6 link-local multicast)" value<=>f_discovery
+                Text "Changes" weight=bold size=12
+                if size(changes) == 0
+                    Text "everything unchanged" tone=mut
+                for c in changes key c max 10
+                    Text c tone=mut
+                Row gap=2
+                    Button "Save, restart" tone=primary disabled=(size(bad_lines) > 0 || save.running)
+                        on click: save()
+                    Button "Cancel"
+                        on click: set configuring = False

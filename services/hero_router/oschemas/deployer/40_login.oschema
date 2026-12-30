@@ -1,0 +1,25 @@
+# hero_router.deployer — node hero_proc UI login/logout
+
+# peer=via mycelium peer link, forward=local SSH port forward
+LoginMode = "peer" | "forward"
+
+# Open a node's hero_proc UI
+LoginReq = {
+  target:  NodeSelector  # nodes
+  mode?:   LoginMode     # ?=peer
+  port?:   u16           # forward: local port (?=recorded or free >=19900)
+}
+
+# How to reach a node's hero_proc UI
+LoginInfo = {
+  node:  str        # node name
+  mode:  LoginMode  # mode used
+  url:   str        # hero_proc UI URL
+  note?: str        # ?=ok
+}
+
+# Close a node login
+LogoutReq = {
+  target:  NodeSelector  # nodes
+  mode:    LoginMode     # mode to close
+}

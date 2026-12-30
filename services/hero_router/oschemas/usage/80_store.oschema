@@ -1,0 +1,18 @@
+# hero_router.usage — internal KvTable bucket storage types
+
+# Stored usage sums per bucket (internal)
+UsageSums = {
+  calls:          u64
+  allowed:        u64
+  denied:         u64
+  errors:         u64
+  bytes_in:       u64  # bytes
+  bytes_out:      u64  # bytes
+  latency_sum_ms: u64  # ms
+  latency_max_ms: u64  # ms
+}
+
+# Usage sums per target in one bucket (internal)
+UsageBucketSums = {
+  targets: {str: UsageSums}
+}

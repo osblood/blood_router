@@ -1,0 +1,11 @@
+/// What the domain `lazy` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.lazy
+
+pub layer LazyApi.Live: LazyApi {
+    fn lazy_list() -> LazyOverview fails { rpcbin.Fault } { rpcbin.not_made("lazy_list")? }
+    fn lazy_events(args: LazyEventsArgs) -> std.Vec<LazyEvent> fails { rpcbin.Fault } { rpcbin.not_made("lazy_events")? }
+    fn lazy_events_clear(r#service: str) -> u32 fails { rpcbin.Fault } { rpcbin.not_made("lazy_events_clear")? }
+    fn lazy_wake(r#service: str) -> LazyEvent fails { rpcbin.Fault } { rpcbin.not_made("lazy_wake")? }
+    fn lazy_sleep(r#service: str) -> LazyEvent fails { rpcbin.Fault } { rpcbin.not_made("lazy_sleep")? }
+    fn wake_plan(r#service: str) -> WakePlan fails { rpcbin.Fault } { rpcbin.not_made("wake_plan")? }
+}

@@ -1,0 +1,284 @@
+# ACL Users: OpenPGP 40-hex user keys, admin/rule grants and connected device
+# router keys managed via hero_router.users.
+view acl_users "ACL Users"
+
+import "widgets/frame"
+import "widgets/access"
+
+use hero_router.users
+use hero_router.router
+
+state role: string = "all" route
+state find: string = "" route
+state open: string = "" route
+
+state dialog: string = ""
+state form_error: string = ""
+state drawer_error: string = ""
+
+query me = hero_router.router.whoami()
+    remote
+query my_user = hero_router.users.user_mine()
+    remote
+query views = hero_router.users.user_view_list()
+    remote
+    refresh every 30s
+
+fn star(s: string) -> string = s == "" ? "*" : s
+fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+fn method_of(xs: [string]) -> string = xs.size() > 2 ? star(xs.slice(2, xs.size()).join("/")) : "*"
+fn rules_of(text: string) -> [hero_router/users/AccessRule] = text.split("\n").map(l, l.trim()).filter(l, l != "").map(l, {service=star(nth(cut(l), 0)), domain=star(nth(cut(l), 1)), method=method_of(cut(l))})
+fn rule_line(r: hero_router/users/AccessRule) -> string = star(r.?service.orValue("")) + "/" + star(r.?domain.orValue("")) + "/" + star(r.?method.orValue(""))
+fn short(k: string) -> string = size(k) > 12 ? k.substring(0, 6) + "…" + k.substring(size(k) - 6) : k
+fn shown(u: hero_router/users/User) -> string = u.?name.orValue("") != "" ? u.?name.orValue("") : short(u.user_key)
+fn rules_text(u: hero_router/users/User) -> string = u.?admin.orValue(false) ? "everything" : u.?access.orValue([]).map(r, rule_line(r)).join(", ")
+
+let rows = views.?value.orValue([])
+# An empty user as this router has it: Add user is read as one, so a field the
+# form does not name (`guests`, since 22 Dec) gets the router's default.
+let blank = json.decode("[{}]", [hero_router/users/User]).orValue([])
+let me_role = me.?value.hasValue() ? string(me.?value.?role.orValue("stranger")) : ""
+let can_write = me_role == "box" || me_role == "admin"
+let word = find.trim().lowerAscii()
+let found = rows.filter(v, word == "" || v.user.?name.orValue("").lowerAscii().contains(word) || v.user.user_key.lowerAscii().contains(word) || v.user.?note.orValue("").lowerAscii().contains(word) || rules_text(v.user).lowerAscii().contains(word))
+let listed = role == "all" ? found : role == "admin" ? found.filter(v, v.user.?admin.orValue(false)) : role == "member" ? found.filter(v, !v.user.?admin.orValue(false)) : found.filter(v, size(v.user.?devices.orValue([])) > 0)
+let admins_n = rows.filter(v, v.user.?admin.orValue(false)).size()
+let devices_n = math.sum(rows.map(v, size(v.user.?devices.orValue([]))) + [0])
+let picked = rows.filter(v, v.user.user_key == open)
+
+action add_user(data: hero_router/users/User) = call hero_router.users.user_set(data=data)
+    remote
+    on ok
+        set dialog = ""
+        set form_error = ""
+        toast ok ("Added user " + shown(data))
+        reload views
+    on err: set form_error = err.message
+
+action save_user(data: hero_router/users/User) = call hero_router.users.user_set(data=data)
+    remote
+    on ok
+        set drawer_error = ""
+        toast ok ("Saved " + shown(data))
+        reload views
+    on err: set drawer_error = err.message
+
+action toggle_admin(u: hero_router/users/User, make_admin: bool) = call hero_router.users.user_set(data=u)
+    remote
+    confirm {title=(make_admin ? "Make " + shown(u) + " an admin?" : "Remove admin from " + shown(u) + "?"), effect=(make_admin ? "Every connected device of this user may call everything on this router." : "Connected devices of this user may then call only what its access rules match."), object=[["User", shown(u)], ["User key", short(u.user_key)]], verb=(make_admin ? "Make admin" : "Make member"), tone=(make_admin ? "primary" : "danger")}
+    on ok
+        toast ok (shown(u) + (make_admin ? " is an admin" : " is a member"))
+        reload views
+    on err: toast error err.message
+
+action remove_user(sid: string, label: string, ukey: string) = call hero_router.users.user_delete(sid=sid)
+    remote
+    confirm {title="Remove user " + label + "?", effect="The user row and its device access grants are removed from this router.", object=[["User", label], ["User key", short(ukey)]], verb="Remove user", tone="danger"}
+    on ok
+        set open = ""
+        toast ok ("Removed " + label)
+        reload views
+    on err: toast error err.message
+
+component AddUserDialog(existing_keys: [string] = [], error: string = "", busy: bool = false)
+    event close()
+    event add(user_key: string, name: string, admin: bool, rules: string, note: string)
+    state ukey: string = ""
+    state name: string = ""
+    state role: string = "member"
+    state rules: string = ""
+    state note: string = ""
+    let k = ukey.trim().lowerAscii()
+    let valid_key = k.matches("^[0-9a-f]{40}$")
+    let dup = k in existing_keys
+    let key_err = k == "" ? "" : !k.matches("^[0-9a-f]*$") ? "Hex characters only (0-9, a-f), no spaces." : !valid_key ? "40 hex characters (OpenPGP master fingerprint); this is " + string(size(k)) + "." : dup ? "This user key is already registered here." : ""
+    let ready = valid_key && !dup && !busy
+    Modal "Add ACL user" open=true width=560
+        on close: emit close()
+        Column gap=3
+            Note "Register a person's 40-hex OpenPGP master fingerprint so their bound devices can connect and call this router."
+            Field "User key (40-hex OpenPGP master fingerprint)" error=key_err
+                TextInput value<=>ukey mono=true placeholder="40-hex lowercase master fingerprint"
+            if valid_key && key_err == ""
+                Text "✓ 40 lowercase hex: valid" tone=ok size=12
+            Field "Display name (optional)"
+                TextInput value<=>name placeholder="Alice"
+            Field "Role"
+                Segmented ["member", "admin"] labels=["Member: rules below", "Admin: everything"] value<=>role
+            if role == "member"
+                Field "Access rules, one per line: service/domain/method" hint="* any text, ? one character, !x excludes. Empty part is *."
+                    TextArea value<=>rules rows=4 mono=true placeholder="hero_proc/jobs/*"
+            Field "Note (optional)"
+                TextInput value<=>note placeholder="Team member"
+            if error != ""
+                LoadError text=error title="Could not add user" method="hero_router.users.user_set"
+        slot actions
+            Button "Cancel"
+                on click: emit close()
+            Button "Add user" tone=primary disabled=(!ready)
+                on click: emit add(user_key=k, name=name.trim(), admin=(role == "admin"), rules=(role == "admin" ? "" : rules), note=note.trim())
+
+# Make admin or Make member. `user_set` replaces the row, so the row goes back
+# as the router gave it with only `admin` changed.
+component RoleItem(u: hero_router/users/User, can_write: bool = true)
+    event change(data: hero_router/users/User)
+    state row: hero_router/users/User = u
+    MenuItem (u.?admin.orValue(false) ? "Make member…" : "Make admin…") disabled=(!can_write)
+        on click
+            set row = u
+            set row.admin = !u.?admin.orValue(false)
+            emit change(data=row)
+
+component UserDrawer(v: hero_router/users/UserView, can_write: bool = true, busy: bool = false, error: string = "")
+    event close()
+    event save(data: hero_router/users/User)
+    event remove()
+    fn star(s: string) -> string = s == "" ? "*" : s
+    fn cut(line: string) -> [string] = line.trim().split("/").map(p, p.trim())
+    fn nth(xs: [string], i: int) -> string = xs.size() > i ? xs.slice(i, i + 1).first().orValue("") : ""
+    fn method_of(xs: [string]) -> string = xs.size() > 2 ? star(xs.slice(2, xs.size()).join("/")) : "*"
+    fn rules_of(text: string) -> [hero_router/users/AccessRule] = text.split("\n").map(l, l.trim()).filter(l, l != "").map(l, {service=star(nth(cut(l), 0)), domain=star(nth(cut(l), 1)), method=method_of(cut(l))})
+    fn rule_line(r: hero_router/users/AccessRule) -> string = star(r.?service.orValue("")) + "/" + star(r.?domain.orValue("")) + "/" + star(r.?method.orValue(""))
+    let u = v.user
+    let label = u.?name.orValue("") != "" ? u.?name.orValue("") : u.user_key.substring(0, 12)
+    let devs = u.?devices.orValue([])
+    state d_name: string = u.?name.orValue("")
+    state d_role: string = (u.?admin.orValue(false) ? "admin" : "member")
+    state d_rules: string = u.?access.orValue([]).map(r, rule_line(r)).join("\n")
+    state d_note: string = u.?note.orValue("")
+    # The router's own row with only the edited fields set: a field this
+    # screen does not show (`guests`) goes back as it came.
+    state row: hero_router/users/User = v.user
+    Drawer label open=true width=620
+        on close: emit close()
+        Column gap=3
+            Row gap=2 align=center wrap=true
+                Text "User key" tone=mut
+                ShortId u.user_key keep=16
+                CopyButton u.user_key label="Copy key" what=("user key of " + label) icon=true size=sm
+                Pill (d_role == "admin" ? "admin" : "member") tone=(d_role == "admin" ? "primary" : "neutral")
+            Field "Display name"
+                TextInput value<=>d_name placeholder="Alice"
+            Field "Role"
+                Segmented ["member", "admin"] labels=["Member: rules below", "Admin: everything"] value<=>d_role
+            Field "Access rules, one per line: service/domain/method"
+                TextArea value<=>d_rules rows=4 mono=true placeholder="hero_proc/jobs/*"
+            RulesEditor pubkey="" admin=(d_role == "admin") text=d_rules
+            Field "Note"
+                TextArea value<=>d_note rows=2
+            Section ("Connected devices · " + string(size(devs)))
+            if size(devs) == 0
+                Note "No device has connected for this user yet. A device binds by signing a connect proof with a working subkey of this master."
+            else
+                Table devs as d key=d.router_key search=false page_size=0
+                    Col "Router key (64-hex)"
+                        Row gap=1 align=center
+                            ShortId d.router_key keep=12
+                            CopyButton d.router_key label="Copy" what="device router key" icon=true size=sm
+                    Col "Working key (40-hex)"
+                        ShortId d.working_key keep=12
+                    Col "Expires" width="120px"
+                        if d.?until.hasValue() && d.?until.orValue(0) > 0
+                            Time d.?until.orValue(0)
+                        else
+                            Text "no expiry" tone=faint
+            if error != ""
+                LoadError text=error title="Could not save user" method="hero_router.users.user_set"
+            if !can_write
+                Text "Only admins may change ACL users." tone=mut size=14
+        slot actions
+            FormActions
+                Button "Cancel"
+                    on click: emit close()
+                Button "Save user" tone=primary disabled=(!can_write || busy)
+                    on click
+                        set row = v.user
+                        set row.name = d_name.trim()
+                        set row.admin = d_role == "admin"
+                        set row.access = rules_of(d_rules)
+                        set row.note = d_note.trim()
+                        emit save(data=row)
+                slot danger
+                    Button "Remove user…" tone=danger disabled=(!can_write || !has(u.sid))
+                        on click: emit remove()
+
+RouterFrame area="access" tab="acl_users" crumbs=(open == "" ? [{label="Access", to="access"}, {label="ACL Users", to=""}] : [{label="Access", to="access"}, {label="ACL Users", to="acl_users"}, {label=picked.map(v, shown(v.user)).first().orValue(short(open)), to=""}])
+    PageHead "ACL Users" sub=("OpenPGP 40-hex user keys, rules and connected devices · " + string(size(rows)) + (size(rows) == 1 ? " user · " : " users · ") + string(admins_n) + (admins_n == 1 ? " admin · " : " admins · ") + string(devices_n) + (devices_n == 1 ? " device" : " devices"))
+        if !can_write && me_role != ""
+            Text "only admins may change this" tone=mut size=12
+        Button "Add user" tone=primary disabled=(!can_write)
+            on click
+                set form_error = ""
+                set dialog = "add"
+    if my_user.?value.hasValue()
+        Card title="Your caller identity"
+            Row gap=3 align=center wrap=true
+                Pill (my_user.?value.?connected.orValue(false) ? "connected user" : me_role == "box" ? "local box" : "not bound to a user") tone=(my_user.?value.?connected.orValue(false) ? "success" : me_role == "box" ? "primary" : "neutral")
+                if my_user.?value.?user_key.orValue("") != ""
+                    Row gap=1 align=center
+                        Text "User key" tone=mut size=12
+                        ShortId my_user.?value.?user_key.orValue("") keep=12
+                if my_user.?value.?router_key.orValue("") != ""
+                    Row gap=1 align=center
+                        Text "Router key" tone=mut size=12
+                        ShortId my_user.?value.?router_key.orValue("") keep=12
+    LoadError of=views title="Could not load ACL users" method="hero_router.users.user_view_list" retry=true
+        on retry: reload views
+    Row gap=2 align=center wrap=true
+        Chip ("All " + string(size(found))) on=(role == "all")
+            on click: set role = "all"
+        Chip ("Admins " + string(found.filter(v, v.user.?admin.orValue(false)).size())) on=(role == "admin")
+            on click: set role = "admin"
+        Chip ("Members " + string(found.filter(v, !v.user.?admin.orValue(false)).size())) on=(role == "member")
+            on click: set role = "member"
+        Chip ("With devices " + string(found.filter(v, size(v.user.?devices.orValue([])) > 0).size())) on=(role == "devices")
+            on click: set role = "devices"
+        Spacer
+        TextInput value<=>find placeholder="Name, 40-hex key, note or rule" label="Find user"
+    if views.loading && !views.?value.hasValue()
+        Skeleton rows=4
+    else
+        Table listed as v key=v.user.user_key search=false selected=open page_size=50
+            on select: set open = key
+            Col "User" by=shown(v.user)
+                Column gap=0
+                    El shown(v.user) tag="b"
+                    if v.user.?note.orValue("") != ""
+                        Text v.user.?note.orValue("") tone=mut size=14
+            Col "User key (40-hex)" width="170px" by=v.user.user_key
+                ShortId v.user.user_key keep=12
+            Col "Role" width="100px" by=(v.user.?admin.orValue(false) ? "admin" : "member")
+                Pill (v.user.?admin.orValue(false) ? "admin" : "member") tone=(v.user.?admin.orValue(false) ? "primary" : "neutral")
+            Col "Rules" by=rules_text(v.user)
+                Text (v.user.?admin.orValue(false) ? "everything" : size(v.user.?access.orValue([])) == 0 ? "none" : rule_line(v.user.?access.orValue([]).first().orValue({service="", domain="", method=""})) + (size(v.user.?access.orValue([])) > 1 ? " +" + string(size(v.user.?access.orValue([])) - 1) + " more" : "")) mono=(!v.user.?admin.orValue(false)) size=14 tone=(v.user.?admin.orValue(false) ? "mut" : "text")
+            Col "Devices" width="100px" by=size(v.user.?devices.orValue([]))
+                Pill (string(size(v.user.?devices.orValue([]))) + (size(v.user.?devices.orValue([])) == 1 ? " device" : " devices")) tone=(size(v.user.?devices.orValue([])) > 0 ? "success" : "neutral")
+            Col "" width="60px" sort=false
+                MenuButton "⋯" size=sm title=("Actions for user " + shown(v.user))
+                    menu
+                        MenuItem "Open details"
+                            on click: set open = v.user.user_key
+                        RoleItem u=v.user can_write=can_write
+                            on change: toggle_admin(u=data, make_admin=data.admin)
+                        MenuItem "Copy 40-hex key"
+                            on click
+                                copy v.user.user_key
+                                toast ("Copied user key of " + shown(v.user))
+                        MenuSeparator
+                        MenuItem "Remove user…" tone=danger disabled=(!can_write || !has(v.user.sid))
+                            on click: remove_user(sid=(has(v.user.sid) ? string(v.user.sid) : ""), label=shown(v.user), ukey=v.user.user_key)
+            empty
+                EmptyState (size(rows) == 0 ? "No ACL users registered yet. Add a 40-hex OpenPGP user key to grant access to their devices." : "No user matches " + find)
+    for v in picked key v.user.user_key max 1
+        UserDrawer v=v can_write=can_write busy=save_user.running error=drawer_error
+            on close
+                set open = ""
+                set drawer_error = ""
+            on save: save_user(data=data)
+            on remove: remove_user(sid=(has(v.user.sid) ? string(v.user.sid) : ""), label=shown(v.user), ukey=v.user.user_key)
+    if dialog == "add"
+        for b in blank key "add" max 1
+            AddUserDialog existing_keys=rows.map(v, v.user.user_key) error=form_error busy=add_user.running
+                on close: set dialog = ""
+                on add: add_user(data=json.decode(json.encode({user_key=user_key, name=name, admin=admin, access=rules_of(rules), note=note}), hero_router/users/User).orValue(b))

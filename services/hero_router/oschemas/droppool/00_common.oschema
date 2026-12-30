@@ -1,0 +1,23 @@
+# hero_router.droppool — shared enums and member Roles
+
+# storage class of a pool: ssd or hdd
+Disk = "ssd" | "hdd"
+
+# where a local drop sits: cache=evictable, ssd/hdd=pinned by a pool
+DiskKind = "cache" | "ssd" | "hdd"
+
+# complete=whole blob here, partial=download in progress, absent=not here
+LocalState = "complete" | "partial" | "absent"
+
+# in=receiving from a peer, out=serving a peer
+TransferDirection = "in" | "out"
+
+# invited=pending acceptance (7d expiry) | active=accepted pool node
+NodeState = "invited" | "active"
+
+# What a member may do in a pool
+Roles = {
+  admin:     bool  # manages members & pool settings
+  writer:    bool  # adds/deletes drops
+  pool_node: bool  # stores drops & holds index
+}

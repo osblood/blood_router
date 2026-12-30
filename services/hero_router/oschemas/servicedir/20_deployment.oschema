@@ -1,0 +1,18 @@
+# hero_router.servicedir — lab deployment groups
+
+# A service inside a lab deployment
+DeploymentService = {
+  name:         str    # repo or service name
+  repo:         str    # "<org>/<repo>"
+  tag:          str    # ""=channel default
+  dependencies: [str]  # service names it needs
+  resolves_to?: [str]  # DirEntry names; ?=older router
+}
+
+# A named lab deployment: a dependency-ordered set of services
+DeploymentEntry = {
+  name:       str                  # deployment name
+  extends:    str                  # ""=none
+  services:   [DeploymentService]  # flat merged, dependency-ordered
+  unresolved: [str]                # names matching no declared service
+}

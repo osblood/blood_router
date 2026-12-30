@@ -1,0 +1,22 @@
+# hero_router.users — User and UserDevice
+
+# User [rootobject]
+User = {
+  user_key:    str @index @unique  # 40-hex OpenPGP master fingerprint (lowercase); immutable
+  name?:       str                 # display name
+  admin:       bool                # true=ignores access rules
+  access:      [remoting:AccessRule]
+  expires_at?: otime               # ?=never
+  note?:       str                 # free-text admin note
+  devices:     [UserDevice]        # router-managed via user_connect/user_device_remove (ignored on user_set)
+  guests:      bool = false        # true=the person's guest keys connect as devices: access rules, never admin, until the key runs out
+}
+
+# A device (router) bound to a user via a signed connect proof
+UserDevice = {
+  router_key:  str    # 64-hex mycelium pubkey (lowercase)
+  working_key: str    # 40-hex signing subkey fingerprint (lowercase)
+  until?:      otime  # ?=no subkey expiry
+  certificate?: str   # armored certificate the device presented: the master and its key's binding
+  guest:       bool = false  # true=its working key is a guest key (read from the binding)
+}

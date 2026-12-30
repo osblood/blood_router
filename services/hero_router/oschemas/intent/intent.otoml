@@ -1,0 +1,62 @@
+O:
+format  = "hero.intent/1"
+level   = "domain"
+module  = "hero_router"
+domain  = "intent"
+summary = "Which module, domain or method fits a natural-language request, and how complete the intent behind it is."
+source_hash = "sha256:3b8c024f251e1b530f2539026e2ad0cd432fa59d7e21dd16debccec781d5bbaa"
+
+purposes = [
+  "show me what the intent index covers",
+  "my search returns modules that have no intent written",
+  "intent lookup for a restart request",
+  "coverage check on intent, which services are missing it",
+  "jobs intent is stale and needs a refresh",
+  "CI job checks intent coverage and fails when a service is stale",
+  "which method restarts a crashed service",
+  "find the right call to list the running jobs",
+  "rebuild the intent match index now",
+  "turn this plain request into the method that serves it",
+]
+
+[[method]]
+name    = "intent_match"
+summary = "Rank modules → domains → methods for a request"
+purposes = [
+  "rank the intent hits for this request",
+  "which intent entry fits my task best",
+  "nothing useful comes back when I search the intent index",
+  "list the top intent hits for my request",
+  "match 'restart a stuck job' against the intent index",
+]
+[[method.not_for]]
+text = "read one method in full"
+see  = "hero_router.catalog.catalog_method_get"
+
+[[method]]
+name    = "intent_coverage"
+summary = "Which services lack or have stale intent"
+purposes = [
+  "report which services are missing intent",
+  "how many methods still have no intent written",
+  "some services show stale intent and I don't know which",
+  "our new service has no intent and nobody noticed",
+  "flag hero_proc as having stale intent",
+]
+[[method.not_for]]
+text = "search by query"
+see  = "hero_router.intent.intent_match"
+
+[[method]]
+name    = "intent_reindex"
+summary = "Rebuild the match index now"
+purposes = [
+  "rebuild the intent search index",
+  "force the intent index to refresh right now",
+  "search results are out of date after I edited the intent files",
+  "I want the new intent picked up immediately",
+  "count how many intent sentences the reindex processes",
+]
+[[method.not_for]]
+text = "check coverage"
+see  = "hero_router.intent.intent_coverage"

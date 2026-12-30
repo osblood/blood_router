@@ -1,0 +1,113 @@
+# hero_router.signing — OpenPGP signing, verification, coordinated requests & encryption
+
+# Layered verification verdict; trust only when all flags are true
+VerifyResult = {
+  cryptographically_valid: bool  # signature matches payload
+  identity_valid:          bool  # signer certificate is a known identity
+  subkey_valid:            bool  # signing subkey is bound to the master
+  not_expired:             bool  # key within validity
+  not_revoked:             bool  # key not revoked
+  policy_accepted:         bool  # policy allows this purpose and key
+  detail:                  str   # ""=all green
+}
+
+# A detached OpenPGP signature and the key that made it
+Signature = {
+  signature_armored:  str          # armored detached signature
+  working_key_id:     str          # working key id
+  subkey_fingerprint: str          # signing subkey, hex
+  purpose:            SignPurpose  # purpose it was made for
+  request_id:         str          # audit id; ""=none
+}
+
+# Sign a payload now with a policy-selected working key
+SignRequestParams = {
+  profile:               str  # policy profile name
+  requested_fingerprint: str  # advisory; ""=by policy
+  purpose:               SignPurpose
+  payload_b64:           str  # base64
+  payload_traits:        str  # e.g. "sha256:<hex>" | "raw:<bytes>"
+  description:           str  # shown to the approver
+  reason:                str  # audited
+}
+
+# Verify a detached signature over a payload
+SignVerifyParams = {
+  signature_armored:   str          # armored detached signature
+  payload_b64:         str          # base64
+  purpose:             SignPurpose  # purpose the policy is checked against
+  profile:             str          # ""=any
+  certificate_armored: str          # ""=local store
+}
+
+# A signature request created for a peer or this box to approve
+SigningRequest = {
+  id:                    str  # SmartId string
+  direction:             RequestDirection
+  status:                RequestStatus
+  purpose:               SignPurpose
+  profile:               str  # policy profile
+  requested_fingerprint: str  # ""=by policy
+  payload_b64:           str  # base64
+  payload_traits:        str
+  description:           str  # shown to the approver
+  reason:                str  # ""=none
+  created_at:            str  # RFC-3339
+  signed_by:             str  # ""=none
+  signature_armored:     str  # ""=none
+  fulfilled_at:          str  # RFC-3339; ""=pending
+}
+
+# Ask for a signature to be produced later by an approver
+SigningRequestParams = {
+  profile:               str  # policy profile
+  requested_fingerprint: str  # ""=by policy
+  purpose:               SignPurpose
+  payload_b64:           str  # base64
+  payload_traits:        str
+  description:           str  # shown to the approver
+  reason:                str  # ""=none
+  peer:                  str  # mycelium peer id; ""=local only
+}
+
+# Approve a pending request
+RequestApproveParams = {
+  request_id: str
+}
+
+# Verify a signature as made by a given person
+VerifyForPersonParams = {
+  person:      str  # 40-hex master fingerprint
+  purpose:     str  # signing purpose
+  payload:     str  # signed text
+  signature:   str  # armored detached signature
+  certificate: str  # ""=local/trusted store
+}
+
+# Verdict of verify_for_person
+VerifyForPerson = {
+  ok:     bool  # true=valid signature by that person
+  signer: str   # uppercase hex; ""=none
+  reason: str   # ""=ok
+}
+
+# Encrypted payload and who can read it
+EncryptedMessage = {
+  ciphertext_b64: str    # base64 armored OpenPGP message
+  recipients:     [str]  # recipient fingerprints
+}
+
+# Encrypt to explicit recipients
+EncryptParams = {
+  profile:                str    # ""=default
+  recipient_fingerprints: [str]  # hex; required, non-empty
+  payload_b64:            str    # base64
+  description:            str    # audited
+}
+
+# Decrypt with a working encrypt key
+DecryptParams = {
+  ciphertext_b64:        str  # base64 armored OpenPGP message
+  requested_fingerprint: str  # ""=auto
+  reason:                str  # audited
+}

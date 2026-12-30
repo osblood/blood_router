@@ -1,0 +1,16 @@
+/// What the domain `users` does. This file is yours: `oschema` made it once, and never writes it again.
+namespace router.users
+
+pub layer UsersApi.Live: UsersApi {
+    fn user_connect(req: UserConnect) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect")? }
+    fn user_connect_out(name: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_out")? }
+    fn user_connect_to(router_key: str) -> UserConnected fails { rpcbin.Fault } { rpcbin.not_made("user_connect_to")? }
+    fn user_device_remove(req: UserDeviceRemove) -> bool fails { rpcbin.Fault } { rpcbin.not_made("user_device_remove")? }
+    fn user_mine() -> UserMine fails { rpcbin.Fault } { rpcbin.not_made("user_mine")? }
+    fn user_of(router_key: str) -> UserMine fails { rpcbin.Fault } { rpcbin.not_made("user_of")? }
+    fn user_caller_take(req: CallerAsk) -> CallerInfo fails { rpcbin.Fault } { rpcbin.not_made("user_caller_take")? }
+    fn user_caller_set(req: CallerSet) -> bool fails { rpcbin.Fault } { rpcbin.not_made("user_caller_set")? }
+    fn user_guest_pass(user_key: str) -> GuestPass fails { rpcbin.Fault } { rpcbin.not_made("user_guest_pass")? }
+    fn user_view_list() -> std.Vec<UserView> fails { rpcbin.Fault } { rpcbin.not_made("user_view_list")? }
+    fn user_view_get(user_key: str) -> UserView fails { rpcbin.Fault } { rpcbin.not_made("user_view_get")? }
+}

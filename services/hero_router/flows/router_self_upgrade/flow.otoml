@@ -1,0 +1,5 @@
+O:
+format = "hero.flow/1"
+name   = "router_self_upgrade"
+title  = "Self-upgrade hero_router from the build farm"
+line   = "Self-upgrade hero_router on Linux: contact the remote build farm orchestrator to reuse or build the latest commit on the target channel, then hand off the local binary download, install, and restart to hero_system_sal so the op survives hero_router restarting"

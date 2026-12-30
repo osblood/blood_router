@@ -1,0 +1,51 @@
+# hero_router.droppool — local drop store config, entries, reads & active transfers
+
+# StoreConfig [rootobject]
+# Local only; store_config_set evicts/moves files on change.
+StoreConfig = {
+  max_mbytes:         u64  # MiB unpinned+partial cap; 0=unlimited
+  cache_dir:          str  # ""="$PATH_VAR/drops"
+  ssd_dir:            str  # ""="$PATH_VAR/drops"
+  hdd_dir:            str  # ""="$PATH_VAR/drops"
+  fetch_timeout_secs: u32  # s HTTP ?pool= wait before 504; 0=60
+  partial_ttl_secs:   u32  # s stale _<hash> TTL; 0=3600
+}
+
+# A blob in this box's local store
+LocalDrop = {
+  hash:        str       # 48-hex
+  size:        u64       # bytes
+  disk:        DiskKind  # where it is kept
+  arrived:     otime     # when stored
+  last_access: otime     # 1m resolution; LRU eviction for unpinned
+  pins:        [str]     # "node:<pool>" | "write:<pool>"; []=evictable
+}
+
+# Local store usage
+StoreInfo = {
+  max_mbytes:   u64  # MiB; 0=unlimited
+  cache_mbytes: u64  # MiB unpinned+partial
+  ssd_mbytes:   u64  # MiB pinned ssd
+  hdd_mbytes:   u64  # MiB pinned hdd
+  drops:        u64  # complete drops
+  partials:     u32  # partial downloads
+}
+
+# Byte range of a local blob
+DropRead = {
+  hash:   str  # 48-hex; must be complete locally
+  offset: u64  # bytes, 0-based
+  length: u32  # bytes, max 16 MiB
+}
+
+# A running blob transfer
+Transfer = {
+  hash:      str    # 48-hex
+  pool?:     str    # ?=not tied to a pool
+  peer:      str    # 64-hex router key
+  direction: TransferDirection
+  size:      u64    # bytes
+  done:      u64    # bytes verified/served
+  rate_bps:  u64    # B/s over 10s
+  started:   otime  # start time
+}

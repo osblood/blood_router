@@ -1,0 +1,17 @@
+# hero_router.uicache — copied remote UI bundle views and clear args
+
+# Which remote's cached bundles to drop
+UiCacheClearFor = {
+  remote:   str  # 64-hex key or RemoteRouter.name
+  service?: str  # ?/""=all services from remote
+}
+
+# One cached UI bundle copied from a remote router
+UiCacheEntry = {
+  service:    str    # service whose UI it is
+  remote?:    str    # 64-hex key; ?=bundle record missing
+  files:      u32    # file count
+  bytes:      u64    # bytes
+  copied_at?: otime  # when it was copied
+  shadowed:   bool   # installed locally in var/www; pending sweep removal
+}

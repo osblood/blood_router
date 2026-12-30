@@ -1,0 +1,36 @@
+# hero_router.droppool — Pool and PoolCreate/PoolInfo
+
+# Pool [rootobject]
+# Pool nodes only; pool_set updates max_drop_mbytes/default_copies (admin only).
+Pool = {
+  name:            str @index @unique  # [a-z0-9_], 1..64; immutable
+  founder:         str @index          # 64-hex router key; immutable
+  disk:            Disk                # immutable
+  max_drop_mbytes: u64                 # MiB
+  default_copies:  u8                  # 1..3
+}
+
+# Create a pool owned by this router
+PoolCreate = {
+  name:             str   # [a-z0-9_], 1..64; must not collide with local/KnownPool
+  disk?:            Disk  # ?="hdd"
+  max_drop_mbytes?: u64   # MiB, >=1; ?=4096
+  default_copies?:  u8    # 1..3; ?=2
+  quota_mbytes?:    u64   # MiB founder quota; ?=0 (index only)
+}
+
+# A node that stores drops of a pool
+PoolNodeInfo = {
+  key:        str  # 64-hex router key
+  label?:     str
+  last_seen?: otime
+}
+
+# Pool settings and its pool nodes
+PoolInfo = {
+  name:            str             # pool name
+  disk:            Disk            # storage class
+  max_drop_mbytes: u64             # MiB
+  default_copies:  u8              # 1..3
+  pool_nodes:      [PoolNodeInfo]  # recently seen first
+}
