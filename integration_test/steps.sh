@@ -2,7 +2,8 @@
 # Every step asks the running service, in JSON, through the codec of the router itself.
 set -euo pipefail
 BIN=$1 SERVICE=$2
-PERSON=7e57000000000000000000000000000000000001
+# A new person each run: the last step leaves the one it used without rights.
+PERSON=7e57$(printf "%036x" "$(date +%s%N)")
 good=0
 call() { "$BIN" call "$SERVICE" "$@" 2>&1 || true; }
 # is NAME ANSWER PYTHON: `a` is the answer, as JSON when it is JSON.
