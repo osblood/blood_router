@@ -131,6 +131,8 @@ priv fn keep_door(path: str, stop: std.sync.Channel<http.ServerHandle>)
     needs { Box, Interfaces, Upstream, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
 {
     try {
+        // On a new Hero the folder is not there yet, and the server of the packed calls starts at the same time as this.
+        std.sys.Fs.make_dir_all(path[0..path.len() - "/rpc.sock".len()])?
         if std.sys.Fs.exists(path)? {
             try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { _ => std.sys.Fs.remove(path)? }
         }

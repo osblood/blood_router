@@ -23,7 +23,8 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `users` | the rows with their rules, `user_view_*`, `user_mine`. Not: connecting devices, guest passes, callers |
 | `aimodels`, `deployer`, `droppool`, `remoting`, `secrets` | closed, also their generated row methods: without their rules a secret would be stored as plain text |
 | `catalog`, `codegen`, `intent`, `lazy`, `messages`, `mycelium`, `servicedir`, `signing`, `sshkeys`, `uicache`, `usage`, `vault` | not written: every method says so |
-| The TCP door: `/<node>/<service>/api/<domain>/rpc`, pages, MCP, live streams | not written |
+| The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
+| The TCP door, pages, MCP, live streams | not written |
 
 A method that is not written answers `` `name` is not written yet `` (-32601).
 
@@ -49,7 +50,12 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 | `make check` | generated code, linter, unit tests. They need no service |
 | `make test-integration` | the program under hero_proc as `test_hero_router_blood`, asked over its socket |
 | `make test-compat` | the same questions to `hero_router` and `blood_router`, both running |
+| `make -C integration_tests live` | takes the place of `hero_router` on this Hero for about 10 seconds, asks every service something, and puts it back. First `make -C integration_tests start` |
+| `make -C integration_tests/e2e performance` | both routers in containers under the same load, about 4 minutes; writes [docs/performance.md](docs/performance.md) |
 | `make -C integration_tests clean` | takes the test service and its databases away |
+
+In the place of `hero_router` (30 December 2026) every running service knew who called, except hero_planner and hero_proxy: they ask
+for the vaults, and `vault` is not written. Keys, other Heroes and the TCP port are away too, so it is not a replacement yet.
 
 ## Layout
 

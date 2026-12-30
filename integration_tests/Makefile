@@ -8,7 +8,7 @@ SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps compare stop logs clean
+.PHONY: all build run start steps compare live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -32,6 +32,9 @@ steps: ## every step, against the server that `start` started
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@BIN=$(BIN) OURS=$(SERVICE) ../compatibility_test/run.sh
+
+live: ## in the place of hero_router for some seconds: keys and other Heroes are away then. First: start
+	@./live.sh
 
 stop: ## stop it
 	@hero_proc -q service stop $(SERVICE)

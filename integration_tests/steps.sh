@@ -51,4 +51,20 @@ is "and then unknown" "$(call sessions session_get "{\"rpc_session\":$ID}")" "a 
 
 is "a secret is not kept while it cannot be encrypted" "$(call secrets secret_list)" "'is not written yet' in a"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
+# The HTTP door, beside the other socket.
+DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
+door() { curl -sS -m 10 --unix-socket "$DOOR" "http://x$1" "${@:2}" 2>&1 || true; }
+P='{"jsonrpc":"2.0","id":"a","method":"ping","params":{}}'
+is "the door forwards" "$(door /local/hero_proc/api/system/rpc -d "$P")" "a == {'id': 'a', 'jsonrpc': '2.0', 'result': True}"
+is "an unknown method at the door" "$(door /local/hero_proc/api/system/rpc -d '{"id":1,"method":"nope"}')" "a['error'] == {'code': -32601, 'message': 'unknown method system.nope'}"
+is "a service that is not there" "$(door /local/test_nope/api/system/rpc -d "$P" -w ' %{http_code}')" "a.endswith(' 404')"
+is "another Hero is not there" "$(door /elsewhere/hero_proc/api/system/rpc -d "$P" -w ' %{http_code}')" "a.endswith(' 404')"
+is "a key is refused" "$(door /local/hero_proc/api/system/rpc -H 'Authorization: Bearer test' -d "$P" -w ' %{http_code}')" "a.endswith(' 401')"
+is "through the door we are this Hero" "$(door "/local/$SERVICE/api/router/rpc" -d '{"id":1,"method":"whoami"}')" "a['result'] == {'role': 'box'}"
+for h in x-hero-peer X-Hero-Person X-HERO-USER x-hero-source x-hero-claims x-hero-relay-seal; do
+  is "who comes with $h is not" "$(door "/local/$SERVICE/api/users/rpc" -H "$h: root" -d '{"id":1,"method":"user_list"}')" "a['error']['code'] == -32054"
+  is "nor opens a session with $h" "$(door "/local/$SERVICE/api/sessions/rpc" -H "$h: root" -d '{"id":1,"method":"session_open_local","params":{"req":{"service":"test_steps"}}}')" "a['error']['code'] == -32054"
+done
+is "64 calls at once" "$(for _ in $(seq 64); do door /local/hero_proc/api/system/rpc -d "$P" & done | grep -o '"result":true' | wc -l)" "a == 64"
+
 echo "$good steps are good"

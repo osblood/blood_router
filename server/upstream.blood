@@ -10,6 +10,7 @@ priv const MOST_SESSIONS: u64 = 10000
 /// How long a service may take for one call.
 priv const CALL_MS: i64 = 120000
 
+@derive(Copy)
 pub struct Line { pub raw: i32, pub since: u64 }
 pub struct Pass { pub id: Vec<u8>, pub until: u64 }
 
@@ -64,7 +65,7 @@ priv fn try_line(raw: i32, body: Vec<u8>) -> Option<rpcbin.Reply> needs { std.sy
     // Only lent: who called us closes it.
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
-    let went = try { rpcbin.send_message(fd, body)?; true } catch { _ => false }
+    let went = try { rpcbin.send_message(fd, body)?; true } catch { std.sys.IoError { .. } => false }
     if !went { return .None }
     let said = try { with_timeout(std.time.millis(CALL_MS)) { rpcbin.read_message(fd, rpcbin.MAX_ANSWER + 2)? } } catch {
         std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 9, code: -32059, text: "the service did not answer in time" },

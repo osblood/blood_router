@@ -32,7 +32,7 @@ def walk(v):
             elif "after_rss_mb" in d: hold[d["router"]] = d
 for i in ids:
     r = rpc("run", "run_inspect", {"run_sid": i})
-    ref = (r.get("outputs") or {}).get("ref")
+    ref = (r["run"].get("outputs") or {}).get("ref")
     if ref:
         p = rpc("run", "run_payload", {"req": {"run_sid": i, "ref": ref, "offset": 0, "limit": 4000000}})
         text = p.get("content") or p.get("data") or p.get("text") or json.dumps(p)

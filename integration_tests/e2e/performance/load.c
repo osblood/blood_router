@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 static const char *sock, *want = "\"result\":"; static char *msg; static size_t msg_len; static uint64_t from, until;
-#define SLOTS 200000 /* of 1 us; the last one is all above */
+#define SLOTS 200000 /* of 10 us, so up to 2 s; the last one is all above */
 typedef struct { uint64_t good, wrong, broken, bytes, worst; uint32_t *us; char sample[300]; } Out;
 
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
@@ -59,7 +59,7 @@ static void *run(void *p) {
     if (t < from) continue; /* warming up */
     if (ok) o->good++; else o->wrong++;
     if (d > o->worst) o->worst = d;
-    uint64_t us = d / 1000; o->us[us < SLOTS ? us : SLOTS - 1]++;
+    uint64_t us = d / 10000; o->us[us < SLOTS ? us : SLOTS - 1]++;
   }
   if (fd >= 0) close(fd);
   return 0;
@@ -80,7 +80,7 @@ int main(int c, char **v) {
     for (int k = 0; k < SLOTS; k++) all.us[k] += o[i].us[k];
   }
   uint64_t n = all.good + all.wrong, seen = 0; double q[3] = {.5, .95, .99}; int at_us[3] = {0};
-  for (int j = 0, k = 0; j < 3; j++) { while (k < SLOTS - 1 && seen + all.us[k] < q[j] * n) seen += all.us[k++]; at_us[j] = k; }
+  for (int j = 0, k = 0; j < 3; j++) { while (k < SLOTS - 1 && seen + all.us[k] < q[j] * n) seen += all.us[k++]; at_us[j] = k * 10; }
   printf("{\"conns\":%d,\"per_second\":%.0f,\"p50_us\":%d,\"p95_us\":%d,\"p99_us\":%d,\"worst_us\":%lu,\"good\":%lu,\"wrong\":%lu,\"broken\":%lu}\n",
          conns, all.good / secs, at_us[0], at_us[1], at_us[2], all.worst / 1000, all.good, all.wrong, all.broken);
   if (*sample) fprintf(stderr, "wrong answer: %s\n", sample);

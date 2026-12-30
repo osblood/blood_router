@@ -85,7 +85,7 @@ priv fn json_reply(status: u16, text: str) -> http.Outcome { http.Outcome.Reply(
 
 priv fn error_body(id: str, f: rpcbin.Fault) -> str {
     // What a service gives as the details of an error is JSON in a text.
-    let more = if f.data is .Some(d) { ",\"data\":${if (try { let _ = std.json.Doc.parse(d)?; true } catch { _ => false }) { d } else { std.json.encode(d) }}" } else { "" }
+    let more = if f.data is .Some(d) { ",\"data\":${if (try { let _ = std.json.Doc.parse(d)?; true } catch { std.json.Bad { .. } => false }) { d } else { std.json.encode(d) }}" } else { "" }
     "{\"error\":{\"code\":${f.code},\"message\":${std.json.encode(f.text)}$more},\"id\":$id,\"jsonrpc\":\"2.0\"}"
 }
 

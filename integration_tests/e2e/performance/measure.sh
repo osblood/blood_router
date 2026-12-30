@@ -46,7 +46,7 @@ run)
 hold)
   P=$(router); sleep 3
   rss=$(mem "$P" VmRSS) anon=$(mem "$P" RssAnon) files=$(ls "/proc/$P/fd" | wc -l)
-  # Its service is stopped for good while 64 callers go on: every one gets an answer, though it is an error.
+  # The service behind it hangs. The router itself must still answer, and forward again afterwards.
   H=$(pid_of 'hero_proc --server')
   kill -STOP "$H"; T=$(now); code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' --unix-socket "$S" http://x/health || true); ms=$((($(now) - T) / 1000000)); kill -CONT "$H"
   until_ok 20
