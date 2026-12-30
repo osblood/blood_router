@@ -46,7 +46,7 @@ priv fn note(mut c: Count, k: Key, f: |mut With| -> (), g: |mut Minute| -> ()) {
     w.last = at
     let _ = c.heroes.insert(k, w)
     let minute = at / 60
-    if c.minutes.is_empty() || c.minutes[c.minutes.len() - 1].at != minute { c.minutes.push(Minute { at: minute }); if c.minutes.len() > MINUTES { let _ = try c.minutes.remove(0) } }
+    if c.minutes.is_empty() || c.minutes[c.minutes.len() - 1].at != minute { c.minutes.push(Minute { at: minute }); if c.minutes.len() > MINUTES { if (try c.minutes.remove(0)).is_err() { return () } } }
     let last = c.minutes.len() - 1
     g(mut c.minutes[last])
 }

@@ -34,6 +34,10 @@ query node = hero_router.mycelium.node_status()
 query peers = hero_router.mycelium.peer_list()
     refresh every 10s
     remote
+# Only a router that counts its messages has this one; without it the card is not shown.
+query traffic = hero_router.mycelium.traffic_get()
+    refresh every 10s
+    remote
 query config = hero_router.mycelium.config_get()
     remote
 query remotes = hero_router.remoting.remote_view_list()
@@ -46,9 +50,12 @@ query me = hero_router.router.whoami()
 # A length of time as a person says it: "38 min", "2 h 4 min", "never".
 fn human(secs: int) -> string = secs <= 0 ? "never" : secs < 60 ? string(secs) + " s" : secs < 3600 ? string((secs + 30) / 60) + " min" : secs < 86400 ? string(secs / 3600) + " h " + string((secs % 3600) / 60) + " min" : string(secs / 86400) + " d " + string((secs % 86400) / 3600) + " h"
 fn short(k: string) -> string = size(k) > 12 ? k.substring(0, 4) + "…" + k.substring(size(k) - 4, size(k)) : k
-# An endpoint line of the configuration: tcp:// or quic://, a host, a port.
-fn good_endpoint(l: string) -> bool = l.trim() == "" || l.trim().matches("^(tcp|quic)://[^\\s]+:[0-9]+$")
+# An endpoint line of the configuration: tcp://, a host, a port. The node links over TCP only.
+fn good_endpoint(l: string) -> bool = l.trim() == "" || l.trim().matches("^tcp://[^\\s]+:[0-9]+$")
 fn lines_of(t: string) -> [string] = t.split("\n").map(l, l.trim()).filter(l, l != "")
+
+# A time of so many millionths of a second: "480 µs", "1.4 ms", "2.5 s".
+fn quick(us: int) -> string = us <= 0 ? "—" : us < 1000 ? string(us) + " µs" : us < 1000000 ? string(us / 1000) + "." + string((us % 1000) / 100) + " ms" : string(us / 1000000) + "." + string((us % 1000000) / 100000) + " s"
 
 let node_name = ui.node == "" ? "local" : ui.node
 let on_peer = node_name != "local"
@@ -70,6 +77,10 @@ let host_rows = hosts.map(h, {host=h, kind=picked.filter(p, p.?endpoint.orValue(
 let sent = all.map(p, p.?tx_bytes.orValue(0))
 let recv = all.map(p, p.?rx_bytes.orValue(0))
 let rows = remotes.?value.orValue([])
+let minutes = traffic.?value.?minutes.orValue([])
+let partners = traffic.?value.?peers.orValue([])
+let resent = traffic.?value.?packets_again.orValue(0)
+let missing = traffic.?value.?unanswered.orValue(0) + traffic.?value.?messages_dropped.orValue(0)
 let peer_names = rows.map(r, r.remote.name)
 let same_key = key != "" && key == myinfo.?value.?pubkey.orValue("")
 let destination = dest_text.trim() != "" ? dest_text.trim() : rows.filter(r, r.remote.name == dest).map(r, r.remote.pubkey).first().orValue("")
@@ -169,7 +180,7 @@ RouterFrame area="network" tab="mycelium" crumbs=[{label="Network", to="mycelium
                         Note "Turn off and the configuration: only admins may change this."
             Card "Overlay peers"
                 Column gap=2
-                    Row gap=2 align=end
+                    Row gap=2 align=baseline
                         Heading string(size(alive)) size=28
                         Text ("of " + string(size(all)) + " alive") tone=mut
                     Text ("TCP: " + string(tcp_alive) + " of " + string(size(tcp)) + " alive") tone=mut
@@ -218,6 +229,44 @@ RouterFrame area="network" tab="mycelium" crumbs=[{label="Network", to="mycelium
                             Button "Show all" size=sm
                                 on click: set state = ""
                 Note (string(size(hosts)) + " hosts (" + string(size(picked)) + " endpoints)")
+        if traffic.?value.hasValue()
+            Card "Messages"
+                Column gap=3
+                    Row gap=4 wrap=true
+                        Text ("Sent " + string(traffic.?value.?sent.orValue(0)))
+                        Text ("Received " + string(traffic.?value.?received.orValue(0)))
+                        Text ("Answers " + string(traffic.?value.?answers.orValue(0)))
+                        Text ("Waiting now " + string(traffic.?value.?waiting.orValue(0))) tone=mut
+                    Row gap=4 wrap=true
+                        Text ("Half of the answers within " + quick(traffic.?value.?answer_p50_us.orValue(0)))
+                        Text ("90% within " + quick(traffic.?value.?answer_p90_us.orValue(0))) tone=mut
+                        Text ("99% within " + quick(traffic.?value.?answer_p99_us.orValue(0))) tone=mut
+                    Row gap=4 wrap=true
+                        Pill (missing == 0 ? "nothing lost" : string(missing) + " without answer or dropped") tone=(missing == 0 ? "success" : "warning")
+                        Text (string(resent) + " packets sent again · " + string(traffic.?value.?packets_forwarded.orValue(0)) + " passed on for others · " + string(traffic.?value.?packets_unread.orValue(0)) + " not readable") tone=mut
+                    Chart minutes x="at" y="sent" kind=bar time=true height=120 title="Sent per minute, last hour" empty="No message in the last hour"
+                    Table partners as p key=p.pubkey page_size=10 search=false
+                        Col "Router" by=p.pubkey
+                            Tooltip p.pubkey
+                                Text rows.filter(r, r.remote.pubkey == p.pubkey).map(r, r.remote.name).first().orValue(short(p.pubkey))
+                        Col "Way" width="110px" by=p.metric
+                            Tooltip (p.next_hop == "" ? "no way now" : "over " + p.next_hop + ", cost " + string(p.metric))
+                                Pill (p.next_hop == "" ? "none" : p.direct ? "direct" : "over others") tone=(p.next_hop == "" ? "danger" : p.direct ? "success" : "neutral")
+                        Col "Sent" width="80px" align=right by=p.sent
+                            Text string(p.sent)
+                        Col "Received" width="80px" align=right by=p.received
+                            Text string(p.received)
+                        Col "Answer in" width="90px" align=right by=p.answer_us
+                            Text quick(p.answer_us)
+                        Col "No answer" width="80px" align=right by=p.unanswered
+                            Text string(p.unanswered) tone=(p.unanswered > 0 ? "danger" : "mut")
+                        Col "Out" width="90px" align=right by=p.tx_bytes
+                            Size p.tx_bytes
+                        Col "In" width="90px" align=right by=p.rx_bytes
+                            Size p.rx_bytes
+                        empty
+                            EmptyState "No message yet"
+                    Note "since this router started; the counts are kept in memory only"
         Card "Test the route to another router"
             Column gap=3
                 Row gap=2 align=end wrap=true
@@ -267,9 +316,9 @@ RouterFrame area="network" tab="mycelium" crumbs=[{label="Network", to="mycelium
                 Field "Peers, one endpoint per line (empty = public bootstrap peers)"
                     TextArea value<=>f_peers rows=4 mono=true placeholder="tcp://host:9651"
                 Field "Extra peers, dialled in addition"
-                    TextArea value<=>f_extra rows=3 mono=true placeholder="quic://host:9651"
+                    TextArea value<=>f_extra rows=3 mono=true placeholder="tcp://host:9651"
                 if size(bad_lines) > 0
-                    Text ("“" + bad_lines.first().orValue("") + "” needs tcp:// or quic:// and a port") tone=danger
+                    Text ("“" + bad_lines.first().orValue("") + "” needs tcp:// and a port") tone=danger
                 Field "TCP port" hint="0 = any"
                     NumberInput value<=>f_port min=0 max=65535 width="140px"
                 Field "Reply timeout"

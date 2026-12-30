@@ -167,16 +167,13 @@ priv fn open_all(name: str) needs { Ports, Node, router.usage.Tally, router.remo
     if router.signing.open_signer()? is .Some(news) { std.sys.Stdio.eprintln(news); router.notices.tell(router.notices.log_broken(news)) }
     router.remoting.sweep()?
     router.usage.restore()?
-    let rules = router.mycelium.kept_rules(name)?
-    if std.sys.Env.var("HROUTER_NODE") is .Some(at) { if is_name(at) { rules.location = at } }
-    if std.sys.Env.var("HROUTER_NODE_KEY") is .Some(path) { rules.key_file = path }
-    Node.set_rules(rules)
+    router.mycelium.begin(name)?
     let named = if router.secrets.find("ADMINS")? is .Some(k) { k.value.clone() } else { "" }
     router.remoting.Known.set_admins(router.remoting.admins_in("${std.sys.Env.var("ADMINS") ?? ""},$named"))
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.mesh.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
@@ -210,10 +207,12 @@ priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>, mail: std.sync.Mutex<router.messages.Mail>, line: std.sync.Channel<i32>, book: std.sync.Mutex<router.frames.Book>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) -> u8
-    needs { Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.mesh.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), router.frames.Lines.Kept(book), router.messages.Post.Kept(mail, bus.state), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
+            let links = fork { run_links() }
+            let names = fork { router.mycelium.keep_node() }
             let sleepers = fork { router.lazy.watch() }
             let published = fork { router.aimodels.follow_defaults() }
             let films = fork { router.aimodels.watch_films() }
@@ -242,6 +241,10 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             std.tasks.Task.cancel(move published)
             std.tasks.Task.cancel(move films)
             for h in move hands { std.tasks.Task.cancel(move h) }
+            // The links go last: answers still leave over them.
+            let _ = Node.switch(.None)
+            std.tasks.Task.cancel(move names)
+            std.tasks.Task.cancel(move links)
             router.deployer.keep_persons() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("deployer: $text") }
             router.lazy.keep() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("lazy: $text") }
             Diary.end_code() ?? code
@@ -378,7 +381,7 @@ priv fn port_of(name: str) -> Option<u16> needs { std.sys.Env, std.sys.Net } {
 
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { Ports, Node, router.usage.Tally, Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.mesh.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
@@ -427,7 +430,7 @@ priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, m
 
 /// `--server`: opens the rows and serves until it is told to stop.
 priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
-    needs { Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { router.mesh.Wires, std.sys.Dns, Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
     let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
@@ -447,6 +450,8 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
     let recent: std.sync.Mutex<router.aimodels.Recent> = std.sync.Mutex.new(router.aimodels.nothing_yet())
     let errands: std.sync.Channel<router.aimodels.Errand> = std.sync.Channel.unbounded()
     let wires: std.sync.Mutex<NodeMemory> = std.sync.Mutex.new(NodeMemory {})
+    let air: std.sync.Mutex<router.mesh.Air> = std.sync.Mutex.new(router.mesh.new_air([], [], [], std.crypto.SipKey.from_bytes([0u8; 16]), 0))
+    let bells = [std.sync.Semaphore.new(0) for _ in 0..router.mesh.BELLS]
     let counts: std.sync.Mutex<router.usage.Counts> = std.sync.Mutex.new(router.usage.Counts {})
     // One that is empty while somebody works on what is in it.
     let depot: std.sync.Channel<router.droppool.State> = std.sync.Channel.new(1)
@@ -460,7 +465,7 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
     let _ = claims.try_send(true)
     let fills: std.sync.Channel<bool> = std.sync.Channel.new(1)
     let _ = fills.try_send(true)
-    let code = serve_with(yard, bell, claims, fills, depot, pulls, jobs, folders, circle, wires, counts, known, ring, recent, errands, intents, beds, drawer, due, shelf, book, keeper, notes, sessions, lines, passes, name, file, about)
+    let code = serve_with(yard, bell, claims, fills, depot, pulls, jobs, folders, circle, wires, air, bells, counts, known, ring, recent, errands, intents, beds, drawer, due, shelf, book, keeper, notes, sessions, lines, passes, name, file, about)
     let _ = std.sync.Channel.into_vec(move yard)
     let _ = std.sync.Channel.into_vec(move bell)
     let _ = std.sync.Channel.into_vec(move claims)
@@ -470,6 +475,7 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
     let _ = std.sync.Channel.into_vec(move jobs)
     let _ = std.sync.Mutex.into_inner(move intents)
     let _ = std.sync.Mutex.into_inner(move wires)
+    let _ = std.sync.Mutex.into_inner(move air)
     let _ = std.sync.Mutex.into_inner(move counts)
     let _ = std.sync.Mutex.into_inner(move ring)
     let _ = std.sync.Mutex.into_inner(move folders)
@@ -491,11 +497,11 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 }
 
 /// A layer can only lend what came in as a param.
-priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.sync.Channel<bool>, claims: std.sync.Channel<bool>, fills: std.sync.Channel<bool>, depot: std.sync.Channel<router.droppool.State>, pulls: std.sync.Channel<bool>, jobs: std.sync.Channel<bool>, folders: std.sync.Mutex<router.drive.State>, circle: std.sync.Mutex<router.secrets.Round>, wires: std.sync.Mutex<NodeMemory>, counts: std.sync.Mutex<router.usage.Counts>, known: std.sync.Mutex<Map<str, Read>>, ring: std.sync.Mutex<router.signing.Held>, recent: std.sync.Mutex<router.aimodels.Recent>, errands: std.sync.Channel<router.aimodels.Errand>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, shelf: std.sync.Mutex<router.catalog.Memory>, book: std.sync.Mutex<Journal>, keeper: std.sync.Mutex<Doorkeeper>, notes: std.sync.Mutex<router.remoting.Notes>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
-    needs { Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.sync.Channel<bool>, claims: std.sync.Channel<bool>, fills: std.sync.Channel<bool>, depot: std.sync.Channel<router.droppool.State>, pulls: std.sync.Channel<bool>, jobs: std.sync.Channel<bool>, folders: std.sync.Mutex<router.drive.State>, circle: std.sync.Mutex<router.secrets.Round>, wires: std.sync.Mutex<NodeMemory>, air: std.sync.Mutex<router.mesh.Air>, bells: Vec<std.sync.Semaphore>, counts: std.sync.Mutex<router.usage.Counts>, known: std.sync.Mutex<Map<str, Read>>, ring: std.sync.Mutex<router.signing.Held>, recent: std.sync.Mutex<router.aimodels.Recent>, errands: std.sync.Channel<router.aimodels.Errand>, intents: std.sync.Mutex<Vec<router.intent.Module>>, beds: std.sync.Mutex<router.lazy.Beds>, drawer: std.sync.Mutex<router.servicedir.Drawer>, due: std.sync.Channel<str>, shelf: std.sync.Mutex<router.catalog.Memory>, book: std.sync.Mutex<Journal>, keeper: std.sync.Mutex<Doorkeeper>, notes: std.sync.Mutex<router.remoting.Notes>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
+    needs { router.mesh.Wires, std.sys.Dns, Ports, Accounts, Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
-        name: name.clone(),
+        name: name.clone(), stands_in: std.sys.Env.var("HROUTER_STANDS_IN") is .Some("1"),
         home: std.sys.Env.var("HOME") ?? "",
         user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? ""), pid: std.sys.Process.pid(),
         machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
@@ -504,7 +510,7 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
     let server = rpcbin.Server { workers: CALL_WORKERS, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
         let catalog = catalog_file(file)?
-        provide { Node.Kept(wires), router.usage.Tally.Kept(counts), Gates.Kept(keeper), Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {
+        provide { Node.Kept(wires, air, bells), router.usage.Tally.Kept(counts), Gates.Kept(keeper), Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {
             provide { sql.sqlite.Open(file, readers: 4), store.Place.Is(CONTRACT, 0), router.intent.Index.Kept(intents), router.aimodels.Windows.Kept(recent, errands), router.lazy.Bedroom.Kept(beds), router.signing.Ring.Kept(ring), router.drive.Drive.Kept(folders), router.secrets.Circle.Kept(circle), router.deployer.Yard.Kept(yard, bell, claims, fills), router.droppool.Depot.Kept(depot, pulls, jobs), router.servicedir.Desk.Kept(drawer, due), Upstream.Kept(lines, passes), router.sessions.Table.Kept(sessions), router.remoting.Known.Kept(notes) } {
                 store.make_tables()?
                 open_all(name)?
@@ -543,7 +549,7 @@ priv fn show_ids(name: str) -> u8 needs { std.sys.Host } {
     0
 }
 
-pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer, Accounts, Ports } {
+pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer, router.mesh.Wires, Accounts, Ports } {
     let args = std.os.args()
     // All of services/hero_router is in this program: see gen/carried.blood.
     let about = about(carried())

@@ -165,3 +165,17 @@ purposes = [
 [[method.not_for]]
 text = "node status"
 see  = "hero_router.mycelium.node_status"
+
+[[method]]
+name    = "traffic_get"
+summary = "messages per minute and per Hero, answer times, losses"
+purposes = [
+  "how many messages went over mycelium",
+  "show mycelium message traffic and latency",
+  "which router do we exchange the most messages with",
+  "how fast do other routers answer over mycelium",
+  "are mycelium messages getting lost",
+]
+[[method.not_for]]
+text = "list peers"
+see  = "hero_router.mycelium.peer_list"

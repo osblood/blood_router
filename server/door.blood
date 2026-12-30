@@ -221,7 +221,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { std.sys.Stdio, router.depl
         let own_call = meta.route_id == OWN_RPC
         let node = if own_call { "local" } else { req.param(0) ?? "" }
         if node != "local" && is_us(node) { node = "local" }
-        let name = if own_call { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
+        let name = if own_call || Box.facts().stands_in && req.param(1) == .Some(CONTRACT.clone()) { Box.facts().name } else { running_name(Box.sockets(), req.param(1) ?? "") }
         let domain = if own_call { req.param(0) ?? "" } else { req.param(2) ?? "" }
         let asked = Asked { path: std.text.from_utf8(req.path().to_vec()) ?? "/?", query: std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines: header_lines(req) }
         if tcp { if stopped(meta, req.head.method, asked, req.body_bytes()) is .Some(no) { return http.Outcome.Reply(no) } }

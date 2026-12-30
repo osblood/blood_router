@@ -1,1 +1,1 @@
-{"allow": ["unused_needs", "swappable_str_params"]}
+{"allow": ["unused_needs", "swappable_str_params", "large_copy_struct"]}

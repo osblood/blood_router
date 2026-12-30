@@ -98,6 +98,61 @@ MyceliumRouteTable = {
   seqno_requests: [MyceliumSeqnoRequest]  # pending sequence-number requests
 }
 
+# What went over the network in one minute
+MyceliumMinute = {
+  at:         otime  # start of the minute
+  sent:       u64    # questions and notices of ours
+  received:   u64    # those of others
+  tx_bytes:   u64    # bytes sent in messages
+  rx_bytes:   u64    # bytes received in messages
+  answers:    u64    # answers that came
+  answer_us:  u64    # average time to the answer in us; 0=none
+  unanswered: u64    # no answer in time
+}
+
+# What went to and came from one other Hero
+MyceliumTrafficPeer = {
+  pubkey:     str    # 64-hex key
+  sent:       u64    # questions and notices of ours
+  answers:    u64    # answers that came
+  unanswered: u64    # no answer in time
+  received:   u64    # questions and notices from there
+  answered:   u64    # answers of ours
+  tx_bytes:   u64    # bytes sent in messages
+  rx_bytes:   u64    # bytes received in messages
+  answer_us:  u64    # average time to the answer in us; 0=none
+  last_seen:  otime  # last message either way
+  direct:     bool   # true=linked to this node, false=over others
+  next_hop:   str    # link its messages take; ""=no way now
+  metric:     u32    # cost of the way; 65535=none
+}
+
+# Messages of this node since it started
+MyceliumTraffic = {
+  since:        otime  # start of the counting
+  sent:         u64    # questions and notices of ours
+  answers:      u64    # answers that came
+  unanswered:   u64    # no answer in time
+  received:     u64    # questions and notices of others
+  answered:     u64    # answers of ours
+  tx_bytes:     u64    # bytes sent in messages
+  rx_bytes:     u64    # bytes received in messages
+  answer_p50_us: u64   # half of the answers came within this; 0=none yet
+  answer_p90_us: u64   # 90%
+  answer_p99_us: u64   # 99%
+  waiting:      u32    # wait for an answer now
+  sending:      u32    # messages under way now
+  queued:       u32    # came and not read yet
+  packets_again:     u64  # sent once more because no receipt came
+  packets_forwarded: u64  # of others, passed on
+  packets_unread:    u64  # could not be decrypted
+  packets_dropped:   u64  # a link had too much waiting
+  messages_dropped:  u64  # nobody took them in time, or too much was waiting here
+  messages_refused:  u64  # on topics that nobody here asked for
+  minutes:      [MyceliumMinute]       # last hour, oldest first; minutes without messages are left out
+  peers:        [MyceliumTrafficPeer]  # busiest first
+}
+
 service Mycelium {
   version:     "0.1.0"
   description: "Embedded mycelium bus transport status, config, and diagnostics."
@@ -113,4 +168,5 @@ service Mycelium {
   net_test(req: NetTestRequest)      -> NetTestResult       # SLOW; failures in result
   route_list()                       -> MyceliumRouteTable  # empty if disabled
   address_resolve(ip: str)           -> str                 # 64-hex owner pubkey for 400::/7 IPv6
+  traffic_get()                      -> MyceliumTraffic     # messages per minute and per Hero, answer times, losses
 }

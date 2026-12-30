@@ -11,6 +11,9 @@ pub shareable service Box {
 pub struct Facts {
     /// The name this router runs under, which is also its folder in the sockets.
     pub name: str = "",
+    /// It has another name than hero_router, and still answers at its door what is asked of `hero_router`: for a test of
+    /// screens, which know only that name.
+    pub stands_in: bool = false,
     /// The account it runs as.
     pub user: str = "unknown",
     /// Its home folder.

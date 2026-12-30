@@ -2,9 +2,13 @@
 /// network by which nodes find each other. One thread does all that comes; who sends does it at once, on its own thread.
 namespace router.mesh
 
-/// How a node is to run. Port 0: one that is free, which then has to be kept.
-pub struct Settings { pub port: u16 = 0, pub peers: Vec<str> = [], pub discovery: bool = false, pub calls: u16 = CALLS_PORT }
+/// How a node is to run. Port 0: one that is free, which then has to be kept. A `fixed` port is what somebody asked for:
+/// without that, another is taken when it is not free for long.
+pub struct Settings { pub port: u16 = 0, pub peers: Vec<str> = [], pub discovery: bool = false, pub fixed: bool = false, pub calls: u16 = CALLS_PORT }
 pub const CALLS_PORT: u16 = 9650
+/// The program mycelium_server does not share that port with others on its machine. So calls go to the port before it too,
+/// where those listen that did not get the first one.
+priv fn second(port: u16) -> u16 { port - 1 }
 /// The nodes of ThreeFold, by which a node that knows nobody comes into the network.
 pub const FIRST_PEERS: [str; 10] = [
     "tcp://188.40.132.242:9651", "tcp://136.243.47.186:9651", "tcp://185.69.166.7:9651", "tcp://185.69.166.8:9651", "tcp://65.21.231.58:9651",
@@ -26,6 +30,7 @@ priv const QUICK_TRIES: u64 = 10
 priv const FOUND_TRIES: u64 = 3
 priv const NAME_FOR: i64 = 60 * SEC
 priv const CALL_EVERY: i64 = 60 * SEC
+priv const PORT_WAIT: i64 = 30 * SEC
 priv const AGAIN: i64 = -11
 /// Bells of threads. A number above these is that of a socket which can be waited for with others.
 pub const BELLS: u64 = 512
@@ -36,16 +41,16 @@ pub struct Target {
     pub host: str, pub port: u16, pub kind: Kind = .Static, pub at: Option<Address> = .None, pub scope: u32 = 0, pub named: i64 = 0,
     pub next: i64 = 0, pub tries: u64 = 0, pub wins: u64 = 0,
     /// The number of its link, or of the socket that is being connected.
-    pub peer: u64 = 0, pub fd: i32 = -1, pub up: bool = false, pub since: i64 = 0, pub found: i64 = 0, pub tx: u64 = 0, pub rx: u64 = 0,
+    pub peer: u64 = 0, pub fd: i32 = -1, pub key: Option<Key> = .None, pub up: bool = false, pub since: i64 = 0, pub found: i64 = 0, pub tx: u64 = 0, pub rx: u64 = 0,
 }
 
 pub struct Air {
     pub on: bool = false, pub settings: Settings = Settings {}, pub m: Mesh, pub c: Letters,
     pub poll: i32 = -1, pub bell: i32 = -1, pub listener: i32 = -1, pub ear: i32 = -1, pub port: u16 = 0,
     pub targets: Map<str, Target> = Map.new(), pub more: Vec<u64> = [], pub buf: Vec<u8> = Vec.filled(READ_BYTES, 0u8),
-    pub free: Vec<u64>, pub sitting: Map<str, Vec<u64>> = Map.new(),
+    pub free: Vec<u64>, pub asked: Map<u64, Address> = Map.new(), pub sitting: Map<str, Vec<u64>> = Map.new(),
     /// Until when its thread sleeps, when nothing wakes it.
-    pub sleeps: i64 = 0, pub ticked: i64 = 0, pub called: i64 = 0, pub trouble: str = "",
+    pub sleeps: i64 = 0, pub began: i64 = 0, pub ticked: i64 = 0, pub called: i64 = 0, pub trouble: str = "",
 }
 
 pub fn new_air(seed: Vec<u8>, public: Vec<u8>, run: Vec<u8>, sip: std.crypto.SipKey, now: i64) -> Air {
@@ -63,7 +68,7 @@ pub fn endpoint(text: str) -> Option<(str, u16)> {
     let at = rest.len()
     while at > 0 && rest.byte(at - 1) != ':' { at -= 1 }
     if at < 2 { return .None }
-    let port = std.num.parse_u16(rest[at..rest.len()]) catch { _ => return .None }
+    let .Some(port) = (try std.num.parse_u16(rest[at..rest.len()])).ok() else { return .None }
     let host = rest[0..at - 1].clone()
     if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() } else if host.contains(":") { return .None }
     if host.is_empty() || port == 0 { return .None }
@@ -79,22 +84,25 @@ priv fn socket_text(a: Address, port: u16) -> str { if is_four(a) { "${std.sys.I
 
 pub fn turn_on(mut a: Air, s: Settings, now: i64) needs { Wires } {
     turn_off(mut a, now)
-    a.settings = Settings { port: s.port, peers: s.peers.clone(), discovery: s.discovery, calls: s.calls }
+    a.settings = Settings { port: s.port, peers: s.peers.clone(), discovery: s.discovery, fixed: s.fixed, calls: s.calls }
     a.on = true
     a.trouble = ""
+    a.began = now
+    // Calls are always answered: they may come before the threads that do it know that the node is on.
+    let _ = a.c.topics.insert(router.CALLS.clone(), now)
     a.poll = Wires.poll_new()
     a.bell = Wires.bell()
     let _ = Wires.watch(a.poll, a.bell, RING, 0)
     a.ticked = 0
     a.called = 0
     for p in s.peers { if endpoint(p) is .Some((host, port)) { let at = address_in(host); let _ = a.targets.insert(p.clone(), Target { host, port, at, found: now }) } }
-    open_door(mut a)
+    open_door(mut a, now)
 }
 
 /// Listens, or tries again later: after a restart the port may still be that of the one before.
-priv fn open_door(mut a: Air) needs { Wires } {
+priv fn open_door(mut a: Air, now: i64) needs { Wires } {
     if a.listener >= 0 { return () }
-    let fd = Wires.listen(a.settings.port.to_i32())
+    let fd = Wires.listen(if a.settings.fixed || now - a.began < PORT_WAIT { a.settings.port.to_i32() } else { 0 })
     if fd < 0 { a.trouble = "port ${a.settings.port} cannot be opened: error ${-fd}"; return () }
     a.trouble = ""
     a.listener = fd
@@ -110,7 +118,8 @@ pub fn turn_off(mut a: Air, now: i64) needs { Wires } {
     let all = a.m.links.keys()
     a.m.links.for_each() { _, l => Wires.shut(l.fd) }
     links_down(mut a.m, all, now)
-    for t in a.targets.values_view() { if t.fd >= 0 { Wires.shut(t.fd) } }
+    // One that is up is a link, and closed already: the number of its socket may be that of another by now.
+    for t in a.targets.values_view() { if t.fd >= 0 && !t.up { Wires.shut(t.fd) } }
     a.targets.clear()
     a.more.clear()
     for fd in [a.listener, a.ear, a.bell, a.poll] { if fd >= 0 { Wires.shut(fd) } }
@@ -209,6 +218,10 @@ priv fn dial_all(mut a: Air, now: i64) needs { Wires } {
     for name in a.targets.keys() {
         let .Some(found) = a.targets.shift_remove(name) else { continue }
         let t = move found
+        if t.peer == 0 { if t.key is .Some(k) {
+            if is_next_to(a, k) { continue }
+            let _ = seek(mut a.m, Subnet.of(address_of(k), 64), now)
+        } }
         if t.peer != 0 && !t.up && now - t.next > DIAL_FOR { Wires.shut(t.fd); failed(mut t, now) }
         if t.peer == 0 && now >= t.next {
             if t.at is .Some(at) {
@@ -258,9 +271,10 @@ priv fn call_out(mut a: Air, now: i64) needs { Wires } {
     if !a.settings.discovery || a.port == 0 || a.called != 0 && now - a.called < CALL_EVERY { return () }
     if a.ear < 0 {
         a.ear = Wires.ear(a.settings.calls.to_i32())
+        if a.ear < 0 { a.ear = Wires.ear(second(a.settings.calls).to_i32()) }
         if a.ear >= 0 { let _ = Wires.watch(a.poll, a.ear, EAR, 0) }
     }
-    if a.ear >= 0 { let _ = Wires.call(a.ear, a.settings.calls.to_i32(), put_call(a.port, a.m.id)); a.called = now }
+    if a.ear >= 0 { for port in [a.settings.calls, second(a.settings.calls)] { let _ = Wires.call(a.ear, port.to_i32(), put_call(a.port, a.m.id)) }; a.called = now }
 }
 
 priv fn hear_calls(mut a: Air, now: i64) needs { Wires } {
@@ -275,8 +289,13 @@ priv fn hear_calls(mut a: Air, now: i64) needs { Wires } {
         let at = address_at(from, 0)
         let net = std.bytes.load_u32_be(scope, 0)
         let name = "tcp://[${at.text()}%$net]:$port"
-        if a.targets.contains(name) || a.targets.len() >= MOST_INBOUND { continue }
-        let _ = a.targets.insert(name, Target { host: at.text(), port, kind: .Discovered, at: .Some(at), scope: net, found: now })
+        // It may call on more than one network.
+        let have = a.targets.len() >= MOST_INBOUND
+        a.targets.for_each() { _, t => if t.key is .Some(k) { if k == id.key() { have = true } } }
+        if have || a.targets.contains(name) { continue }
+        // One of the two dials first, so that there are not two links. The other one does when nothing comes of it.
+        let first = std.text.cmp(a.m.id.key().text(), id.key().text()) is .Less
+        let _ = a.targets.insert(name, Target { host: at.text(), port, kind: .Discovered, key: .Some(id.key()), at: .Some(at), scope: net, found: now, next: if first { now } else { now + LATER } })
         // It may not have heard us, when it came later than our last call.
         a.called = 0
     }
@@ -293,6 +312,7 @@ pub fn turn(mut a: Air, events: Vec<u64>, wall: i64, now: i64) -> i64 needs { Wi
     if !a.on { return 200 }
     a.sleeps = 0
     a.c.count.wall = wall
+    if a.c.count.since == 0 { a.c.count.since = wall }
     let more = std.mem.take(mut a.more)
     for e in events {
         match e {
@@ -305,7 +325,7 @@ pub fn turn(mut a: Air, events: Vec<u64>, wall: i64, now: i64) -> i64 needs { Wi
     for p in more { if !a.more.contains(p) { read_link(mut a, p, now) } }
     if now - a.ticked >= SEC {
         a.ticked = now
-        open_door(mut a)
+        open_door(mut a, now)
         tick(mut a.m, now)
         for p in std.mem.take(mut a.m.dead) { drop_link(mut a, p, now) }
         dial_all(mut a, now)
@@ -334,6 +354,68 @@ pub fn rings(mut a: Air) -> Vec<u64> {
     if a.c.came.is_empty() { return out }
     for t in std.mem.take(mut a.c.came) { let _ = a.sitting.modify(t) { mut all => if (try all.pop()).ok() is .Some(b) { out.push(b) } } }
     out
+}
+
+// For who sends and reads.
+
+pub enum Taken { Off, Nothing, Got { letter: Arrived }, Sit { bell: u64 } }
+/// How a message is sent: for how long it is tried, how long its answer is awaited (0: none is), whether the bell for that
+/// is a socket, and whether what became of it is kept.
+@derive(std.Copy) pub struct Terms { pub for_us: i64, pub wait: i64 = 0, pub socket: bool = false, pub track: bool = false }
+/// Sends a message, and with `wait` keeps a bell for its answer, which is rung when that is there. With `socket` the bell
+/// is a socket. `.None`: the node is off, or too many wait already.
+pub fn post(mut a: Air, who: Address, topic: str, payload: Vec<u8>, t: Terms, wall: i64, now: i64) -> Option<(u64, u64)> needs { Wires } {
+    if !a.on { return .None }
+    let raw: Vec<u8> = Vec.filled(8, 0u8)
+    if Wires.random(mut raw) != 0 { return .None }
+    let id = std.bytes.load_u64_be(raw, 0)
+    let k = LetterKey { id, who }
+    let bell: u64 = 0
+    if t.wait > 0 {
+        if t.socket {
+            let fd = Wires.bell()
+            if fd < 0 { return .None }
+            bell = SOCKET_BELL + fd.to_u64()
+        } else if (try a.free.pop()).ok() is .Some(b) { bell = b } else { return .None }
+        a.c.waits.insert(k, (bell, if t.socket { 0 } else { now }, now + t.wait))
+        let _ = a.asked.insert(bell, who)
+    }
+    send_letter(mut a.m, mut a.c, k, std.bytes.of_str(topic), payload.clone(), t.for_us, t.track, wall, now)
+    done(mut a, now)
+    .Some((id, bell))
+}
+/// The answer for a bell, when it is there. The bell is free after this.
+pub fn finish_bell(mut a: Air, bell: u64) -> Option<Vec<u8>> needs { Wires } {
+    let out = a.c.answers.remove(bell)
+    let who = a.asked.remove(bell)
+    if out is .None {
+        let old: Option<LetterKey> = .None
+        a.c.waits.for_each() { k, w => if w.0 == bell { old = .Some(k) } }
+        if old is .Some(k) { let _ = a.c.waits.remove(k) }
+        if who is .Some(w) { if owner_of(a.m, w) is .Some(k) { a.c.count.unanswered(k) } }
+    }
+    if bell >= SOCKET_BELL { Wires.shut((bell - SOCKET_BELL).to_i32()) } else { a.free.push(bell) }
+    out
+}
+pub fn answer(mut a: Air, id: u64, who: Address, payload: Vec<u8>, wall: i64, now: i64) -> bool needs { Wires } {
+    if !a.on { return false }
+    send_letter(mut a.m, mut a.c, LetterKey { id, who, reply: true }, [], payload.clone(), KEEP_FOR, false, wall, now)
+    done(mut a, now)
+    true
+}
+pub fn take(mut a: Air, topic: str, sit: bool, now: i64) -> Taken needs { Wires } {
+    if !a.on { return .Off }
+    if take_letter(mut a.m, mut a.c, topic, !topic.is_empty() && !is_own(std.bytes.of_str(topic)), now) is .Some(letter) { done(mut a, now); return .Got { letter } }
+    if !sit { return .Nothing }
+    let .Ok(bell) = try a.free.pop() else { return .Nothing }
+    let all = a.sitting.remove(topic) ?? []
+    all.push(bell)
+    let _ = a.sitting.insert(topic.clone(), move all)
+    .Sit { bell }
+}
+pub fn stand(mut a: Air, topic: str, bell: u64) {
+    let _ = a.sitting.modify(topic) { mut all => all.retain() { b => b != bell } }
+    a.free.push(bell)
 }
 
 test "endpoints" {

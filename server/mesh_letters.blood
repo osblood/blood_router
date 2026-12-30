@@ -19,9 +19,9 @@ pub shareable extern service Wires {
     priv fn shut(fd: i32) = "hero_mesh_shut"
     priv fn poll_new() -> i32 = "hero_mesh_poll_new"
     priv fn watch(poll: i32, fd: i32, token: u64, edge: i32) -> i32 = "hero_mesh_watch"
-    priv fn wait(poll: i32, mut out: [u8], ms: i32) -> i32 = "hero_mesh_wait"
+    fn wait(poll: i32, mut out: [u8], ms: i32) -> i32 = "hero_mesh_wait"
     priv fn bell() -> i32 = "hero_mesh_bell"
-    priv fn ring(fd: i32) = "hero_mesh_ring"
+    fn ring(fd: i32) = "hero_mesh_ring"
     priv fn quiet(fd: i32) = "hero_mesh_quiet"
     priv fn ear(port: i32) -> i32 = "hero_mesh_ear"
     priv fn call(fd: i32, port: i32, bytes: [u8]) -> i32 = "hero_mesh_call"
@@ -93,7 +93,8 @@ pub struct Letters {
     pub coming: std.SecureMap<LetterKey, Coming>, pub coming_bytes: u64 = 0,
     pub recent: std.SecureMap<LetterKey, bool>, pub before: std.SecureMap<LetterKey, bool>, pub turned: i64 = 0,
     pub ready: Map<str, Vec<Arrived>> = Map.new(), pub ready_bytes: u64 = 0, pub topics: Map<str, i64> = Map.new(),
-    /// Who waits for the answer to a message: the number of a bell, since when, and until when.
+    /// Who waits for the answer to a message: the number of a bell, since when, and until when. When
+    /// that is 0 its time says nothing of the network: the other one answers when it has something.
     pub waits: std.SecureMap<LetterKey, (u64, i64, i64)>, pub answers: Map<u64, Vec<u8>> = Map.new(), pub rings: Vec<u64> = [], pub came: Vec<str> = [],
     pub paces: std.SecureMap<Key, Pace>, pub room: Vec<u8> = Vec.filled(65536, 0u8), pub next_due: i64 = 0, pub count: Count = Count {},
 }
@@ -153,7 +154,7 @@ priv fn put(mut m: Mesh, mut c: Letters, dst: Address, head: [u8], body: [u8], n
 /// What waited for a way goes, once there is one.
 pub fn let_go(mut m: Mesh, mut c: Letters, now: i64) needs { Wires } {
     while !m.open.is_empty() {
-        for s in std.mem.take(mut m.open) { for p in parcels_for(mut m, s) { if p.sealed { pass_on(mut m, p.src, p.dst, p.hops, p.bytes, now) } else { put(mut m, mut c, p.dst, p.bytes, [], now) } } }
+        for s in std.mem.take(mut m.open) { for p in parcels_for(mut m, s) { if p.sealed && m.home.has(p.dst) { if owner_of(m, p.src) is .Some(_) { on_data(mut m, mut c, p.src, p.dst, p.hops, p.bytes, now) } } else if p.sealed { pass_on(mut m, p.src, p.dst, p.hops, p.bytes, now) } else { put(mut m, mut c, p.dst, p.bytes, [], now) } } }
     }
 }
 
@@ -326,18 +327,20 @@ priv fn note_recent(mut c: Letters, k: LetterKey, now: i64) {
 }
 
 /// Whether a message on this topic is wanted here.
-priv fn is_wanted(c: Letters, topic: [u8], now: i64) -> bool { if c.topics.lookup_bytes(topic) is .Some(at) { now - at < TOPIC_FOR } else { false } }
+priv fn is_wanted(c: Letters, topic: [u8], now: i64) -> bool { if c.topics.lookup_bytes(topic) is .Some(at) { now - at < TOPIC_FOR || is_own(topic) } else { false } }
+/// The topics of routers stay open, however long all who read them are busy.
+priv fn is_own(topic: [u8]) -> bool { topic.len > 5 && std.bytes.eq(topic[0..5], std.bytes.of_str("hero.")) }
 
 priv fn deliver(mut m: Mesh, mut c: Letters, k: LetterKey, topic: [u8], move data: Vec<u8>, now: i64) {
     let .Some(from) = owner_of(m, k.who) else { return () }
     note_recent(mut c, k, now)
     c.count.received(from, data.len(), k.reply)
     if k.reply {
-        if c.waits.remove(LetterKey { id: k.id, who: k.who }) is .Some((bell, at, _)) { c.count.answered(from, std.num.max(now - at, 0).to_u64()); let _ = c.answers.insert(bell, move data); c.rings.push(bell); return () }
+        if c.waits.remove(LetterKey { id: k.id, who: k.who }) is .Some((bell, at, _)) { if at > 0 { c.count.answered(from, std.num.max(now - at, 0).to_u64()) }; let _ = c.answers.insert(bell, move data); c.rings.push(bell); return () }
         // Somebody may ask for answers that nobody waits for.
         if !is_wanted(c, [], now) { return () }
     }
-    let name = std.text.from_utf8(topic.to_vec()) catch { _ => return () }
+    let .Some(name) = (try std.text.from_utf8(topic.to_vec())).ok() else { return () }
     if c.ready_bytes + data.len() > READY_BYTES { c.count.lost += 1; return () }
     let all = c.ready.remove(name) ?? []
     if all.len() >= READY_MOST { c.count.lost += 1 } else {
@@ -454,8 +457,9 @@ priv fn on_letter(mut m: Mesh, mut c: Letters, src: Address, p: [u8], now: i64) 
 pub fn on_data(mut m: Mesh, mut c: Letters, src: Address, dst: Address, hops: u8, sealed: [u8], now: i64) needs { Wires } {
     if !m.home.has(dst) { c.count.passed += 1; pass_on(mut m, src, dst, hops, sealed, now); return () }
     let .Some(k) = owner_of(m, src) else {
-        // Without a way back it cannot be known who it is. It comes again.
+        // Without a way back it cannot be known who it is.
         if match_of(m, src) is .None { let _ = seek(mut m, Subnet.of(src, 64), now) }
+        park(mut m, Parcel { src, dst, hops, sealed: true, bytes: sealed.to_vec() })
         return ()
     }
     let h = secret_with(mut c, k)
@@ -495,7 +499,7 @@ pub fn letters_sweep(mut c: Letters, now: i64) {
     c.coming.for_each() { k, x => if now - x.at >= KEEP_FOR { old.push(k) } }
     for k in old { let _ = drop_coming(mut c, k) }
     c.fates.retain() { _, f => f.forget > now }
-    let shut = [t.clone() for (t, at) in c.topics.entries() if now - at >= TOPIC_FOR]
+    let shut = [t.clone() for (t, at) in c.topics.entries() if now - at >= TOPIC_FOR && !is_own(std.bytes.of_str(t))]
     for t in shut { let _ = c.topics.remove(t); if c.ready.remove(t) is .Some(all) { for a in all { c.ready_bytes -= a.payload.len() } } }
 }
 

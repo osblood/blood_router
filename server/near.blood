@@ -280,8 +280,8 @@ priv fn letter_hand()
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
-            if node_here() is .None { if until.wait_timeout(2000000000) { break }; continue }
-            let got = next_letter(CALLS, HOLD_SECS.to_u64()) catch { Lost { .. } => { if until.wait_timeout(2000000000) { break }; continue } }
+            if node_here() is .None { if until.wait_timeout(200000000) { break }; continue }
+            let got = next_letter(CALLS, HOLD_SECS.to_u64()) catch { Lost { .. } => { if until.wait_timeout(200000000) { break }; continue } }
             if got is .Some(l) { take(l) }
         }
     }

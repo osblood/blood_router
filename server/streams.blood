@@ -219,14 +219,9 @@ pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { router.
 }
 priv fn listen_for(server: http.ServerHandle) needs { router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } { provide { Bell.Server(server) } { listen_on() } }
 
-/// Asks another Hero for what comes next in a stream. The number is where its answer comes.
-priv fn ask_next(f: Far) -> Option<i32> needs { Node, Box, std.sys.Net } { ask_only(node_socket(), "/api/message/rpc", step_request(f, "poll", .Some(STEP_SECS))) }
-
-/// What another Hero said of a stream, and whether it goes on.
-priv fn far_heard(raw: i32) -> (Vec<u8>, bool) needs { std.sys.Net } {
-    let .Some(bytes) = take_answer(raw) else { return ([], false) }
-    let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
-    let said = from_base64(raw_text(sub(sub(v, "result"), "reply"), "payload")) ?? []
+/// What another Hero said of a stream, and whether it goes on. The socket that told of it is closed.
+priv fn far_heard(raw: i32) -> (Vec<u8>, bool) needs { Node } {
+    let .Some(said) = far_answer(raw) else { return ([], false) }
     let step = std.json.Value.parse(std.text.from_utf8(said) ?? "") ?? std.json.Value.Null
     if step.get_view("error") is .Some(e) { if e.as_str() is .Some(_) { return ([], false) } }
     (from_base64(raw_text(step, "chunk_b64")) ?? [], is_yes(step, "open"))
@@ -244,14 +239,18 @@ pub fn listen_on() needs { router.deployer.Yard, Node, Bell, Taps, Box, router.l
             if lines.is_empty() && !Taps.wait() { break }
             let (fresh, left) = Taps.news()
             for g in left {
-                if fars.remove(g.id) is .Some(f) { router.deployer.leave(f.name); if ask_only(node_socket(), "/api/message/rpc", step_request(f, "close", .None)) is .Some(n) { close_it(n) } } else { router.lazy.Bedroom.leave(g.name, seconds()) }
+                if fars.remove(g.id) is .Some(f) {
+                    router.deployer.leave(f.name)
+                    let _ = ask_step(f, "close")
+                    if lines.remove(g.id) is .Some(raw) { std.sys.Poll.deregister(mut poll, raw) ?? (); let _ = far_answer(raw) }
+                } else { router.lazy.Bedroom.leave(g.name, seconds()) }
                 // One that ended by itself is closed already.
                 if lines.remove(g.id) is .Some(raw) { std.sys.Poll.deregister(mut poll, raw) ?? (); hang_up(raw) }
             }
             for (id, given) in fresh {
                 let raw = given
-                if Taps.far(id) is .Some(f) { raw = ask_next(f) ?? -1; let _ = fars.insert(id, f) }
-                if raw >= 0 && listen_to(mut poll, raw, id) { let _ = lines.insert(id, raw) } else { Taps.end(id); if raw >= 0 { hang_up(raw) } }
+                if Taps.far(id) is .Some(f) { raw = ask_step(f, "poll") ?? -1; let _ = fars.insert(id, f) }
+                if raw >= 0 && listen_to(mut poll, raw, id) { let _ = lines.insert(id, raw) } else { Taps.end(id); if raw >= 0 { if fars.contains(id) { let _ = far_answer(raw) } else { hang_up(raw) } } }
             }
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(TURN_NS)) ?? 0
             let at = now()
@@ -261,13 +260,12 @@ pub fn listen_on() needs { router.deployer.Yard, Node, Bell, Taps, Box, router.l
                 let line = raw
                 if fars.get_view(id) is .Some(x) {
                     let f = x.clone()
-                    let (bytes, open) = far_heard(line)
                     let _ = lines.remove(id)
                     std.sys.Poll.deregister(mut poll, line) ?? ()
-                    hang_up(line)
+                    let (bytes, open) = far_heard(line)
                     if !bytes.is_empty() { Taps.pour_raw(id, bytes, at) }
-                    let next = if open { ask_next(f) ?? -1 } else { -1 }
-                    if next >= 0 && listen_to(mut poll, next, id) { let _ = lines.insert(id, next) } else { Taps.end(id); if next >= 0 { hang_up(next) } }
+                    let next = if open { ask_step(f, "poll") ?? -1 } else { -1 }
+                    if next >= 0 && listen_to(mut poll, next, id) { let _ = lines.insert(id, next) } else { Taps.end(id); if next >= 0 { let _ = far_answer(next) } }
                     continue
                 }
                 let (events, last) = heard(line)
@@ -278,11 +276,10 @@ pub fn listen_on() needs { router.deployer.Yard, Node, Bell, Taps, Box, router.l
             Bell.ring()
         }
     }
-    for (_, raw) in lines.entries() { hang_up(raw) }
+    // The bell of a question to another Hero belongs to the node.
+    for (id, raw) in lines.entries() { if fars.contains(id) { let _ = far_answer(raw) } else { hang_up(raw) } }
     std.sys.Poll.close(mut poll) ?? ()
 }
-
-priv fn close_it(raw: i32) needs { std.sys.Net } { let _ = take_answer(raw); hang_up(raw) }
 
 /// What HTTP says for a refusal of a service.
 priv fn http_of(status: u8) -> u16 {

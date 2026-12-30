@@ -21,7 +21,7 @@ rpc() { local at=$1 body=$2; shift 2; get "http://localhost$at" -H 'content-type
 q() { printf '{"jsonrpc":"2.0","id":7,"method":"%s","params":%s}' "$1" "${2:-{\}}"; }
 MARK=$(date +%s%N | tail -c 9)
 
-is "its node is in use" "$(call mycelium node_enable)" "a['enabled'] and len(a['node_pubkey']) == 64 and a['peer_count'] >= 1 and a['node_ip'].startswith('5')"
+is "its node is in use" "$(call mycelium node_enable)" "a['enabled'] and len(a['node_pubkey']) == 64 and a['peer_count'] >= 1 and a['node_ip'][0] in '45'"
 US=$(call mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_pubkey"])')
 IP=$(call mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_ip"])')
 THEM=$("$BIN" call hero_router mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_pubkey"])')

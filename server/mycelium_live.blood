@@ -1,25 +1,101 @@
-/// What the domain `mycelium` does: the node of this Hero in the network between Heroes. hero_router has the node inside; here
-/// it is the program `mycelium_server` beside this one, which hero_proc runs as the service `mycelium`.
+/// What the domain `mycelium` does: the node of this Hero in the network between Heroes, which is in this program: see
+/// mesh_live.blood.
 namespace router.mycelium
 
 priv const OFF: str = "mycelium transport is disabled -- call mycelium.node_enable first"
 priv const TABLE: str = "mycelium"
-priv const NODE_SERVICE: str = "mycelium"
+priv const KEY_ABOUT: str = "hero_router mycelium node v1"
 
-/// What is kept of the settings. The peers and the port are with the node itself.
-@derive(std.Json) priv struct KeptConfig { priv mode: Option<MyceliumMode> = .None, priv reply_timeout_secs: u64 = 600, priv push_timeout_secs: u64 = 60, priv max_body_bytes: u64 = 2097152, priv extra_peers: Vec<str> = [] }
+/// What is kept of the settings.
+@derive(std.Json) priv struct KeptConfig {
+    priv mode: Option<MyceliumMode> = .None, priv reply_timeout_secs: u64 = 600, priv push_timeout_secs: u64 = 60, priv max_body_bytes: u64 = 2097152,
+    priv peers: Vec<str> = [], priv extra_peers: Vec<str> = [], priv tcp_port: u32 = 0, priv discovery: bool = false,
+}
+/// The node itself: its secret key, sealed, and the port it took when none was asked for.
+@derive(std.Json) priv struct KeptNode { priv key: str = "", priv port: u16 = 0 }
 
 priv fn kept_config() -> KeptConfig needs { sql.Db } fails { rpcbin.Fault } { if router.kept(TABLE, "config")? is .Some(t) { std.json.decode<KeptConfig>(t) ?? KeptConfig {} } else { KeptConfig {} } }
 
-/// Only one router of a Hero may take the calls of others: one with another name, such as for a test, must be told to.
+/// One with another name, such as for a test, has a node only when it is told to.
 priv fn is_on(c: KeptConfig, name: str) -> bool { match c.mode { .Some(m) => m == .Embedded, .None => name == router.NAME || name == router.CONTRACT } }
 
-pub fn kept_rules(name: str) -> router.NodeRules needs { sql.Db } fails { rpcbin.Fault } {
-    let c = kept_config()?
-    router.NodeRules { on: is_on(c, name), answer_secs: c.reply_timeout_secs, push_secs: c.push_timeout_secs, most_bytes: c.max_body_bytes }
+priv fn broken(what: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "the mycelium node: $what" } }
+
+/// The secret key of the node. It is made once: with another key this would be another Hero to all others.
+priv fn node_seed() -> Vec<u8> needs { sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let about = std.bytes.of_str(KEY_ABOUT)
+    if router.kept(TABLE, "node")? is .Some(t) {
+        let k = std.json.decode<KeptNode>(t) catch { _ => fail broken("its row cannot be read") }
+        let b = router.from_base64(k.key) ?? []
+        if b.len() <= router.NONCE_BYTES { fail broken("its key is not whole") }
+        let box = router.box_key()?
+        return router.unseal_with(box, b[0..router.NONCE_BYTES], about, b[router.NONCE_BYTES..b.len()]) catch { router.NotOpened {} => fail broken("its key does not open with the key of this Hero") }
+    }
+    if !router.has_box_key()? { router.make_box_key()? }
+    let seed = router.random(32)?
+    let nonce = router.random(router.NONCE_BYTES)?
+    let box = router.box_key()?
+    let sealed = router.seal_with(box, nonce, about, seed) catch { router.NotOpened {} => fail broken("its key could not be sealed") }
+    nonce.append_move(sealed)
+    router.keep_as(TABLE, "node", std.json.encode(KeptNode { key: router.base64(nonce) }))?
+    seed
+}
+priv fn kept_port() -> u16 needs { sql.Db } fails { rpcbin.Fault } { if router.kept(TABLE, "node")? is .Some(t) { (std.json.decode<KeptNode>(t) ?? KeptNode {}).port } else { 0 } }
+
+priv fn settings(c: KeptConfig) -> router.mesh.Settings needs { sql.Db } fails { rpcbin.Fault } {
+    let peers = if c.peers.is_empty() { [p.clone() for p in router.mesh.FIRST_PEERS] } else { c.peers.clone() }
+    for p in c.extra_peers { if !peers.contains(p) { peers.push(p.clone()) } }
+    router.mesh.Settings { port: if c.tcp_port != 0 { c.tcp_port.to_u16() } else { kept_port()? }, fixed: c.tcp_port != 0, peers, discovery: c.discovery }
 }
 
-priv fn lost(e: router.Lost) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: e.text.clone() } }
+/// Brings the node to what is kept: on with these settings, or off.
+priv fn apply(name: str) -> str needs { sql.Db, router.Node } fails { rpcbin.Fault } {
+    let c = kept_config()?
+    router.Node.set_rules(router.NodeRules { answer_secs: c.reply_timeout_secs, push_secs: c.push_timeout_secs, most_bytes: c.max_body_bytes })
+    if !is_on(c, name) { return router.Node.switch(.None) }
+    let trouble = router.Node.switch(.Some(settings(c)?))
+    note_port()?
+    trouble
+}
+
+/// The port that was taken is taken again after a restart: others may have it in their settings.
+priv fn note_port() needs { sql.Db, router.Node } fails { rpcbin.Fault } {
+    let port = router.Node.port()
+    if port == 0 || port == kept_port()? || kept_config()?.tcp_port != 0 { return () }
+    if router.kept(TABLE, "node")? is .Some(t) {
+        let k = std.json.decode<KeptNode>(t) catch { _ => fail broken("its row cannot be read") }
+        k.port = port
+        router.keep_as(TABLE, "node", std.json.encode(k))?
+    }
+}
+
+/// At the start of the router. The links go up at once; what comes is read when `router.run_links` runs.
+pub fn begin(name: str) needs { sql.Db, router.Node, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { rpcbin.Fault } {
+    let seed = node_seed()?
+    let public = router.agree_public(seed) catch { _ => fail broken("its key gives no public key") }
+    // A new number for each start: what was said of the one before does not hold this one back.
+    let run = router.random(8)?
+    let sip: [u8; 16] = [0u8; 16]
+    let r = router.random(16)?
+    for i in 0u64..16 { sip[i] = r[i] }
+    router.Node.become(seed, public, run, std.crypto.SipKey.from_bytes(sip))
+    let trouble = apply(name)?
+    if !trouble.is_empty() { std.sys.Stdio.eprintln("the mycelium node: $trouble") }
+}
+
+/// Looks up the names of nodes that are to be dialled, and keeps the port, until its task is cancelled.
+pub fn keep_node() needs { router.Node, sql.Db, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(1000000000) {
+            for host in router.Node.names() {
+                let all = (try std.sys.Dns.resolve(host)).ok() ?? []
+                router.Node.named(host, if all.is_empty() { .None } else { router.mesh.address_in(all[0]) })
+            }
+            note_port() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln(text) }
+        }
+    }
+}
 
 /// Only an address of the network, `400::/7`, names a node.
 priv fn need_overlay(raw: str) fails { rpcbin.Fault } {
@@ -28,73 +104,103 @@ priv fn need_overlay(raw: str) fails { rpcbin.Fault } {
     if hi >> 57 != 2 { fail store.refused("$ip is not a mycelium overlay address (400::/7)") }
 }
 
-priv fn peers() -> Vec<MyceliumPeer> needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } fails { router.Lost } {
-    [MyceliumPeer {
-        endpoint: "${match router.raw_text(router.sub(p, "endpoint"), "proto") { "quic" => "Quic", "tls" => "Tls", "vsock" => "Vsock", _ => "Tcp" }} ${router.raw_text(router.sub(p, "endpoint"), "addr")}",
-        peer_type: if router.raw_text(p, "type") == "static" { .Static } else { .Inbound },
-        state: match router.raw_text(p, "connection_state") { "connected" => .Alive, "connecting" => .Connecting, _ => .Dead },
-        tx_bytes: number(p, "tx_bytes"), rx_bytes: number(p, "rx_bytes"), discovered_secs: number(p, "discovered"),
-        connected_secs: if p.get_view("last_connected") is .Some(n) { .Some((n.as_i64() ?? 0).to_u64()) } else { .None },
-    } for p in router.elements(router.node_call("peer", "peers_get", "{}", 10000)?)]
+priv fn secs(us: i64) -> u64 { if us > 0 { (us / router.mesh.SEC).to_u64() } else { 0 } }
+
+// What the node says of itself, for the calls.
+
+pub fn peers_of(a: router.mesh.Air, now: i64) -> Vec<MyceliumPeer> {
+    if !a.on { return [] }
+    let out: Vec<MyceliumPeer> = []
+    a.targets.for_each() { _, t =>
+        let link = a.m.links.get_view(t.peer)
+        let (tx, rx): (u64, u64) = if link is .Some(l) { (l.sent, l.got) } else { (0, 0) }
+        out.push(MyceliumPeer {
+            endpoint: "Tcp ${if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }}:${t.port}", peer_type: if t.kind == .Discovered { .Discovered } else { .Static },
+            state: if t.up { .Alive } else if t.peer != 0 { .Connecting } else { .Dead }, tx_bytes: t.tx + tx, rx_bytes: t.rx + rx,
+            discovered_secs: secs(now - t.found), connected_secs: if t.up { .Some(secs(now - t.since)) } else { .None },
+        })
+    }
+    a.m.links.for_each() { _, l => if l.kind == .Inbound { out.push(MyceliumPeer { endpoint: "Tcp ${l.name}", peer_type: .Inbound, state: .Alive, tx_bytes: l.sent, rx_bytes: l.got, discovered_secs: secs(now - l.since), connected_secs: .Some(secs(now - l.since)) }) } }
+    out
 }
 
-pub fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { let x = n.as_i64() ?? 0; if x > 0 { x.to_u64() } else { 0 } } else { 0 } }
+priv fn hop(a: router.mesh.Air, peer: u64) -> (str, u16) { if a.m.links.get_view(peer) is .Some(l) { (l.name.clone(), l.cost()) } else { ("", router.mesh.FAR) } }
 
-priv fn status() -> MyceliumStatus needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn ways_of(a: router.mesh.Air, now: i64) -> MyceliumRouteTable {
+    if !a.on { return MyceliumRouteTable {} }
+    let out = MyceliumRouteTable {}
+    a.m.table.for_each() { subnet, d =>
+        if d.ways.is_empty() && d.asked > now { out.queried.push(subnet.text()) }
+        for w in d.ways {
+            let (next_hop, cost) = hop(a, w.peer)
+            let best = a.m.sources.get_view(router.mesh.Source { subnet, id: w.id })
+            let (known, far, no): (bool, u16, u16) = if best is .Some(r) { (true, r.metric, r.seqno) } else { (false, router.mesh.FAR, 0) }
+            out.routes.push(MyceliumRoute {
+                subnet: subnet.text(), pubkey: w.id.key().text(), router_id: w.id.text(), next_hop, metric: w.metric.to_u32(), link_cost: cost.to_u32(), seqno: w.seqno.to_u32(), selected: w.chosen,
+                feasible: !known || router.mesh.is_newer(w.seqno, no) || w.seqno == no && w.metric <= far, fd_seqno: no.to_u32(), fd_metric: far.to_u32(), fd_known: known, expires_secs: secs(w.until - now), age_secs: secs(now - w.seen),
+            })
+        }
+    }
+    a.m.renewals.for_each() { k, r =>
+        out.seqno_requests.push(MyceliumSeqnoRequest {
+            subnet: k.subnet.text(), pubkey: k.id.key().text(), seqno: k.seqno.to_u32(), local: r.sources.is_empty(), sources: r.sources.len().to_u32(), targets: r.targets.len().to_u32(),
+            age_secs: secs(now - r.first), last_sent_secs: secs(now - r.last), resends_left: r.left.to_u32(), given_up: r.given_up != 0, given_up_secs: if r.given_up != 0 { secs(now - r.given_up) } else { 0 },
+        })
+    }
+    out.queried.sort()
+    out.routes.sort_by() { a, b => if a.subnet != b.subnet { std.text.cmp(a.subnet, b.subnet) } else if a.selected == b.selected { .Equal } else if a.selected { .Less } else { .Greater } }
+    out
+}
+
+priv fn mean(us: u64, n: u64) -> u64 { if n == 0 { 0 } else { us / n } }
+
+pub fn traffic_of(a: router.mesh.Air) -> MyceliumTraffic {
+    let c = a.c.count
+    let dropped: u64 = 0
+    a.m.links.for_each() { _, l => dropped += l.dropped }
+    let out = MyceliumTraffic {
+        since: rpcbin.Time { secs: c.since }, sent: c.all.sent, answers: c.all.answers, unanswered: c.all.lost, received: c.all.received, answered: c.all.answered, tx_bytes: c.all.bytes_out, rx_bytes: c.all.bytes_in,
+        answer_p50_us: c.within(500) ?? 0, answer_p90_us: c.within(900) ?? 0, answer_p99_us: c.within(990) ?? 0,
+        waiting: a.asked.len().to_u32(), sending: a.c.going.len().to_u32(), queued: a.c.ready.len().to_u32(),
+        packets_again: c.again, packets_forwarded: c.passed, packets_unread: c.unread, packets_dropped: dropped, messages_dropped: c.lost, messages_refused: c.refused,
+        minutes: [MyceliumMinute { at: rpcbin.Time { secs: m.at * 60 }, sent: m.sent, received: m.received, tx_bytes: m.bytes_out, rx_bytes: m.bytes_in, answers: m.answers, answer_us: mean(m.answer_us, m.answers), unanswered: m.lost } for m in c.minutes if m.at * 60 > c.wall - 3600],
+    }
+    c.heroes.for_each() { k, w =>
+        let way: Option<router.mesh.Way> = if router.mesh.match_of(a.m, router.mesh.address_of(k)) is .Some(s) { if a.m.table.get_view(s) is .Some(d) { d.chosen() } else { .None } } else { .None }
+        let (next_hop, cost): (str, u16) = if way is .Some(x) { hop(a, x.peer) } else { ("", router.mesh.FAR) }
+        let (direct, metric): (bool, u32) = if way is .Some(x) { (x.metric == 0, std.num.min(x.metric.to_u32() + cost.to_u32(), 65535)) } else { (false, 65535) }
+        out.peers.push(MyceliumTrafficPeer {
+            pubkey: k.text(), sent: w.sent, answers: w.answers, unanswered: w.lost, received: w.received, answered: w.answered, tx_bytes: w.bytes_out, rx_bytes: w.bytes_in, answer_us: mean(w.answer_us, w.answers), last_seen: rpcbin.Time { secs: w.last }, direct, next_hop, metric,
+        })
+    }
+    out.peers.sort_by() { a, b => let (x, y) = (a.sent + a.received, b.sent + b.received); if x > y { .Less } else if x < y { .Greater } else { .Equal } }
+    if out.peers.len() > 100 { out.peers.truncate(100) }
+    out
+}
+
+priv fn status() -> MyceliumStatus needs { router.Node } {
     let .Some(f) = router.node_here() else { return MyceliumStatus {} }
-    let live = [p.endpoint.clone() for p in peers() ?? [] if p.state == .Alive]
-    let port = number(node_config(), "tcp_listen_port")
-    MyceliumStatus { enabled: true, node_pubkey: .Some(f.key.clone()), node_subnet: .Some(f.subnet.clone()), node_ip: .Some(f.ip.clone()), peer_count: live.len().to_u32(), listen_port: if port == 0 { .None } else { .Some(port.to_u32()) } }
+    let live: u32 = 0
+    for p in router.Node.peers() { if p.state == .Alive { live += 1 } }
+    let port = router.Node.port()
+    MyceliumStatus { enabled: true, node_pubkey: .Some(f.key.clone()), node_subnet: .Some(f.subnet.clone()), node_ip: .Some(f.ip.clone()), peer_count: live, listen_port: if port == 0 { .None } else { .Some(port.to_u32()) } }
 }
 
-/// The settings of the node, which it gives as a text with JSON.
-pub fn node_config() -> std.json.Value needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } {
-    let v = router.node_call("node", "config_get", "{}", 5000) ?? std.json.Value.Null
-    router.sub(std.json.Value.parse(v.as_str() ?? "") ?? std.json.Value.Null, "config")
-}
-
-/// Starts the program of the node when it does not run.
-priv fn start_node() needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    let there = try { let _ = router.node_call("node", "info_get", "{}", 3000)?; true } catch { router.Lost { .. } => false }
-    if there { return () }
-    let _ = router.ask_here("hero_proc", "jobs", "service_start", "{\"sid\":\"$NODE_SERVICE\"}") catch { rpcbin.Fault { text, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "the node is the program mycelium_server, and hero_proc could not start its service `$NODE_SERVICE`: $text. Install it with: lab service mycelium --start" } }
-    for _ in 0..50 {
-        if (try { let _ = router.node_call("node", "info_get", "{}", 1000)?; true } catch { router.Lost { .. } => false }) { return () }
-        std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => break }
-    }
-    fail rpcbin.Fault { status: 1, code: -32603, text: "hero_proc started `$NODE_SERVICE`, but the node does not answer" }
-}
-
-priv fn full_config(name: str) -> MyceliumConfig needs { router.Node, sql.Db, router.Box, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
-    let c = kept_config()?
-    MyceliumConfig {
-        mode: if is_on(c, name) { .Embedded } else { .Off }, reply_timeout_secs: c.reply_timeout_secs, push_timeout_secs: c.push_timeout_secs, max_body_bytes: c.max_body_bytes, extra_peers: c.extra_peers.clone(),
-        tcp_port: number(node_config(), "tcp_listen_port").to_u32(),
-    }
-}
-
-/// Settings that this router can bring to the node, or what is wrong with them.
+/// What is wrong with these settings, if anything.
 priv fn check_config(c: MyceliumConfig) fails { rpcbin.Fault } {
     if c.reply_timeout_secs == 0 || c.push_timeout_secs == 0 { fail store.refused("reply_timeout_secs and push_timeout_secs are at least 1") }
     if c.max_body_bytes < 1024 || c.max_body_bytes > 67108864 { fail store.refused("max_body_bytes is between 1024 and 67108864: ${c.max_body_bytes}") }
     if c.tcp_port > 65535 { fail store.refused("tcp_port is not a port: ${c.tcp_port}") }
-    if !c.peers.is_empty() || c.discovery { fail store.refused("the list of first peers and discovery are settings of the node itself (peers.toml and config.toml of mycelium_server); extra_peers can be set here") }
-    for p in c.extra_peers { if !(p.starts_with("tcp://") || p.starts_with("quic://")) || p.contains(" ") { fail store.refused("a peer is tcp://address:port or quic://address:port: $p") } }
-}
-
-priv fn keep_config(c: KeptConfig, name: str) needs { sql.Db, router.Node } fails { rpcbin.Fault } {
-    router.keep_as(TABLE, "config", std.json.encode(c))?
-    let r = kept_rules(name)?
-    let was = router.Node.rules()
-    r.location = was.location.clone()
-    r.key_file = was.key_file.clone()
-    router.Node.set_rules(r)
+    for all in [c.peers.clone(), c.extra_peers.clone()] { for p in all {
+        if p.starts_with("quic://") { fail store.refused("this router links to others over TCP only; use tcp:// for $p") }
+        if router.mesh.endpoint(p) is .None { fail store.refused("a peer is tcp://address:port: $p") }
+    } }
 }
 
 priv fn failed(to: str, why: str) -> NetTestResult { NetTestResult { destination: to.clone(), error: .Some(why.clone()) } }
 
 /// Sends so many bytes to another router, which sends them back.
-priv fn test_way(to: str, asked: u32) -> NetTestResult needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn test_way(to: str, asked: u32) -> NetTestResult needs { router.Node, std.sys.Clock } {
     let .Some(f) = router.node_here() else { return failed(to, OFF) }
     let there: str = if router.hex_key(to, 64) is .Some(k) { k } else if http.parse_ip(std.text.trim(to)) is .Some(.V6 { .. }) { std.text.trim(to).clone() } else { return failed(to, "destination is neither a 64-hex public key nor a mycelium IPv6 address: $to") }
     if there == f.key || there == f.ip { return failed(to, "destination is this node itself -- net_test measures the route to a different node") }
@@ -110,72 +216,65 @@ priv fn test_way(to: str, asked: u32) -> NetTestResult needs { router.Node, rout
     NetTestResult { destination: to.clone(), reachable: true, rtt_ms: .Some(ns / 1000000), payload_bytes: .Some(n.to_u32()), throughput_mbps: .Some(n.to_f64() * 8000.0 / ns.to_f64()) }
 }
 
-priv fn routes_of(method: str, selected: bool) -> Vec<MyceliumRoute> needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } fails { router.Lost } {
-    // The node does not say more of a route: whose it is, how old, and how far it may go.
-    [MyceliumRoute {
-        pubkey: "", router_id: "", feasible: true, subnet: router.raw_text(r, "subnet"), next_hop: router.raw_text(r, "next_hop"), metric: number(r, "metric").to_u32(), seqno: number(r, "seqno").to_u32(), selected,
-    } for r in router.elements(router.node_call("route", method, "{}", 10000)?)]
-}
-
 /// Another Hero does not change how this one is reached, not even an admin there.
 priv fn from_here() needs { rpcbin.Caller } fails { rpcbin.Fault } {
     if rpcbin.Caller.who().router_key is .Some(_) { fail rpcbin.Fault { status: 4, code: -32001, text: "the mycelium transport and its remotes are changed locally, not over the bus" } }
 }
 
-pub layer MyceliumApi.Live: MyceliumApi needs { rpcbin.Caller, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+/// Keeps the settings and brings the node to them. Its links go down and up again.
+priv fn change(c: KeptConfig) -> MyceliumStatus needs { sql.Db, router.Node, router.Box } fails { rpcbin.Fault } {
+    router.keep_as(TABLE, "config", std.json.encode(c))?
+    let trouble = apply(router.Box.facts().name)?
+    if !trouble.is_empty() { fail broken(trouble) }
+    status()
+}
+
+pub layer MyceliumApi.Live: MyceliumApi needs { rpcbin.Caller, router.Node, router.Box, sql.Db, std.sys.Clock } {
     fn node_status() -> MyceliumStatus fails { rpcbin.Fault } { status() }
     fn node_enable() -> MyceliumStatus fails { rpcbin.Fault } {
         from_here()?
-        start_node()?
         let c = kept_config()?
         c.mode = .Some(.Embedded)
-        keep_config(c, router.Box.facts().name)?
-        status()
+        if router.node_here() is .Some(_) { router.keep_as(TABLE, "config", std.json.encode(c))?; return status() }
+        change(c)?
     }
     fn node_disable() -> MyceliumStatus fails { rpcbin.Fault } {
         from_here()?
         let c = kept_config()?
         c.mode = .Some(.Off)
-        keep_config(c, router.Box.facts().name)?
-        MyceliumStatus {}
+        change(c)?
     }
-    fn config_get() -> MyceliumConfig fails { rpcbin.Fault } { full_config(router.Box.facts().name)? }
+    fn config_get() -> MyceliumConfig fails { rpcbin.Fault } {
+        let c = kept_config()?
+        MyceliumConfig {
+            mode: if is_on(c, router.Box.facts().name) { .Embedded } else { .Off }, peers: c.peers.clone(), extra_peers: c.extra_peers.clone(), tcp_port: c.tcp_port,
+            reply_timeout_secs: c.reply_timeout_secs, push_timeout_secs: c.push_timeout_secs, max_body_bytes: c.max_body_bytes, discovery: c.discovery,
+        }
+    }
     fn config_set(config: MyceliumConfig) -> MyceliumStatus fails { rpcbin.Fault } {
         from_here()?
         check_config(config)?
-        let name = router.Box.facts().name
-        let before = kept_config()?
-        if config.mode == .Embedded {
-            start_node()?
-            try {
-                for p in before.extra_peers { if !config.extra_peers.contains(p) { let _ = router.node_call("peer", "peer_delete", "{\"endpoint\":${router.json_text(p)}}", 10000)? } }
-                for p in config.extra_peers { if !before.extra_peers.contains(p) { let _ = router.node_call("peer", "peer_add", "{\"endpoint\":${router.json_text(p)}}", 10000)? } }
-                if config.tcp_port != 0 && config.tcp_port.to_u64() != number(node_config(), "tcp_listen_port") { let _ = router.node_call("node", "listen_ports_set", "{\"ports\":{\"tcp_listen_port\":${config.tcp_port}}}", 20000)? }
-            } catch { router.Lost { http, text } => fail lost(router.Lost { http, text }) }
-        }
-        keep_config(KeptConfig { mode: .Some(config.mode), reply_timeout_secs: config.reply_timeout_secs, push_timeout_secs: config.push_timeout_secs, max_body_bytes: config.max_body_bytes, extra_peers: config.extra_peers.clone() }, name)?
-        status()
+        change(KeptConfig {
+            mode: .Some(config.mode), peers: config.peers.clone(), extra_peers: config.extra_peers.clone(), tcp_port: config.tcp_port, discovery: config.discovery,
+            reply_timeout_secs: config.reply_timeout_secs, push_timeout_secs: config.push_timeout_secs, max_body_bytes: config.max_body_bytes,
+        })?
     }
-    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { if router.node_here() is .None { [] } else { peers() catch { router.Lost { http, text } => fail lost(router.Lost { http, text }) } } }
+    fn peer_list() -> std.Vec<MyceliumPeer> fails { rpcbin.Fault } { router.Node.peers() }
     fn echo(payload: str) -> str fails { rpcbin.Fault } { payload.clone() }
     fn net_test(req: NetTestRequest) -> NetTestResult fails { rpcbin.Fault } { test_way(req.destination, req.payload_bytes) }
-    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } {
-        if router.node_here() is .None { return MyceliumRouteTable {} }
-        try {
-            let all = routes_of("selected_routes_get", true)?
-            for r in routes_of("fallback_routes_get", false)? { all.push(r.clone()) }
-            all.sort_by() { a, b => if a.subnet != b.subnet { std.text.cmp(a.subnet, b.subnet) } else if a.selected == b.selected { .Equal } else if a.selected { .Less } else { .Greater } }
-            let asked = [router.raw_text(q, "subnet") for q in router.elements(router.node_call("route", "queried_subnets_get", "{}", 10000)?)]
-            asked.sort()
-            MyceliumRouteTable { routes: all, queried: asked }
-        } catch { router.Lost { http, text } => fail lost(router.Lost { http, text }) }
-    }
+    fn route_list() -> MyceliumRouteTable fails { rpcbin.Fault } { router.Node.ways() }
+    fn traffic_get() -> MyceliumTraffic fails { rpcbin.Fault } { router.Node.traffic() }
     fn address_resolve(ip: str) -> str fails { rpcbin.Fault } {
         need_overlay(ip)?
         let .Some(f) = router.node_here() else { fail rpcbin.Fault { status: 1, code: -32603, text: OFF } }
-        if f.ip == std.text.trim(ip) { return f.key }
-        let v = router.node_call("node", "pubkey_from_ip_get", "{\"ip\":${router.json_text(std.text.trim(ip))}}", 20000) catch { router.Lost { .. } => fail not_yet(ip) }
-        if router.hex_key(v.as_str() ?? "", 64) is .Some(k) { k } else { fail not_yet(ip) }
+        let .Some(who) = router.mesh.address_in(std.text.trim(ip)) else { fail not_yet(ip) }
+        if f.ip == who.text() { return f.key }
+        // The network is asked, and may take a moment to answer.
+        for _ in 0..50 {
+            if router.Node.owner(who) is .Some(k) { return k.text() }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        fail not_yet(ip)
     }
 }
 

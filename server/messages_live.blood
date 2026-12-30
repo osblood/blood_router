@@ -91,7 +91,8 @@ pub layer MessagesApi.Live: MessagesApi needs { Post, router.Node, router.Box, s
         if router.hex_key(message_id, 16) is .None { fail unknown(message_id) }
         let known = Post.sent(message_id)
         if known is .Some(s) { if s.why is .Some(why) { return MessageStatus { message_id: message_id.clone(), state: .Refused, bytes_total: s.bytes, created: rpcbin.Time { secs: s.at }, deadline: rpcbin.Time { secs: s.until }, reason: .Some(why.clone()) } } }
-        let .Some(v) = router.letter_info(message_id) else { fail unknown(message_id) }
+        let .Some(s) = known else { fail unknown(message_id) }
+        let .Some(v) = router.letter_info(message_id, s.to) else { fail unknown(message_id) }
         status_of(message_id, v)
     }
     fn topic_list() -> std.Vec<TopicInfo> fails { rpcbin.Fault } { is_on()?; Post.list(router.now()) }
@@ -109,19 +110,9 @@ pub fn follow(topic: str) -> rpcbin.Follow needs { Post, router.Node, router.Box
     rpcbin.Follow { topic: channel_of(topic) }
 }
 
-priv fn number_in(v: std.json.Value, k: str) -> i64 { if v.get_view(k) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
-
-priv fn status_of(id: str, v: std.json.Value) -> MessageStatus {
-    let total = number_in(v, "msg_len").to_u64()
-    let state = router.raw_text(v, "state")
-    let (now_, acked): (MessageDeliveryState, u64) = match state {
-        "received" => (.Received, total),
-        "read" => (.Read, total),
-        "aborted" => (.Aborted, 0u64),
-        "pending" => (.Pending, 0u64),
-        _ => (.Sending, number_in(v, "acked").to_u64()),
-    }
-    MessageStatus { message_id: id.clone(), state: now_, bytes_total: total, bytes_acked: acked, created: rpcbin.Time { secs: number_in(v, "created") }, deadline: rpcbin.Time { secs: number_in(v, "deadline") } }
+priv fn status_of(id: str, f: router.mesh.Fate) -> MessageStatus {
+    let state: MessageDeliveryState = match f.stage { .Received => .Received, .Read => .Read, .Aborted => .Aborted, .Pending => .Pending, .Sending => .Sending }
+    MessageStatus { message_id: id.clone(), state, bytes_total: f.size, bytes_acked: f.acked, created: rpcbin.Time { secs: f.made }, deadline: rpcbin.Time { secs: f.until_wall } }
 }
 
 /// Tells a sender that its message was not taken. Not too often: somebody else could send in the name of many.

@@ -407,7 +407,7 @@ priv fn make_room(m: Mesh, s: Subnet, mut d: Dest, cost: u16) -> bool {
     if spare < MOST_SPARE { return true }
     let .Some((i, bad, c)) = worst else { return false }
     if !bad && cost.to_u64() + MUCH_BETTER >= c.to_u64() { return false }
-    let _ = try d.ways.swap_remove(i)
+    if (try d.ways.swap_remove(i)).is_err() { return false }
     true
 }
 
@@ -528,7 +528,7 @@ pub fn links_down(mut m: Mesh, peers: Vec<u64>, now: i64) {
         let i: u64 = 0
         while i < d.ways.len() {
             if !peers.contains(d.ways[i].peer) { i += 1; continue }
-            if d.ways[i].chosen { d.ways[i].metric = FAR; d.ways[i].until = now + RETRACTED_FOR; lost = true; i += 1 } else { let _ = try d.ways.swap_remove(i) }
+            if d.ways[i].chosen { d.ways[i].metric = FAR; d.ways[i].until = now + RETRACTED_FOR; lost = true; i += 1 } else { if (try d.ways.swap_remove(i)).is_err() { break } }
         }
         if d.ways.is_empty() { m.lengths[s.bits.to_u64()] -= 1 } else { m.table.insert(s, move d) }
         if lost { look_again(mut m, s, now) }
@@ -588,7 +588,7 @@ pub fn tick(mut m: Mesh, now: i64) {
         let i: u64 = 0
         while i < d.ways.len() {
             if d.ways[i].until > now { i += 1; continue }
-            if d.ways[i].chosen { d.ways[i].metric = FAR; d.ways[i].until = now + RETRACTED_FOR; lost = true; i += 1 } else { let _ = try d.ways.swap_remove(i) }
+            if d.ways[i].chosen { d.ways[i].metric = FAR; d.ways[i].until = now + RETRACTED_FOR; lost = true; i += 1 } else { if (try d.ways.swap_remove(i)).is_err() { break } }
         }
         if d.ways.is_empty() { m.lengths[s.bits.to_u64()] -= 1 } else { m.table.insert(s, move d) }
         if lost { look_again(mut m, s, now) }
@@ -606,7 +606,7 @@ pub fn tick(mut m: Mesh, now: i64) {
 // Packets.
 
 /// Where a packet for an address goes.
-pub enum Route { Here, Over { peer: u64, id: RouterId }, Asked, Nobody }
+@derive(std.Copy) pub enum Route { Here, Over { peer: u64, id: RouterId }, Asked, Nobody }
 
 pub fn route_to(mut m: Mesh, a: Address, now: i64) -> Route {
     if m.home.has(a) { return .Here }
@@ -630,9 +630,10 @@ pub fn owner_of(m: Mesh, a: Address) -> Option<Key> {
     .None
 }
 
+/// Keeps a packet until there is a way to where it goes, or, when it is for us, to who sent it.
 pub fn park(mut m: Mesh, move p: Parcel) {
     if m.parcels >= MOST_PARKED * 16 { return () }
-    let s = Subnet.of(p.dst, 64)
+    let s = Subnet.of(if m.home.has(p.dst) { p.src } else { p.dst }, 64)
     let all = m.parked.remove(s) ?? []
     if all.len() < MOST_PARKED { all.push(move p); m.parcels += 1 }
     m.parked.insert(s, move all)

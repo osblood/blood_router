@@ -7,10 +7,13 @@ DATA := $(HOME)/hero/var/$(SERVICE)
 SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
 # Its TCP port: the first free one from here.
 PORT := 19988
+# More of the environment, such as HROUTER_STANDS_IN=1: it answers what is asked of hero_router at its own door.
+EXTRA :=
+HNAV := $(abspath ../../blood_navigator/target)/hnav
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps signing network drops restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -24,7 +27,7 @@ run: ## start, every step, stop
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(DATA)
 	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
-	hero_proc -q service add-job $(SERVICE) server --exec "exec env HROUTER_PORT=$(PORT) HROUTER_NODE=test_near HROUTER_NODE_KEY=$(DATA)/mycelium/priv_key.bin $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hero_proc -q service add-job $(SERVICE) server --exec "exec env $(EXTRA) HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
 	hero_proc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
 	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
@@ -38,9 +41,21 @@ restart: ## its own restart: not together with other tests
 signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
 	@./signing.sh $(BIN) $(SERVICE)
 
-network: ## calls, pages and streams between this one, itself and hero_router in Rust, with a node of the network for each
+network: ## calls, pages and streams between this one, itself and hero_router in Rust
 	@./nodes.sh start $(BIN)
 	@trap './nodes.sh stop' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
+
+settings: ## the node gets new settings while many ask the router
+	@./settings.sh $(BIN) $(SERVICE)
+
+pair: ## two of these routers, of root and of this account, find each other; how fast messages go between them. Needs sudo
+	@./pair.sh $(BIN)
+
+# hnav is kept apart, since the one in blood_navigator may be built anew while this runs.
+pages: ## every page of the happs router and vaults in the Blood Navigator, with this router behind it
+	@$(HNAV) --check ../services/hero_router/happs2/router; $(HNAV) --check ../services/hero_router/happs2/vaults
+	@cp $(HNAV) ../target/hnav_test
+	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s start EXTRA=HROUTER_STANDS_IN=1; HERO_ROUTER=$(SERVICE) python3 ../../blood_navigator/examples/test/tour_test.py --hnav $(abspath ../target/hnav_test) $(abspath ../services/hero_router/happs2/router) $(abspath ../services/hero_router/happs2/vaults)
 
 drops: ## drops and pools: here, and together with a second router over the network
 	@./nodes.sh start $(BIN)

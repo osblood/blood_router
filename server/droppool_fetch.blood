@@ -290,7 +290,7 @@ priv fn letters_on(topic: str) needs { Depot, router.Node, router.Box, sql.Db, s
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
             if my_key().is_empty() { if until.wait_timeout(2000000000) { break }; continue }
-            let got = router.next_letter(topic, HOLD_LETTER_SECS) catch { router.Lost { .. } => { if until.wait_timeout(2000000000) { break }; continue } }
+            let got = router.next_letter(topic, HOLD_LETTER_SECS) catch { router.Lost { .. } => { if until.wait_timeout(500000000) { break }; continue } }
             let .Some(l) = got else { continue }
             let back = Back { id: l.id.clone(), ip: l.ip.clone() }
             if topic == POOL_TOPIC { take_letter(l.from, l.payload, back) } else { send_back(back, serve_piece(l.from, l.payload)) }

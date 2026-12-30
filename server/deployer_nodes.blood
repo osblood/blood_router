@@ -358,7 +358,7 @@ priv fn token_for(n: DeployNode, parent: str, c: NodeContainer) -> (str, bool) n
 /// How a container on this machine reaches our mycelium node, without the public ones.
 priv fn bus_peer(parent: str) -> str needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } {
     if parent != LOCAL { return "" }
-    let port = router.mycelium.number(router.mycelium.node_config(), "tcp_listen_port")
+    let port = router.Node.port()
     if port == 0 { "" } else { "tcp://host.containers.internal:$port" }
 }
 priv fn builds_here(parent: str) -> str needs { router.Box, std.sys.Fs } {
