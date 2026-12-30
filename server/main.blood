@@ -442,6 +442,15 @@ priv fn port_of(name: str) -> Option<u16> needs { std.sys.Env, std.sys.Net } {
     if name == NAME || name == CONTRACT { free_port(USUAL_PORT) } else { .None }
 }
 
+/// Who finds `rpc.sock` must find `rpc_bin.sock` too: that door opens when packed calls are answered. `false`: they never will be.
+priv fn calls_are_open(path: str, over: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        if (try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }); true } catch { std.sys.IoError { .. } => false }) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
     needs { mycelium_node.Node, mycelium_node.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Accounts, std.sys.Env, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
@@ -452,15 +461,22 @@ priv fn run(server: rpcbin.Server) -> u8
     let ways: Vec<Way> = [.Socket { path: server.path.replace("/rpc_bin.sock", "/rpc.sock") }]
     if port_of(server.r#service) is .Some(number) { for new in [false, true] { ways.push(.Port { number, new }) } }
     let count = ways.len()
+    let sockets: Vec<str> = [server.path.clone(), server.path.replace("/rpc_bin.sock", "/rpc.sock")]
+    let file = Box.facts().database
+    let over = std.sync.Atomic.new(false)
     let code: u8 = scope {
         let disk = fork { store.keep_on_disk() }
-        let doors = [fork { keep_door(ways[i], stop) } for i in 0..count]
+        let doors = [fork { if ways[i] is .Port { .. } || calls_are_open(server.path, over) { keep_door(ways[i], stop) } } for i in 0..count]
+        let guard = fork { guard_sockets(sockets, file, over) }
         let code = serve(server, watch)
+        over.store(true, .Release)
+        std.tasks.Task.join_ok(move guard)
         for _ in 0..count { if stop.recv_timeout(1000000000) is .Ok(h) { h.shutdown(); http.ServerHandle.release(move h) } }
         for d in move doors { std.tasks.Task.join_ok(move d) }
         std.tasks.Task.cancel(move disk)
         code
     }
+    end_sockets(sockets, file)
     std.sync.Channel.close_drain(move stop) { move h => http.ServerHandle.release(move h) }
     std.sys.Signals.close(move watch) ?? ()
     code

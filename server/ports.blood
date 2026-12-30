@@ -10,7 +10,31 @@ pub shareable extern service Ports {
     priv fn close(port: i32) = "hero_ports_close"
     priv fn never_waits(fd: i32) -> i32 = "hero_ports_never_waits"
     fn end() = "hero_ports_end"
+    priv fn socket_file(path: [u8], kept: [u8], what: i32) -> i32 = "hero_ports_socket_file"
 }
+
+/// The two sockets of this router have a second name (a hard link) beside its store. When something takes away the first name, it
+/// is given again: the same socket, so no connection notices. Until `over`.
+pub fn guard_sockets(paths: Vec<str>, file: str, over: std.sync.Atomic<bool>) needs { Ports, std.sys.Clock, std.sys.Stdio } {
+    let kept = [kept_name(p, file) for p in paths]
+    let has = [false for _ in paths]
+    while !over.load(.Acquire) {
+        for i in 0..paths.len() {
+            if !has[i] { has[i] = socket_file(paths[i], kept[i], KEEP) == 0 } else if socket_file(paths[i], kept[i], GIVE_BACK) == 1 {
+                std.sys.Stdio.eprintln("${paths[i]} was taken away by something else: it is there again")
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+/// At the end both names go, but not a socket that is of another.
+pub fn end_sockets(paths: Vec<str>, file: str) needs { Ports } { for p in paths { let _ = socket_file(p, kept_name(p, file), END) } }
+
+priv const KEEP: i32 = 0
+priv const GIVE_BACK: i32 = 1
+priv const END: i32 = 2
+priv fn kept_name(path: str, file: str) -> str { let parts = path.split("/"); "$file-${parts[parts.len() - 1]}" }
+priv fn socket_file(path: str, kept: str, what: i32) -> i32 needs { Ports } { Ports.socket_file(std.bytes.of_str("$path\0"), std.bytes.of_str("$kept\0"), what) }
 
 pub const FIRST_PORT: u16 = 19000
 pub const MOST_PORTS: u16 = 900

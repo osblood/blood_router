@@ -5,6 +5,10 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define FROM 19000
 #define COUNT 900
@@ -117,4 +121,33 @@ void hero_ports_end(void) {
     if (all >= 0) close(all);
     all = first = given = -1;
     pthread_mutex_unlock(&lock);
+}
+
+/* The second name of a socket file, see guard_sockets. Both texts end with a 0. 0: gives the socket the second name. 1: gives it
+ * its first name again when that is gone (1: done). 2: takes both names away, the first only when it is still ours. */
+int32_t hero_ports_socket_file(const uint8_t *path, size_t path_len, const uint8_t *kept, size_t kept_len, int32_t what) {
+    if (path_len < 2 || kept_len < 2 || path[path_len - 1] || kept[kept_len - 1]) return -EINVAL;
+    const char *p = (const char *)path, *k = (const char *)kept;
+    struct stat a, b;
+    int here = lstat(p, &a) == 0, gone = !here && errno == ENOENT;
+    if (what == 0) {
+        if (!here || !S_ISSOCK(a.st_mode)) return -ENOENT;
+        if (lstat(k, &b) == 0 && !S_ISSOCK(b.st_mode)) return -EEXIST;
+        unlink(k);
+        return link(p, k) ? -errno : 0;
+    }
+    if (lstat(k, &b) || !S_ISSOCK(b.st_mode)) return -ENOENT;
+    if (what == 1) {
+        if (!gone) return 0;
+        char folder[1024];
+        const char *end = strrchr(p, '/');
+        if (end && (size_t)(end - p) < sizeof folder) {
+            memcpy(folder, p, (size_t)(end - p));
+            folder[end - p] = 0;
+            mkdir(folder, 0755);
+        }
+        return link(k, p) ? -errno : 1;
+    }
+    if (here && a.st_ino == b.st_ino && a.st_dev == b.st_dev) unlink(p);
+    return unlink(k) ? -errno : 0;
 }

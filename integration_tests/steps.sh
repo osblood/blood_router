@@ -445,6 +445,9 @@ is "a second router with the same name does not start" "$("$BIN" --server "$SERV
 is "and leaves no file and both doors" "$([ ! -e "$TWICE" ] && [ -S "$DOOR" ] && [ -S "${DOOR%rpc.sock}rpc_bin.sock" ] && echo 1)" "a == 1"
 is "nor does another program get the door" "$(door /health)" "a['status'] == 'ok'"
 is "a HOME of its own has nothing of ours" "$(HOME=/nonexistent "$BIN" services 2>/dev/null | grep -c hero_ || true)" "a == 0"
+for f in rpc.sock rpc_bin.sock; do rm -f "$HOME/hero/var/sockets/local/$SERVICE/$f"; done; sleep 1.5
+is "a door that is taken away comes back" "$(door /health)" "a['status'] == 'ok'"
+is "and so does the socket of the packed calls" "$(call router router_info)" "a['pid'] > 1"
 is "and an unknown option makes nothing" "$("$BIN" --server --public 127.0.0.1:1 >/dev/null 2>&1; echo $?)" "a == 2"
 
 echo "$good steps are good"
