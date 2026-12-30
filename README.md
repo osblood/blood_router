@@ -86,3 +86,7 @@ answer; hflow_planner was stopped by `hero_proc` together with `hero_router`. Dr
 
 `server/` is the service (`<domain>_live.blood` is ours, `gen/` is generated), `bin/` its `main`, `lib/json_wire` our
 library, the rest of `lib/` a copy of `blood_lib` that `make` fetches. `make contract` copies the contract again.
+
+## Licence
+
+Apache License 2.0, see [LICENSE](LICENSE). Copyright 2026 Incubaid NV, Belgium. What comes from others is in [NOTICE](NOTICE).
