@@ -164,7 +164,7 @@ priv fn open_all(name: str) needs { Ports, Node, router.usage.Tally, router.remo
     router.secrets.open_store()?
     router.lazy.restore()?
     router.signing.Ring.set_rules(router.signing.Rules { production: flag_of("HERO_DIRECTORY_PRODUCTION")? ?? true, vault: flag_of("HERO_DIRECTORY_ALLOW_SOFTWARE_VAULT")? ?? true })
-    if router.signing.open_signer()? is .Some(news) { std.sys.Stdio.eprintln(news) }
+    if router.signing.open_signer()? is .Some(news) { std.sys.Stdio.eprintln(news); router.notices.tell(router.notices.log_broken(news)) }
     router.remoting.sweep()?
     router.usage.restore()?
     let rules = router.mycelium.kept_rules(name)?
@@ -201,7 +201,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 }
 
 /// One that does what was handed out: the first ones for `servicedir`, others for `aimodels`, others for the network drive, others for calls to other Heroes, others for the pools of drops, the last for the deployer.
-priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) needs { router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) needs { router.lazy.Bedroom, router.deployer.Yard, router.droppool.Depot, router.frames.Lines, router.sessions.Table, router.usage.Tally, router.Node, router.drive.Drive, router.remoting.Known, router.aimodels.Windows, router.servicedir.Desk, rpcbin.Live, sql.Db, store.Place, Sealer, Box, Interfaces, Upstream, rpcbin.Sessions, router.catalog.Shelf, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let others = router.servicedir.HANDS + router.aimodels.HANDS + router.drive.HANDS + router.frames.HANDS
     if n >= others + router.droppool.TASKS { router.deployer.work_yard(); return () }
     if n >= others { router.droppool.run_task(n - others); return () }

@@ -98,16 +98,28 @@ pub fn watch_stop(node: str, run: str, until: i64) -> Then needs { Yard, router.
     .Over
 }
 
-pub fn sweep() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+@derive(std.Json) priv struct ProcRow { priv name: str = "", priv state: str = "" }
+/// Tells the owner which services came, went or stopped since the last look. The first look tells nothing.
+priv fn look_at_services() needs { router.lazy.Bedroom, Yard, rpcbin.Sessions, sql.Db, std.sys.Clock, router.Box, router.Interfaces, router.Upstream, std.sys.Net, std.tasks.Tasks } {
+    let said = router.servicedir.proc_ask("services_status_all", "{}") catch { rpcbin.Fault { .. } => return () }
+    let asleep = router.lazy.Bedroom.asleep()
+    let now: Map<str, router.notices.Seen> = Map.new()
+    for r in std.json.decode<Vec<ProcRow>>(said) ?? [] { now.insert(r.name.clone(), if asleep.contains(r.name) { .Asleep } else if r.state == "running" { .Running } else { .Stopped }) }
+    if now.is_empty() { return () }
+    let was = yard() { mut y => let old = y.services.clone(); y.services = .Some(now.clone()); old }
+    if was is .Some(w) { for n in router.notices.service_news(w, now) { router.notices.tell(n) } }
+}
+
+pub fn sweep() needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let all = all_nodes() catch { rpcbin.Fault { .. } => return () }
-    if router.Box.facts().name == router.CONTRACT { sweep_persons(all) }
+    if router.Box.facts().name == router.CONTRACT { sweep_persons(all); look_at_services() }
     revive(all)
     reap(all)
     refill()
 }
 
 /// One step of what is to be done.
-pub fn step(w: Work) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn step(w: Work) -> Then needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     match w {
         .Sweep => { sweep(); .After(TICK_MS) },
         .Resume => { resume(); .Over },
@@ -122,6 +134,8 @@ pub fn step(w: Work) -> Then needs { Yard, router.droppool.Depot, router.Node, r
         .Follow => follow(),
         .Hold { looked } => hold(looked),
         .StopPerson { node, run, until } => watch_stop(node, run, until),
+        .Tell { notice } => { router.notices.raise(notice); .Over },
+        .TellAbout { key, news } => { router.notices.raise_about(key, news); .Over },
     }
 }
 

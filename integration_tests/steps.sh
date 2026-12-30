@@ -162,6 +162,8 @@ is "and it is changed" "$(call users user_view_get "{\"user_key\":\"$PERSON\"}")
 is "a folder must be there" "$(call remoting plan '{"dir":"/test_nope"}')" "a == 'error -32602: dir: no such directory \`/test_nope\`'"
 is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"TEST_ONE"}')$(secret setting_get '{"key":"TEST_X_UPDATE"}')" "a.startswith('error -32001') and a.endswith('\"\"')"
 is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
+sleep 1
+is "the owner would hear of it, without the value" "$(timeout 15 hero_proc service logs "$SERVICE" | grep "not told" | tail -4)" "'The secret TEST_ONE was removed' in a and 'third' not in a"
 is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and a.endswith('true')"
 is "a person gets no secret through the door" "$(curl -sS -m 10 --unix-socket "$HOME/hero/var/sockets/local/$SERVICE/rpc.sock" "http://x/local/$SERVICE/api/secrets/rpc" -H 'X-Hero-Person: root' -d '{"id":1,"method":"secret_list_full"}')" "a['error']['code'] == -32054"
 # Which method fits a request, from what the services say themselves.
@@ -220,7 +222,8 @@ is "the door forwards" "$(door /local/hero_proc/api/system/rpc -d "$P")" "a == {
 is "an unknown method at the door" "$(door /local/hero_proc/api/system/rpc -d '{"id":1,"method":"nope"}')" "a['error'] == {'code': -32601, 'message': 'unknown method system.nope'}"
 is "a service that is not there" "$(door /local/test_nope/api/system/rpc -d "$P" -w ' %{http_code}')" "a.endswith(' 404')"
 is "another Hero is not there" "$(door /elsewhere/hero_proc/api/system/rpc -d "$P" -w ' %{http_code}')" "a.endswith(' 404')"
-is "a key is refused" "$(door /local/hero_proc/api/system/rpc -H 'Authorization: Bearer test' -d "$P" -w ' %{http_code}')" "a.endswith(' 401')"
+is "a key is refused" "$(door /local/hero_proc/api/system/rpc -H 'Authorization: Bearer hk_test' -d "$P" -w ' %{http_code}')" "a.endswith(' 401')"
+is "another key is for the service" "$(door /local/hero_proc/api/system/rpc -H 'Authorization: Bearer test' -d "$P" -w ' %{http_code}')" "a.endswith(' 200')"
 is "through the door we are this Hero" "$(door "/local/$SERVICE/api/router/rpc" -d '{"id":1,"method":"whoami"}')" "a['result'] == {'role': 'box'}"
 for h in x-hero-peer X-Hero-Person X-HERO-USER x-hero-source x-hero-claims x-hero-relay-seal; do
   is "who comes with $h is not" "$(door "/local/$SERVICE/api/users/rpc" -H "$h: root" -d '{"id":1,"method":"user_list"}')" "a['error']['code'] == -32054"

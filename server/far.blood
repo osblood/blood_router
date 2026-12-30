@@ -120,28 +120,55 @@ priv fn as_response(p: Piece, body: Vec<u8>, whole: bool) -> http.Response {
     r
 }
 
-/// A page of another Hero. It comes in pieces, which are put together here.
-priv fn page_far(h: FarHero, s: Surface, method: str, a: Asked) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let prefix = prefix_of(h, s, a)
+/// A page of another Hero as it came: the first piece with its header lines, all bytes, and whether they are the whole.
+priv fn fetch_far(h: FarHero, s: Surface, method: str, a: Asked, prefix: (str, str)) -> (Piece, Vec<u8>, bool) needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
     let ranged = a.has("range")
-    try {
-        let first = ask_piece(h, s, method, a, if ranged { [prefix.clone()] } else { [prefix.clone(), ("range", "bytes=0-${PIECE - 1}")] })?
-        let .Some((_, end, total)) = content_range(first.header("content-range")) else { return as_response(first, first.body, !ranged) }
-        if ranged || first.status != 206 || end + 1 >= total { return as_response(first, first.body, !ranged) }
-        if total > MOST_PAGE { fail Lost { http: 502, text: "the page is $total bytes, over the $MOST_PAGE bytes that are put together here: ask for it with a `Range`" } }
-        let all = first.body.clone()
-        let tag = first.header("etag")
-        let further = Asked { path: a.path.clone(), query: a.query.clone(), lines: "${a.lines}x-further-piece: 1\r\n" }
-        while all.len() < total {
-            let more: Vec<(str, str)> = [prefix.clone(), ("range", "bytes=${all.len()}-${std.num.min(all.len() + PIECE, total) - 1}")]
-            if !tag.is_empty() { more.push(("if-range", tag.clone())) }
-            let p = ask_piece(h, s, method, further, more)?
-            let from = content_range(p.header("content-range")) ?? (0, 0, 0)
-            if p.status != 206 || from.0 != all.len() || from.2 != total || p.body.is_empty() { fail Lost { http: 502, text: "the page changed while it was brought" } }
-            all.append_copy(p.body)
-        }
-        as_response(first, all, true)
-    } catch { Lost { http, text } => far_error(http, text) }
+    let first = ask_piece(h, s, method, a, if ranged { [prefix.clone()] } else { [prefix.clone(), ("range", "bytes=0-${PIECE - 1}")] })?
+    let all = first.body.clone()
+    let .Some((_, end, total)) = content_range(first.header("content-range")) else { return (first, all, !ranged) }
+    if ranged || first.status != 206 || end + 1 >= total { return (first, all, !ranged) }
+    if total > MOST_PAGE { fail Lost { http: 502, text: "the page is $total bytes, over the $MOST_PAGE bytes that are put together here: ask for it with a `Range`" } }
+    let tag = first.header("etag")
+    let further = Asked { path: a.path.clone(), query: a.query.clone(), lines: "${a.lines}x-further-piece: 1\r\n" }
+    while all.len() < total {
+        let more: Vec<(str, str)> = [prefix.clone(), ("range", "bytes=${all.len()}-${std.num.min(all.len() + PIECE, total) - 1}")]
+        if !tag.is_empty() { more.push(("if-range", tag.clone())) }
+        let p = ask_piece(h, s, method, further, more)?
+        let from = content_range(p.header("content-range")) ?? (0, 0, 0)
+        if p.status != 206 || from.0 != all.len() || from.2 != total || p.body.is_empty() { fail Lost { http: 502, text: "the page changed while it was brought" } }
+        all.append_copy(p.body)
+    }
+    (first, all, true)
+}
+priv fn page_far(h: FarHero, s: Surface, method: str, a: Asked) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    try { let (first, all, whole) = fetch_far(h, s, method, a, prefix_of(h, s, a))?; as_response(first, all, whole) } catch { Lost { http, text } => far_error(http, text) }
+}
+
+/// The header lines without these.
+priv fn lines_without(lines: str, names: Vec<str>) -> str { std.text.join(["$l\r\n" for l in lines.split("\r\n") if !l.is_empty() && !names.contains(std.text.trim(l.split(":")[0]).lower())], "") }
+
+/// Whether the first page of the other Hero is another one by now. It has three seconds to say so.
+priv fn has_changed(h: FarHero, s: Surface, c: Copied, prefix: str) -> bool needs { Node, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let at = Surface { tail: "/", ..s.clone() }
+    let sent = "{\"v\":1,\"kind\":\"http\",\"path\":${json_text(at.path())},\"method\":\"GET\",\"headers\":{\"accept\":\"text/html\",\"if-none-match\":${json_text(c.index_etag)},\"x-forwarded-prefix\":${json_text(prefix)}},\"keeps_slash\":true}"
+    try { let p = read_piece(send_far(h.pubkey, CALLS, std.bytes.of_str(sent), 3)?, "body_b64")?; p.status == 200 && !p.header("etag").is_empty() && p.header("etag") != c.index_etag } catch { Lost { .. } => false }
+}
+
+/// A page of an app of another Hero, from the copy here, which is made when there is none.
+priv fn app_far(h: FarHero, s: Surface, method: str, a: Asked, key: u64) -> http.Response needs { Node, router.usage.Tally, Box, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let base = "/${h.name}/${s.name}/${s.kind}"
+    let to = prefix_of(h, s, a).1
+    let way = copy_of(h, s.name, s.kind, s.tail, a)
+    if way is .Shell(_) { if is_due(s.name, key) is .Some(c) { if has_changed(h, s, c, base) { let _ = drop_copy(s.name) ?? 0; way = .NoCopy } } }
+    if show_copy(way, a, base, to) is .Some(r) { return r }
+    if method != "GET" || a.has("range") || !may_copy(s.tail) { return page_far(h, s, method, a) }
+    let packed = if ranges(a.first("accept-encoding")).contains("br") && (copy_path(s.tail) ?? "") != "index.html" { "accept-encoding: br\r\n" } else { "" }
+    let plain = Asked { path: a.path.clone(), query: a.query.clone(), lines: "${lines_without(a.lines, ["range", "if-range", "if-none-match", "if-modified-since", "accept-encoding", "x-forwarded-prefix"])}$packed" }
+    let (first, all, whole) = fetch_far(h, s, "GET", plain, ("x-forwarded-prefix", base.clone())) catch { Lost { http, text } => return far_error(http, text) }
+    if first.status == 404 && is_hashed(copy_path(s.tail) ?? "") { let _ = drop_copy(s.name) ?? 0 }
+    if first.status != 200 && first.status != 206 { return as_response(first, all, whole) }
+    keep_copy(h, s.name, s.kind, s.tail, first.header("content-encoding"), first.header("etag"), first.header("content-type"), all, key)
+    show_copy(copy_of(h, s.name, s.kind, s.tail, a), a, base, to) ?? as_response(first, all, whole)
 }
 
 /// A stream of another Hero. Its first answer comes here, the rest through `Taps`.
@@ -161,9 +188,10 @@ priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome n
     } catch { Lost { http, text } => .Reply(far_error(http, text)) }
 }
 
-/// The answer to a GET or HEAD of an address of another Hero. `rest` is what comes after its name.
-pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64) -> http.Outcome
-    needs { router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+/// The answer to a GET or HEAD of an address of another Hero. `rest` is what comes after its name. At the port of that Hero
+/// its pages are always its own.
+pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64, own_port: bool) -> http.Outcome
+    needs { std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     if rest.is_empty() || rest == "/" {
         return .Reply(text_reply(200, "application/json", "{\"description\":${std.json.encode(h.description)},\"destination\":\"${h.pubkey}\",\"note\":\"the machine RPC surface and a service's UI bundle cross the mycelium bus; this router cannot list the remote's services, ask the remote itself\",\"remote\":${json_text(h.name)},\"rpc\":\"/${h.name}/<service>/api/<domain>/rpc\",\"services\":${std.json.encode(h.services ?? [])},\"ui\":\"/${h.name}/<service>/ui/\"}"))
@@ -175,9 +203,11 @@ pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64) -> http
     let last = segments(s.tail)
     let events = s.kind == "api" && last.len() > 0 && last[last.len() - 1] == "events"
     // The page of a service that is here too is the same, and nearer.
-    if h.ui_source_local && s.kind == "ui" && !a.query.split("&").contains("ui=remote") {
+    let kept = s.kind == "ui" && !a.query.split("&").contains("ui=remote") && (h.ui_source_local || own_port)
+    if kept && !own_port {
         if page_root(running_name(Box.sockets(), s.name), "ui") is .Some(root) { return .Reply(app_file(root, "/${h.name}/${s.name}/ui", if s.tail.is_empty() { "" } else { s.tail[1..s.tail.len()].clone() }, s.name, a, look_here().0)) }
     }
+    if kept { if copied(s.name) is .Some(_) || node_here() is .Some(_) { return .Reply(app_far(h, s, method, a, key)) } }
     if node_here() is .None { return .Reply(far_error(503, NODE_OFF)) }
     if method == "GET" && (events || a.first("accept").contains("text/event-stream")) { return stream_far(h, s, a, key) }
     .Reply(page_far(h, s, method, a))

@@ -92,21 +92,26 @@ pub fn state_kept(key: str) -> Option<RemoteState> needs { sql.Db } fails { rpcb
 }
 
 /// The grant goes, and its key is no device of a user any more.
-priv fn drop_grant(g: AccessGrant) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn drop_grant(g: AccessGrant, by: str) needs { router.deployer.Yard, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
     let _ = store.delete<AccessGrant>(g.sid ?? "")?
     router.users.drop_device(g.subject)?
+    if !router.notices.is_quiet(g, by) { router.notices.tell_about(g.subject, .Taken { grant: g.clone(), by: by.clone() }) }
 }
 
 priv fn by_router(what: str, how: str) -> rpcbin.Fault { store.refused("$what is written by the router only$how") }
 
-pub layer RemotingRows.Checked: RemotingRows needs { RemotingRows, rpcbin.Caller, Known, sql.Db, store.Place, std.sys.Clock } {
+pub layer RemotingRows.Checked: RemotingRows needs { router.deployer.Yard, RemotingRows, rpcbin.Caller, Known, sql.Db, store.Place, std.sys.Clock } {
     fn access_grant_set(data: AccessGrant) -> str fails { rpcbin.Fault } {
         sweep()?
         // An owner's word: whoever wrote it is noted, whatever the row says.
-        put_grant(AccessGrant { granted_by: .Some(writer()), ..data.clone() })?
+        let by = writer()
+        let changed = stored_grant(data.subject)? is .Some(_)
+        let sid = put_grant(AccessGrant { granted_by: .Some(by.clone()), ..data.clone() })?
+        if !router.notices.is_quiet(data, by) { router.notices.tell_about(std.text.trim(data.subject).lower(), .Given { grant: data.clone(), changed, by }) }
+        sid
     }
     fn access_grant_delete(sid: str) -> bool fails { rpcbin.Fault } {
-        if store.find<AccessGrant>(sid)? is .Some(g) { drop_grant(g)?; true } else { RemotingRows.access_grant_delete(sid)? }
+        if store.find<AccessGrant>(sid)? is .Some(g) { drop_grant(g, writer())?; true } else { RemotingRows.access_grant_delete(sid)? }
     }
     fn remote_router_set(data: RemoteRouter) -> str fails { rpcbin.Fault } {
         check_row(data, store.all<RemoteRouter>()?)?
@@ -116,7 +121,7 @@ pub layer RemotingRows.Checked: RemotingRows needs { RemotingRows, rpcbin.Caller
         if store.find<RemoteRouter>(sid)? is .Some(row) {
             if Known.admins().contains(row.pubkey) { fail store.refused("${short_key(row.pubkey)} is set by ADMINS at start; remove it from ADMINS and restart the router") }
             router.drop_kept("remote_state", row.pubkey)?
-            if stored_grant(row.pubkey)? is .Some(g) { drop_grant(g)? }
+            if stored_grant(row.pubkey)? is .Some(g) { drop_grant(AccessGrant { device: .Some(if std.text.trim(row.label ?? "").is_empty() { row.name.clone() } else { row.label ?? "" }), ..g.clone() }, writer())? }
         }
         RemotingRows.remote_router_delete(sid)?
     }

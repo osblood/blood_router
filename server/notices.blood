@@ -1,0 +1,227 @@
+/// What the owner of this Hero is told, through hero_communicator: who got in, who may do more, what changed. It is told
+/// behind the call that did it. Only the router with the name `hero_router` tells people; any other writes it in its log.
+namespace router.notices
+
+priv const EVERYONE: str = "*"
+priv const SHELL: str = "navigator-shell:"
+priv const CONTACT_NOTE: str = "hero_communicator: contact"
+priv const NOBODY_KNOWN: str = "a Hero you are connected to"
+
+@derive(Copy) pub enum Weight { Low, Normal, High }
+pub struct Notice { pub kind: str, pub weight: Weight = .Normal, pub title: str, pub text: str, pub href: str = "hero.router/access", pub about: str = "", pub actor: str = "", pub actor_name: str = "", pub at: Option<i64> = .None }
+
+/// News of another Hero, whose name is looked for first.
+pub enum News {
+    Given { grant: router.remoting.AccessGrant, changed: bool, by: str },
+    Taken { grant: router.remoting.AccessGrant, by: str },
+    Reach { back: bool, at: i64 },
+    Rights { now: router.remoting.AccessMine },
+}
+
+pub fn view(name: str, key: str, value: str) -> str { if value.is_empty() { "hero.router/$name" } else { "hero.router/$name?$key=${encoded(value)}" } }
+priv fn encoded(v: str) -> str { let out = ""; for b in std.bytes.of_str(v) { if is_word_byte(b) || b == 45 || b == 46 || b == 126 { out.push(std.text.from_utf8([b]) ?? "") } else { out.push("%${std.text.fmt_hex_u64(b.to_u64(), 2).upper()}") } }; out }
+priv fn is_word_byte(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+// Names. Another Hero chooses its own, so a name is made plain before it stands in a sentence.
+
+/// Without marks and addresses.
+pub fn plain(name: str) -> str {
+    let s = name.clone()
+    for c in ["[", "]", "(", ")", "<", ">", "\"", "\n", "\t", "\r"] { s = s.replace(c, " ") }
+    std.text.join([w.clone() for w in s.split(" ") if !w.is_empty() && !w.contains("://") && !w.lower().starts_with("www.")], " ")
+}
+priv fn is_hex(s: str) -> bool { for b in std.bytes.of_str(s) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)) { return false } }; !s.is_empty() }
+/// Whether a program made this name: it tells a person nothing.
+pub fn is_made_up(name: str) -> bool {
+    if name.starts_with(SHELL) { return true }
+    let run: u64 = 0
+    for b in std.bytes.of_str(name) { run = if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) { run + 1 } else { 0 }; if run >= 16 { return true } }
+    let ends = name.split("…")
+    if ends.len() == 2 { if ends[0].len() >= 4 && ends[1].len() >= 4 && is_hex(ends[0]) && is_hex(ends[1]) { return true } }
+    for p in ["peer_", "hero-", "hero_", "broker_"] { if name.starts_with(p) && name.len() == p.len() + 8 && is_hex(name[p.len()..name.len()]) { return true } }
+    false
+}
+priv fn good_name(name: str) -> Option<str> { let n = plain(name); if n.is_empty() || is_made_up(n) { .None } else { .Some(n) } }
+/// The first words of a note, when they are a name.
+priv fn head_name(text: str) -> Option<str> {
+    let cut = text.clone()
+    for c in [",", ".", ";", "("] { cut = cut.split(c)[0].clone() }
+    let head = plain(cut)
+    if head.is_empty() || head.len() > 60 || head.contains(":") || is_made_up(head) || !head.is_ascii() { return .None }
+    .Some("${head[0..1].upper()}${head[1..head.len()]}")
+}
+priv fn at_start(name: str) -> str { for a in ["the ", "a ", "an "] { if name.starts_with(a) { return "${name[0..1].upper()}${name[1..name.len()]}" } }; name.clone() }
+priv fn in_sentence(name: str) -> str { for a in ["The ", "A ", "An "] { if name.starts_with(a) { return "${name[0..1].lower()}${name[1..name.len()]}" } }; name.clone() }
+
+pub fn is_shell(g: router.remoting.AccessGrant) -> bool { (g.device ?? "").starts_with(SHELL) }
+priv fn is_us(by: str) -> bool { by == "box" || by.is_empty() }
+/// A window of a person's own programs, or a contact they made themselves: no news.
+pub fn is_quiet(g: router.remoting.AccessGrant, by: str) -> bool { is_us(by) && (is_shell(g) || g.note == Option.Some(CONTACT_NOTE.clone())) }
+
+priv struct Known { priv label: str = "", priv name: str = "", priv about: str = "" }
+priv fn known(key: str) -> Known needs { sql.Db, store.Place } {
+    let row = router.remoting.row_of(key) catch { rpcbin.Fault { .. } => return Known {} }
+    if row is .Some(r) { Known { label: (r.label ?? "").clone(), name: r.name.clone(), about: (r.description ?? "").clone() } } else { Known {} }
+}
+priv fn first_good(all: Vec<str>) -> Option<str> { for n in all { if good_name(n) is .Some(g) { return .Some(g) } }; .None }
+priv fn name_of(k: Known, person: str, device: str, note: str) -> Option<str> { if first_good([person.clone(), k.label.clone(), k.name.clone(), device.clone()]) is .Some(n) { .Some(n) } else if head_name(note) is .Some(n) { .Some(n) } else { head_name(k.about) } }
+priv fn grant_name(k: Known, g: router.remoting.AccessGrant, person: str) -> str {
+    if g.subject == EVERYONE { return "Every router" }
+    if is_shell(g) { return if first_good([person.clone(), k.label.clone(), k.name.clone()]) is .Some(d) { "The Navigator on $d" } else { "A Navigator window" } }
+    name_of(k, person, g.device ?? "", g.note ?? "") ?? NOBODY_KNOWN.clone()
+}
+/// Who did it, as it stands in a sentence, and as the one who did it.
+priv fn writer(by: str) -> (str, str) needs { sql.Db, store.Place } {
+    if is_us(by) { return ("this Hero", "") }
+    let k = known(by)
+    let n = first_good([k.label.clone(), k.name.clone()]) ?? ""
+    (if n.is_empty() { NOBODY_KNOWN.clone() } else { n.clone() }, n)
+}
+priv fn rules(n: u64) -> str { "by $n rule${if n == 1 { "" } else { "s" }}" }
+
+// What is said.
+
+pub fn paired(device: str, key: str) -> Notice {
+    let d = plain(device)
+    Notice { kind: "security.device_paired", weight: .High, title: "New device paired", text: "${if d.is_empty() { "A new device" } else { "\"$d\"" }} can now manage your Hero. Not you? Remove it.", href: view("keys", "open", key), about: key.clone(), actor: key.clone(), actor_name: d }
+}
+pub fn invite(i: router.remoting.AdminInvite, closed: bool, by: str) -> Notice needs { sql.Db, store.Place } {
+    let (who, name) = writer(by)
+    let n = plain(i.name)
+    let (title, text) = if closed { ("The admin invite \"$n\" was cancelled", "Nobody can use it any more. Cancelled by $who.") } else { ("An admin invite \"$n\" was made", "Whoever uses it can manage your Hero. Made by $who. Not expected? Cancel it.") }
+    Notice { kind: "security.invite_created", title, text, about: (i.sid ?? "").clone(), actor: if is_us(by) { "" } else { by.clone() }, actor_name: name }
+}
+pub fn connected(key: str, person: str, admin: bool) -> Notice needs { sql.Db, store.Place } {
+    let p = plain(person)
+    let k = known(key)
+    let device = if first_good([k.label.clone(), k.name.clone()]) is .Some(d) { "The device $d" } else { "The device" }
+    Notice { kind: "security.device_connected", title: "${if p.is_empty() { "A user of your Hero" } else { p }} connected a device", text: "$device ${if admin { "can now manage your Hero" } else { "now has their access to your Hero" }}.", about: key.clone() }
+}
+/// Names the secret, never its value.
+pub fn secret(key: str, what: str) -> Notice { Notice { kind: "security.secret_changed", title: "The secret $key $what", text: "Services that read it see the change when they restart. Not expected? Check who can reach your Hero.", about: key.clone() } }
+pub fn shared_secret(peer: str, what: str) -> Notice { Notice { kind: "security.secret_changed", title: "Your Hero $what", text: "Not expected? Open Secrets on your Hero, take it out there, and check who administers it.", about: peer.clone() } }
+pub fn installed(repos: Vec<str>, job: str, good: bool) -> Notice {
+    let names = std.text.join([router.deployer.repo_name(r) for r in repos], ", ")
+    if good { Notice { kind: "service.install_done", title: "$names installed", text: "Its services are starting now.", href: view("jobs", "open", job), about: job.clone() } }
+    else { Notice { kind: "service.install_failed", weight: .High, title: "$names could not be installed", text: "Nothing was started. The job's log says why.", href: view("jobs", "open", job), about: job.clone() } }
+}
+pub fn log_broken(news: str) -> Notice { Notice { kind: "security.audit_log_broken", weight: .High, title: "Signing audit log was found broken", text: "The signing audit log failed its integrity check at start: ${plain(news)}." } }
+
+priv fn said_of(key: str, news: News, person: str) -> Notice needs { sql.Db, store.Place } {
+    let k = known(key)
+    match news {
+        .Given { grant, changed, by } => {
+            let name = at_start(grant_name(k, grant, person))
+            let what = if grant.admin { "can now manage your Hero" } else if grant.access.is_empty() { "may now call only the open methods of your Hero" } else { "may now use your Hero, ${rules(grant.access.len())}" }
+            let (who, actor_name) = writer(by)
+            Notice {
+                kind: "security.access_granted", weight: .High, title: if changed { "$name's access to your Hero changed" } else { "$name was given access to your Hero" },
+                text: "$name $what.${if is_us(by) { "" } else { " Set by ${in_sentence(who)}. Not expected? Remove it." }}", href: view("keys", "open", grant.subject), about: grant.subject.clone(), actor: if is_us(by) { "" } else { by.clone() }, actor_name,
+            }
+        },
+        .Taken { grant, by } => {
+            let (who, actor_name) = writer(by)
+            Notice { kind: "security.access_revoked", weight: .High, title: "${at_start(grant_name(k, grant, person))} no longer has access to your Hero", text: "Removed by ${in_sentence(who)}.", href: view("keys", "", ""), about: grant.subject.clone(), actor: if is_us(by) { "" } else { by.clone() }, actor_name }
+        },
+        .Reach { back, at } => {
+            let name = name_of(k, person, "", "") ?? NOBODY_KNOWN.clone()
+            let (t, i) = (at_start(name), in_sentence(name))
+            Notice {
+                kind: "security.peer_unreachable", weight: if back { .Low } else { .Normal }, title: if back { "$t is reachable again" } else { "$t cannot be reached" },
+                text: if back { "Your Hero can call $i again." } else { "Your Hero could not reach $i. Calls to it fail until it answers." }, href: view("remotes", "open", k.name), about: key.clone(), at: .Some(at),
+            }
+        },
+        .Rights { now } => {
+            let name = name_of(k, person, "", "") ?? NOBODY_KNOWN.clone()
+            let may = if now.role == .Box || now.role == .Admin { "manage it" } else if now.role == .Stranger || now.rules.is_empty() { "call only its open methods" } else { "use it ${rules(now.rules.len())}" }
+            Notice { kind: "security.peer_access_changed", title: "Your access to ${in_sentence(name)} changed", text: "${at_start(name)} now lets your Hero $may.", href: view("remotes", "open", k.name), about: key.clone() }
+        },
+    }
+}
+
+// Services that came, went or changed.
+
+@derive(std.Eq, Copy) pub enum Seen { Stopped, Running, Asleep }
+priv fn Seen.words(s: Seen) -> str { match s { .Stopped => "stopped", .Running => "running", .Asleep => "asleep" } }
+/// What is told of the difference: one for each service, one for all when there are many. One that runs again is no news.
+pub fn service_news(before: Map<str, Seen>, now: Map<str, Seen>) -> Vec<Notice> {
+    let one: Vec<Notice> = []
+    let words: Vec<str> = []
+    let names = [k.clone() for k in now.keys()]
+    for k in before.keys() { if !now.contains(k) { names.push(k.clone()) } }
+    names.sort()
+    for n in names {
+        let (title, text, short) = match (before.lookup(n), now.lookup(n)) {
+            (.None, .Some(s)) => { if s == .Asleep { continue }; ("$n was added to your Hero", "It is ${s.words()}.", "$n was added") },
+            (.Some(_), .None) => ("$n was removed from your Hero", "The router no longer finds it.", "$n was removed"),
+            (.Some(a), .Some(b)) => { if a == b || a == .Asleep || b == .Asleep || b == .Running { continue }; ("$n ${b.words()}", "It was ${a.words()}.", "$n is ${b.words()}") },
+            (.None, .None) => continue,
+        }
+        one.push(Notice { kind: "service.changed", weight: .Low, title, text, href: if now.contains(n) { view("service", "name", n) } else { view("services", "", "") }, about: n.clone() })
+        words.push(short)
+    }
+    if one.len() <= 5 { return one }
+    let some = [w.clone() for w in words[0..std.num.min(6, words.len())]]
+    if words.len() > 6 { some.push("and ${words.len() - 6} more") }
+    [Notice { kind: "service.changed", weight: .Low, title: "${words.len()} services changed", text: "${std.text.join(some, ", ")}.", href: view("services", "", "") }]
+}
+
+// The telling.
+
+pub fn tell(n: Notice) needs { router.deployer.Yard, std.sys.Clock } { router.deployer.hand_out_work(.Tell { notice: n.clone() }, 0) }
+pub fn tell_about(key: str, news: News) needs { router.deployer.Yard, std.sys.Clock } { router.deployer.hand_out_work(.TellAbout { key: key.clone(), news: news.clone() }, 0) }
+
+priv fn readers() -> Vec<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out = router.users.admins() ?? []
+    let owner = std.text.trim(router.told_here("HERO_OWNER")).clone()
+    if !owner.is_empty() { let k = router.user_key(owner) catch { rpcbin.Fault { .. } => return out }; if !out.contains(k) { out.push(k) } }
+    out
+}
+priv fn request(n: Notice, user: str) -> str {
+    let at = if n.at is .Some(t) { ",\"happened_at\":$t" } else { "" }
+    let weight = match n.weight { .Low => "low", .Normal => "normal", .High => "high" }
+    let pairs: Vec<(str, str)> = [
+        ("user", user.clone()), ("kind", n.kind.clone()), ("priority", weight.clone()), ("title", n.title.clone()), ("text", n.text.clone()), ("actor", n.actor.clone()), ("actor_name", n.actor_name.clone()),
+        ("source", router.CONTRACT.clone()), ("href", n.href.clone()), ("ref_sid", n.about.clone()), ("group", if n.about.is_empty() { "services" } else { "" }),
+    ]
+    "{\"req\":{${std.text.join(["\"$k\":${std.json.encode(v)}" for (k, v) in pairs], ",")}$at}}"
+}
+pub fn raise(n: Notice) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let me = router.Box.facts().name
+    if me != router.CONTRACT { std.sys.Stdio.eprintln("not told, since this is $me: ${n.kind}: ${n.title}. ${n.text}"); return () }
+    let all = readers()
+    if all.is_empty() { std.sys.Stdio.eprintln("this Hero has no admin person: ${n.kind} was not told"); return () }
+    for user in all { let _ = router.ask_here("hero_communicator", "notify", "notify_raise", request(n, user)) catch { rpcbin.Fault { text, .. } => { std.sys.Stdio.eprintln("${n.kind} was not told to ${router.remoting.short_key(user)}: $text"); "" } } }
+}
+/// The name of who has this key, from the ledger. The contacts of a person are theirs: they are not asked here.
+priv fn person_of(key: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if router.hex_key(key, 64) is .None || router.Box.facts().name != router.CONTRACT { return "" }
+    std.json.decode<str>(router.ask_here("hero_ledger", "identity", "identity_resolve_key", "{\"public_key\":\"$key\"}") ?? "\"\"") ?? ""
+}
+pub fn raise_about(key: str, news: News) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { raise(said_of(key, news, person_of(key))) }
+
+test "names that say something" {
+    assert plain("[Ada](http://x.y) \"Lovelace\"") == "Ada Lovelace" && plain("see http://a.b now www.c.d") == "see now"
+    for made in ["peer_0123abcd", "hero-0123abcd", "navigator-shell:x", "58d7aa…7960", "x0123456789abcdef"] { assert is_made_up(made) }
+    assert !is_made_up("hero_box") && !is_made_up("Ada") && head_name("the laptop, blue") == Option.Some("The laptop") && head_name("a: b") is .None
+    assert at_start("a Hero") == "A Hero" && in_sentence("The Navigator on x") == "the Navigator on x" && in_sentence("Theo") == "Theo"
+    assert view("keys", "open", "a b/ü") == "hero.router/keys?open=a%20b%2F%C3%BC" && view("services", "", "") == "hero.router/services"
+}
+
+test "what is said of services" {
+    let a: Map<str, Seen> = Map.new()
+    let b: Map<str, Seen> = Map.new()
+    a.insert("up", .Running)
+    a.insert("gone", .Running)
+    a.insert("sleeps", .Running)
+    a.insert("back", .Stopped)
+    b.insert("up", .Stopped)
+    b.insert("sleeps", .Asleep)
+    b.insert("back", .Running)
+    b.insert("new", .Running)
+    assert [n.title.clone() for n in service_news(a, b)] == ["gone was removed from your Hero", "new was added to your Hero", "up stopped"].to_vec()
+    for i in 0..8u64 { b.insert("x$i", .Running) }
+    let many = service_news(a, b)
+    assert many.len() == 1 && many[0].title == "11 services changed" && many[0].text.ends_with("and 5 more.")
+    assert request(Notice { kind: "a.b", title: "t", text: "x", about: "r", at: .Some(5) }, "u").contains("\"priority\":\"normal\"") && request(Notice { kind: "a.b", title: "t", text: "x", at: .Some(5) }, "u").ends_with(",\"happened_at\":5}}")
+}

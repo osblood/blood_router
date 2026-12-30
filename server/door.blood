@@ -216,7 +216,7 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
 }
 
 /// One request that a worker answers. `tcp`: it came through the port.
-pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door(tcp: bool): http.WorkerHandler needs { std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let own_call = meta.route_id == OWN_RPC
         let node = if own_call { "local" } else { req.param(0) ?? "" }
@@ -237,7 +237,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, rout
         let lines = counted_lines(tcp, name == Box.facts().name, asked)
         if meta.route_id == UNLOCK { return http.Outcome.Reply(plain_reply(404, "a code opens the secrets on the TCP port only")) }
         if meta.route_id >= VISIT && meta.route_id <= VISIT_UNLOCK {
-            if asked.has("authorization") && asked.path.contains("/api/") { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
+            if asked.path.contains("/api/") { if key_refused(lines) is .Some(why) { return json_reply(401, error_body("null", rpcbin.Fault { status: 4, code: -32054, text: why })) } }
             let of = who_sent(lines) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) }
             // A page needs no vault, and one that is not there is no reason to show none.
             if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
@@ -247,7 +247,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, rout
             if first != "local" {
                 let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()
                 if is_us(first) { return visit(Asked { path: "/local$rest", query: here.query.clone(), lines: here.lines.clone() }, of, connection(meta)) }
-                if far_hero(first) is .Some(h) { let used = router.deployer.enter(h.name); defer if used { router.deployer.leave(h.name) }; return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta)) }
+                if far_hero(first) is .Some(h) { let used = router.deployer.enter(h.name); defer if used { router.deployer.leave(h.name) }; return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta), false) }
             }
             return visit(here, of, connection(meta))
         }
@@ -262,7 +262,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, rout
         if node != "local" { if far_hero(node) is .Some(h) {
             let used = router.deployer.enter(h.name)
             defer if used { router.deployer.leave(h.name) }
-            if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta)) }
+            if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta), false) }
             if meta.route_id > MCP { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) }
             return http.Outcome.Reply(call_at(h, req.param(1) ?? "", domain, lines, req.body_bytes()))
         } }
@@ -285,8 +285,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, rout
         let root = doc.root()
         let id: str = if root.is_object() && root.get("id") is .Some(x) { x.encode() } else { "null" }
         try {
-            // Keys are of the domain `secrets`, which is not written: no key is a key we can trust.
-            if req.header("authorization") is .Some(_) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: "access keys are not written yet" })) }
+            if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
             let of = who_sent(lines)?
             of.vid = vault_of(asked.query, lines, of.vid)?
             let result = forward(path, name, domain, doc, of)?
@@ -295,9 +294,26 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, rout
     }
 }
 
+/// Why a request is refused for the access key it carries. A key of a router begins with `hk_`. Nothing gives one out: also
+/// `hero_router` makes them for its network drive only. Any other `Authorization` is not for us, and says nothing here.
+priv fn key_refused(lines: str) -> Option<str> {
+    let all = values_of(lines, "authorization")
+    for v in all { if is_router_key(v) { return .Some(if all.len() > 1 { "an access key must be the only Authorization header" } else { "invalid or expired access key" }) } }
+    .None
+}
+priv fn is_router_key(value: str) -> bool {
+    let v = std.text.trim(value).clone()
+    v.len() > 7 && v[0..6].lower() == "bearer" && (v[6..7] == " " || v[6..7] == "\t") && std.text.trim(v[6..v.len()]).starts_with("hk_")
+}
+
+test "whose key a request carries" {
+    assert is_router_key("Bearer hk_1") && is_router_key(" bearer  hk_zz ") && !is_router_key("Bearer x") && !is_router_key("Basic hk_1") && !is_router_key("Bearerhk_1") && !is_router_key("")
+    assert key_refused("authorization: Bearer hk_1\r\n") is .Some(_) && key_refused("authorization: Bearer x\r\n") is .None && (key_refused("authorization: Bearer hk_1\r\nauthorization: Bearer x\r\n") ?? "").contains("only")
+}
+
 /// A request at the port of another Hero, whose address says its name by now.
 priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str) -> http.Outcome
-    needs { router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let used = router.deployer.enter(h.name)
     defer if used { router.deployer.leave(h.name) }
@@ -306,7 +322,7 @@ priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: A
     if meta.route_id == RPC { return http.Outcome.Reply(call_at(h, req.param(1) ?? "", req.param(2) ?? "", lines, req.body_bytes())) }
     if meta.route_id >= MCP { if meta.route_id < V1_MODELS || rest.ends_with("/mcp") { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) } }
     let more = if mount.is_empty() || a.has("x-forwarded-prefix") { "" } else { "x-forwarded-prefix: $mount\r\n" }
-    visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, Asked { path: a.path.clone(), query: a.query.clone(), lines: "$lines$more" }, connection(meta))
+    visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, Asked { path: a.path.clone(), query: a.query.clone(), lines: "$lines$more" }, connection(meta), true)
 }
 
 priv fn definitions(path: str, domain: str) -> str needs { std.sys.Net } fails { rpcbin.Fault } {

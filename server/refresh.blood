@@ -6,8 +6,25 @@ priv const ROUND_SECS: i64 = 900
 priv const FIRST_SECS: i64 = 20
 priv const TOO_OLD: str = "remote router too old to report access"
 
+priv const AWAY_SECS: i64 = 1800
+priv const RECENT_SECS: i64 = 1800
+/// Whether the owner hears that a Hero is gone, or back; the time is that of the look. It is told once, and not of one that
+/// is away for a moment, nor just after a start.
+priv fn reach_news(was: Option<RemoteState>, mut now: RemoteState, quiet: bool) -> Option<(bool, i64)> {
+    let (told, last): (Option<rpcbin.Time>, Option<rpcbin.Time>) = if was is .Some(w) { if w.reachable { (.None, .None) } else { (w.unreachable_told, w.checked_at) } } else { (.None, .None) }
+    if now.reachable { now.unreachable_told = .None; return if told is .Some(t) { .Some((true, t.secs)) } else { .None } }
+    now.unreachable_told = told
+    if told is .Some(_) || quiet { return .None }
+    let .Some(at) = now.checked_at else { return .None }
+    let .Some(since) = now.unreachable_since else { return .None }
+    let .Some(l) = last else { return .None }
+    if at.secs - l.secs > RECENT_SECS || at.secs - since.secs < AWAY_SECS { return .None }
+    now.unreachable_told = .Some(at)
+    .Some((false, at.secs))
+}
+
 /// Asks one now. What it said is kept, also that it did not answer.
-pub fn asked_now(key: str) -> RemoteState needs { router.Node, router.usage.Tally, router.Box, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn asked_now(key: str) -> RemoteState needs { router.deployer.Yard, router.Node, router.usage.Tally, router.Box, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let was = state_kept(key)?
     let at = rpcbin.Time { secs: router.now() }
     let state = RemoteState { pubkey: key.clone(), checked_at: .Some(at), port: if was is .Some(w) { w.port } else { .None } }
@@ -28,12 +45,14 @@ pub fn asked_now(key: str) -> RemoteState needs { router.Node, router.usage.Tall
     } }
     // Somebody may have opened a port meanwhile.
     if state_kept(key)? is .Some(now_) { state.port = now_.port }
+    if reach_news(was, mut state, router.deployer.is_young()) is .Some((back, when)) { router.notices.tell_about(key, .Reach { back, at: when }) }
+    if state.reachable && was is .Some(w) { if w.granted is .Some(old) { if state.granted is .Some(new) { if old.role != new.role || std.json.encode(old.rules) != std.json.encode(new.rules) { router.notices.tell_about(key, .Rights { now: new.clone() }) } } } }
     router.keep_as("remote_state", key, std.json.encode(state))?
     state
 }
 
 /// A new Hero here is asked at once; all of them, and what ran out, every quarter of an hour.
-pub fn rounds() needs {
+pub fn rounds() needs { router.deployer.Yard,
     router.Ports, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, Known, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
 } {
     let known: Vec<str> = []

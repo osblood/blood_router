@@ -26,6 +26,9 @@ pub enum Work {
     /// Keeps pool nodes that work frozen as long as a claim needs the machine.
     Hold { looked: i64 },
     StopPerson { node: str, run: str, until: i64 },
+    /// Something for the owner to know; about another Hero, whose name is asked first.
+    Tell { notice: router.notices.Notice },
+    TellAbout { key: str, news: router.notices.News },
 }
 /// `due`: ms since 1970. `pause`: ms until the next step.
 pub struct Errand { pub work: Work, pub due: i64, pub pause: i64 = 250 }
@@ -75,6 +78,9 @@ pub struct Memory {
     pub persons: Map<str, Person> = Map.new(),
     pub persons_kept: Map<str, i64> = Map.new(),
     pub stop_flow: str = "",
+    /// When this router started, in ms, and how each service was when it was last looked at.
+    pub started: i64 = 0,
+    pub services: Option<Map<str, router.notices.Seen>> = .None,
 }
 
 pub shareable service Yard {
@@ -130,9 +136,11 @@ pub fn Memory.next(mut m: Memory, now: i64) -> Option<Errand> {
 pub enum Then { Over, Again, After(i64), Next { work: Work, after: i64 } }
 
 pub const HANDS: u64 = 6
+/// The first ten minutes: what does not answer yet may still be starting.
+pub fn is_young() -> bool needs { Yard, std.sys.Clock } { let now = clock(); yard() { mut y => now - y.started < 600000 } }
 /// The first work after a start: by then the other services are up as well.
-pub fn begin() needs { Yard, std.sys.Clock } { hand_out_work(.Resume, 10000); hand_out_work(.Sweep, 10000) }
-pub fn work_yard() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn begin() needs { Yard, std.sys.Clock } { let now = clock(); yard() { mut y => y.started = now }; hand_out_work(.Resume, 10000); hand_out_work(.Sweep, 10000) }
+pub fn work_yard() needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {

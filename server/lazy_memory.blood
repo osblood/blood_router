@@ -31,6 +31,8 @@ pub shareable service Bedroom {
     fn enter(name: str, clock: u64, at: i64) -> Option<Phase>
     fn leave(name: str, clock: u64)
     fn rest(name: str) -> Rest
+    /// Those this router put to sleep.
+    fn asleep() -> Vec<str>
     /// Takes the wake of a sleeping service. Only one gets it: the others see that it is `Waking`.
     fn begin_wake(name: str) -> bool
     fn woke(name: str, clock: u64)
@@ -67,6 +69,7 @@ pub layer Bedroom.Kept(all: std.sync.Mutex<Beds>): Bedroom {
         }
     }
     fn leave(name: str, clock: u64) { all.with { mut b => change(mut b, name) { mut r => if r.open > 0 { r.open -= 1 }; r.quiet_since = clock } } }
+    fn asleep() -> Vec<str> { all.with { mut b => [k.clone() for (k, r) in b.rests.entries() if r.phase != .Awake] } }
     fn rest(name: str) -> Rest { all.with { mut b => b.rests.get(name) ?? Rest {} } }
     fn begin_wake(name: str) -> bool { all.with { mut b => change(mut b, name) { mut r => let mine = r.phase == .Asleep; if mine { r.phase = .Waking }; mine } } }
     fn woke(name: str, clock: u64) {

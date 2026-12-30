@@ -33,13 +33,13 @@ pub fn takes_turn(method: str, reads: bool) -> bool {
 
 /// The key of this Hero on the network between Heroes.
 priv fn here() -> str needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { let Some(f) = router.node_here() else { fail rpcbin.Fault { status: 1, code: -32603, text: "the local router reports no mycelium pubkey" } }; f.key.lower() }
-priv fn group_said(peer: str, op: str, body: std.json.Value) -> str needs { router.secrets.Circle, router.vault.Ways, router.Node, router.remoting.Known, store.Place, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn group_said(peer: str, op: str, body: std.json.Value) -> str needs { router.deployer.Yard, router.secrets.Circle, router.vault.Ways, router.Node, router.remoting.Known, store.Place, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let what = router.secrets.hear_group(peer, op, body) catch { rpcbin.Fault { text, .. } => {
         // Not among the events: whoever may call could push the real ones out.
         std.sys.Stdio.eprintln("the Hero $peer asked about shared secrets and was refused: $text")
         return "{\"ok\":false,\"error\":${std.json.encode(text)}}"
     } }
-    if what is .Some(w) { router.secrets.note("share", peer, [], "ok", w, "")? }
+    if what is .Some(w) { router.notices.tell(router.notices.shared_secret(peer, w)); router.secrets.note("share", peer, [], "ok", w, "")? }
     "{\"ok\":true,\"body\":{}}"
 }
 /// The Hero that asks, for what only another Hero asks.
@@ -50,7 +50,7 @@ priv fn caller_far(method: str) -> str needs { rpcbin.Caller } fails { rpcbin.Fa
     k.lower()
 }
 
-pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { Ring, router.secrets.Circle, router.remoting.Known, std.sys.Stdio, router.Node, router.usage.Tally, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { router.deployer.Yard, Ring, router.secrets.Circle, router.remoting.Known, std.sys.Stdio, router.Node, router.usage.Tally, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { [MasterSummary { id: m.id.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), label: m.label.clone(), unlocked: is_open(m.id) } for m in masters()] }
     fn master_get(id: str) -> MasterIdentity fails { rpcbin.Fault } {
         let m = master_of(id)?

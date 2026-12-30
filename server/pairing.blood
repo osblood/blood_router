@@ -172,7 +172,7 @@ priv fn admit(key: str, device: str, invite: Option<str>, until: Option<rpcbin.T
 pub fn is_claim(key: str) -> bool needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } { if grant_of(key, router.now())? is .Some(g) { g.admin && g.granted_by == std.Option.Some(CLAIM) } else { false } }
 
 /// The claim link was good, but this Hero has an owner: it is used up all the same, so this must be kept while the call fails.
-pub struct Finished { pub answer: PairingFinished, pub refused: str = "" }
+pub struct Finished { pub answer: PairingFinished, pub refused: str = "", pub device: str = "" }
 
 pub fn finish(from: str, r: PairingFinishReq) -> Finished needs { router.Node, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.v != 1 || !may_try(from) { fail no_pairing() }
@@ -204,7 +204,7 @@ pub fn finish(from: str, r: PairingFinishReq) -> Finished needs { router.Node, r
     }
     let answer = w.talk.close(std.bytes.of_str("{\"granted\":\"admin\",\"key\":\"$from\",\"router\":\"$own\"}")) catch { router.NotOpened {} => fail no_pairing() }
     if claimed { router.users.claim_owner(from)? }
-    Finished { answer: PairingFinished { v: 1, m4: router.base64(answer) } }
+    Finished { answer: PairingFinished { v: 1, m4: router.base64(answer) }, device }
 }
 
 // The same, begun here.

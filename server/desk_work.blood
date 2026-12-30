@@ -170,7 +170,7 @@ priv fn install(id: str, repos: Vec<str>, channel: str, drops: Map<str, str>) ne
 }
 
 /// Does the job, and gives the code of the last step.
-priv fn do_all(id: str, s: Sheet) -> i32 needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn do_all(id: str, s: Sheet) -> i32 needs { router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     if s.action == .Refresh {
         Desk.now_at(id, "registry")
         say(id, "-- registry: refreshing the service registry from the build farm")
@@ -183,7 +183,10 @@ priv fn do_all(id: str, s: Sheet) -> i32 needs { router.usage.Tally, router.Node
     if s.action == .Start {
         let p = plan_of(names, catalog().rows)
         for n in p.notes { say(id, n) }
-        if !p.repos.is_empty() { install(id, p.repos, CHANNEL, Map.new())? }
+        if !p.repos.is_empty() {
+            try { install(id, p.repos, CHANNEL, Map.new())? } catch { Failed { why } => { router.notices.tell(router.notices.installed(p.repos, id, false)); fail Failed { why } }, _ => ? }
+            router.notices.tell(router.notices.installed(p.repos, id, true))
+        }
         names = p.start
     }
     for n in names {
@@ -205,7 +208,7 @@ priv fn tell_phase(id: str) needs { Desk, rpcbin.Live } {
 }
 
 /// One pair of hands: job after job, until the router stops.
-pub fn work() needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn work() needs { router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while Desk.next() is .Some(id) {
         let .Some(s) = Desk.get(id) else { continue }
         Desk.begin(id, router.now())

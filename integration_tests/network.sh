@@ -328,10 +328,23 @@ for g in json.load(sys.stdin):
     if g['subject'] == '$US' and g.get('sid'): print(g['sid'])" | while read -r g; do far remoting access_grant_delete "{\"sid\":\"$g\"}" >/dev/null; done
 
 call remoting access_grant_delete "{\"sid\":\"$GRANT\"}" >/dev/null
+RIGHT=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"admin\":true,\"access\":[]}}" | tr -d '"')
+# Its screens are copied here, at the port of that Hero too; at our own door those that are installed here come first.
+APP=$(ls $HOME/hero/var/sockets/local | grep -x hero_proc)
+is "its app at its port" "$(at http://127.0.0.1:$PORT/local/$APP/ui/ -L -H 'accept: text/html' -H 'sec-fetch-mode: navigate' | head -c 4000)" "'<head>' in a and 'href=\"' in a"
+is "is copied" "$(call uicache ui_cache_list)" "('$APP', '$FAR', 1) in [(c['service'], c['remote'], c['files']) for c in a]"
+FILE=$(at http://127.0.0.1:$PORT/local/$APP/ui/ -L -H 'accept: text/html' -H 'sec-fetch-mode: navigate' | grep -oE '[^" /]*\.(js|css|wasm)' | head -1)
+LINK=$(at http://127.0.0.1:$PORT/local/$APP/ui/ -L -H 'accept: text/html' -H 'sec-fetch-mode: navigate' | grep -oE "(src|href)=\"[^\"]*$FILE" | head -1 | sed 's/^[a-z]*="//; s/^\.\///')
+case $LINK in /*) ;; *) LINK=/local/$APP/ui/$LINK ;; esac
+sums() { for h in "$@"; do at "http://127.0.0.1:$PORT$LINK" -H "$h" --compressed | sha256sum; done | sort -u | wc -l; }
+is "a file comes the same each time" "$(sums 'x-a: 1' 'accept-encoding: br' 'accept-encoding: br' 'x-a: 1')" "a == 1"
+is "it is kept, with its tag" "$(at "http://127.0.0.1:$PORT$LINK" -o /dev/null -w '%{http_code} ' -D - | grep -ci '^etag')$(call uicache ui_cache_list | python3 -c 'import json,sys; print(sum(c["files"] for c in json.load(sys.stdin) if c["service"] == "hero_proc"))')" "a >= 12"
+is "a remote that is none" "$(call uicache ui_cache_clear_for '{"req":{"remote":"test_nobody"}}')" "a == 'error -32002: no remote named \`test_nobody\`'"
+is "the copy is taken away" "$(call uicache ui_cache_clear_for "{\"req\":{\"remote\":\"test-far-$MARK\"}}")$(call uicache ui_cache_list)" "a.endswith('[]') and int(a[:-2]) >= 2"
+
 # The other one of ours as a node of the deployer: only looked at, nothing is installed there.
 dep() { call deployer "$@"; }
 N=test-far-$MARK
-RIGHT=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"admin\":true,\"access\":[]}}" | tr -d '"')
 is "a Hero that has joined is a node" "$(dep deploy_node_add "{\"req\":{\"name\":\"$N\",\"remote\":\"$N\"}}")" "a['node']['state'] == 'ready' and a['node']['pubkey'] == '$FAR'"
 is "once" "$(dep deploy_node_add "{\"req\":{\"name\":\"$N\",\"remote\":\"$N\"}}")" "'exists' in a"
 is "with labels" "$(dep deploy_node_update "{\"req\":{\"name\":\"$N\",\"labels\":{\"env\":\"test\"}}}")" "a['labels'] == {'env': 'test'}"

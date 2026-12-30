@@ -41,11 +41,18 @@ priv fn mine(key: str) -> UserMine needs { sql.Db, store.Place, std.sys.Clock } 
 
 priv fn view_of(u: User, now: i64) -> UserView { UserView { user: User { devices: [d.clone() for d in u.devices if device_live(d, now)], ..u.clone() } } }
 
-pub layer UsersApi.Live: UsersApi needs { router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, sql.Db, store.Place, rpcbin.Caller, router.remoting.Known, std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+pub layer UsersApi.Live: UsersApi needs { router.deployer.Yard, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, sql.Db, store.Place, rpcbin.Caller, router.remoting.Known, std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     fn user_connect(req: UserConnect) -> UserConnected fails { rpcbin.Fault } {
         let .Some(key) = rpcbin.Caller.who().router_key else { fail store.refused("user_connect is for a device calling over the bus: this call carries no router key to connect") }
         let .Some(f) = router.node_here() else { fail forbidden("this router has no node key") }
-        connect(key, f.key, req)?
+        let before = if device_of(key, router.now())? is .Some((u, _)) { u.user_key.clone() } else { "" }
+        let done = connect(key, f.key, req)?
+        // A device connects again and again: only a new one is news.
+        if done.admitted && before != done.user_key {
+            let name = if live_user(done.user_key, router.now())? is .Some(u) { (u.name ?? "").clone() } else { "" }
+            router.notices.tell(router.notices.connected(key, name, done.admin))
+        }
+        done
     }
     fn user_connect_out(name: str) -> UserConnected fails { rpcbin.Fault } {
         let n = std.text.trim(name).clone()
@@ -64,7 +71,13 @@ pub layer UsersApi.Live: UsersApi needs { router.Node, router.usage.Tally, route
         let may = who.box || who.admin
         if !may && who.router_key is .Some(k) { if device_of(k, router.now())? is .Some((u, d)) { may = u.user_key == user && !d.guest && is_live(u, router.now()) } }
         if !may { fail forbidden("only an admin or a connected device of this user may remove its devices") }
-        remove(user, device)?
+        let had = router.remoting.stored_grant(device)?
+        let gone = remove(user, device)?
+        if gone && had is .Some(g) {
+            let by = if who.router_key is .Some(k) { k.clone() } else { "box" }
+            if g.granted_by == Option.Some("users") && !router.notices.is_quiet(g, by) { router.notices.tell_about(g.subject, .Taken { grant: g.clone(), by }) }
+        }
+        gone
     }
     fn user_mine() -> UserMine fails { rpcbin.Fault } {
         let who = rpcbin.Caller.who()

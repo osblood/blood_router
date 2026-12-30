@@ -97,7 +97,7 @@ pub fn tend_ports() needs { router.Ports, router.Node, sql.Db, store.Place } fai
     for (port, _) in router.Node.doors() { if !good.contains(port) { router.close_port(port.to_u16()); router.Node.nobody_behind(port) } }
 }
 
-pub layer RemotingApi.Live: RemotingApi needs { router.Ports, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, std.sys.Random, std.sys.Fs, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } {
+pub layer RemotingApi.Live: RemotingApi needs { router.deployer.Yard, router.Ports, router.Node, router.usage.Tally, router.Box, router.Sealer, router.signing.Ring, std.sys.Random, std.sys.Fs, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock } {
     fn info_get() -> RouterInfo fails { rpcbin.Fault } { info()? }
     fn info_set(profile: RouterProfile) -> RouterInfo fails { rpcbin.Fault } {
         let sid = router.remoting.profile()?.sid
@@ -110,6 +110,7 @@ pub layer RemotingApi.Live: RemotingApi needs { router.Ports, router.Node, route
         // One transaction, which a refusal must not take back: the link is used up.
         let f = sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { finish(k, req)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
         if !f.refused.is_empty() { fail rpcbin.Fault { status: 1, code: -32001, text: f.refused.clone() } }
+        router.notices.tell(router.notices.paired(f.device, k))
         f.answer
     }
     fn pairing_connect(req: PairingConnectReq) -> RemoteView fails { rpcbin.Fault } {
@@ -155,7 +156,9 @@ pub layer RemotingApi.Live: RemotingApi needs { router.Ports, router.Node, route
         // The secret of an invite is bound to the key of this router.
         if router.node_secret() is .None { fail store.refused(NO_KEY) }
         let .Some(f) = router.node_here() else { fail store.refused(NO_KEY) }
-        new_invite(req, writer(), router.from_hex(f.key) ?? [])?
+        let made = new_invite(req, writer(), router.from_hex(f.key) ?? [])?
+        router.notices.tell(router.notices.invite(made.invite, false, writer()))
+        made
     }
     fn admin_invite_revoke(sid: str) -> AdminInvite fails { rpcbin.Fault } {
         let id = std.text.trim(sid).clone()
@@ -165,7 +168,9 @@ pub layer RemotingApi.Live: RemotingApi needs { router.Ports, router.Node, route
         if i.revoked_at is .None { closed.revoked_at = .Some(rpcbin.Time { secs: now }) }
         closed.state = state_of(closed, now)
         forget_invite_key(id)?
-        store.put<AdminInvite>(closed)?
+        let done = store.put<AdminInvite>(closed)?
+        if i.revoked_at is .None { router.notices.tell(router.notices.invite(done, true, writer())) }
+        done
     }
     fn access_list() -> std.Vec<AccessGrant> fails { rpcbin.Fault } {
         let all = grants(router.now())?
