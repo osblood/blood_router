@@ -1,0 +1,319 @@
+/// What is known of the pools while the router runs, and the drops that are here. There is one such state; who works on it has it
+/// alone, see `held`. What must last is written at once: shelf.
+namespace router.droppool
+
+/// A pool of which this Hero is a node, or becomes one.
+pub struct PoolNode {
+    pub sync: PoolSync, pub said: Vec<Said> = [], pub table: Option<Table> = .None,
+    /// How many bytes each node has of it.
+    pub usage: Map<str, u64> = Map.new(),
+    /// Changes that came before the ones they follow, for each log.
+    pub early: Map<str, Map<u64, Op>> = Map.new(),
+    pub drops: Map<str, PoolDrop> = Map.new(),
+    /// In which folder its database is.
+    pub kind: DiskKind = DiskKind.Cache,
+}
+
+pub struct Moving { pub t: Transfer, pub from_ms: u64, pub marks: Vec<(u64, u64)> = [] }
+
+/// A drop to be pulled: for this Hero itself, when somebody asked for `ask`, or for a pool, when another Hero gave the order.
+pub struct Pull { pub hash: str, pub size: u64, pub sources: Vec<str>, pub kind: DiskKind, pub pool: Option<str>, pub order: Option<Order> = .None, pub ask: u64 = 0, pub at: u64 }
+pub struct Order { pub by: str, pub frame: FetchFrame }
+
+/// The way of a new drop to the nodes that shall have it: the first pulls it from the writer, the others from that one.
+pub struct Spread {
+    pub id: u64, pub drop: PoolDrop, pub writer: str, pub holders: Vec<str>, pub waiting: Vec<str>, pub running: Vec<(str, u64)> = [], pub used: Vec<str>, pub stored: Vec<str> = [], pub failed: u64 = 0,
+    pub again: bool = false, pub until: u64, pub one_more: bool = true, pub probed: u64 = 0, pub ack: DropWriteAck, pub reply: Option<Back> = .None, pub done: u64 = 0,
+}
+/// The message that an answer belongs to.
+pub struct Back { pub id: str, pub ip: str }
+
+/// A drop that this Hero wrote to a pool, kept until the pool has it.
+pub struct Hold { pub pool: str, pub wire: str, pub hash: str, pub until: u64, pub next: u64 }
+
+pub enum Job {
+    Begin, Pull { pool: str, peer: str }, Recover { pool: str, peer: str }, Push { pool: str, ops: Vec<Op> }, Repair { pool: str }, Sweep, Look { hold: Hold }, Probe { spread: u64, pool: str, node: str },
+    Letter { from_: str, body: Vec<u8>, back: Back },
+}
+
+/// How often things are done, in seconds. A test makes them shorter with `droppool/test_timers.json` beside the database.
+@derive(std.Json, Copy) pub struct Timers { pub pull_every_secs: u64 = 60, pub keepalive_secs: u64 = 300, pub repair_every_secs: u64 = 600, pub delete_every_secs: u64 = 60, pub delete_delay_secs: u64 = 3600, pub invite_ttl_secs: u64 = 604800, pub sweep_every_secs: u64 = 300 }
+
+pub struct State {
+    /// The key of this Hero in the network; empty as long as its node is not there.
+    pub me: str = "",
+    /// The usual folder of the drops, that of everything, and home.
+    pub usual: str = "", pub path_var: str = "", pub home: str = "",
+    pub conf: StoreConfig = StoreConfig {}, pub folders: Folders = Folders { cache: "", ssd: "", hdd: "" }, pub timers: Timers = Timers {},
+    pub pools: Map<str, PoolNode> = Map.new(), pub local: Map<str, LocalDrop> = Map.new(), pub read: Map<str, bool> = Map.new(),
+    pub seen: Map<str, u64> = Map.new(), pub peers: Map<str, PeerSync> = Map.new(),
+    pub out: Map<str, Vec<Op>> = Map.new(), pub orders: Map<str, u64> = Map.new(), pub spreads: Vec<Spread> = [], pub holds: Vec<Hold> = [],
+    pub pulls: Vec<Pull> = [], pub pulling: Vec<Pull> = [], pub moving: Map<str, Moving> = Map.new(), pub answers: Map<u64, (u64, str)> = Map.new(),
+    pub jobs: Vec<Job> = [], pub early_letters: Vec<Job> = [], pub recovering: Vec<str> = [], pub last: u64 = 0, pub started: bool = false,
+    /// When each of the things that are done again and again was done last.
+    pub done_at: Map<str, u64> = Map.new(),
+}
+
+pub shareable service Depot {
+    /// Takes the state away: who else wants it waits until it is back.
+    fn take() -> State
+    fn put(move s: State)
+    /// There is something to pull, or to do.
+    fn ring()
+    fn wait_pull()
+    fn wait_job()
+}
+pub layer Depot.Kept(one: std.sync.Channel<State>, pulls: std.sync.Channel<bool>, jobs: std.sync.Channel<bool>): Depot {
+    fn take() -> State { one.recv() catch { std.sync.ChannelClosed { .. } => State {} } }
+    fn put(move s: State) { let _ = one.try_send(move s) }
+    fn ring() { let _ = pulls.try_send(true); let _ = jobs.try_send(true) }
+    fn wait_pull() { let _ = pulls.recv_timeout(1000000000) }
+    fn wait_job() { let _ = jobs.recv_timeout(1000000000) }
+}
+
+/// Works on the state. Never wait for another Hero in here, nor call `held` again: nobody would go on.
+pub fn held<R>(f: (mut State) -> R from { f }) -> R needs { Depot } {
+    let s = Depot.take()
+    let r = f(mut s)
+    Depot.put(move s)
+    r
+}
+
+pub fn State.next(mut s: State) -> u64 { s.last += 1; s.last }
+
+/// The key of this Hero in the network.
+pub fn my_key() -> str needs { Depot, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let known = held() { mut s => s.me.clone() }
+    if !known.is_empty() { return known }
+    let .Some(f) = router.node_here() else { return "" }
+    held() { mut s => s.me = f.key.clone() }
+    f.key
+}
+
+// The drops that are here.
+
+pub fn State.file(s: State, k: DiskKind, hash: str) -> str { "${s.folders.of(k)}/$hash" }
+pub fn State.partial(s: State, k: DiskKind, hash: str) -> str { "${s.folders.of(k)}/_$hash" }
+
+pub fn State.complete(s: State, hash: str) -> Option<LocalDrop> needs { std.sys.Fs } {
+    let .Some(d) = s.local.lookup(hash) else { return .None }
+    if is_there(s.file(d.disk, hash)) { .Some(d) } else { .None }
+}
+
+pub fn State.state_of(s: State, hash: str) -> LocalState needs { std.sys.Fs } {
+    if s.complete(hash) is .Some(_) { return .Complete }
+    for k in [DiskKind.Ssd, DiskKind.Hdd, DiskKind.Cache] { if is_there(s.partial(k, hash)) { return .Partial } }
+    .Absent
+}
+
+/// Notes that a drop was read, by the minute. It is written later: a door has no database.
+pub fn State.touch(mut s: State, hash: str, now: i64) {
+    let at = rpcbin.Time { secs: now / 60 * 60 }
+    let changed = false
+    let _ = s.local.modify(hash) { mut d => if d.last_access.secs < at.secs { d.last_access = at; changed = true } }
+    if changed { s.read.insert(hash.clone(), true) }
+}
+
+/// The file of a drop that is here, for who reads it now, and its size.
+pub fn State.read_from(mut s: State, hash: str, now: i64) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let .Some(d) = s.complete(hash) else { return .None }
+    s.touch(hash, now)
+    .Some((s.file(d.disk, hash), d.size))
+}
+
+pub fn drop_to_read(hash: str, now: i64) -> Option<(str, u64)> needs { Depot, std.sys.Fs } { held() { mut s => s.read_from(hash, now) } }
+
+pub fn node_pin(pool: str) -> str { "node:$pool" }
+pub fn write_pin(pool: str) -> str { "write:$pool" }
+
+/// Where a drop with these pins belongs: with a pool on an SSD, else with one on a hard disk, else in the cache.
+pub fn State.place_for(s: State, pins: Vec<str>) -> DiskKind {
+    let out = DiskKind.Cache
+    for p in pins {
+        if !p.starts_with("node:") { continue }
+        let disk: Disk = match s.pools.get_view(p[5..p.len()]) { .Some(n) => if n.table is .Some(t) { t.pool.disk } else { .Hdd }, .None => .Hdd }
+        if disk == .Ssd { return .Ssd }
+        out = .Hdd
+    }
+    out
+}
+
+priv fn State.repin(mut s: State, hash: str, pins: Vec<str>) -> LocalDrop needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let .Some(d) = s.local.lookup(hash) else { fail wrong(NOT_FOUND, "not found") }
+    d.pins = pins.clone()
+    let want = s.place_for(pins)
+    if want != d.disk {
+        let (a, b) = (s.file(d.disk, hash), s.file(want, hash))
+        if a != b { move_file(a, b)? }
+        d.disk = want
+    }
+    keep_local(d)?
+    s.local.insert(hash.clone(), d.clone())
+    d
+}
+pub fn State.pin(mut s: State, hash: str, pin: str) -> LocalDrop needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let pins = match s.local.get_view(hash) { .Some(d) => d.pins.clone(), .None => [] }
+    if !pins.contains(pin) { pins.push(pin.clone()) }
+    s.repin(hash, pins)?
+}
+/// The pins that are left.
+pub fn State.unpin(mut s: State, hash: str, pin: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let .Some(d) = s.local.lookup(hash) else { return [] }
+    let left = [p.clone() for p in d.pins if p != pin]
+    if left.len() < d.pins.len() { let _ = s.repin(hash, left)? }
+    left
+}
+pub fn State.forget(mut s: State, hash: str) needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    if s.local.remove(hash) is .Some(d) { drop_file(s.file(d.disk, hash)); drop_local_row(hash)? }
+}
+
+/// A partial file is whole now: it gets its name.
+pub fn State.finish(mut s: State, k: DiskKind, hash: str, size: u64, now: i64) -> LocalDrop needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    move_file(s.partial(k, hash), s.file(k, hash))?
+    let d = LocalDrop { hash: hash.clone(), size, disk: k, arrived: rpcbin.Time { secs: now }, last_access: rpcbin.Time { secs: now / 60 * 60 } }
+    keep_local(d)?
+    s.local.insert(hash.clone(), d.clone())
+    d
+}
+
+/// The bytes and the number of the drops that are coming in.
+priv fn State.partials(s: State) -> (u64, u64) needs { std.sys.Fs } {
+    let (bytes, n) = (0u64, 0u64)
+    for (_, dir) in s.folders.each() { for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue } { if is_partial(e.name) { n += 1; bytes += size_at("$dir/${e.name}") } } }
+    (bytes, n)
+}
+
+/// Deletes the drops that nobody holds and that were read longest ago, until `more` bytes fit.
+pub fn State.make_room(mut s: State, more: u64) needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let most = s.conf.max_mbytes * MIB
+    if most == 0 { return () }
+    if more > most { fail wrong(STORE_FULL, "store full") }
+    let free = [d.clone() for d in s.local.values() if d.pins.is_empty()]
+    let used = s.partials().0
+    for d in free { used += d.size }
+    if used + more <= most { return () }
+    free.sort_by() { a, b => if a.last_access.secs < b.last_access.secs { .Less } else if a.last_access.secs == b.last_access.secs { .Equal } else { .Greater } }
+    for d in free { if used + more <= most { return () }; s.forget(d.hash)?; used -= std.num.min(d.size, used) }
+    if used + more > most { fail wrong(STORE_FULL, "store full") }
+}
+
+pub fn State.info(s: State) -> StoreInfo needs { std.sys.Fs } {
+    let (cache, n) = s.partials()
+    let (ssd, hdd) = (0u64, 0u64)
+    for d in s.local.values_view() { if d.pins.is_empty() || d.disk == .Cache { cache += d.size } else if d.disk == .Ssd { ssd += d.size } else { hdd += d.size } }
+    StoreInfo { max_mbytes: s.conf.max_mbytes, cache_mbytes: mib(cache), ssd_mbytes: mib(ssd), hdd_mbytes: mib(hdd), drops: s.local.len(), partials: n.to_u32() }
+}
+pub fn mib(bytes: u64) -> u64 { (bytes + MIB - 1) / MIB }
+
+/// Deletes what stopped coming in, forgets drops whose file is gone, and makes room.
+pub fn State.sweep(mut s: State, now_ms: u64) needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let old = std.num.max(s.conf.partial_ttl_secs.to_u64(), 60) * 1000
+    for (_, dir) in s.folders.each() {
+        for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue } {
+            if !is_partial(e.name) || (for x in s.pulling { if e.name == "_${x.hash}" { break true } } else { false }) { continue }
+            let st = std.sys.Fs.stat("$dir/${e.name}") catch { std.sys.IoError { .. } => continue }
+            if std.num.max(st.modified.ns / 1000000, 0).to_u64() + old < now_ms { drop_file("$dir/${e.name}") }
+        }
+    }
+    for h in s.local.keys() { if s.complete(h) is .None { let _ = s.local.remove(h); drop_local_row(h)? } }
+    s.make_room(0) catch { rpcbin.Fault { status, code, text, data } => if code != STORE_FULL { fail rpcbin.Fault { status, code, text, data } } }
+}
+
+/// Bytes that were given at once.
+pub fn State.add(mut s: State, bytes: Vec<u8>, now: i64) -> LocalDrop needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let hash = name_of(bytes)
+    if s.complete(hash) is .Some(d) { s.touch(hash, now); return d }
+    let size = bytes.len()
+    s.make_room(size)?
+    let path = s.partial(.Cache, hash)
+    put_file(path, bytes) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "$path: ${kind.message()}" } }
+    s.finish(.Cache, hash, size, now)?
+}
+priv fn put_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Truncate)?
+    let r = try { std.sys.Fs.write_all(f, bytes)?; std.sys.Fs.sync(f, .Stable)? }
+    std.sys.Fs.close(move f)?
+    r?
+}
+
+// The settings, and the start.
+
+pub fn State.set_conf(mut s: State, c: StoreConfig) {
+    s.conf = c.clone()
+    if s.conf.fetch_timeout_secs == 0 { s.conf.fetch_timeout_secs = 60 }
+    if s.conf.partial_ttl_secs == 0 { s.conf.partial_ttl_secs = 3600 }
+    s.folders = Folders { cache: folder_of(c.cache_dir, s.usual, s.path_var, s.home), ssd: folder_of(c.ssd_dir, s.usual, s.path_var, s.home), hdd: folder_of(c.hdd_dir, s.usual, s.path_var, s.home) }
+}
+pub fn State.make_folders(s: State) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    for (_, d) in s.folders.each() { std.sys.Fs.make_dir_all(d) catch { std.sys.IoError { kind, .. } => fail store.refused("$d: ${kind.message()}") } }
+}
+pub fn usual_conf() -> StoreConfig { StoreConfig { max_mbytes: 10240, cache_dir: "$$PATH_VAR/drops", ssd_dir: "$$PATH_VAR/drops", hdd_dir: "$$PATH_VAR/drops", fetch_timeout_secs: 60, partial_ttl_secs: 3600 } }
+
+/// Other settings while it runs: drops and pools move to their new folders, and what does not fit any more goes.
+pub fn State.move_all(mut s: State, c: StoreConfig) needs { sql.Db, std.sys.Fs } fails { rpcbin.Fault } {
+    let old = Folders { ..s.folders.clone() }
+    s.set_conf(c)
+    s.make_folders()?
+    for d in s.local.values() { let (a, b) = ("${old.of(d.disk)}/${d.hash}", s.file(d.disk, d.hash)); if a != b && is_there(a) { move_file(a, b)? } }
+    for (name, p) in s.pools.entries() { move_pool(pool_file(old.of(p.kind), name), pool_file(s.folders.of(p.kind), name))? }
+    s.make_room(0) catch { rpcbin.Fault { status, code, text, data } => if code != STORE_FULL { fail rpcbin.Fault { status, code, text, data } } }
+}
+
+pub fn State.pool_path(s: State, pool: str) -> str { let k: DiskKind = if s.pools.get_view(pool) is .Some(p) { p.kind } else { .Cache }; pool_file(s.folders.of(k), pool) }
+
+/// Puts the database of a pool where the pool is: on its disk when this Hero is a node of it, else in the cache.
+pub fn State.place(mut s: State, pool: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    let .Some(p) = s.pools.get_view(pool) else { return () }
+    let .Some(t) = p.table else { return () }
+    let want: DiskKind = if t.active(s.me) { kind_of(t.pool.disk) } else { .Cache }
+    let was = p.kind
+    if want == was { return () }
+    move_pool(pool_file(s.folders.of(was), pool), pool_file(s.folders.of(want), pool))?
+    let _ = s.pools.modify(pool) { mut p => p.kind = want }
+}
+
+pub fn usage_of(drops: Map<str, PoolDrop>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for d in drops.values_view() { for h in d.holders { out.insert(h.node.clone(), (out.lookup(h.node) ?? 0) + d.size) } }
+    out
+}
+
+pub fn mark_of_peer(pool: str, peer: str) -> str { "$pool/$peer" }
+
+/// Reads what is stored. Once, at the start.
+pub fn open_depot() needs { Depot, router.Box, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    let facts = router.Box.facts()
+    let sockets = router.Box.sockets()
+    let path_var = sockets.strip_suffix("/sockets") ?? sockets
+    let beside = facts.database[0..facts.database.rfind("/") ?? 0].clone()
+    let conf = store.all<StoreConfig>()?
+    held() { mut s => try {
+        s.path_var = path_var.clone()
+        s.home = facts.home.clone()
+        // Two routers with one folder would throw out each other's drops: only the one of the Hero has the usual one.
+        s.usual = if facts.name == router.CONTRACT { "$path_var/drops" } else { "$beside/drops" }
+        s.set_conf(if conf.is_empty() { usual_conf() } else { conf[0].clone() })
+        s.make_folders()?
+        let at = "$beside/droppool/test_timers.json"
+        if is_there(at) {
+            let text = std.sys.Fs.read_text(at) ?? ""
+            s.timers = std.json.decode<Timers>(text) catch { _ => { std.sys.Stdio.eprintln("$at: cannot be read, the usual times count"); Timers {} } }
+            std.sys.Stdio.eprintln("the pools of drops run with the times of a test: $at")
+        }
+        for d in locals()? { s.local.insert(d.hash.clone(), d.clone()) }
+        for (kind, dir) in s.folders.each() {
+            for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue } {
+                let name = e.name.strip_suffix(".sqlite") ?? ""
+                if !is_pool_name(name) || s.pools.contains(name) { continue }
+                let .Some(k) = read_pool("$dir/${e.name}", name)? else { continue }
+                let p = PoolNode { sync: k.sync.clone(), said: k.said.clone(), table: replay(k.said, s.timers.invite_ttl_secs * 1000), usage: usage_of(k.drops), drops: k.drops.clone(), kind }
+                p.sync.held = 0
+                for x in p.sync.peers {
+                    if x.last_seen is .Some(t) { let ms = std.num.max(t.secs, 0).to_u64() * 1000; if (s.seen.lookup(x.peer) ?? 0) < ms { s.seen.insert(x.peer.clone(), ms) } }
+                    s.peers.insert(mark_of_peer(name, x.peer), x.clone())
+                }
+                s.pools.insert(name.clone(), p)
+            }
+        }
+    } }?
+}

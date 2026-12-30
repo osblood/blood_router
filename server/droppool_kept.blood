@@ -1,0 +1,93 @@
+/// The rows of `droppool`: pools and members are changed by a node of the pool, for all of them; the rows here follow.
+namespace router.droppool
+
+priv fn by_engine(what: str, how: str) -> rpcbin.Fault { store.refused("$what is written by the droppool engine; $how") }
+
+priv fn move_store(c: StoreConfig) needs { Depot, sql.Db, std.sys.Fs } fails { rpcbin.Fault } { (held() { mut s => try s.move_all(c) })? }
+
+pub layer DroppoolRows.Checked: DroppoolRows needs { DroppoolRows, Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn member_set(data: Member) -> str fails { rpcbin.Fault } {
+        check_pool(data.pool)?
+        let key = check_key(data.key)?
+        ready()?
+        ask_admin(AdminFrame { pool: data.pool.clone(), kind: "member_set", key: .Some(key.clone()), roles: .Some(data.roles.clone()), label: data.label.clone() })?
+        for r in store.having<Member>([store.word_cell("pool", data.pool)])? { if r.key == key { return (r.sid ?? "").clone() } }
+        "${data.pool}/$key"
+    }
+    /// The sid of a row that is here, or `<pool>/<key>` where there is none.
+    fn member_delete(sid: str) -> bool fails { rpcbin.Fault } {
+        let (pool, key) = ("", "")
+        if sid.contains("/") { let parts = sid.split("/"); pool = parts[0].clone(); key = check_key(sid[parts[0].len() + 1..sid.len()])? } else {
+            let .Some(r) = store.find<Member>(sid)? else { fail wrong(-32002, "no member row $sid here; on a router that is no pool node give `<pool>/<key>`") }
+            pool = r.pool.clone()
+            key = r.key.clone()
+        }
+        ready()?
+        ask_admin(AdminFrame { pool, kind: "member_delete", key: .Some(key) })?
+        true
+    }
+    fn pool_set(data: Pool) -> str fails { rpcbin.Fault } {
+        check_pool(data.name)?
+        ready()?
+        ask_admin(AdminFrame { pool: data.name.clone(), kind: "pool_set", max_drop_mbytes: .Some(data.max_drop_mbytes), default_copies: .Some(data.default_copies) })?
+        for r in store.having<Pool>([store.word_cell("name", data.name)])? { return (r.sid ?? "").clone() }
+        ""
+    }
+    fn pool_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_engine("pool_delete", "a pool is left by member_set / member_delete, or deleted by pool_destroy when this router is its only member") }
+    fn pool_invitation_set(data: PoolInvitation) -> str fails { rpcbin.Fault } { fail by_engine("pool_invitation_set", "invitations come only from invite frames") }
+    /// There is one row, and it counts at once: drops move to their new folders.
+    fn store_config_set(data: StoreConfig) -> str fails { rpcbin.Fault } {
+        let c = data.clone()
+        if c.fetch_timeout_secs == 0 { c.fetch_timeout_secs = 60 }
+        if c.partial_ttl_secs == 0 { c.partial_ttl_secs = 3600 }
+        let rows = store.all<StoreConfig>()?
+        c.sid = if rows.is_empty() { .None } else { rows[0].sid.clone() }
+        if !rows.is_empty() { c.created_at = rows[0].created_at.clone(); c.updated_at = rows[0].updated_at.clone() }
+        move_store(c)?
+        DroppoolRows.store_config_set(c)?
+    }
+    // The rest as it is stored.
+    fn known_pool_get(sid: str) -> KnownPool fails { rpcbin.Fault } { DroppoolRows.known_pool_get(sid)? }
+    fn known_pool_set(data: KnownPool) -> str fails { rpcbin.Fault } { DroppoolRows.known_pool_set(data)? }
+    fn known_pool_delete(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.known_pool_delete(sid)? }
+    fn known_pool_list() -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.known_pool_list()? }
+    fn known_pool_list_full() -> std.Vec<KnownPool> fails { rpcbin.Fault } { DroppoolRows.known_pool_list_full()? }
+    fn known_pool_exists(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.known_pool_exists(sid)? }
+    fn known_pool_find(params: std.Option<KnownPoolFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.known_pool_find(params)? }
+    fn known_pool_page(req: std.Option<KnownPoolPageReq>) -> SidPage fails { rpcbin.Fault } { DroppoolRows.known_pool_page(req)? }
+    fn known_pool_page_full(req: std.Option<KnownPoolPageReq>) -> KnownPoolPageResult fails { rpcbin.Fault } { DroppoolRows.known_pool_page_full(req)? }
+    fn member_get(sid: str) -> Member fails { rpcbin.Fault } { DroppoolRows.member_get(sid)? }
+    fn member_list() -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.member_list()? }
+    fn member_list_full() -> std.Vec<Member> fails { rpcbin.Fault } { DroppoolRows.member_list_full()? }
+    fn member_exists(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.member_exists(sid)? }
+    fn member_find(params: std.Option<MemberFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.member_find(params)? }
+    fn member_page(req: std.Option<MemberPageReq>) -> SidPage fails { rpcbin.Fault } { DroppoolRows.member_page(req)? }
+    fn member_page_full(req: std.Option<MemberPageReq>) -> MemberPageResult fails { rpcbin.Fault } { DroppoolRows.member_page_full(req)? }
+    fn pool_get(sid: str) -> Pool fails { rpcbin.Fault } { DroppoolRows.pool_get(sid)? }
+    fn pool_list() -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.pool_list()? }
+    fn pool_list_full() -> std.Vec<Pool> fails { rpcbin.Fault } { DroppoolRows.pool_list_full()? }
+    fn pool_exists(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.pool_exists(sid)? }
+    fn pool_find(params: std.Option<PoolFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.pool_find(params)? }
+    fn pool_page(req: std.Option<PoolPageReq>) -> SidPage fails { rpcbin.Fault } { DroppoolRows.pool_page(req)? }
+    fn pool_page_full(req: std.Option<PoolPageReq>) -> PoolPageResult fails { rpcbin.Fault } { DroppoolRows.pool_page_full(req)? }
+    fn pool_invitation_get(sid: str) -> PoolInvitation fails { rpcbin.Fault } { DroppoolRows.pool_invitation_get(sid)? }
+    fn pool_invitation_delete(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.pool_invitation_delete(sid)? }
+    fn pool_invitation_list() -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.pool_invitation_list()? }
+    fn pool_invitation_list_full() -> std.Vec<PoolInvitation> fails { rpcbin.Fault } { DroppoolRows.pool_invitation_list_full()? }
+    fn pool_invitation_exists(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.pool_invitation_exists(sid)? }
+    fn pool_invitation_find(params: std.Option<PoolInvitationFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.pool_invitation_find(params)? }
+    fn pool_invitation_page(req: std.Option<PoolInvitationPageReq>) -> SidPage fails { rpcbin.Fault } { DroppoolRows.pool_invitation_page(req)? }
+    fn pool_invitation_page_full(req: std.Option<PoolInvitationPageReq>) -> PoolInvitationPageResult fails { rpcbin.Fault } { DroppoolRows.pool_invitation_page_full(req)? }
+    fn store_config_get(sid: str) -> StoreConfig fails { rpcbin.Fault } { DroppoolRows.store_config_get(sid)? }
+    fn store_config_delete(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.store_config_delete(sid)? }
+    fn store_config_list() -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.store_config_list()? }
+    fn store_config_list_full() -> std.Vec<StoreConfig> fails { rpcbin.Fault } { DroppoolRows.store_config_list_full()? }
+    fn store_config_exists(sid: str) -> bool fails { rpcbin.Fault } { DroppoolRows.store_config_exists(sid)? }
+    fn store_config_find(params: std.Option<StoreConfigFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DroppoolRows.store_config_find(params)? }
+    fn store_config_page(req: std.Option<StoreConfigPageReq>) -> SidPage fails { rpcbin.Fault } { DroppoolRows.store_config_page(req)? }
+    fn store_config_page_full(req: std.Option<StoreConfigPageReq>) -> StoreConfigPageResult fails { rpcbin.Fault } { DroppoolRows.store_config_page_full(req)? }
+    fn export(dir: str) -> i64 fails { rpcbin.Fault } { DroppoolRows.export(dir)? }
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } { fail by_engine("seed", "use pool_create, member_set and drop_write") }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { fail by_engine("apply", "use pool_create, member_set and drop_write") }
+    fn plan(dir: str) -> i64 fails { rpcbin.Fault } { DroppoolRows.plan(dir)? }
+}

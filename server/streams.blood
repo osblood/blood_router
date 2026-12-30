@@ -21,7 +21,12 @@ pub struct Tap { pub raw: i32, pub name: str,
     /// Turns since the server last asked for its text. It asks in each turn, so many mean that the reader never came.
     pub alone: u64 = 0,
     pub far: Option<Far> = .None,
+    /// A file whose bytes are the text.
+    pub file: Option<FilePart> = .None,
 }
+/// What is still to be given of a file.
+pub struct FilePart { pub path: str, pub at: u64, pub end: u64 }
+priv const FILE_STEP: u64 = 65536
 /// One that is over: its connection, and its service.
 @derive(std.Eq) pub struct Gone { pub id: u64, pub raw: i32, pub name: str }
 pub struct Water { pub taps: Map<u64, Tap> = Map.new(), pub fresh: Vec<u64> = [], pub left: Vec<Gone> = [] }
@@ -32,6 +37,8 @@ pub shareable service Taps {
     /// The same for a stream of another Hero.
     fn open_far(id: u64, far: Far, at: i64) -> bool
     fn far(id: u64) -> Option<Far>
+    /// A part of a file, that is read as fast as its reader takes it.
+    fn open_file(id: u64, path: str, at: u64, end: u64) -> bool
     /// Text that is a stream already.
     fn pour_raw(id: u64, bytes: Vec<u8>, at: i64)
     /// Those that are new, and those whose reader has gone, since the last time.
@@ -59,7 +66,7 @@ priv fn Water.pour(mut w: Water, id: u64, text: Vec<u8>, at: i64) {
     }
 }
 
-pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): Taps {
+pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): Taps needs { std.sys.Fs } {
     fn open(id: u64, raw: i32, name: str, at: i64, form: Option<router.aimodels.V1Stream>) -> bool {
         let good = all.with { mut w =>
             let room = w.taps.len() < MOST_TAPS
@@ -82,6 +89,13 @@ pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): T
         }
         if good { let _ = bell.try_send(true) }
         good
+    }
+    fn open_file(id: u64, path: str, at: u64, end: u64) -> bool {
+        all.with { mut w =>
+            let room = w.taps.len() < MOST_TAPS
+            if room { w.leave(id); let _ = w.taps.insert(id, Tap { raw: -1, name: "", file: .Some(FilePart { path: path.clone(), at, end }) }) }
+            room
+        }
     }
     fn far(id: u64) -> Option<Far> { all.with { mut w => match w.taps.get_view(id) { .Some(t) => t.far.clone(), .None => .None } } }
     fn pour_raw(id: u64, bytes: Vec<u8>, at: i64) { all.with { mut w => w.pour(id, bytes, at) } }
@@ -121,6 +135,15 @@ pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): T
         }
     }
     fn drink(id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        let part = all.with { mut w => match w.taps.get_view(id) { .Some(t) => t.file.clone(), .None => Option<FilePart>.None } }
+        if part is .Some(p) {
+            if p.at >= p.end { return .Done }
+            // Its length was promised: a file that ends before breaks the answer off, so that nobody takes it for whole.
+            let n = file_bytes(p.path, p.at, std.num.min(FILE_STEP, p.end - p.at), mut out)
+            if n == 0 { return .Abort }
+            all.with { mut w => let _ = w.taps.modify(id) { mut t => t.file = .Some(FilePart { path: p.path.clone(), at: p.at + n, end: p.end }) } }
+            return if p.at + n >= p.end { .Done } else { .More }
+        }
         all.with { mut w =>
             let .Some(t) = w.taps.remove(id) else { return .Done }
             let had = !t.text.is_empty()
@@ -134,6 +157,16 @@ pub layer Taps.Kept(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>): T
         let was = all.with { mut w => let had = w.taps.get_view(id) is .Some(_); w.leave(id); had }
         if was { let _ = bell.try_send(true) }
     }
+}
+
+priv fn file_bytes(path: str, at: u64, len: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return 0 }
+    // Only as much is read as there is room for, and `out` need not have any.
+    let part = std.bytes.Bytes.with_capacity(len)
+    let n = std.sys.Fs.read_at(f, at, len, mut part) ?? 0
+    std.sys.Fs.close_quiet(move f)
+    out.push_bytes(part.view_of())
+    n
 }
 
 priv fn on_one_line(x: str) -> str { x.replace("\r", " ").replace("\n", " ").replace("\0", " ") }
@@ -323,7 +356,7 @@ test "an event as text" {
     assert pairs_of("run_sid=a%20b&x&=1") == [("run_sid", "a b"), ("x", ""), ("", "1")]
 }
 
-priv fn taps_test(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>) -> bool {
+priv fn taps_test(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>) -> bool needs { std.sys.Fs } {
     provide { Taps.Kept(all, bell) } {
         let id: u64 = 7
         if !Taps.open(id, 5, "x", 0, .None) { return false }
@@ -344,7 +377,7 @@ priv fn taps_test(all: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>) -> b
 test "a stream gives what came, and then ends" {
     let all: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
-    let good = taps_test(all, bell)
+    let good = provide { std.sys.Fs.Empty } { taps_test(all, bell) }
     let _ = std.sync.Mutex.into_inner(move all)
     let _ = std.sync.Channel.into_vec(move bell)
     assert good

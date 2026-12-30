@@ -1,0 +1,98 @@
+/// The messages between the nodes of a pool, byte for byte those of hero_router: `HD`, the number of the form, the kind, and then
+/// the content as OBIN. Pieces of drops go on a topic of their own and have a fixed form.
+namespace router.droppool
+
+pub const POOL_TOPIC: str = "hero.droppool.v2"
+pub const DROP_TOPIC: str = "hero.drop"
+/// The largest message, but for the pieces.
+pub const FRAME_MOST: u64 = 1048576
+priv const FORM: u8 = 1
+
+priv const GET: u8 = 1
+priv const PIECE_IS: u8 = 2
+priv const NO_PIECE: u8 = 3
+
+pub const PUSH: u8 = 16
+pub const PULL: u8 = 17
+pub const OPS: u8 = 18
+pub const INFO: u8 = 19
+pub const INFO_REPLY: u8 = 20
+pub const INVITE: u8 = 21
+pub const EXISTS: u8 = 22
+pub const EXISTS_REPLY: u8 = 23
+pub const LOCATE: u8 = 24
+pub const LOCATE_REPLY: u8 = 25
+pub const WRITE: u8 = 26
+pub const WRITE_ACK: u8 = 27
+pub const FETCH: u8 = 28
+pub const FETCH_RESULT: u8 = 29
+pub const ADMIN: u8 = 30
+pub const ADMIN_ACK: u8 = 31
+pub const MEMBERS: u8 = 32
+pub const MEMBERS_REPLY: u8 = 33
+pub const REFUSED: u8 = 34
+pub const INVITE_REPLY: u8 = 35
+pub const DELETE: u8 = 36
+pub const DELETE_ACK: u8 = 37
+pub const DESTROY: u8 = 38
+pub const DESTROY_ACK: u8 = 39
+
+/// Why there is no piece.
+pub const NOT_HELD: u8 = 1
+pub const BUSY: u8 = 2
+pub const BAD_RANGE: u8 = 3
+
+priv fn head(kind: u8) -> Vec<u8> { [0x48u8, 0x44, FORM, kind].to_vec() }
+
+pub fn put_frame<T: store.Obin>(kind: u8, x: T) -> Vec<u8> { let out = head(kind); out.append_copy(store.row_bytes(x)); out }
+
+/// The kind of a message, and what is in it.
+pub fn cut_frame(b: Vec<u8>) -> Option<(u8, Vec<u8>)> { if b.len() < 4 || b[0] != 0x48 || b[1] != 0x44 || b[2] != FORM { .None } else { .Some((b[3], b[4..b.len()].to_vec())) } }
+
+pub fn read_frame<T: store.Obin>(body: Vec<u8>) -> Option<T> { let got: Option<T> = try { .Some(store.row_of<T>(body)?) } catch { rpcbin.Malformed { .. } => .None }; got }
+
+pub fn refusal(pool: str, code: i64, text: str) -> Vec<u8> { put_frame(REFUSED, RefusedFrame { pool: pool.clone(), code, message: text.clone() }) }
+
+priv fn put_number(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> (8 * i)) & 255).to_u8()) } }
+priv fn number_at(b: Vec<u8>, at: u64, bytes: u64) -> u64 { let n: u64 = 0; for i in 0..bytes { n = n | (b[at + i].to_u64() << (8 * i)) }; n }
+
+pub fn ask_piece(hash: str, at: u64, len: u64) -> Vec<u8> { let out = head(GET); out.append_copy(hash_bytes(hash)); put_number(mut out, at, 8); put_number(mut out, len, 4); out }
+/// The hash, where the piece begins, and how long it is.
+pub fn asked_piece(b: Vec<u8>) -> Option<(str, u64, u64)> {
+    let .Some((kind, body)) = cut_frame(b) else { return .None }
+    if kind != GET || body.len() != 36 { return .None }
+    .Some((rpcbin.hex(body[0..24].to_vec()), number_at(body, 24, 8), number_at(body, 32, 4)))
+}
+pub fn give_piece(hash: str, at: u64, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + 36)
+    out.append_copy(head(PIECE_IS))
+    out.append_copy(hash_bytes(hash))
+    put_number(mut out, at, 8)
+    out.append_copy(bytes.to_vec())
+    out
+}
+pub fn no_piece(hash: str, why: u8) -> Vec<u8> { let out = head(NO_PIECE); out.append_copy(hash_bytes(hash)); out.push(why); out }
+
+/// What came back for a piece. `No` with 0: nothing that can be read.
+pub enum Piece { Here { at: u64, bytes: Vec<u8> }, No { why: u8 } }
+pub fn got_piece(b: Vec<u8>, hash: str) -> Piece {
+    let .Some((kind, body)) = cut_frame(b) else { return .No { why: 0 } }
+    if kind == PIECE_IS && body.len() >= 32 && body[0..24].to_vec() == hash_bytes(hash) { return .Here { at: number_at(body, 24, 8), bytes: body[32..body.len()].to_vec() } }
+    if kind == NO_PIECE && body.len() == 25 { return .No { why: std.num.max(body[24], 1) } }
+    .No { why: 0 }
+}
+
+test "the messages of pools have the bytes of hero_router" {
+    let h = "07".repeat(24)
+    let ask = ask_piece(h, 8589934592, 1048576)
+    assert ask.len() == 40 && ask[0..4].to_vec() == [0x48u8, 0x44, 1, 1].to_vec() && ask[28..40].to_vec() == [0u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 16, 0].to_vec()
+    assert asked_piece(ask) == Option.Some((h.clone(), 8589934592u64, 1048576u64))
+    let .Here { at, bytes } = got_piece(give_piece(h, 5, std.bytes.of_str("abc")), h) else { assert false; return () }
+    assert at == 5 && bytes == std.bytes.of_str("abc")
+    assert got_piece(no_piece(h, BAD_RANGE), h) is .No { why: 3 } && got_piece(give_piece(h, 5, []), "00".repeat(24)) is .No { why: 0 }
+    let f = put_frame(INFO, PoolNameFrame { pool: "media" })
+    let .Some((kind, body)) = cut_frame(f) else { assert false; return () }
+    assert kind == INFO && body[0] == 0xb2 && cut_frame([88u8, 88, 1, 16].to_vec()) is .None
+    let .Some(back) = read_frame<PoolNameFrame>(body) else { assert false; return () }
+    assert back.pool == "media" && read_frame<PoolNameFrame>([0x81u8, 0xa4].to_vec()) is .None
+}

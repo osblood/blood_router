@@ -1,29 +1,258 @@
-/// What the domain `droppool` does. This file is yours: `oschema` made it once, and never writes it again.
+/// What the domain `droppool` does: pools, their members, the drops in them, and the drops that are here.
+/// Everything is asked of a node of the pool, which this Hero often is itself.
 namespace router.droppool
 
-pub layer DroppoolApi.Live: DroppoolApi {
-    fn pool_create(req: PoolCreate) -> Pool fails { rpcbin.Fault } { rpcbin.not_made("pool_create")? }
-    fn pool_introduce(req: PoolIntroduce) -> KnownPool fails { rpcbin.Fault } { rpcbin.not_made("pool_introduce")? }
-    fn pool_info(name: str) -> PoolInfo fails { rpcbin.Fault } { rpcbin.not_made("pool_info")? }
-    fn pool_destroy(pool: str) fails { rpcbin.Fault } { rpcbin.not_made("pool_destroy")? }
-    fn member_mine(pool: str) -> Roles fails { rpcbin.Fault } { rpcbin.not_made("member_mine")? }
-    fn member_view_list(pool: str) -> std.Vec<MemberView> fails { rpcbin.Fault } { rpcbin.not_made("member_view_list")? }
-    fn node_quota_set(req: NodeQuota) -> MemberView fails { rpcbin.Fault } { rpcbin.not_made("node_quota_set")? }
-    fn pool_invitation_accept(req: InvitationAccept) -> MemberView fails { rpcbin.Fault } { rpcbin.not_made("pool_invitation_accept")? }
-    fn pool_invitation_decline(pool: str) fails { rpcbin.Fault } { rpcbin.not_made("pool_invitation_decline")? }
-    fn drop_exists(req: DropRef) -> DropExists fails { rpcbin.Fault } { rpcbin.not_made("drop_exists")? }
-    fn drop_locate(req: DropRef) -> PoolDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_locate")? }
-    fn drop_write(req: DropWrite) -> DropWriteAck fails { rpcbin.Fault } { rpcbin.not_made("drop_write")? }
-    fn drop_delete(req: DropRef) fails { rpcbin.Fault } { rpcbin.not_made("drop_delete")? }
-    fn drop_get(req: DropGet) -> LocalState fails { rpcbin.Fault } { rpcbin.not_made("drop_get")? }
-    fn store_info() -> StoreInfo fails { rpcbin.Fault } { rpcbin.not_made("store_info")? }
-    fn drop_add(data: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_add")? }
-    fn drop_add_file(path: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("drop_add_file")? }
-    fn drop_read(req: DropRead) -> str fails { rpcbin.Fault } { rpcbin.not_made("drop_read")? }
-    fn drop_local(hash: str) -> LocalState fails { rpcbin.Fault } { rpcbin.not_made("drop_local")? }
-    fn local_drop_get(hash: str) -> LocalDrop fails { rpcbin.Fault } { rpcbin.not_made("local_drop_get")? }
-    fn transfer_list() -> std.Vec<Transfer> fails { rpcbin.Fault } { rpcbin.not_made("transfer_list")? }
-    fn sync_status(pool: str) -> PoolSync fails { rpcbin.Fault } { rpcbin.not_made("sync_status")? }
-    fn sync_now(req: SyncNow) -> PoolSync fails { rpcbin.Fault } { rpcbin.not_made("sync_now")? }
-    fn log_read(req: LogRead) -> OpSegment fails { rpcbin.Fault } { rpcbin.not_made("log_read")? }
+/// The most that goes in one call.
+priv const CALL_MOST: u64 = 16 * MIB
+priv const START_SECS: u64 = 120
+
+/// Waits until this Hero knows what it missed: before that it writes nothing down.
+pub fn ready() needs { Depot, router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if my_key().is_empty() { fail rpcbin.Fault { status: 1, code: -32603, text: "this router has no mycelium key" } }
+    let until = clock() + START_SECS * 1000
+    while !(held() { mut s => s.started }) && clock() < until { std.sys.Clock.sleep(std.time.Duration { ns: 100000000 }) }
+}
+
+priv fn my_view(pool: str) -> MemberView needs { Depot, std.sys.Clock } fails { rpcbin.Fault } {
+    let now = clock()
+    let all = held() { mut s => [v.clone() for v in s.views(pool, now) if v.member.key == s.me] }
+    if all.is_empty() { fail wrong(NOT_MEMBER, "not a member of `$pool`") }
+    all[0].clone()
+}
+
+priv fn invitation(pool: str) -> PoolInvitation needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for i in store.all<PoolInvitation>()? { if i.pool == pool { return i.clone() } }
+    fail wrong(-32002, "no invitation for `$pool`")
+}
+
+priv fn status(pool: str) -> PoolSync needs { Depot } fails { rpcbin.Fault } {
+    let y = held() { mut s =>
+        let .Some(p) = s.pools.get_view(pool) else { return Option<PoolSync>.None }
+        let x = p.sync.clone()
+        x.held = p.early_count().to_u32()
+        x.peers = s.peer_rows(pool)
+        Option.Some(x)
+    }
+    let .Some(x) = y else { fail wrong(NOT_POOL_NODE, "not a pool node of `$pool`") }
+    x
+}
+
+priv fn hold(h: Hold) needs { Depot } { held() { mut s => s.holds.push(h.clone()) } }
+
+pub layer DroppoolApi.Live: DroppoolApi needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn pool_create(req: PoolCreate) -> Pool fails { rpcbin.Fault } {
+        check_pool(req.name)?
+        ready()?
+        let name = req.name.clone()
+        if (held() { mut s => s.pools.contains(name) }) || known(name)? is .Some(_) { fail store.refused("a pool named `$name` is already known on this router") }
+        let copies = req.default_copies ?? 2
+        if copies < 1 || copies > 3 { fail store.refused("default_copies is 1 to 3") }
+        let most = req.max_drop_mbytes ?? 4096
+        if most == 0 { fail store.refused("max_drop_mbytes is at least 1") }
+        // That a pool of this name ended was about the old one.
+        drop_tombstone(name)?
+        let pool = Pool { name: name.clone(), founder: my_key(), disk: req.disk ?? Disk.Hdd, max_drop_mbytes: most, default_copies: copies }
+        let fx = (held() { mut s => try {
+            s.pools.insert(name.clone(), new_node(name))
+            let f = s.append(name, Op { kind: .PoolCreated, pool: .Some(pool.clone()) })?
+            let _ = s.append(name, Op { kind: .Quota, mbytes: .Some(req.quota_mbytes ?? 0) })?
+            f
+        } })?
+        after(name, fx)
+        for r in store.having<Pool>([store.word_cell("name", name)])? { return r.clone() }
+        pool
+    }
+    fn pool_introduce(req: PoolIntroduce) -> KnownPool fails { rpcbin.Fault } {
+        check_pool(req.name)?
+        let contact = check_key(req.contact)?
+        let said = std.text.trim(req.local_name ?? "").clone()
+        let local = if said.is_empty() { req.name.clone() } else { said }
+        check_pool(local)?
+        if (held() { mut s => s.pools.contains(local) }) { fail store.refused("this router is already a pool node of a pool named `$local`: introduce `${req.name}` under another local_name") }
+        let reply = request(contact, POOL_TOPIC, put_frame(INFO, PoolNameFrame { pool: req.name.clone() }), REQUEST_SECS) catch { rpcbin.Fault { text, .. } =>
+            fail wrong(UNREACHABLE, "$contact did not answer: $text. Any router serving drop pools answers, even to refuse, so it does not serve them on `$POOL_TOPIC` (an older release, or its pool engine is off), or the bus cannot reach it.") }
+        let .Some((kind, body)) = cut_frame(reply) else { fail bad_reply() }
+        if kind == REFUSED { let .Some(r) = read_frame<RefusedFrame>(body) else { fail bad_reply() }; fail wrong(r.code, r.message) }
+        if kind != INFO_REPLY { fail bad_reply() }
+        let .Some(i) = read_frame<InfoReplyFrame>(body) else { fail bad_reply() }
+        let nodes = [n.key.clone() for n in i.info.pool_nodes]
+        if nodes.is_empty() { nodes.push(contact) }
+        // Two pools can have one name: one that has no node in common with this one is another.
+        if known(local)? is .Some(k) {
+            let common = k.contacts.is_empty() || (for c in k.contacts { if nodes.contains(c) { break true } } else { false })
+            if (k.remote ?? k.name) != req.name || !common { fail store.refused("a different pool is already known here as `$local`: forget it with known_pool_delete, or pick another local_name") }
+        }
+        remember_as(local, req.name, nodes)?
+    }
+    fn pool_info(name: str) -> PoolInfo fails { rpcbin.Fault } { ask_info(name)?.info }
+    fn pool_destroy(pool: str) fails { rpcbin.Fault } {
+        check_pool(pool)?
+        ready()?
+        ask_admin(AdminFrame { pool: pool.clone(), kind: "pool_destroy" })?
+        forget_known(pool)?
+    }
+    fn member_mine(pool: str) -> Roles fails { rpcbin.Fault } { ask_info(pool)?.roles }
+    fn member_view_list(pool: str) -> std.Vec<MemberView> fails { rpcbin.Fault } {
+        let (kind, body) = ask(pool, put_frame(MEMBERS, PoolNameFrame { pool: wire_name(pool)? }), REQUEST_SECS)?
+        if kind != MEMBERS_REPLY { fail bad_reply() }
+        let .Some(r) = read_frame<MembersReplyFrame>(body) else { fail bad_reply() }
+        r.members
+    }
+    fn node_quota_set(req: NodeQuota) -> MemberView fails { rpcbin.Fault } {
+        ready()?
+        if (held() { mut s => s.ours(req.pool) is .None }) { fail wrong(NOT_POOL_NODE, "not a pool node of `${req.pool}`") }
+        write_down(req.pool, Op { kind: .Quota, mbytes: .Some(req.mbytes) })?
+        my_view(req.pool)?
+    }
+    fn pool_invitation_accept(req: InvitationAccept) -> MemberView fails { rpcbin.Fault } {
+        let pool = req.pool.clone()
+        let i = invitation(pool)?
+        if i.expires.secs < router.now() { fail store.refused("the invitation has expired: ask an admin to invite again") }
+        ready()?
+        pull_from(pool, i.r#from) catch { rpcbin.Fault { text, .. } => fail wrong(UNREACHABLE, "cannot pull `$pool` from ${i.r#from}: $text") }
+        let now = clock()
+        if !(held() { mut s => if s.table_of(pool) is .Some(t) { t.invited(s.me, now) } else { false } }) {
+            drop_pool_here(pool)
+            fail store.refused("the pool's log does not (or no longer) invite this router")
+        }
+        write_down(pool, Op { kind: .NodeJoined, mbytes: .Some(req.quota_mbytes) })?
+        let _ = store.delete<PoolInvitation>(i.sid ?? "")?
+        forget_known(pool)?
+        my_view(pool)?
+    }
+    fn pool_invitation_decline(pool: str) fails { rpcbin.Fault } {
+        let i = invitation(pool)?
+        notice(i.r#from, put_frame(INVITE_REPLY, InviteReplyFrame { pool: pool.clone() }))
+        let _ = store.delete<PoolInvitation>(i.sid ?? "")?
+    }
+    fn drop_exists(req: DropRef) -> DropExists fails { rpcbin.Fault } {
+        check_hash(req.hash)?
+        let (kind, body) = ask(req.pool, put_frame(EXISTS, HashRefFrame { pool: wire_name(req.pool)?, hash: req.hash.clone() }), REQUEST_SECS)?
+        if kind != EXISTS_REPLY { fail bad_reply() }
+        let .Some(r) = read_frame<DropExists>(body) else { fail bad_reply() }
+        r
+    }
+    fn drop_locate(req: DropRef) -> PoolDrop fails { rpcbin.Fault } { check_hash(req.hash)?; locate(req.pool, req.hash)? }
+    fn drop_write(req: DropWrite) -> DropWriteAck fails { rpcbin.Fault } {
+        check_hash(req.hash)?
+        let .Some(d) = (held() { mut s => s.complete(req.hash) }) else { fail wrong(NOT_FOUND, "the drop is not complete in this router's store: drop_add it first") }
+        ready()?
+        let wire = wire_name(req.pool)?
+        let w = WriteFrame { pool: wire.clone(), hash: req.hash.clone(), size: d.size, copies: req.copies, node: req.node.clone(), wait: req.wait }
+        // Others pull it from here: it must stay until the pool has it.
+        (held() { mut s => try { let _ = s.pin(req.hash, write_pin(wire))? } })?
+        let now = clock()
+        let keep = Hold { pool: req.pool.clone(), wire: wire.clone(), hash: req.hash.clone(), until: now + WRITE_SECS * 1000, next: now }
+        try {
+            // Our own answer to one that waits cannot come as a letter: we look at the work ourselves.
+            let own = held() { mut s => s.ours(wire) is .Some(_) && wire == req.pool }
+            let (kind, body) = (0u8, [0u8].to_vec())
+            if own {
+                let (out, id) = take_write(my_key(), w, .None)
+                while id != 0 {
+                    let done = held() { mut s => for x in s.spreads { if x.id == id { return if x.done != 0 { Option.Some(put_frame(WRITE_ACK, x.ack)) } else { Option<Vec<u8>>.None } } }; Option.Some(out.clone()) }
+                    if done is .Some(x) { out = x; break }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+                }
+                let .Some((k, b)) = cut_frame(out) else { fail bad_reply() }
+                if k == REFUSED { let .Some(r) = read_frame<RefusedFrame>(b) else { fail bad_reply() }; fail wrong(r.code, r.message) }
+                kind = k
+                body = b
+            } else { let (k, b) = ask(req.pool, put_frame(WRITE, w), if req.wait { WRITE_SECS * 2 + REQUEST_SECS } else { REQUEST_SECS })?; kind = k; body = b }
+            if kind != WRITE_ACK { fail bad_reply() }
+            let .Some(ack) = read_frame<DropWriteAck>(body) else { fail bad_reply() }
+            if ack.already { (held() { mut s => try { let _ = s.unpin(req.hash, write_pin(wire))? } })? } else { hold(keep) }
+            ack
+        } catch { rpcbin.Fault { status, code, text, data } => {
+            // Without an answer the work may have begun all the same.
+            if req.wait && code == UNREACHABLE { hold(keep) } else { (held() { mut s => try { let _ = s.unpin(req.hash, write_pin(wire))? } })? }
+            fail rpcbin.Fault { status, code, text, data }
+        } }
+    }
+    fn drop_delete(req: DropRef) fails { rpcbin.Fault } {
+        check_hash(req.hash)?
+        ready()?
+        let (kind, _) = ask(req.pool, put_frame(DELETE, HashRefFrame { pool: wire_name(req.pool)?, hash: req.hash.clone() }), REQUEST_SECS)?
+        if kind != DELETE_ACK { fail bad_reply() }
+    }
+    fn drop_get(req: DropGet) -> LocalState fails { rpcbin.Fault } { check_hash(req.hash)?; get_drop(req.pool, req.hash, std.num.max((req.timeout_secs ?? 60).to_u64(), 1))? }
+    fn store_info() -> StoreInfo fails { rpcbin.Fault } { held() { mut s => s.info() } }
+    fn drop_add(data: str) -> LocalDrop fails { rpcbin.Fault } {
+        let text = std.text.trim(data).clone()
+        if text.len() > CALL_MOST / 3 * 4 + 8 { fail wrong(TOO_LARGE, "drop_add takes at most 16 MiB; use drop_add_file") }
+        let .Some(bytes) = router.from_base64(text) else { fail store.refused("not base64") }
+        if bytes.len() > CALL_MOST { fail wrong(TOO_LARGE, "drop_add takes at most 16 MiB; use drop_add_file") }
+        let at = router.now()
+        (held() { mut s => try s.add(bytes, at) })?
+    }
+    fn drop_add_file(path: str) -> LocalDrop fails { rpcbin.Fault } { add_file(path)? }
+    fn drop_read(req: DropRead) -> str fails { rpcbin.Fault } {
+        check_hash(req.hash)?
+        if req.length.to_u64() > CALL_MOST { fail store.refused("length is at most 16 MiB") }
+        let at = router.now()
+        let found = drop_to_read(req.hash, at)
+        let .Some((file, size)) = found else { fail wrong(NOT_FOUND, "not found") }
+        if req.offset >= size { return "" }
+        let bytes = read_part(file, req.offset, std.num.min(req.length.to_u64(), size - req.offset)) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
+        router.base64(bytes)
+    }
+    fn drop_local(hash: str) -> LocalState fails { rpcbin.Fault } { check_hash(hash)?; held() { mut s => s.state_of(hash) } }
+    fn local_drop_get(hash: str) -> LocalDrop fails { rpcbin.Fault } {
+        check_hash(hash)?
+        let .Some(d) = (held() { mut s => s.complete(hash) }) else { fail wrong(NOT_FOUND, "$hash is not complete here") }
+        d
+    }
+    fn transfer_list() -> std.Vec<Transfer> fails { rpcbin.Fault } { held() { mut s => [m.t.clone() for m in s.moving.values()] } }
+    fn sync_status(pool: str) -> PoolSync fails { rpcbin.Fault } { status(pool)? }
+    fn sync_now(req: SyncNow) -> PoolSync fails { rpcbin.Fault } {
+        let _ = status(req.pool)?
+        let now = clock()
+        let peer = std.text.trim(req.peer ?? "").clone()
+        if !peer.is_empty() { peer = check_key(peer)? } else { let order = held() { mut s => s.pull_order(req.pool, now) }; if !order.is_empty() { peer = order[0].clone() } }
+        // A pool of one is the same as itself.
+        if !peer.is_empty() { pull_from(req.pool, peer) catch { rpcbin.Fault { text, .. } => fail wrong(UNREACHABLE, text) } }
+        let at = clock()
+        held() { mut s => let _ = s.pools.modify(req.pool) { mut p => p.sync.synced_at = .Some(time_of(at)) } }
+        status(req.pool)?
+    }
+    fn log_read(req: LogRead) -> OpSegment fails { rpcbin.Fault } {
+        let _ = status(req.pool)?
+        let path = held() { mut s => s.pool_path(req.pool) }
+        let (ops, _) = read_log(path, req.origin, std.num.max(req.from_seq, 1), 18446744073709551615, SEGMENT)?
+        segment_of(req.pool, req.origin, ops)
+    }
+}
+
+/// A file of this machine as a drop: a copy of it, that gets its name when its hash is known.
+priv fn add_file(from: str) -> LocalDrop needs { Depot, sql.Db, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let st = std.sys.Fs.stat(from) catch { std.sys.IoError { kind, .. } => fail store.refused("$from: ${kind.message()}") }
+    if st.kind != .File { fail store.refused("$from is not a file") }
+    let hash = hash_file(from) catch { std.sys.IoError { kind, .. } => fail store.refused("$from: ${kind.message()}") }
+    let at = router.now()
+    let (here, path) = (held() { mut s => try {
+        if s.complete(hash) is .Some(d) { s.touch(hash, at); (Option.Some(d), "") } else { s.make_room(st.len)?; (Option<LocalDrop>.None, s.partial(.Cache, hash)) }
+    } })?
+    if here is .Some(d) { return d }
+    let size = try { drop_file(path); let _ = std.sys.Fs.copy_file_with(from, path, std.sys.CopyOptions {})?; size_at(path) } catch { std.sys.IoError { kind, .. } => { drop_file(path); fail store.refused("$from: ${kind.message()}") } }
+    // It may have been written to in the meantime.
+    let same = try { hash_file(path)? == hash } catch { std.sys.IoError { .. } => false }
+    if !same { drop_file(path); fail store.refused("$from changed while it was read") }
+    (held() { mut s => try s.finish(.Cache, hash, size, at) })?
+}
+priv fn hash_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Read)?
+    let d = Digest {}
+    let r = try {
+        let at: u64 = 0
+        loop {
+            let b = std.bytes.Bytes.with_capacity(MIB)
+            let n = std.sys.Fs.read_at(f, at, MIB, mut b)?
+            if n == 0 { break }
+            d.add(b.view_of())
+            at += n
+        }
+    }
+    std.sys.Fs.close_quiet(move f)
+    r?
+    d.name()
 }

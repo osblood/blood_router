@@ -1,0 +1,125 @@
+/// Pools of drops. A drop is a file with the BLAKE3 of its bytes as its name; a pool is a number of Heroes that keep drops for
+/// each other. Here are the names, the numbers and the errors that all parts of it share, as `droppool/mod.rs` of hero_router.
+namespace router.droppool
+
+pub const UNKNOWN_POOL: i64 = -32040
+pub const NOT_MEMBER: i64 = -32041
+pub const NOT_FOUND: i64 = -32042
+pub const HASH_MISMATCH: i64 = -32043
+pub const STORE_FULL: i64 = -32044
+pub const NO_POOL_NODE: i64 = -32045
+pub const TOO_LARGE: i64 = -32046
+pub const UNREACHABLE: i64 = -32047
+pub const NOT_POOL_NODE: i64 = -32048
+pub const POOL_DESTROYED: i64 = -32049
+
+pub const MIB: u64 = 1048576
+/// A drop goes over the network in pieces of this size, so many at once.
+pub const PIECE: u64 = 1048576
+pub const IN_FLIGHT: u64 = 4
+/// So many drops are pulled at once, and so many of them for the pool: the rest is for this Hero itself.
+pub const PULLERS: u64 = 3
+pub const ORDERS_MOST: u64 = 2
+/// How long an order of another Hero waits for its turn before it hears that we are busy, in ms.
+pub const ORDER_WAIT_MS: u64 = 15000
+pub const PIECE_SECS: u64 = 60
+/// A Hero heard of in this time is there, and one not heard of in the other is gone, in ms.
+pub const SEEN_MS: u64 = 600000
+pub const GONE_MS: u64 = 604800000
+pub const WRITE_SECS: u64 = 3600
+pub const REQUEST_SECS: u64 = 30
+pub const DESTROY_TELL_SECS: u64 = 10
+pub const DESTROY_SECS: u64 = 60
+/// Changes that came too early and wait for those before them.
+pub const HELD_MOST: u64 = 10000
+
+pub fn wrong(code: i64, text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code, text: text.clone() } }
+
+/// The time in ms.
+pub fn clock() -> u64 needs { std.sys.Clock } { std.num.max(router.signing.clock_ms(), 0).to_u64() }
+pub fn time_of(ms: u64) -> rpcbin.Time { rpcbin.Time { secs: (ms / 1000).to_i64() } }
+pub fn some_time(ms: Option<u64>) -> Option<rpcbin.Time> { match ms { .Some(x) => .Some(time_of(x)), .None => .None } }
+
+pub fn is_pool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for b in std.bytes.of_str(name) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false } }
+    true
+}
+pub fn check_pool(name: str) fails { rpcbin.Fault } { if !is_pool_name(name) { fail store.refused("a pool name is 1 to 64 lowercase letters, digits and `_`: `$name`") } }
+
+pub fn is_hash(x: str) -> bool {
+    if x.len() != 48 { return false }
+    for b in std.bytes.of_str(x) { if !((b >= 'a' && b <= 'f') || (b >= '0' && b <= '9')) { return false } }
+    true
+}
+pub fn check_hash(x: str) fails { rpcbin.Fault } { if !is_hash(x) { fail store.refused("a drop hash is 48 lowercase hex characters: `$x`") } }
+/// The 24 bytes of a hash.
+pub fn hash_bytes(x: str) -> Vec<u8> { router.from_hex(x) ?? Vec.filled(24, 0u8) }
+
+pub fn check_key(key: str) -> str fails { rpcbin.Fault } { if router.hex_key(std.text.trim(key), 64) is .Some(k) { k } else { fail store.refused("a router key is 64 hex characters: `$key`") } }
+
+/// The BLAKE3 of something that comes in parts. The standard library does it for what is in memory at once; its pieces are used
+/// here for blocks of 1 MiB, each a whole branch of the tree.
+pub struct Digest { priv tops: Vec<[u32; 8]> = [], priv blocks: u64 = 0, priv last: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv const BLOCK: u64 = 1048576
+priv const CHUNK: u64 = 1024
+
+priv fn Digest.close_block(mut d: Digest) {
+    let cv = std.hash.blake3_subtree_cv(d.last.view_of(), d.blocks * (BLOCK / CHUNK))
+    d.blocks += 1
+    let n = d.blocks
+    while n % 2 == 0 {
+        if d.tops.try_pop() is .Some(left) { cv = std.hash.blake3_parent_cv(left, cv) }
+        n = n / 2
+    }
+    d.tops.push(cv)
+    d.last.clear()
+}
+
+pub fn Digest.add(mut d: Digest, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        // The last block is another branch than the others, so a full one waits until something follows.
+        if d.last.len() == BLOCK { d.close_block() }
+        let n = std.num.min(BLOCK - d.last.len(), bytes.len() - at)
+        d.last.push_bytes(bytes[at..at + n])
+        at += n
+    }
+}
+
+priv fn branch(bytes: [u8], counter: u64) -> [u32; 8] {
+    if bytes.len() <= CHUNK { return std.hash.blake3_chunk_cv(bytes, counter) }
+    let left = CHUNK
+    while left * 2 < bytes.len() { left *= 2 }
+    std.hash.blake3_parent_cv(std.hash.blake3_subtree_cv(bytes[0..left], counter), branch(bytes[left..bytes.len()], counter + left / CHUNK))
+}
+
+/// The name of a drop: the first 24 bytes, as hex.
+pub fn Digest.name(d: Digest) -> str {
+    if d.blocks == 0 { return rpcbin.hex(std.hash.blake3(d.last.view_of())[0..24].to_vec()) }
+    let cv = branch(d.last.view_of(), d.blocks * (BLOCK / CHUNK))
+    let i = d.tops.len() - 1
+    while i > 0 { cv = std.hash.blake3_parent_cv(d.tops[i], cv); i -= 1 }
+    rpcbin.hex(std.hash.blake3_parent_root(d.tops[0], cv)[0..24].to_vec())
+}
+
+pub fn name_of(bytes: [u8]) -> str { rpcbin.hex(std.hash.blake3(bytes)[0..24].to_vec()) }
+
+test "a drop that comes in parts has the name of the whole" {
+    let all: Vec<u8> = Vec.with_capacity(3 * MIB + 5000)
+    for i in 0..3 * MIB + 5000 { all.push(((i * 31 + i / 251) % 256).to_u8()) }
+    for size in [0u64, 1, 1024, 1025, 5000, MIB - 1, MIB, MIB + 1, 2 * MIB, 2 * MIB + 3000, 3 * MIB, 3 * MIB + 5000] {
+        let d = Digest {}
+        let at: u64 = 0
+        while at < size { let n = std.num.min(size - at, 700001); d.add(all[at..at + n]); at += n }
+        assert d.name() == name_of(all[0..size])
+    }
+    assert name_of([]) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7"
+}
+
+test "names of pools, drops and Heroes" {
+    assert is_pool_name("hero_builds2") && !is_pool_name("") && !is_pool_name("Hero") && !is_pool_name("a-b") && !is_pool_name("../x") && !is_pool_name("a".repeat(65))
+    assert is_hash("ab".repeat(24)) && !is_hash("AB".repeat(24)) && !is_hash("ab")
+    assert hash_bytes("ab".repeat(24)).len() == 24
+}

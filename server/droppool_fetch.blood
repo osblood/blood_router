@@ -1,0 +1,517 @@
+/// Drops on their way: pulled in pieces from another Hero, checked by their hash, and given to others. And all that the pools do
+/// by themselves. As `transfer.rs`, `spread.rs` and the loops of `sync.rs` of hero_router.
+namespace router.droppool
+
+/// Tasks for what takes long, and for the letters on each of the two topics.
+pub const JOB_HANDS: u64 = 3
+pub const READERS: u64 = 2
+priv const HOLD_LETTER_SECS: u64 = 20
+priv const TURN_NS: u64 = 200000000
+
+// Giving pieces away.
+
+/// A piece of a drop that is held for a pool, or that is being written to one. What this Hero only has because somebody here read
+/// it is not told to others.
+pub fn serve_piece(from: str, frame: Vec<u8>) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some((hash, at, len)) = asked_piece(frame) else { return no_piece("00".repeat(24), BAD_RANGE) }
+    if len > PIECE { return no_piece(hash, BAD_RANGE) }
+    let now = clock()
+    let found = held() { mut s =>
+        if from != s.me { s.seen.insert(from.clone(), now) }
+        let .Some(d) = s.complete(hash) else { return Option<(str, u64)>.None }
+        if d.pins.is_empty() { return Option<(str, u64)>.None }
+        Option<(str, u64)>.Some((s.file(d.disk, hash), d.size))
+    }
+    let .Some((path, size)) = found else { return no_piece(hash, NOT_HELD) }
+    if at > size { return no_piece(hash, BAD_RANGE) }
+    let bytes = read_part(path, at, std.num.min(len, size - at)) catch { std.sys.IoError { .. } => return no_piece(hash, NOT_HELD) }
+    let n = bytes.len()
+    held() { mut s => s.count_out(hash, from, size, n, now) }
+    give_piece(hash, at, bytes)
+}
+
+/// Bytes of a file; fewer when it ends before.
+pub fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Read)?
+    let into = std.bytes.Bytes.with_capacity(len)
+    let r = try { while into.len() < len { if std.sys.Fs.read_at(f, at + into.len(), len - into.len(), mut into)? == 0 { break } } }
+    std.sys.Fs.close_quiet(move f)
+    r?
+    into.into_vec()
+}
+
+priv fn rate(done: u64, ms: u64) -> u64 { if ms < 250 { 0 } else { done * 1000 / ms } }
+
+priv fn State.count_out(mut s: State, hash: str, to: str, size: u64, n: u64, now: u64) {
+    s.moving.retain() { _, m => m.t.direction != .Out || now < m.from_ms + 60000 || m.t.done < m.t.size }
+    let mark = "out/$hash/$to"
+    let m = s.moving.remove(mark) ?? Moving { t: Transfer { hash: hash.clone(), peer: to.clone(), direction: .Out, size, started: time_of(now) }, from_ms: now }
+    // Pieces go side by side, so what counts is how many bytes went.
+    m.t.done = std.num.min(m.t.done + n, size)
+    m.t.rate_bps = rate(m.t.done, now - std.num.min(m.from_ms, now))
+    if m.t.done < size { s.moving.insert(mark, m) }
+}
+
+// Pulling.
+
+/// What came of a piece: its bytes, or what is wrong.
+priv struct Got { priv at: u64, priv bytes: Vec<u8> = [], priv bad: str = "", priv gone: bool = false }
+
+priv fn fetch_piece(from: str, hash: str, at: u64, len: u64) -> Got needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let busy: u64 = 0
+    let tries: u64 = 0
+    while tries < 2 {
+        let reply = request(from, DROP_TOPIC, ask_piece(hash, at, len), PIECE_SECS) catch { rpcbin.Fault { text, .. } => { tries += 1; if tries >= 2 { return Got { at, bad: text } }; continue } }
+        match got_piece(reply, hash) {
+            .Here { at: a, bytes } => if a == at && bytes.len() == len { return Got { at, bytes: bytes.clone() } },
+            .No { why } => {
+                if why == NOT_HELD { return Got { at, bad: "not held", gone: true } }
+                // It gives to too many at once: that is no failure, but does not last forever either.
+                if why == BUSY && busy < 30 { busy += 1; std.sys.Clock.sleep(std.time.Duration { ns: 500000000 }); continue }
+            },
+        }
+        tries += 1
+    }
+    Got { at, bad: "bad piece" }
+}
+
+priv fn piece_hand(from: str, hash: str, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let (at, len) = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+            let _ = gots.send(fetch_piece(from, hash, at, len))
+        }
+    }
+}
+
+@derive(Copy) priv struct Mismatch {}
+
+
+/// Pulls a drop from one Hero into its partial file. What is there of it is kept.
+priv fn pull_pieces(p: Pull, from: str, path: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Mismatch, rpcbin.Fault } {
+    let f = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
+    let r = try pull_into(p, from, f)
+    std.sys.Fs.close_quiet(move f)
+    if r? != p.hash { fail Mismatch {} }
+}
+
+priv fn pull_into(p: Pull, from: str, f: std.os.Fd) -> str needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let d = Digest {}
+    let have: u64 = 0
+    try {
+        have = std.sys.Fs.size(f)?
+        if have > p.size { std.sys.Fs.truncate(f, 0)?; have = 0 }
+        let at: u64 = 0
+        while at < have {
+            let b = std.bytes.Bytes.with_capacity(MIB)
+            let n = std.sys.Fs.read_at(f, at, std.num.min(MIB, have - at), mut b)?
+            if n == 0 { have = at; break }
+            d.add(b.view_of())
+            at += n
+        }
+    } catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
+    if have < p.size {
+        let asks: std.sync.Channel<(u64, u64)> = std.sync.Channel.unbounded()
+        let gots: std.sync.Channel<Got> = std.sync.Channel.unbounded()
+        let r = try pull_with(p, from, f, mut d, have, asks, gots)
+        let _ = std.sync.Channel.into_vec(move asks)
+        let _ = std.sync.Channel.into_vec(move gots)
+        r?
+    }
+    std.sys.Fs.sync(f, .Stable) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
+    d.name()
+}
+
+priv fn pull_with(p: Pull, from: str, f: std.os.Fd, mut d: Digest, have: u64, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    scope {
+        let hands = [fork { piece_hand(from, p.hash, asks, gots) } for _ in 0..IN_FLIGHT]
+        let r = try gather(p, from, f, mut d, have, asks, gots)
+        asks.close()
+        for h in move hands { std.tasks.Task.cancel(move h) }
+        r?
+    }
+}
+
+/// Asks for the pieces, some at once, and writes them in their order.
+priv fn gather(p: Pull, from: str, f: std.os.Fd, mut d: Digest, have_: u64, asks: std.sync.Channel<(u64, u64)>, gots: std.sync.Channel<Got>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let have = have_
+    let next = have
+    let flying: u64 = 0
+    let failed: u64 = 0
+    let early: Map<u64, Vec<u8>> = Map.new()
+    let marks: Vec<(u64, u64)> = [(clock(), have)]
+    while have < p.size {
+        while flying < IN_FLIGHT && next < p.size && next < have + 2 * IN_FLIGHT * PIECE { let n = std.num.min(PIECE, p.size - next); let _ = asks.send((next, n)); next += n; flying += 1 }
+        let g = gots.recv() catch { std.sync.ChannelClosed { .. } => fail wrong(UNREACHABLE, "the pull was stopped") }
+        flying -= 1
+        if !g.bad.is_empty() {
+            failed += 1
+            if failed >= 2 || g.gone { fail wrong(UNREACHABLE, "$from: ${g.bad}") }
+            let _ = asks.send((g.at, std.num.min(PIECE, p.size - g.at)))
+            flying += 1
+            continue
+        }
+        early.insert(g.at, g.bytes.clone())
+        while early.remove(have) is .Some(b) {
+            d.add(b)
+            put_at(f, have, b) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: kind.message() } }
+            have += b.len()
+        }
+        let now = clock()
+        marks.push((now, have))
+        // The speed of the last ten seconds.
+        let old: u64 = 0
+        while old + 2 < marks.len() && now > marks[old].0 + 10000 { old += 1 }
+        if old > 0 { marks = marks[old..marks.len()].to_vec() }
+        let speed = rate(have - marks[0].1, now - std.num.min(now, marks[0].0))
+        held() { mut s => let _ = s.moving.modify("in/${p.hash}") { mut m => m.t.done = have; m.t.rate_bps = speed } }
+    }
+}
+priv fn put_at(f: std.os.Fd, at: u64, b: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { let n: u64 = 0; while n < b.len() { n += std.sys.Fs.write_at(f, at + n, b[n..b.len()])? } }
+
+/// Gets a drop, from the first of its sources that gives it whole.
+priv fn fetch_now(p: Pull) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if (held() { mut s => s.complete(p.hash) is .Some(_) }) { return () }
+    if p.kind == .Cache { (held() { mut s => try s.make_room(p.size) })? }
+    let (me, path) = held() { mut s => (s.me.clone(), s.partial(p.kind, p.hash)) }
+    let last = wrong(UNREACHABLE, "no source")
+    for from in p.sources {
+        if from == me { continue }
+        let now = clock()
+        held() { mut s => s.moving.insert("in/${p.hash}", Moving { t: Transfer { hash: p.hash.clone(), pool: p.pool.clone(), peer: from.clone(), direction: .In, size: p.size, started: time_of(now) }, from_ms: now }) }
+        let good = try { pull_pieces(p, from, path)?; true } catch {
+            Mismatch { .. } => { drop_file(path); last = wrong(HASH_MISMATCH, "hash mismatch from $from"); false },
+            rpcbin.Fault { status, code, text, data } => { last = rpcbin.Fault { status, code, text, data }; false },
+        }
+        if good {
+            let secs = router.now()
+            let r = held() { mut s => let _ = s.moving.remove("in/${p.hash}"); try { let _ = s.finish(p.kind, p.hash, p.size, secs)? } }
+            r?
+            return ()
+        }
+        note("${p.hash} did not come from $from: ${last.text}")
+    }
+    held() { mut s => let _ = s.moving.remove("in/${p.hash}") }
+    fail last
+}
+
+/// A drop came for a pool: it is held for it, and the others are told where it is.
+priv fn store_for_pool(f: FetchFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let new = (held() { mut s => try {
+        let .Some(t) = s.ours(f.pool) else { fail wrong(NOT_POOL_NODE, "not a pool node") }
+        let _ = s.pin(f.hash, node_pin(f.pool))?
+        // A place from before the drop was deleted does not count any more.
+        let deleted = t.deleted.lookup(f.hash)
+        let d: Option<PoolDrop> = if s.pools.get_view(f.pool) is .Some(p) { p.drops.lookup(f.hash) } else { .None }
+        let there = if d is .Some(x) { for h in x.holders { if h.node == s.me && (if deleted is .Some(at) { stored_after(h, at) } else { true }) { break true } } else { false } } else { false }
+        !there
+    } })?
+    if new { write_down(f.pool, Op { kind: .Located, hash: .Some(f.hash.clone()), size: .Some(f.size), copies: .Some(f.copies) })? }
+}
+
+/// The next one whose turn it is.
+pub fn State.pick(mut s: State) -> Option<Pull> {
+    let orders: u64 = 0
+    for x in s.pulling { if x.order is .Some(_) { orders += 1 } }
+    for i in 0..s.pulls.len() {
+        let hash = s.pulls[i].hash.clone()
+        if (s.pulls[i].order is .Some(_) && orders >= ORDERS_MOST) || (for x in s.pulling { if x.hash == hash { break true } } else { false }) { continue }
+        let .Some(p) = s.pulls.try_remove(i) else { return .None }
+        s.pulling.push(p.clone())
+        return .Some(p)
+    }
+    .None
+}
+
+pub fn result_frame(f: FetchFrame, bad: Option<str>) -> Vec<u8> { put_frame(FETCH_RESULT, FetchResultFrame { pool: f.pool.clone(), hash: f.hash.clone(), ok: bad is .None, error: bad.clone() }) }
+
+/// Pulls one drop after the other, until its task is cancelled.
+pub fn puller() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let .Some(p) = (held() { mut s => s.pick() }) else { Depot.wait_pull(); continue }
+            let bad: Option<str> = try { fetch_now(p)?; if p.order is .Some(o) { store_for_pool(o.frame)? }; .None } catch { rpcbin.Fault { code, text, .. } => .Some(if code == STORE_FULL { "store full" } else { text }) }
+            let now = clock()
+            held() { mut s =>
+                s.pulling = [x.clone() for x in s.pulling if x.hash != p.hash]
+                if p.ask != 0 { s.answers.insert(p.ask, (now, (bad ?? "").clone())) }
+            }
+            if p.order is .Some(o) { notice(o.by, result_frame(o.frame, bad)) }
+            // One with the same hash, or another order, may go on now.
+            Depot.ring()
+        }
+    }
+}
+
+/// Gets a drop of a pool into the cache. What is not done in time goes on.
+pub fn get_drop(pool: str, hash: str, secs: u64) -> LocalState needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let at = router.now()
+    if (held() { mut s => let here = s.complete(hash) is .Some(_); if here { s.touch(hash, at) }; here }) { return .Complete }
+    let d = locate(pool, hash)?
+    let name = wire_name(pool)?
+    let from = clock()
+    let id = held() { mut s =>
+        for x in s.pulls { if x.hash == hash && x.ask != 0 { return x.ask } }
+        for x in s.pulling { if x.hash == hash && x.ask != 0 { return x.ask } }
+        let n = s.next()
+        s.pulls.push(Pull { hash: hash.clone(), size: d.size, sources: [h.node.clone() for h in d.holders], kind: .Cache, pool: .Some(name.clone()), ask: n, at: from })
+        n
+    }
+    Depot.ring()
+    loop {
+        if (held() { mut s => s.answers.lookup(id) }) is .Some((_, bad)) {
+            if bad.is_empty() { return .Complete }
+            fail wrong(if bad == "store full" { STORE_FULL } else if bad == "hash mismatch" { HASH_MISMATCH } else { UNREACHABLE }, bad)
+        }
+        if clock() >= from + secs * 1000 { return .Partial }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+    }
+}
+
+priv fn mb(n: u64, digits: u64) -> str { let p: u64 = if digits == 1 { 10 } else { 100 }; let x = (n * p + 500000) / 1000000; let rest = "${x % p}"; "${x / p}.${"0".repeat(digits - rest.len())}$rest" }
+
+/// What is being done for a drop, for who waits for it; and how many bytes of how many are there.
+pub fn State.progress(s: State, hash: str, now: u64) -> (str, Option<(u64, u64)>) {
+    if s.moving.get_view("in/$hash") is .Some(m) {
+        let part = if m.t.size > 0 { (m.t.done * 100 + m.t.size / 2) / m.t.size } else { 0 }
+        let speed = if m.t.rate_bps > 0 { " at ${mb(m.t.rate_bps, 2)} MB/s" } else { "" }
+        return ("pulling ${mb(m.t.done, 1)} of ${mb(m.t.size, 1)} MB ($part%) from ${m.t.peer[0..std.num.min(12, m.t.peer.len())]}$speed, ${(now - std.num.min(now, m.from_ms)) / 1000} s in", .Some((m.t.done, m.t.size)))
+    }
+    let busy = ["${m.t.hash[0..12]} ${if m.t.size > 0 { m.t.done * 100 / m.t.size } else { 0 }}%" for m in s.moving.values() if m.t.direction == .In]
+    if busy.is_empty() { ("starting the pull", .None) } else { ("queued: waiting for a pull slot (${busy.len()} of $PULLERS in use: ${std.text.join(busy, ", ")})", .None) }
+}
+
+// What happens by itself.
+
+priv fn letters_on(topic: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            if my_key().is_empty() { if until.wait_timeout(2000000000) { break }; continue }
+            let got = router.next_letter(topic, HOLD_LETTER_SECS) catch { router.Lost { .. } => { if until.wait_timeout(2000000000) { break }; continue } }
+            let .Some(l) = got else { continue }
+            let back = Back { id: l.id.clone(), ip: l.ip.clone() }
+            if topic == POOL_TOPIC { take_letter(l.from, l.payload, back) } else { send_back(back, serve_piece(l.from, l.payload)) }
+        }
+    }
+}
+
+/// The start: first learn what was missed, then answer those that want us to write something down.
+priv fn begin() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    for pool in (held() { mut s => s.pools.keys() }) {
+        try { (held() { mut s => try s.place(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+        let order = held() { mut s => s.pull_order(pool, now) }
+        for i in 0..std.num.min(3, order.len()) {
+            let good = try { pull_from(pool, order[i])?; true } catch { rpcbin.Fault { code, .. } => { if code == POOL_DESTROYED { ended_by_peer(pool, order[i]) }; false } }
+            if good || !(held() { mut s => s.pools.contains(pool) }) { break }
+        }
+        check_files(pool)
+        try { (held() { mut s => try s.mirror(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+    }
+    held() { mut s =>
+        s.started = true
+        for d in s.local.values() { for p in d.pins { if p.starts_with("write:") { let pool = p[6..p.len()].clone(); s.holds.push(Hold { pool: pool.clone(), wire: pool, hash: d.hash.clone(), until: now + WRITE_SECS * 1000, next: now }) } } }
+        for j in std.mem.take(mut s.early_letters) { s.add_job(j) }
+    }
+    Depot.ring()
+}
+
+/// Says of each drop that should be here and is not, that it is not.
+priv fn check_files(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let r = held() { mut s => try {
+        let mine: Vec<str> = if s.pools.get_view(pool) is .Some(p) { [d.hash.clone() for d in p.drops.values() if (for h in d.holders { if h.node == s.me { break true } } else { false })] } else { [] }
+        for h in mine { if s.complete(h) is .None { let _ = s.append(pool, Op { kind: .Unlocated, hash: .Some(h.clone()) })? } }
+    } }
+    try { r? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+}
+
+/// A node that lost its data gets it back from another one that wrote to it.
+priv fn recover(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let good = try { pull_from(pool, peer)?; held() { mut s => s.ours(pool) is .Some(_) } } catch { rpcbin.Fault { .. } => false }
+    if good {
+        note("`$pool`: this Hero is a node of it and had lost it: it is back")
+        try { (held() { mut s => try { s.place(pool)?; s.mirror(pool)? } })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+        check_files(pool)
+    } else { drop_pool_here(pool) }
+    held() { mut s => s.recovering = [p.clone() for p in s.recovering if p != pool] }
+}
+
+/// Orders the copies that are missing. Only one node does it: the first by key of those that are there.
+priv fn repair(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let (open, sends) = held() { mut s =>
+        let open: Vec<(str, str)> = []
+        let sends: Vec<(str, Vec<u8>)> = []
+        let .Some(t) = s.ours(pool) else { return (open, sends) }
+        if !(for k in t.nodes() { if s.seen_within(k, SEEN_MS, now) { break k == s.me } } else { false }) { return (open, sends) }
+        // Who was invited may have been away.
+        for (k, m) in t.members.entries() { if m.is_invited() && m.invited_until > now { open.push((k.clone(), m.invited_by.clone())) } }
+        let drops: Vec<PoolDrop> = if s.pools.get_view(pool) is .Some(p) { p.drops.values() } else { [] }
+        for d in drops {
+            if sends.len() > 1000 { break }
+            if is_deleted(t.deleted, d) { continue }
+            let live = [h.node.clone() for h in d.holders if t.active(h.node) && s.seen_within(h.node, GONE_MS, now)]
+            if live.is_empty() || live.len() >= d.copies.to_u64() { continue }
+            if (for k in t.nodes() { if s.orders.contains(order_mark(pool, d.hash, k)) { break true } } else { false }) { continue }
+            for node in s.choose(pool, d.size, d.copies.to_u64() - live.len(), [h.node.clone() for h in d.holders], now) { let f = s.order(PoolDrop { pool: pool.clone(), ..d.clone() }, node, live, now); sends.push((node.clone(), f)) }
+        }
+        (open, sends)
+    }
+    for (k, by) in open { send_invite(pool, k, by) }
+    for (to, f) in sends { notice(to, f) }
+}
+
+/// Removes our copies of what was deleted some time ago.
+priv fn State.delete_old(mut s: State, pool: str, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(t) = s.ours(pool) else { return () }
+    for (hash, at) in t.deleted.entries() {
+        if at + s.timers.delete_delay_secs * 1000 > now { continue }
+        let d: Option<PoolDrop> = if s.pools.get_view(pool) is .Some(p) { p.drops.lookup(hash) } else { .None }
+        let .Some(x) = d else { continue }
+        if !(for h in x.holders { if h.node == s.me && !stored_after(h, at) { break true } } else { false }) { continue }
+        let _ = s.append(pool, Op { kind: .Unlocated, hash: .Some(hash.clone()) })?
+        if s.local.contains(hash) { if s.unpin(hash, node_pin(pool))?.is_empty() { s.forget(hash)? } }
+    }
+}
+
+/// Whether the pool has the drop that this Hero wrote to it, so that it need not be kept here any more.
+priv fn look_after(h: Hold) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let there = try { let d = locate(h.pool, h.hash)?; d.holders.len() >= std.num.max(d.copies.to_u64(), 1) } catch { rpcbin.Fault { .. } => false }
+    let now = clock()
+    let r = held() { mut s => try {
+        if there || now >= h.until {
+            s.holds = [x.clone() for x in s.holds if x.hash != h.hash || x.wire != h.wire]
+            let _ = s.unpin(h.hash, write_pin(h.wire))?
+        } else { for i in 0..s.holds.len() { if s.holds[i].hash == h.hash && s.holds[i].wire == h.wire { s.holds[i].next = now + 5000 } } }
+    } }
+    try { r? } catch { rpcbin.Fault { text, .. } => note(text) }
+}
+
+/// Who gets changes: the other nodes, and one that just stopped being a node, so that it knows.
+priv fn State.hearers(s: State, pool: str, ops: Vec<Op>) -> Vec<str> {
+    let to = s.others(pool)
+    let .Some(p) = s.pools.get_view(pool) else { return to }
+    for op in ops {
+        let key = op.key ?? ""
+        if op.kind != .RoleSet || key == s.me || to.contains(key) || (op.roles ?? Roles {}).pool_node { continue }
+        if (for x in p.said { if x.origin == key && x.op.kind == .NodeJoined { break true } } else { false }) { to.push(key.clone()) }
+    }
+    to
+}
+
+priv fn do_job(j: Job) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    match j {
+        .Begin => begin(),
+        .Pull { pool, peer } => pull_quietly(pool, peer),
+        .Recover { pool, peer } => recover(pool, peer),
+        .Push { pool, ops } => {
+            let (to, me, vector) = held() { mut s => (s.hearers(pool, ops), s.me.clone(), if s.pools.get_view(pool) is .Some(p) { p.sync.vector.clone() } else { [] }) }
+            if to.is_empty() { return () }
+            for f in push_frames(pool, me, ops, vector) { for k in to { notice(k, f) } }
+        },
+        .Repair { pool } => repair(pool),
+        .Sweep => { let now = clock(); try { (held() { mut s => try s.sweep(now) })? } catch { rpcbin.Fault { text, .. } => note(text) } },
+        .Look { hold } => look_after(hold),
+        .Probe { spread, pool, node } => {
+            // The one that pulls first is gone: the next one begins.
+            let gone = try { let _ = request(node, POOL_TOPIC, put_frame(INFO, PoolNameFrame { pool: pool.clone() }), REQUEST_SECS)?; false } catch { rpcbin.Fault { .. } => true }
+            if gone { held() { mut s => for i in 0..s.spreads.len() { if s.spreads[i].id == spread { s.spreads[i].one_more = true } } } }
+        },
+        .Letter { from_, body, back } => give_answer(from_, body, back),
+    }
+}
+
+priv fn work() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let .Some(j) = (held() { mut s => s.jobs.try_remove(0) }) else { Depot.wait_job(); continue }
+            do_job(j)
+        }
+    }
+}
+
+priv fn State.due(mut s: State, what: str, secs: u64, now: u64) -> bool {
+    let .Some(at) = s.done_at.lookup(what) else { s.done_at.insert(what.clone(), now); return false }
+    if now < at + std.num.max(secs, 1) * 1000 { return false }
+    s.done_at.insert(what.clone(), now)
+    true
+}
+
+priv struct Turn { priv sends: Vec<(str, Vec<u8>)> = [], priv replies: Vec<(Back, Vec<u8>)> = [], priv work: bool = false }
+
+/// What is to be done now. Called a few times each second.
+priv fn State.turn(mut s: State, now: u64) -> Turn needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let out = Turn {}
+    let before = s.jobs.len()
+    // Orders that waited too long for their turn: another node may have time.
+    let left: Vec<Pull> = []
+    for p in std.mem.take(mut s.pulls) {
+        if p.order is .Some(o) { if now > p.at + ORDER_WAIT_MS && !(for x in s.pulling { if x.hash == p.hash { break true } } else { false }) { out.sends.push((o.by.clone(), result_frame(o.frame, .Some("busy: all fetch slots in use")))); continue } }
+        left.push(p.clone())
+    }
+    s.pulls = left
+    let spreads: Vec<Spread> = []
+    for old in std.mem.take(mut s.spreads) {
+        let x = old.clone()
+        out.sends.append_move(s.step(mut x, now))
+        if x.done == 0 && x.holders.is_empty() && !x.waiting.is_empty() && !x.running.is_empty() && now > x.probed + 30000 { x.probed = now; s.add_job(.Probe { spread: x.id, pool: x.drop.pool.clone(), node: x.running[x.running.len() - 1].0.clone() }) }
+        if x.done != 0 { if x.reply is .Some(b) { out.replies.push((b.clone(), put_frame(WRITE_ACK, x.ack))); x.reply = .None } }
+        if x.done == 0 || now < x.done + 60000 { spreads.push(x) }
+    }
+    s.spreads = spreads
+    s.orders.retain() { _, until => until > now }
+    s.answers.retain() { _, a => now < a.0 + 600000 }
+    for (pool, ops) in std.mem.take(mut s.out).entries() { s.add_job(.Push { pool: pool.clone(), ops: ops.clone() }) }
+    if s.due("touch", 60, now) { for h in std.mem.take(mut s.read).keys() { if s.local.lookup(h) is .Some(d) { keep_local(d)? } } }
+    if s.due("sweep", s.timers.sweep_every_secs, now) { s.add_job(.Sweep) }
+    if s.started {
+        for i in 0..s.holds.len() { if s.holds[i].next <= now { let h = s.holds[i].clone(); s.holds[i].next = now + 300000; s.add_job(.Look { hold: h }) } }
+        if s.due("alive", s.timers.keepalive_secs, now) { for pool in s.pools.keys() { s.add_job(.Push { pool: pool.clone(), ops: [] }) } }
+        if s.due("pull", s.timers.pull_every_secs, now) {
+            s.save_peers()?
+            for pool in s.pools.keys() { let order = s.pull_order(pool, now); if !order.is_empty() { s.add_job(.Pull { pool: pool.clone(), peer: order[0].clone() }) } }
+        }
+        if s.due("repair", s.timers.repair_every_secs, now) { for pool in s.pools.keys() { s.add_job(.Repair { pool: pool.clone() }) } }
+        if s.due("delete", s.timers.delete_every_secs, now) { for pool in s.pools.keys() { s.delete_old(pool, now)? } }
+    } else if !s.me.is_empty() && !s.done_at.contains("begin") { s.done_at.insert("begin", now); s.add_job(.Begin) }
+    out.work = s.jobs.len() > before
+    out
+}
+
+priv fn tend() needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        let tries: u64 = 0
+        while !until.wait_timeout(TURN_NS) {
+            // Without a node of its own a Hero has no pools, but it has drops.
+            if tries % 10 == 0 { let _ = my_key() }
+            tries += 1
+            let now = clock()
+            let t = try { (held() { mut s => try s.turn(now) })? } catch { rpcbin.Fault { text, .. } => { note(text); continue } }
+            if t.work { Depot.ring() }
+            for (to, f) in t.sends { notice(to, f) }
+            for (b, f) in t.replies { send_back(b, f) }
+        }
+    }
+}
+
+/// The tasks of the pools, until this one is cancelled.
+pub const TASKS: u64 = 1 + PULLERS + JOB_HANDS + 2 * READERS
+pub fn run_task(n: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { if n == 0 { tend() } else if n <= PULLERS { puller() } else if n <= PULLERS + JOB_HANDS { work() } else { letters_on(if n <= PULLERS + JOB_HANDS + READERS { POOL_TOPIC } else { DROP_TOPIC }) } }
+
+test "pulls take turns, and one is left for this Hero itself" {
+    let s = State { pools: Map.new() }
+    let f = FetchFrame { pool: "p", hash: "1", size: 5 }
+    for h in ["1", "2", "3"] { s.pulls.push(Pull { hash: h.clone(), size: 5, sources: [], kind: .Hdd, pool: .None, order: .Some(Order { by: "x", frame: f.clone() }), at: 1000 }) }
+    s.pulls.push(Pull { hash: "1", size: 5, sources: [], kind: .Cache, pool: .None, ask: 7, at: 1000 })
+    s.pulls.push(Pull { hash: "4", size: 5, sources: [], kind: .Cache, pool: .None, ask: 8, at: 1000 })
+    let got = [if s.pick() is .Some(p) { p.hash.clone() } else { "" } for _ in 0..4u64]
+    assert got == ["1", "2", "4", ""] && s.pulls.len() == 2
+    s.moving.insert("in/9", Moving { t: Transfer { hash: "9".repeat(48), peer: "ab".repeat(32), direction: .In, size: 10000000, done: 2500000, rate_bps: 1250000, started: rpcbin.Time { secs: 0 } }, from_ms: 1000 })
+    assert s.progress("9", 3000).0 == "pulling 2.5 of 10.0 MB (25%) from abababababab at 1.25 MB/s, 2 s in"
+    assert s.progress("8", 3000).0 == "queued: waiting for a pull slot (1 of 3 in use: 999999999999 25%)"
+}

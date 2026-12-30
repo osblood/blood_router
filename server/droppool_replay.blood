@@ -1,0 +1,138 @@
+/// Who is in a pool, and how it is set: worked out from the changes that all its nodes wrote down. Every node does this with the
+/// same changes and gets the same table, in whatever order they came: they are taken by time, then by who wrote them, and one
+/// that is not valid at its place has no effect.
+namespace router.droppool
+
+/// A change, and in whose log it stands.
+pub struct Said { pub origin: str, pub op: Op }
+
+pub struct MemberState { pub roles: Roles = Roles {}, pub label: Option<str> = .None, pub node: Option<NodeState> = .None, pub invited_until: u64 = 0, pub invited_by: str = "", pub quota: u64 = 0 }
+
+pub struct Table { pub pool: Pool, pub members: Map<str, MemberState>, pub deleted: Map<str, u64> }
+
+pub fn MemberState.has_role(m: MemberState) -> bool { m.roles.admin || m.roles.writer || m.roles.pool_node }
+pub fn MemberState.is_active(m: MemberState) -> bool { m.roles.pool_node && m.node == Option.Some(NodeState.Active) }
+pub fn MemberState.is_invited(m: MemberState) -> bool { m.roles.pool_node && m.node == Option.Some(NodeState.Invited) }
+
+pub fn Table.admin(t: Table, key: str) -> bool { if t.members.get_view(key) is .Some(m) { m.roles.admin } else { false } }
+pub fn Table.writer(t: Table, key: str) -> bool { if t.members.get_view(key) is .Some(m) { m.roles.writer || m.roles.admin } else { false } }
+pub fn Table.active(t: Table, key: str) -> bool { if t.members.get_view(key) is .Some(m) { m.is_active() } else { false } }
+pub fn Table.invited(t: Table, key: str, at: u64) -> bool { if t.members.get_view(key) is .Some(m) { m.is_invited() && at <= m.invited_until } else { false } }
+/// Its members, by their key.
+pub fn Table.keys(t: Table) -> Vec<str> { let out = t.members.keys(); out.sort_by() { a, b => std.text.cmp(a, b) }; out }
+pub fn Table.nodes(t: Table) -> Vec<str> { [k.clone() for k in t.keys() if t.active(k)] }
+
+/// Whether a pool would have no admin or no node left when `key` gets these roles.
+pub fn Table.would_orphan(t: Table, key: str, roles: Roles) -> bool {
+    let (admins, nodes) = (0u64, 0u64)
+    for (k, m) in t.members.entries() { if k != key { if m.roles.admin { admins += 1 }; if m.is_active() { nodes += 1 } } }
+    if roles.admin { admins += 1 }
+    if roles.pool_node && t.active(key) { nodes += 1 }
+    admins == 0 || nodes == 0
+}
+
+/// Whether a change is about the members and settings. The others say where a drop is.
+pub fn is_membership(k: OpKind) -> bool { k != OpKind.Located && k != OpKind.Unlocated }
+
+priv fn before(a: Said, b: Said) -> std.Ordering {
+    if a.op.at != b.op.at { return if a.op.at < b.op.at { .Less } else { .Greater } }
+    match std.text.cmp(a.origin, b.origin) { .Equal => if a.op.seq < b.op.seq { .Less } else if a.op.seq == b.op.seq { .Equal } else { .Greater }, x => x }
+}
+
+/// The table of these changes: `.None` when the one that made the pool is not among them.
+pub fn replay(all: Vec<Said>, invite_ms: u64) -> Option<Table> {
+    let sorted = all.clone()
+    sorted.sort_by() { a, b => before(a, b) }
+    let table: Option<Table> = .None
+    for x in sorted {
+        if x.op.kind == .PoolCreated {
+            if table is .Some(_) || x.op.seq != 1 { continue }
+            let .Some(pool) = x.op.pool else { continue }
+            if pool.founder != x.origin { continue }
+            let members: Map<str, MemberState> = Map.new()
+            members.insert(x.origin.clone(), MemberState { roles: Roles { admin: true, pool_node: true }, node: .Some(.Active) })
+            table = .Some(Table { pool: pool.clone(), members, deleted: Map.new() })
+            continue
+        }
+        let .Some(t) = table.take() else { continue }
+        let joins = x.op.kind == .NodeJoined && t.invited(x.origin, x.op.at)
+        if t.active(x.origin) || joins { apply(mut t, x.origin, x.op, invite_ms) }
+        table = .Some(t)
+    }
+    table
+}
+
+priv fn apply(mut t: Table, origin: str, op: Op, invite_ms: u64) {
+    let by = op.by ?? ""
+    match op.kind {
+        .PoolCreated | .Located | .Unlocated => (),
+        .Quota => { if op.mbytes is .Some(n) { let _ = t.members.modify(origin) { mut m => m.quota = n } } },
+        .NodeJoined => { let _ = t.members.modify(origin) { mut m => m.node = .Some(.Active); m.invited_until = 0; m.invited_by = ""; m.quota = op.mbytes ?? 0 } },
+        .NodeDeclined => {
+            let key = op.key ?? ""
+            let .Some(m) = t.members.remove(key) else { return () }
+            if m.is_invited() { m.roles.pool_node = false; m.node = .None; m.invited_until = 0; m.invited_by = "" }
+            if m.has_role() { t.members.insert(key.clone(), m) }
+        },
+        .RoleSet => {
+            let key = op.key ?? ""
+            let .Some(roles) = op.roles else { return () }
+            if key.is_empty() || !t.admin(by) || t.would_orphan(key, roles) { return () }
+            let m = t.members.remove(key) ?? MemberState {}
+            let was_active = m.is_active()
+            m.roles = roles.clone()
+            m.label = op.label.clone()
+            if !roles.pool_node { m.node = .None; m.invited_until = 0; m.invited_by = "" } else if !was_active { m.node = .Some(.Invited); m.invited_until = op.at + invite_ms; m.invited_by = by.clone() }
+            if m.has_role() { t.members.insert(key.clone(), m) }
+        },
+        .PoolSet => {
+            let .Some(n) = op.value else { return () }
+            if !t.admin(by) { return () }
+            match op.field ?? "" {
+                "max_drop_mbytes" => if n >= 1 { t.pool.max_drop_mbytes = n },
+                "default_copies" => if n >= 1 && n <= 3 { t.pool.default_copies = n.to_u8() },
+                _ => (),
+            }
+        },
+        .DropDeleted => {
+            let .Some(h) = op.hash else { return () }
+            if t.writer(by) { let at = std.num.max(t.deleted.lookup(h) ?? 0, op.at); t.deleted.insert(h.clone(), at) }
+        },
+    }
+}
+
+/// Whether a drop was deleted after the last Hero stored it.
+pub fn is_deleted(deleted: Map<str, u64>, d: PoolDrop) -> bool {
+    let .Some(at) = deleted.lookup(d.hash) else { return false }
+    !(for h in d.holders { if stored_after(h, at) { break true } } else { false })
+}
+/// The time of a holder is in seconds.
+pub fn stored_after(h: Holder, at: u64) -> bool { std.num.max(h.since.secs, 0).to_u64() * 1000 > at }
+
+priv fn x_of(origin: str, seq: u64, at: u64, op: Op) -> Said { Said { origin: origin.clone(), op: Op { seq, at, ..op.clone() } } }
+
+test "every node gets the same table, in whatever order the changes came" {
+    let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32))
+    let week: u64 = 604800000
+    let made = x_of(a, 1, 10, Op { kind: .PoolCreated, pool: .Some(Pool { name: "p", founder: a.clone(), disk: .Hdd, max_drop_mbytes: 10, default_copies: 2 }) })
+    let asks_b = x_of(a, 2, 20, Op { kind: .RoleSet, by: .Some(a.clone()), key: .Some(b.clone()), roles: .Some(Roles { pool_node: true }) })
+    let joins = x_of(b, 1, 30, Op { kind: .NodeJoined, mbytes: .Some(5) })
+    let set = x_of(b, 2, 40, Op { kind: .PoolSet, by: .Some(a.clone()), field: .Some("default_copies"), value: .Some(3) })
+    // Not an admin, and one that would leave no admin.
+    let no = x_of(b, 3, 50, Op { kind: .PoolSet, by: .Some(b.clone()), field: .Some("default_copies"), value: .Some(1) })
+    let last = x_of(a, 3, 60, Op { kind: .RoleSet, by: .Some(a.clone()), key: .Some(a.clone()), roles: .Some(Roles { pool_node: true }) })
+    let gone = x_of(a, 4, 70, Op { kind: .DropDeleted, by: .Some(a.clone()), hash: .Some("h") })
+    let stranger = x_of(c, 1, 80, Op { kind: .NodeJoined, mbytes: .Some(5) })
+    let orders: Vec<Vec<Said>> = [[made.clone(), asks_b.clone(), joins.clone(), set.clone(), no.clone(), last.clone(), gone.clone(), stranger.clone()], [stranger, gone, last, no, set, joins.clone(), asks_b.clone(), made.clone()]]
+    for order in orders {
+        let .Some(t) = replay(order, week) else { assert false; continue }
+        assert t.nodes() == [a.clone(), b.clone()] && t.pool.default_copies == 3 && t.admin(a) && !t.active(c)
+        assert t.deleted.lookup("h") == Option.Some(70u64)
+        let d = PoolDrop { hash: "h", holders: [Holder { node: a.clone(), since: rpcbin.Time { secs: 0 } }] }
+        assert is_deleted(t.deleted, d) && !is_deleted(t.deleted, PoolDrop { holders: [Holder { node: a.clone(), since: rpcbin.Time { secs: 1 } }], ..d.clone() })
+    }
+    // An invitation ends, and without the first change there is no pool.
+    let .Some(late) = replay([made, asks_b.clone(), x_of(b, 1, 21 + week, Op { kind: .NodeJoined })], week) else { assert false; return () }
+    assert !late.active(b) && late.would_orphan(a, Roles {}) && !late.would_orphan(b, Roles {})
+    assert replay([asks_b, joins], week) is .None
+}

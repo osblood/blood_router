@@ -1,0 +1,329 @@
+/// How the nodes of a pool stay the same: each writes down its own changes, sends them to the others at once, and asks one of them
+/// every minute what it does not have yet. As `sync.rs` of hero_router.
+namespace router.droppool
+
+/// What followed from a change, and is to be done when the state is free again.
+pub struct Effects { pub replayed: bool = false, pub left: bool = false, pub invited: Vec<(str, str)> = [], pub gap: bool = false }
+
+pub fn PoolNode.seq_of(p: PoolNode, origin: str) -> u64 { for v in p.sync.vector { if v.origin == origin { return v.seq } }; 0 }
+priv fn seq_set(mut y: PoolSync, origin: str, seq: u64) {
+    for i in 0..y.vector.len() { if y.vector[i].origin == origin { y.vector[i].seq = seq; return () } }
+    y.vector.push(VersionEntry { origin: origin.clone(), seq })
+}
+pub fn PoolNode.early_count(p: PoolNode) -> u64 { let n: u64 = 0; for m in p.early.values_view() { n += m.len() }; n }
+pub fn new_node(pool: str) -> PoolNode { PoolNode { sync: PoolSync { pool: pool.clone() } } }
+
+/// What a change does to where the drops are. `changed` holds each drop that is another now, or gone.
+priv fn locate_in(mut p: PoolNode, pool: str, origin: str, op: Op, mut changed: Map<str, bool>) {
+    let .Some(hash) = op.hash else { return () }
+    if op.kind == .Located {
+        let d = p.drops.remove(hash) ?? PoolDrop { pool: pool.clone(), hash: hash.clone(), size: op.size ?? 0, copies: op.copies ?? 1 }
+        if op.copies is .Some(c) { d.copies = c }
+        if !(for h in d.holders { if h.node == origin { break true } } else { false }) { p.usage.insert(origin.clone(), (p.usage.lookup(origin) ?? 0) + d.size) }
+        d.holders = [h.clone() for h in d.holders if h.node != origin]
+        d.holders.push(Holder { node: origin.clone(), since: time_of(op.at) })
+        p.drops.insert(hash.clone(), d)
+        changed.insert(hash.clone(), true)
+    } else if op.kind == .Unlocated {
+        let .Some(d) = p.drops.remove(hash) else { return () }
+        let left = [h.clone() for h in d.holders if h.node != origin]
+        if left.len() < d.holders.len() { let had = p.usage.lookup(origin) ?? 0; p.usage.insert(origin.clone(), had - std.num.min(had, d.size)) }
+        d.holders = left
+        if !d.holders.is_empty() { p.drops.insert(hash.clone(), d) }
+        changed.insert(hash.clone(), true)
+    }
+}
+
+priv fn changes_of(p: PoolNode, changed: Map<str, bool>) -> Vec<(str, Option<PoolDrop>)> { [(h.clone(), p.drops.lookup(h)) for h in changed.keys()] }
+
+/// Works out the table again, and what that changes for this Hero.
+priv fn State.again(mut s: State, mut p: PoolNode) -> Effects {
+    let was = p.table.take()
+    p.table = replay(p.said, s.timers.invite_ttl_secs * 1000)
+    let fx = Effects { replayed: true }
+    let before = if was is .Some(t) { t.active(s.me) } else { false }
+    let .Some(t) = p.table else { fx.left = before; return fx }
+    fx.left = before && !t.active(s.me)
+    for (k, m) in t.members.entries() {
+        if !m.is_invited() { continue }
+        let known = if was is .Some(w) { if w.members.get_view(k) is .Some(o) { o.is_invited() && o.invited_until == m.invited_until } else { false } } else { false }
+        if !known { fx.invited.push((k.clone(), m.invited_by.clone())) }
+    }
+    fx
+}
+
+/// Writes one change of our own in the log of a pool, and lets the others know soon.
+pub fn State.append(mut s: State, pool: str, op: Op) -> Effects needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    let path = s.pool_path(pool)
+    let .Some(p) = s.pools.remove(pool) else { fail wrong(NOT_POOL_NODE, "not a pool node of `$pool`") }
+    let o = op.clone()
+    o.seq = p.seq_of(s.me) + 1
+    o.at = std.num.max(clock(), p.sync.clock + 1)
+    let kept = p.sync.clone()
+    p.sync.clock = o.at
+    p.sync.own_seq = o.seq
+    seq_set(mut p.sync, s.me, o.seq)
+    let changed: Map<str, bool> = Map.new()
+    let was: Option<PoolDrop> = if op.hash is .Some(h) { p.drops.lookup(h) } else { .None }
+    let used = p.usage.lookup(s.me)
+    locate_in(mut p, pool, s.me, o, mut changed)
+    write_pool(path, Change { sync: p.sync.clone(), origin: s.me.clone(), ops: [o.clone()], drops: changes_of(p, changed) }) catch { rpcbin.Fault { status, code, text, data } => {
+        // Nothing was written, so nothing changed here either.
+        p.sync = kept
+        if op.hash is .Some(h) { let _ = p.drops.remove(h); if was is .Some(d) { p.drops.insert(h.clone(), d) } }
+        p.usage.insert(s.me.clone(), used ?? 0)
+        s.pools.insert(pool.clone(), p)
+        fail rpcbin.Fault { status, code, text, data }
+    } }
+    let fx = Effects {}
+    if is_membership(o.kind) { p.said.push(Said { origin: s.me.clone(), op: o.clone() }); fx = s.again(mut p) }
+    s.pools.insert(pool.clone(), p)
+    if fx.replayed { s.place(pool)? }
+    let queue = s.out.remove(pool) ?? []
+    queue.push(o)
+    s.out.insert(pool.clone(), queue)
+    fx
+}
+
+/// Takes in changes of other nodes. One that comes before those it follows waits.
+pub fn State.receive(mut s: State, pool: str, segments: Vec<OpSegment>) -> Effects needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    let path = s.pool_path(pool)
+    let p = s.pools.remove(pool) ?? new_node(pool)
+    let fx = Effects {}
+    let membership = false
+    let bad: Option<rpcbin.Fault> = .None
+    for seg in segments {
+        if seg.pool != pool || bad is .Some(_) { continue }
+        let origin = seg.origin.clone()
+        let have = p.seq_of(origin)
+        let run: Vec<Op> = []
+        let ops = seg.ops.clone()
+        ops.sort_by() { a, b => if a.seq < b.seq { .Less } else if a.seq == b.seq { .Equal } else { .Greater } }
+        let early = p.early.remove(origin) ?? Map.new()
+        let waits = p.early_count() + early.len()
+        for op in ops {
+            let next = have + run.len() + 1
+            if op.seq < next { continue }
+            if op.seq == next { run.push(op.clone()); continue }
+            fx.gap = true
+            if waits < HELD_MOST { early.insert(op.seq, op.clone()); waits += 1 }
+        }
+        while early.remove(have + run.len() + 1) is .Some(op) { run.push(op) }
+        let upto = have + run.len()
+        early.retain() { k, _ => k > upto }
+        if !early.is_empty() { p.early.insert(origin.clone(), early) }
+        if run.is_empty() { continue }
+        let kept = p.sync.clone()
+        for op in run { p.sync.clock = std.num.max(p.sync.clock, op.at) }
+        seq_set(mut p.sync, origin, upto)
+        // Our own log, learned again after a loss: we go on behind it.
+        if origin == s.me { p.sync.own_seq = std.num.max(p.sync.own_seq, upto) }
+        p.sync.held = p.early_count().to_u32()
+        let changed: Map<str, bool> = Map.new()
+        let (drops, usage) = (p.drops.clone(), p.usage.clone())
+        for op in run { locate_in(mut p, pool, origin, op, mut changed) }
+        write_pool(path, Change { sync: p.sync.clone(), origin: origin.clone(), ops: run.clone(), drops: changes_of(p, changed) }) catch { rpcbin.Fault { status, code, text, data } => { bad = .Some(rpcbin.Fault { status, code, text, data }) } }
+        if bad is .Some(_) { p.sync = kept; p.drops = drops; p.usage = usage; continue }
+        for op in run { if is_membership(op.kind) { membership = true; p.said.push(Said { origin: origin.clone(), op: op.clone() }) } }
+    }
+    if membership { let f = s.again(mut p); fx.replayed = true; fx.left = f.left; fx.invited = f.invited.clone() }
+    s.pools.insert(pool.clone(), p)
+    if membership { s.place(pool)? }
+    if bad is .Some(f) { fail f.clone() }
+    fx
+}
+
+/// The index of one log is made again from all of it: it was not the same as that of another node.
+pub fn State.rebuild(mut s: State, pool: str, origin: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    let path = s.pool_path(pool)
+    let (ops, _) = read_log(path, origin, 1, 18446744073709551615, 18446744073709551615)?
+    let .Some(p) = s.pools.remove(pool) else { return () }
+    let changed: Map<str, bool> = Map.new()
+    for (h, d) in p.drops.entries() { if (for x in d.holders { if x.node == origin { break true } } else { false }) { locate_in(mut p, pool, origin, Op { kind: .Unlocated, hash: .Some(h.clone()) }, mut changed) } }
+    for op in ops { locate_in(mut p, pool, origin, op, mut changed) }
+    let r = try write_pool(path, Change { sync: p.sync.clone(), drops: changes_of(p, changed) })
+    s.pools.insert(pool.clone(), p)
+    r?
+}
+
+/// For each log how many places it names, and all their hashes in one: two nodes with the same numbers have the same index.
+pub fn State.digest(s: State, pool: str) -> Vec<DigestEntry> {
+    let .Some(p) = s.pools.get_view(pool) else { return [] }
+    let sums: Map<str, (u64, Vec<u8>)> = Map.new()
+    for d in p.drops.values_view() {
+        let h = hash_bytes(d.hash)
+        for x in d.holders {
+            let (n, sum) = sums.remove(x.node) ?? (0u64, Vec.filled(24, 0u8))
+            for i in 0..24 { sum[i] = sum[i] ^ h[i] }
+            sums.insert(x.node.clone(), (n + 1, sum))
+        }
+    }
+    [DigestEntry { origin: k.clone(), count: v.0, xor: rpcbin.hex(v.1) } for (k, v) in sums.entries()]
+}
+
+pub fn segment_of(pool: str, origin: str, ops: Vec<Op>) -> OpSegment { OpSegment { pool: pool.clone(), origin: origin.clone(), first_seq: if ops.is_empty() { 0 } else { ops[0].seq }, last_seq: if ops.is_empty() { 0 } else { ops[ops.len() - 1].seq }, ops: ops.clone() } }
+
+/// Changes as messages that are not too large. Without any it is one that only says that we are here.
+pub fn push_frames(pool: str, origin: str, ops: Vec<Op>, vector: Vec<VersionEntry>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let now: Vec<Op> = []
+    let size: u64 = 0
+    for op in ops {
+        let n = store.row_bytes(op).len()
+        if size + n > FRAME_MOST - 65536 && !now.is_empty() { out.push(put_frame(PUSH, PushFrame { pool: pool.clone(), segments: [segment_of(pool, origin, now)], vector: vector.clone() })); now = []; size = 0 }
+        size += n
+        now.push(op.clone())
+    }
+    if !now.is_empty() || out.is_empty() { out.push(put_frame(PUSH, PushFrame { pool: pool.clone(), segments: if now.is_empty() { [] } else { [segment_of(pool, origin, now)] }, vector: vector.clone() })) }
+    out
+}
+
+// Who is there.
+
+pub fn State.seen_at(s: State, key: str, now: u64) -> Option<u64> { if key == s.me { .Some(now) } else { s.seen.lookup(key) } }
+pub fn State.seen_within(s: State, key: str, ms: u64, now: u64) -> bool { if s.seen_at(key, now) is .Some(t) { now <= t + ms } else { false } }
+
+/// The latest first; those never heard of keep their order behind them.
+pub fn State.by_seen(s: State, keys: Vec<str>, now: u64) -> Vec<str> {
+    let all: Vec<(u64, u64, str)> = []
+    for i in 0..keys.len() { all.push((s.seen_at(keys[i], now) ?? 0, i, keys[i].clone())) }
+    all.sort_by() { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    [k.clone() for (_, _, k) in all]
+}
+
+pub fn State.table_of(s: State, pool: str) -> Option<Table> { if s.pools.get_view(pool) is .Some(p) { p.table.clone() } else { .None } }
+/// Its table, when this Hero is a node of it.
+pub fn State.ours(s: State, pool: str) -> Option<Table> { if s.table_of(pool) is .Some(t) { if t.active(s.me) { .Some(t) } else { .None } } else { .None } }
+pub fn State.others(s: State, pool: str) -> Vec<str> { if s.table_of(pool) is .Some(t) { [k.clone() for k in t.nodes() if k != s.me] } else { [] } }
+
+pub fn State.stored_mib(s: State, pool: str, key: str) -> u64 { if s.pools.get_view(pool) is .Some(p) { mib(p.usage.lookup(key) ?? 0) } else { 0 } }
+
+/// Up to `n` nodes for a drop: heard of lately, with room, and with the least in store.
+pub fn State.choose(s: State, pool: str, size: u64, n: u64, not_: Vec<str>, now: u64) -> Vec<str> {
+    let .Some(t) = s.table_of(pool) else { return [] }
+    let all = [(s.stored_mib(pool, k), k.clone()) for k in t.nodes() if !not_.contains(k) && s.seen_within(k, SEEN_MS, now) && s.stored_mib(pool, k) + mib(size) <= (if t.members.get_view(k) is .Some(m) { m.quota } else { 0 })]
+    all.sort_by() { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { std.text.cmp(a.1, b.1) } }
+    [all[i].1.clone() for i in 0..std.num.min(n, all.len())]
+}
+
+/// Whom to ask for what is new: of those heard of lately one of the half that was asked longest ago, then the others.
+pub fn State.pull_order(s: State, pool: str, now: u64) -> Vec<str> {
+    let lately: Vec<(i64, str)> = []
+    let rest: Vec<str> = []
+    for k in s.others(pool) {
+        if !s.seen_within(k, SEEN_MS, now) { rest.push(k.clone()); continue }
+        let ok: i64 = match s.peers.get_view(mark_of_peer(pool, k)) { .Some(p) => if p.last_ok is .Some(t) { t.secs } else { 0 }, .None => 0 }
+        lately.push((ok, k.clone()))
+    }
+    lately.sort_by() { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { std.text.cmp(a.1, b.1) } }
+    let out: Vec<str> = []
+    if !lately.is_empty() {
+        let pick = now % ((lately.len() + 1) / 2)
+        out.push(lately[pick].1.clone())
+        for i in 0..lately.len() { if i != pick { out.push(lately[i].1.clone()) } }
+    }
+    out.append_move(rest)
+    out
+}
+
+/// What is known of each other node of a pool.
+pub fn State.peer_rows(s: State, pool: str) -> Vec<PeerSync> {
+    let out: Vec<PeerSync> = []
+    for k in s.others(pool) {
+        let r = s.peers.lookup(mark_of_peer(pool, k)) ?? PeerSync { peer: k.clone() }
+        r.last_seen = some_time(s.seen.lookup(k))
+        out.push(r)
+    }
+    out
+}
+pub fn State.note_pull(mut s: State, pool: str, peer: str, bad: Option<str>, now: u64) {
+    let mark = mark_of_peer(pool, peer)
+    let r = s.peers.remove(mark) ?? PeerSync { peer: peer.clone() }
+    if bad is .None { r.last_ok = .Some(time_of(now)) }
+    r.last_err = bad.clone()
+    s.peers.insert(mark, r)
+}
+/// Writes them down with the pools, so they are known after a new start.
+pub fn State.save_peers(mut s: State) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    for pool in s.pools.keys() {
+        let rows = s.peer_rows(pool)
+        let path = s.pool_path(pool)
+        let y: Option<PoolSync> = .None
+        let _ = s.pools.modify(pool) { mut p => if p.table is .Some(_) { p.sync.peers = rows.clone(); y = .Some(p.sync.clone()) } }
+        if y is .Some(x) { write_pool(path, Change { sync: x })? }
+    }
+}
+
+pub fn State.pool_info(s: State, t: Table, now: u64) -> PoolInfo {
+    let keys = s.by_seen(t.nodes(), now)
+    PoolInfo { name: t.pool.name.clone(), disk: t.pool.disk, max_drop_mbytes: t.pool.max_drop_mbytes, default_copies: t.pool.default_copies,
+        pool_nodes: [PoolNodeInfo { key: k.clone(), label: if t.members.get_view(k) is .Some(m) { m.label.clone() } else { .None }, last_seen: some_time(s.seen_at(k, now)) } for k in keys] }
+}
+
+pub fn member_of(pool: str, key: str, m: MemberState) -> Member { Member { pool: pool.clone(), key: key.clone(), roles: m.roles.clone(), label: m.label.clone(), node_state: m.node, invite_expires: if m.is_invited() { .Some(time_of(m.invited_until)) } else { .None } } }
+
+/// The members, with what they have in store: the nodes first.
+pub fn State.views(s: State, pool: str, now: u64) -> Vec<MemberView> {
+    let .Some(t) = s.table_of(pool) else { return [] }
+    let nodes: Vec<MemberView> = []
+    let rest: Vec<MemberView> = []
+    for k in t.keys() {
+        let .Some(m) = t.members.get_view(k) else { continue }
+        let v = MemberView { member: member_of(pool, k, m), quota_mbytes: if m.roles.pool_node { .Some(m.quota) } else { .None }, stored_mbytes: if m.roles.pool_node { .Some(s.stored_mib(pool, k)) } else { .None }, last_seen: some_time(s.seen_at(k, now)) }
+        if m.roles.pool_node { nodes.push(v) } else { rest.push(v) }
+    }
+    nodes.append_move(rest)
+    nodes
+}
+
+/// Where a drop is, of the nodes that count: the one heard of last first. `.None` when it is nowhere, or deleted.
+pub fn State.where_is(s: State, pool: str, hash: str, now: u64) -> Option<PoolDrop> {
+    let .Some(t) = s.ours(pool) else { return .None }
+    let d: PoolDrop = match s.pools.get_view(pool) { .Some(p) => match p.drops.lookup(hash) { .Some(x) => x, .None => return .None }, .None => return .None }
+    if is_deleted(t.deleted, d) { return .None }
+    let keys = s.by_seen([h.node.clone() for h in d.holders if t.active(h.node)], now)
+    if keys.is_empty() { return .None }
+    let holders: Vec<Holder> = []
+    for k in keys { for h in d.holders { if h.node == k { holders.push(h.clone()) } } }
+    d.holders = holders
+    .Some(d)
+}
+
+/// The rows of a pool and its members, as its table has them; none when this Hero is no node of it.
+pub fn State.mirror(s: State, pool: str) needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let table = s.table_of(pool)
+    let old = store.having<Pool>([store.word_cell("name", pool)])?
+    if table is .Some(t) {
+        let row = t.pool.clone()
+        if !old.is_empty() { row.sid = old[0].sid.clone(); row.created_at = old[0].created_at.clone(); row.updated_at = old[0].updated_at.clone() }
+        if old.is_empty() || std.json.encode(old[0]) != std.json.encode(row) { let _ = store.set<Pool>(row)? }
+    } else { for r in old { let _ = store.delete<Pool>(r.sid ?? "")? } }
+    let rows: Map<str, Member> = Map.new()
+    for m in store.having<Member>([store.word_cell("pool", pool)])? { rows.insert(m.key.clone(), m.clone()) }
+    if table is .Some(t) {
+        for (k, m) in t.members.entries() {
+            let row = member_of(pool, k, m)
+            if rows.remove(k) is .Some(o) {
+                row.sid = o.sid.clone(); row.created_at = o.created_at.clone(); row.updated_at = o.updated_at.clone()
+                if std.json.encode(o) == std.json.encode(row) { continue }
+            }
+            let _ = store.set<Member>(row)?
+        }
+    }
+    for r in rows.values() { let _ = store.delete<Member>(r.sid ?? "")? }
+}
+
+test "two nodes come to the same index, also when changes come late or twice" {
+    let (a, h1, h2) = ("aa".repeat(32), "11".repeat(24), "22".repeat(24))
+    let p = new_node("p")
+    let changed: Map<str, bool> = Map.new()
+    for (kind, h, n) in [(OpKind.Located, h1.clone(), 5u64), (.Located, h2.clone(), 7), (.Located, h1.clone(), 5), (.Unlocated, h2.clone(), 0), (.Unlocated, h2.clone(), 0)] { locate_in(mut p, "p", a, Op { kind, at: 3000, hash: .Some(h.clone()), size: .Some(n), copies: .Some(2) }, mut changed) }
+    assert p.drops.len() == 1 && p.usage.lookup(a) == Option.Some(5u64) && changed.len() == 2
+    let s = State { me: "me", pools: Map.new() }
+    s.pools.insert("p", p)
+    let d = s.digest("p")
+    assert d.len() == 1 && d[0].count == 1 && d[0].xor == h1
+    assert s.seen_within("me", 0, 5) && !s.seen_within(a, 1000, 5)
+    s.seen.insert(a.clone(), 4)
+    assert s.by_seen(["x", a.clone(), "me"], 5) == ["me", a.clone(), "x"]
+}

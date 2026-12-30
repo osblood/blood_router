@@ -10,7 +10,7 @@ PORT := 19988
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps signing network restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: all build run start steps signing network drops restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -41,6 +41,10 @@ signing: ## the signing keys: made, approved, used, checked by hero_router and b
 network: ## calls, pages and streams between this one, itself and hero_router in Rust, with a node of the network for each
 	@./nodes.sh start $(BIN)
 	@trap './nodes.sh stop' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
+
+drops: ## drops and pools: here, and together with a second router over the network
+	@./nodes.sh start $(BIN)
+	@trap './nodes.sh stop' EXIT; ./drops.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@$(MAKE) -s -j4 compare_answers compare_mcp compare_flows compare_pages

@@ -1,0 +1,596 @@
+/// What the nodes of a pool ask each other, and what this one answers. Who asks is known by the key that the network checked, and
+/// what it may do stands in the table of the pool. As `handlers.rs` of hero_router.
+namespace router.droppool
+
+/// Letters that wait until this Hero knows what it missed.
+priv const EARLY_MOST: u64 = 1000
+priv const JOBS_MOST: u64 = 10000
+
+pub fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("pools: $text") }
+
+pub fn State.add_job(mut s: State, j: Job) {
+    if s.jobs.len() >= JOBS_MOST { return () }
+    if j is .Pull { pool, peer } { for x in s.jobs { if x is .Pull { pool: p, peer: q } { if p == pool && q == peer { return () } } } }
+    s.jobs.push(j.clone())
+}
+pub fn add_job(j: Job) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { held() { mut s => s.add_job(j) }; Depot.ring() }
+
+/// A question to a node, and its answer. One to this Hero itself does not leave it.
+pub fn request(to: str, topic: str, frame: Vec<u8>, secs: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let me = my_key()
+    if me.is_empty() { fail wrong(UNREACHABLE, "the mycelium transport is off") }
+    if to == me {
+        let own = if topic == POOL_TOPIC { answer(me, frame, .None) } else { Option.Some(serve_piece(me, frame)) }
+        let .Some(x) = own else { fail wrong(UNREACHABLE, "no reply") }
+        return x
+    }
+    let got = router.send_far(to, topic, frame, secs) catch { router.Lost { text, .. } => fail wrong(UNREACHABLE, text) }
+    let now = clock()
+    held() { mut s => s.seen.insert(to.clone(), now) }
+    got
+}
+
+/// Something that has no answer.
+pub fn notice(to: str, frame: Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let me = my_key()
+    if me.is_empty() { return () }
+    if to == me { let _ = answer(me, frame, .None); return () }
+    let _ = router.send_only(to, POOL_TOPIC, frame) catch { router.Lost { text, .. } => { note("a message to ${to[0..std.num.min(12, to.len())]} did not leave: $text"); "" } }
+}
+
+/// The answer of one that is no node of the pool.
+priv fn not_node(pool: str) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t = tombstone(pool) catch { rpcbin.Fault { .. } => .None }
+    if t is .Some(x) { refusal(pool, POOL_DESTROYED, "pool `$pool` was destroyed by ${x.by}") } else { refusal(pool, NOT_POOL_NODE, "not a pool node of `$pool`") }
+}
+
+priv fn waits_for_start(kind: u8) -> bool { kind == WRITE || kind == FETCH || kind == ADMIN || kind == DELETE || kind == INVITE_REPLY }
+
+/// A letter of another Hero. What takes long is for the job hands.
+pub fn take_letter(from: str, body: Vec<u8>, back: Back) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some((kind, inner)) = cut_frame(body) else { return () }
+    let slow = kind == ADMIN && (if read_frame<AdminFrame>(inner) is .Some(a) { a.kind == "pool_destroy" } else { false })
+    let j = Job.Letter { from_: from.clone(), body: body.clone(), back: Back { ..back.clone() } }
+    let later = held() { mut s =>
+        if waits_for_start(kind) && !s.started { if s.early_letters.len() < EARLY_MOST { s.early_letters.push(j.clone()) }; true } else if slow { s.add_job(j); true } else { false }
+    }
+    if later { Depot.ring(); return () }
+    give_answer(from, body, back)
+}
+pub fn give_answer(from: str, body: Vec<u8>, back: Back) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if answer(from, body, .Some(back.clone())) is .Some(out) { send_back(back, out) }
+}
+pub fn send_back(back: Back, out: Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { router.answer_letter(back.id, back.ip, out) catch { router.Lost { text, .. } => note("an answer did not leave: $text") } }
+
+/// Notes that a Hero was heard of. After a silence it may know what we do not.
+priv fn heard(from: str, kind: u8, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let work = held() { mut s =>
+        let was = s.seen.lookup(from)
+        s.seen.insert(from.clone(), now)
+        let silent = if was is .Some(t) { now > t + SEEN_MS } else { true }
+        let some = false
+        if silent && kind != PULL { for pool in s.pools.keys() { if s.others(pool).contains(from) { s.add_job(.Pull { pool: pool.clone(), peer: from.clone() }); some = true } } }
+        some
+    }
+    if work { Depot.ring() }
+}
+
+/// What this Hero answers, if anything.
+pub fn answer(from: str, frame: Vec<u8>, back: Option<Back>) -> Option<Vec<u8>> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some((kind, body)) = cut_frame(frame) else { return .None }
+    let now = clock()
+    if from != my_key() { heard(from, kind, now) }
+    match kind {
+        PUSH => { if read_frame<PushFrame>(body) is .Some(p) { on_push(from, p, now) }; .None },
+        PULL => { let .Some(p) = read_frame<PullFrame>(body) else { return .None }; .Some(on_pull(from, p, now)) },
+        INFO => { let .Some(p) = read_frame<PoolNameFrame>(body) else { return .None }; .Some(on_info(from, p.pool, now)) },
+        INVITE => { if read_frame<InviteFrame>(body) is .Some(i) { on_invite(from, i) }; .None },
+        EXISTS | LOCATE => { let .Some(r) = read_frame<HashRefFrame>(body) else { return .None }; .Some(on_where(kind, r, now)) },
+        WRITE => { let .Some(w) = read_frame<WriteFrame>(body) else { return .None }; let (out, later) = take_write(from, w, back); if later != 0 && back is .Some(_) { .None } else { .Some(out) } },
+        FETCH => { if read_frame<FetchFrame>(body) is .Some(f) { on_fetch(from, f, now) }; .None },
+        FETCH_RESULT => { if read_frame<FetchResultFrame>(body) is .Some(r) { on_result(from, r, now) }; .None },
+        ADMIN => {
+            let .Some(a) = read_frame<AdminFrame>(body) else { return .None }
+            .Some(try { record_admin(from, a)?; put_frame(ADMIN_ACK, AckFrame { ok: true }) } catch { rpcbin.Fault { code, text, .. } => refusal(a.pool, code, text) })
+        },
+        MEMBERS => { let .Some(p) = read_frame<PoolNameFrame>(body) else { return .None }; .Some(on_members(from, p.pool, now)) },
+        INVITE_REPLY => { if read_frame<InviteReplyFrame>(body) is .Some(r) { on_declined(from, r) }; .None },
+        DELETE => { let .Some(r) = read_frame<HashRefFrame>(body) else { return .None }; .Some(on_delete(from, r)) },
+        DESTROY => { let .Some(d) = read_frame<DestroyFrame>(body) else { return .None }; .Some(on_destroy(from, d)) },
+        _ => .None,
+    }
+}
+
+priv fn on_push(from: str, p: PushFrame, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !is_pool_name(p.pool) { return () }
+    // `.None`: we have nothing of this pool. Maybe we lost it.
+    let known = held() { mut s =>
+        if !s.pools.contains(p.pool) {
+            if !s.recovering.contains(p.pool) { s.recovering.push(p.pool.clone()); s.add_job(.Recover { pool: p.pool.clone(), peer: from.clone() }) }
+            return Option<bool>.None
+        }
+        let good = if s.table_of(p.pool) is .Some(t) { t.active(from) || t.invited(from, now) } else { false }
+        Option<bool>.Some(good)
+    }
+    if known is .None { Depot.ring(); return () }
+    if known != Option.Some(true) { return () }
+    let fx = try { (held() { mut s => try s.receive(p.pool, p.segments) })? } catch { rpcbin.Fault { text, .. } => { note("`${p.pool}`: news of $from was not kept: $text"); return () } }
+    let gap = fx.gap
+    after(p.pool, fx)
+    if gap { add_job(.Pull { pool: p.pool.clone(), peer: from.clone() }) }
+}
+
+priv fn seq_in(v: Vec<VersionEntry>, origin: str) -> u64 { for x in v { if x.origin == origin { return x.seq } }; 0 }
+priv fn digest_in(v: Vec<DigestEntry>, origin: str) -> (u64, str) { for x in v { if x.origin == origin { return (x.count, if x.count == 0 { "" } else { x.xor.clone() }) } }; (0, "") }
+
+priv fn on_pull(from: str, p: PullFrame, now: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let state = held() { mut s =>
+        let .Some(t) = s.ours(p.pool) else { return Option<(bool, Vec<VersionEntry>, Vec<DigestEntry>, str)>.None }
+        let vector = if s.pools.get_view(p.pool) is .Some(n) { n.sync.vector.clone() } else { [] }
+        Option<(bool, Vec<VersionEntry>, Vec<DigestEntry>, str)>.Some((t.active(from) || t.invited(from, now), vector, s.digest(p.pool), s.pool_path(p.pool)))
+    }
+    let .Some((may, vector, digest, path)) = state else { return not_node(p.pool) }
+    if !may { return refusal(p.pool, NOT_MEMBER, "only pool nodes pull") }
+    let out = OpsFrame { pool: p.pool.clone(), vector: vector.clone() }
+    let left = FRAME_MOST - 65536
+    for v in vector {
+        let has = seq_in(p.vector, v.origin)
+        let first = has + 1
+        let again = false
+        if v.seq == has && v.seq > 0 {
+            if digest_in(digest, v.origin) == digest_in(p.digest, v.origin) { continue }
+            again = true
+            first = 1
+        } else if v.seq <= has { continue }
+        if left == 0 { out.more = true; break }
+        let (ops, more) = read_log(path, v.origin, first, left, 18446744073709551615) catch { rpcbin.Fault { text, .. } => { note("`${p.pool}`: a log cannot be read: $text"); continue } }
+        for op in ops { left -= std.num.min(left, store.row_bytes(op).len()) }
+        if !ops.is_empty() { out.segments.push(segment_of(p.pool, v.origin, ops)) }
+        if more { out.more = true; break }
+        if again { out.rebuild.push(v.origin.clone()) }
+    }
+    put_frame(OPS, out)
+}
+
+priv fn on_info(from: str, pool: str, now: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let got = held() { mut s =>
+        let .Some(t) = s.ours(pool) else { return Option<InfoReplyFrame>.None }
+        Option<InfoReplyFrame>.Some(InfoReplyFrame { info: s.pool_info(t, now), roles: if t.members.get_view(from) is .Some(m) { m.roles.clone() } else { Roles {} } })
+    }
+    if got is .Some(x) { put_frame(INFO_REPLY, x) } else { not_node(pool) }
+}
+
+priv fn on_invite(from: str, i: InviteFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let pool = i.info.name.clone()
+    if !is_pool_name(pool) || (held() { mut s => s.ours(pool) is .Some(_) }) { return () }
+    // Only a node of the pool invites.
+    if !(for n in i.info.pool_nodes { if n.key == from { break true } } else { false }) { return () }
+    try {
+        let row = PoolInvitation { pool: pool.clone(), r#from: from.clone(), by: i.by.clone(), info: i.info.clone(), received: rpcbin.Time { secs: router.now() }, expires: rpcbin.Time { secs: i.expires } }
+        for r in store.all<PoolInvitation>()? { if r.pool == pool { row.sid = r.sid.clone(); row.created_at = r.created_at.clone(); row.updated_at = r.updated_at.clone() } }
+        let _ = store.set<PoolInvitation>(row)?
+        note("`$pool`: $from asks this Hero to be a node of it")
+    } catch { rpcbin.Fault { text, .. } => note("`$pool`: an invitation was not kept: $text") }
+}
+
+priv fn on_where(kind: u8, r: HashRefFrame, now: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (ours, d) = held() { mut s => (s.ours(r.pool) is .Some(_), s.where_is(r.pool, r.hash, now)) }
+    if !ours { return not_node(r.pool) }
+    if kind == EXISTS { return put_frame(EXISTS_REPLY, if d is .Some(x) { DropExists { exists: true, size: .Some(x.size), locations: x.holders.len().to_u32() } } else { DropExists {} }) }
+    if d is .Some(x) { put_frame(LOCATE_REPLY, x) } else { refusal(r.pool, NOT_FOUND, "`${r.pool}` has no drop ${r.hash}") }
+}
+
+/// A new drop for a pool: chooses who stores it and tells them. Gives the answer, and the number of the work when the one who
+/// asked wants to wait until it is done.
+pub fn take_write(from: str, w: WriteFrame, back: Option<Back>) -> (Vec<u8>, u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let .Some(t) = (held() { mut s => s.ours(w.pool) }) else { return (not_node(w.pool), 0) }
+    if !t.writer(from) { return (refusal(w.pool, NOT_MEMBER, "only a writer or an admin writes drops"), 0) }
+    if !is_hash(w.hash) { return (refusal(w.pool, -32602, "bad hash"), 0) }
+    if w.size > t.pool.max_drop_mbytes * MIB { return (refusal(w.pool, TOO_LARGE, "the pool takes drops up to ${t.pool.max_drop_mbytes} MB"), 0) }
+    let copies = w.copies ?? t.pool.default_copies
+    if copies < 1 || copies > 3 { return (refusal(w.pool, -32602, "copies is 1 to 3"), 0) }
+    let (ack, id, sends) = held() { mut s =>
+        let none: Vec<(str, Vec<u8>)> = []
+        let have: Vec<str> = if s.where_is(w.pool, w.hash, now) is .Some(d) { [h.node.clone() for h in d.holders] } else { [] }
+        if have.len() >= copies.to_u64() { return (DropWriteAck { already: true, located: have }, 0u64, none) }
+        let want = copies.to_u64() - have.len()
+        let chosen: Vec<str> = []
+        if w.node is .Some(n) { let k = n.lower(); if t.active(k) && !have.contains(k) { chosen.push(k) } }
+        let used = have.clone()
+        used.append_cloned(chosen)
+        chosen.append_move(s.choose(w.pool, w.size, want - chosen.len(), used, now))
+        if chosen.is_empty() { return (DropWriteAck {}, 0u64, none) }
+        let ack = DropWriteAck { nodes: chosen.clone(), copies_short: (want - chosen.len()).to_u8() }
+        let id = s.next()
+        let all = have.clone()
+        all.append_cloned(chosen)
+        let sp = Spread { id, drop: PoolDrop { pool: w.pool.clone(), hash: w.hash.clone(), size: w.size, copies }, writer: from.clone(), holders: [k.clone() for k in have if s.seen_within(k, SEEN_MS, now)], waiting: chosen, used: all, until: now + WRITE_SECS * 1000, ack: ack.clone(), reply: if w.wait { back.clone() } else { .None } }
+        let sends = s.step(mut sp, now)
+        s.spreads.push(sp)
+        (ack, id, sends)
+    }
+    for (to, f) in sends { notice(to, f) }
+    if id == 0 && !ack.already { return (refusal(w.pool, NO_POOL_NODE, "no pool node can take the drop now"), 0) }
+    (put_frame(WRITE_ACK, ack), if w.wait { id } else { 0 })
+}
+
+/// How long the first pull may take before the next node starts one from the writer too, in ms: a minute, and the size at 128 KiB/s.
+pub fn patience(size: u64) -> u64 { std.num.min(60 + size / 131072, 600) * 1000 }
+
+/// The orders that can go out now for a new drop. Without a holder one node pulls from the writer; with one, all others from that.
+pub fn State.step(mut s: State, mut sp: Spread, now: u64) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    if sp.done != 0 { return out }
+    let alive: Vec<(str, u64)> = []
+    for (k, at) in sp.running { if now >= sp.until { let _ = s.orders.remove(order_mark(sp.drop.pool, sp.drop.hash, k)); sp.failed += 1; sp.one_more = true } else { alive.push((k.clone(), at)) } }
+    sp.running = alive
+    if sp.holders.is_empty() && !sp.running.is_empty() && !sp.waiting.is_empty() { if now >= sp.running[sp.running.len() - 1].1 + patience(sp.drop.size) { sp.one_more = true } }
+    for _ in 0..2u64 {
+        let n = if !sp.holders.is_empty() { sp.waiting.len() } else if sp.one_more { std.num.min(1, sp.waiting.len()) } else { 0 }
+        sp.one_more = false
+        for i in 0..n {
+            let node = sp.waiting[i].clone()
+            let sources = sp.holders.clone()
+            if !sources.contains(sp.writer) { sources.push(sp.writer.clone()) }
+            out.push((node.clone(), s.order(sp.drop, node, sources, now)))
+            sp.running.push((node, now))
+            sp.probed = now
+        }
+        sp.waiting = sp.waiting[n..sp.waiting.len()].to_vec()
+        if !sp.running.is_empty() { return out }
+        // Each one that failed gets a replacement, once.
+        if sp.failed == 0 || sp.again { break }
+        sp.waiting = s.choose(sp.drop.pool, sp.drop.size, sp.failed, sp.used, now)
+        sp.used.append_cloned(sp.waiting)
+        sp.again = true
+        sp.failed = 0
+        sp.one_more = true
+        sp.until = now + WRITE_SECS * 1000
+        if sp.waiting.is_empty() { break }
+    }
+    sp.done = now
+    sp.ack.located = sp.stored.clone()
+    out
+}
+
+pub fn order_mark(pool: str, hash: str, node: str) -> str { "$pool/$hash/$node" }
+/// The order to a node to store a drop. It is remembered until its result comes, so that nobody orders it twice.
+pub fn State.order(mut s: State, d: PoolDrop, node: str, sources: Vec<str>, now: u64) -> Vec<u8> {
+    s.orders.insert(order_mark(d.pool, d.hash, node), now + WRITE_SECS * 1000)
+    put_frame(FETCH, FetchFrame { pool: d.pool.clone(), hash: d.hash.clone(), size: d.size, copies: d.copies, sources: sources.clone() })
+}
+
+priv fn on_result(from: str, r: FetchResultFrame, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let sends = held() { mut s =>
+        let _ = s.orders.remove(order_mark(r.pool, r.hash, from))
+        let out: Vec<(str, Vec<u8>)> = []
+        let all = std.mem.take(mut s.spreads)
+        for sp in all {
+            let x = sp.clone()
+            if x.drop.pool == r.pool && x.drop.hash == r.hash && (for (k, _) in x.running { if k == from { break true } } else { false }) {
+                x.running = [(k.clone(), at) for (k, at) in x.running if k != from]
+                if r.ok { x.holders.push(from.clone()); x.stored.push(from.clone()) } else { x.failed += 1; x.one_more = true }
+                out.append_move(s.step(mut x, now))
+            }
+            s.spreads.push(x)
+        }
+        out
+    }
+    for (to, f) in sends { notice(to, f) }
+}
+
+priv fn on_fetch(from: str, f: FetchFrame, now: u64) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !is_hash(f.hash) { return () }
+    held() { mut s =>
+        let .Some(t) = s.ours(f.pool) else { return () }
+        if !t.active(from) { return () }
+        s.pulls.push(Pull { hash: f.hash.clone(), size: f.size, sources: f.sources.clone(), kind: kind_of(t.pool.disk), pool: .Some(f.pool.clone()), order: .Some(Order { by: from.clone(), frame: f.clone() }), at: now })
+    }
+    Depot.ring()
+}
+
+priv fn on_members(from: str, pool: str, now: u64) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (table, views) = held() { mut s => (s.ours(pool), s.views(pool, now)) }
+    let .Some(t) = table else { return not_node(pool) }
+    if !t.members.contains(from) { return refusal(pool, NOT_MEMBER, "not a member of `$pool`") }
+    put_frame(MEMBERS_REPLY, MembersReplyFrame { members: views })
+}
+
+/// Writes one change of our own, and does what follows from it.
+pub fn write_down(pool: str, op: Op) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let fx = (held() { mut s => try s.append(pool, op) })?
+    after(pool, fx)
+}
+
+priv fn on_declined(from: str, r: InviteReplyFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Who accepts writes that in its own log.
+    if r.accept { return () }
+    let asked = held() { mut s => if s.ours(r.pool) is .Some(t) { if t.members.get_view(from) is .Some(m) { m.is_invited() } else { false } } else { false } }
+    if asked { write_down(r.pool, Op { kind: .NodeDeclined, key: .Some(from.clone()) }) catch { rpcbin.Fault { text, .. } => note("`${r.pool}`: $text") } }
+}
+
+priv fn on_delete(from: str, r: HashRefFrame) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(t) = (held() { mut s => s.ours(r.pool) }) else { return not_node(r.pool) }
+    if !t.writer(from) { return refusal(r.pool, NOT_MEMBER, "only a writer or an admin deletes drops") }
+    if !is_hash(r.hash) { return refusal(r.pool, -32602, "bad hash") }
+    try { write_down(r.pool, Op { kind: .DropDeleted, hash: .Some(r.hash.clone()), by: .Some(from.clone()) })?; put_frame(DELETE_ACK, AckFrame { ok: true }) } catch { rpcbin.Fault { code, text, .. } => refusal(r.pool, code, text) }
+}
+
+priv fn on_destroy(from: str, d: DestroyFrame) -> Vec<u8> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let ack = put_frame(DESTROY_ACK, AckFrame { ok: true })
+    if (held() { mut s => s.table_of(d.pool) }) is .Some(t) {
+        if t.pool.founder != d.founder { return refusal(d.pool, -32602, "another pool of that name") }
+        if !(t.active(from) || t.admin(from)) || !t.admin(d.by) { return refusal(d.pool, NOT_MEMBER, "only a pool node or admin may announce the destroy of an admin") }
+        remove_destroyed(d.pool, d.founder, d.by)
+        return ack
+    }
+    // Only known here, by one of its nodes: forget it.
+    try { for k in store.all<KnownPool>()? { if (k.remote ?? k.name) == d.pool && k.contacts.contains(from) { let _ = store.delete<KnownPool>(k.sid ?? "")? } } } catch { rpcbin.Fault { text, .. } => note(text) }
+    ack
+}
+
+/// A change by an admin, written in our own log.
+pub fn record_admin(by: str, a: AdminFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(t) = (held() { mut s => s.ours(a.pool) }) else { fail wrong(NOT_POOL_NODE, "not a pool node of `${a.pool}`") }
+    if !t.admin(by) { fail wrong(NOT_MEMBER, "not an admin of `${a.pool}`") }
+    if a.kind == "pool_destroy" { destroy_everywhere(a.pool, by, t); return () }
+    let ops: Vec<Op> = []
+    match a.kind {
+        "member_set" | "member_delete" => {
+            let key = check_key(a.key ?? "")?
+            let roles = if a.kind == "member_delete" { Roles {} } else { a.roles ?? Roles {} }
+            if t.would_orphan(key, roles) { fail store.refused("the pool keeps at least one admin and one active pool node") }
+            let label: Option<str> = if std.text.trim(a.label ?? "").is_empty() { .None } else { a.label.clone() }
+            ops.push(Op { kind: .RoleSet, by: .Some(by.clone()), key: .Some(key), roles: .Some(roles), label })
+        },
+        "pool_set" => {
+            if a.max_drop_mbytes is .Some(n) { if n != t.pool.max_drop_mbytes {
+                if n == 0 { fail store.refused("max_drop_mbytes is at least 1") }
+                ops.push(Op { kind: .PoolSet, by: .Some(by.clone()), field: .Some("max_drop_mbytes"), value: .Some(n) })
+            } }
+            if a.default_copies is .Some(n) { if n != t.pool.default_copies {
+                if n < 1 || n > 3 { fail store.refused("default_copies is 1 to 3") }
+                ops.push(Op { kind: .PoolSet, by: .Some(by.clone()), field: .Some("default_copies"), value: .Some(n.to_u64()) })
+            } }
+        },
+        k => fail store.refused("unknown admin kind `$k`"),
+    }
+    for op in ops { write_down(a.pool, op)? }
+}
+
+// What follows from a change.
+
+pub fn after(pool: str, fx: Effects) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if fx.left { leave(pool); return () }
+    if fx.replayed { try { (held() { mut s => try s.mirror(pool) })? } catch { rpcbin.Fault { text, .. } => note("`$pool`: its rows were not written: $text") } }
+    for (key, by) in fx.invited {
+        // Only the node that wrote it down sends it.
+        let mine = held() { mut s =>
+            if key == s.me { return false }
+            if s.pools.get_view(pool) is .Some(p) { for x in p.said { if x.origin == s.me && x.op.kind == .RoleSet && (x.op.key ?? "") == key { return true } } }
+            false
+        }
+        if mine { send_invite(pool, key, by) }
+    }
+}
+
+pub fn send_invite(pool: str, key: str, by: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let f = held() { mut s =>
+        let .Some(t) = s.table_of(pool) else { return Option<Vec<u8>>.None }
+        let until = if t.members.get_view(key) is .Some(m) { m.invited_until } else { 0 }
+        Option<Vec<u8>>.Some(put_frame(INVITE, InviteFrame { info: s.pool_info(t, now), by: by.clone(), expires: (until / 1000).to_i64() }))
+    }
+    if f is .Some(x) { notice(key, x) }
+}
+
+/// Forgets what is here of a pool: its database, and in memory.
+priv fn State.drop_all_of(mut s: State, pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let path = s.pool_path(pool)
+    let _ = s.pools.remove(pool)
+    let _ = s.out.remove(pool)
+    let front = "$pool/"
+    s.peers.retain() { k, _ => !k.starts_with(front) }
+    drop_pool(path)
+}
+pub fn drop_pool_here(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { held() { mut s => s.drop_all_of(pool) } }
+
+/// This Hero is no node of the pool any more: its drops are not held for it, and the pool is one that is only known.
+pub fn leave(pool: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let r = held() { mut s => try {
+        let nodes = if s.table_of(pool) is .Some(t) { t.nodes() } else { [] }
+        for h in s.local.keys() { let _ = s.unpin(h, node_pin(pool))? }
+        s.drop_all_of(pool)
+        s.mirror(pool)?
+        nodes
+    } }
+    let nodes = try { r? } catch { rpcbin.Fault { text, .. } => { note("`$pool`: $text"); return () } }
+    let _ = remember(pool, nodes) catch { rpcbin.Fault { text, .. } => { note("`$pool`: $text"); return () } }
+    note("`$pool`: this Hero is no node of it any more")
+}
+
+/// Removes a pool for good, with the drops that were only here for it.
+pub fn remove_destroyed(pool: str, founder: str, by: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let r = held() { mut s => try {
+        for h in s.local.keys() {
+            let pins = if s.local.get_view(h) is .Some(d) { d.pins.clone() } else { [] }
+            if !pins.contains(node_pin(pool)) && !pins.contains(write_pin(pool)) { continue }
+            let _ = s.unpin(h, node_pin(pool))?
+            if s.unpin(h, write_pin(pool))?.is_empty() { s.forget(h)? }
+        }
+        s.drop_all_of(pool)
+        keep_tombstone(Tombstone { pool: pool.clone(), founder: founder.clone(), by: by.clone(), at: now })?
+        s.mirror(pool)?
+    } }
+    try {
+        r?
+        if known(pool)? is .Some(k) { if (k.remote ?? k.name) == pool { let _ = store.delete<KnownPool>(k.sid ?? "")? } }
+        for i in store.all<PoolInvitation>()? { if i.pool == pool { let _ = store.delete<PoolInvitation>(i.sid ?? "")? } }
+        note("`$pool` was destroyed by $by")
+    } catch { rpcbin.Fault { text, .. } => note("`$pool`: $text") }
+}
+
+/// Tells all members that the pool ends, then ends it here. Who does not hear it learns it when it asks us something.
+priv fn destroy_everywhere(pool: str, by: str, t: Table) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let (near, far) = held() { mut s => ([k.clone() for k in t.keys() if k != s.me && s.seen_within(k, SEEN_MS, now)], [k.clone() for k in t.keys() if k != s.me && !s.seen_within(k, SEEN_MS, now)]) }
+    let f = put_frame(DESTROY, DestroyFrame { pool: pool.clone(), founder: t.pool.founder.clone(), by: by.clone() })
+    // Those not heard of for long get it when they are back: nobody waits for them.
+    for k in far { notice(k, f) }
+    for k in near { try { let _ = request(k, POOL_TOPIC, f, DESTROY_TELL_SECS)? } catch { rpcbin.Fault { text, .. } => note("`$pool`: $k did not hear of its end: $text") } }
+    remove_destroyed(pool, t.pool.founder, by)
+}
+
+// Pools that are only known.
+
+pub fn known(name: str) -> Option<KnownPool> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { for k in store.all<KnownPool>()? { if k.name == name { return .Some(k.clone()) } }; .None }
+pub fn forget_known(name: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { if known(name)? is .Some(k) { let _ = store.delete<KnownPool>(k.sid ?? "")? } }
+
+pub fn remember_as(local: str, remote: str, contacts: Vec<str>) -> KnownPool needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let now = rpcbin.Time { secs: router.now() }
+    let row = known(local)? ?? KnownPool { name: local.clone(), introduced: now }
+    row.remote = .Some(remote.clone())
+    if !contacts.is_empty() { row.contacts = contacts.clone(); row.refreshed = .Some(now) }
+    let sid = store.set<KnownPool>(row)?
+    row.sid = .Some(sid.clone())
+    store.get<KnownPool>(sid)?
+}
+pub fn remember(pool: str, contacts: Vec<str>) -> KnownPool needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let remote = if known(pool)? is .Some(k) { k.remote ?? pool } else { pool.clone() }
+    remember_as(pool, remote, contacts)?
+}
+
+/// Whom to ask about a pool: ourselves as a node of it, else the nodes we know.
+priv fn contacts(pool: str) -> Vec<str> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let _ = my_key()
+    if (held() { mut s => s.ours(pool) is .Some(_) }) { return [my_key()] }
+    let now = clock()
+    if known(pool)? is .Some(k) { if !k.contacts.is_empty() { return held() { mut s => s.by_seen(k.contacts, now) } } }
+    fail wrong(UNKNOWN_POOL, "unknown pool `$pool`: introduce it first (pool_introduce)")
+}
+
+/// The name that others have for a pool that is `pool` here.
+pub fn wire_name(pool: str) -> str needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if (held() { mut s => s.pools.contains(pool) }) { return pool.clone() }
+    let remote = if known(pool)? is .Some(k) { k.remote ?? "" } else { "" }
+    if remote.is_empty() { pool.clone() } else { remote }
+}
+
+/// Asks one node of a pool after the other, until one answers.
+pub fn ask(pool: str, frame: Vec<u8>, secs: u64) -> (u8, Vec<u8>) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let last = wrong(UNREACHABLE, "no pool node of `$pool` answered")
+    for c in contacts(pool)? {
+        let reply = request(c, POOL_TOPIC, frame, secs) catch { rpcbin.Fault { .. } => continue }
+        let .Some((kind, body)) = cut_frame(reply) else { continue }
+        if kind != REFUSED { return (kind, body) }
+        let r = read_frame<RefusedFrame>(body) ?? RefusedFrame { pool: pool.clone(), code: UNREACHABLE, message: "refused" }
+        if r.code == NOT_POOL_NODE || r.code == UNKNOWN_POOL { last = wrong(r.code, r.message); continue }
+        if r.code == POOL_DESTROYED && !(held() { mut s => s.pools.contains(pool) }) { forget_known(pool)? }
+        fail wrong(r.code, r.message)
+    }
+    fail last
+}
+
+pub fn bad_reply() -> rpcbin.Fault { wrong(UNREACHABLE, "the pool node sent an unreadable reply") }
+
+pub fn ask_info(pool: str) -> InfoReplyFrame needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let (kind, body) = ask(pool, put_frame(INFO, PoolNameFrame { pool: wire_name(pool)? }), REQUEST_SECS)?
+    if kind != INFO_REPLY { fail bad_reply() }
+    let .Some(i) = read_frame<InfoReplyFrame>(body) else { fail bad_reply() }
+    if !(held() { mut s => s.pools.contains(pool) }) {
+        let nodes = [n.key.clone() for n in i.info.pool_nodes]
+        // Written only when it changed.
+        if known(pool)? is .Some(k) { if !nodes.is_empty() && (nodes.len() != k.contacts.len() || (for n in nodes { if !k.contacts.contains(n) { break true } } else { false })) { let _ = remember(pool, nodes)? } }
+    }
+    i
+}
+
+pub fn locate(pool: str, hash: str) -> PoolDrop needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let (kind, body) = ask(pool, put_frame(LOCATE, HashRefFrame { pool: wire_name(pool)?, hash: hash.clone() }), REQUEST_SECS)?
+    if kind != LOCATE_REPLY { fail bad_reply() }
+    let .Some(d) = read_frame<PoolDrop>(body) else { fail bad_reply() }
+    d
+}
+
+pub fn ask_admin(a: AdminFrame) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let f = AdminFrame { pool: wire_name(a.pool)?, ..a.clone() }
+    let (kind, _) = ask(a.pool, put_frame(ADMIN, f), if a.kind == "pool_destroy" { DESTROY_SECS } else { REQUEST_SECS })?
+    if kind != ADMIN_ACK { fail bad_reply() }
+}
+
+// Becoming the same as another node.
+
+/// Asks a node for all that we do not have, and gives it what it does not have.
+pub fn pull_from(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if peer == my_key() { return () }
+    let theirs: Vec<VersionEntry> = []
+    for _ in 0..10000u64 {
+        let (vector, digest) = held() { mut s => (if s.pools.get_view(pool) is .Some(p) { p.sync.vector.clone() } else { [] }, s.digest(pool)) }
+        let reply = request(peer, POOL_TOPIC, put_frame(PULL, PullFrame { pool: pool.clone(), vector, digest }), REQUEST_SECS)?
+        let .Some((kind, body)) = cut_frame(reply) else { fail wrong(UNREACHABLE, "not a frame") }
+        if kind == REFUSED { let r = read_frame<RefusedFrame>(body) ?? RefusedFrame { code: UNREACHABLE }; fail wrong(r.code, "refused ${r.code}: ${r.message}") }
+        if kind != OPS { fail wrong(UNREACHABLE, "unexpected frame $kind") }
+        let .Some(ops) = read_frame<OpsFrame>(body) else { fail wrong(UNREACHABLE, "bad ops frame") }
+        for o in ops.rebuild { note("`$pool`: the places of $o are not the same as at $peer, and are made again") }
+        let fx = (held() { mut s => try { let f = s.receive(pool, ops.segments)?; for o in ops.rebuild { s.rebuild(pool, o)? }; f } })?
+        after(pool, fx)
+        theirs = ops.vector.clone()
+        if !ops.more { break }
+    }
+    let (me, path, mine) = held() { mut s => (s.me.clone(), s.pool_path(pool), if s.pools.get_view(pool) is .Some(p) { p.sync.vector.clone() } else { [] }) }
+    let most: u64 = 18446744073709551615
+    for v in mine {
+        let has = seq_in(theirs, v.origin)
+        if v.seq <= has { continue }
+        let (ops, _) = read_log(path, v.origin, has + 1, most, most)?
+        if !ops.is_empty() { for f in push_frames(pool, v.origin, ops, mine) { notice(peer, f) } }
+    }
+    let now = clock()
+    held() { mut s => s.note_pull(pool, peer, .None, now) }
+}
+
+/// The same, for what happens by itself.
+pub fn pull_quietly(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    pull_from(pool, peer) catch { rpcbin.Fault { code, text, .. } => {
+        if code == POOL_DESTROYED { ended_by_peer(pool, peer); return () }
+        // It does not let us pull: maybe we were removed while we were away.
+        if code == NOT_MEMBER { check_removed(pool, peer) }
+        let now = clock()
+        held() { mut s => s.note_pull(pool, peer, .Some(text.clone()), now) }
+    } }
+}
+
+pub fn ended_by_peer(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let founder = held() { mut s => if s.table_of(pool) is .Some(t) { if t.active(peer) { t.pool.founder.clone() } else { "" } } else { "" } }
+    if !founder.is_empty() { remove_destroyed(pool, founder, peer) }
+}
+
+priv fn check_removed(pool: str, peer: str) needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let reply = request(peer, POOL_TOPIC, put_frame(INFO, PoolNameFrame { pool: pool.clone() }), REQUEST_SECS) catch { rpcbin.Fault { .. } => return () }
+    let .Some((INFO_REPLY, body)) = cut_frame(reply) else { return () }
+    let .Some(r) = read_frame<InfoReplyFrame>(body) else { return () }
+    let me = my_key()
+    if !r.roles.pool_node && !(for n in r.info.pool_nodes { if n.key == me { break true } } else { false }) { leave(pool) }
+}
+
+test "a new drop leaves its writer once" {
+    let s = State { me: "a", pools: Map.new() }
+    let sp = Spread { id: 1, drop: PoolDrop { pool: "p", hash: "h", size: 10, copies: 3 }, writer: "w", holders: [], waiting: ["a", "b", "c"], used: ["a", "b", "c"], until: 5000000, ack: DropWriteAck {} }
+    assert s.step(mut sp, 1000).len() == 1 && sp.running.len() == 1 && s.step(mut sp, 2000).is_empty()
+    // The first is slow: the next begins as well.
+    assert s.step(mut sp, 1000 + patience(10)).len() == 1 && sp.running.len() == 2
+    // It has it: the last pulls from that one.
+    sp.running = [("a", 1000)]
+    sp.holders.push("b")
+    sp.stored.push("b")
+    let sends = s.step(mut sp, 70000)
+    assert sends.len() == 1 && sends[0].0 == "c"
+    let .Some((_, body)) = cut_frame(sends[0].1) else { assert false; return () }
+    let .Some(f) = read_frame<FetchFrame>(body) else { assert false; return () }
+    assert f.sources == ["b", "w"] && s.orders.len() == 3
+    // The time is over, and there is nobody else.
+    assert s.step(mut sp, 5000000).is_empty() && sp.done == 5000000 && sp.ack.located == ["b"]
+    assert patience(0) == 60000 && patience(1099511627776) == 600000
+}

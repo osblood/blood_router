@@ -1,0 +1,161 @@
+/// What is on the disk of the pools: the drops themselves, each a file with its hash as name and `_<hash>` while it comes in, and
+/// for each pool a small database of its own beside them, `<pool>.sqlite`, laid out as hero_router lays it out.
+namespace router.droppool
+
+priv const KEYS: str = "osiskv:${router.CONTRACT}:droppool:"
+/// So many changes stand in one row of a log.
+pub const SEGMENT: u64 = 1000
+
+/// Where drops and pools are kept.
+@derive(Eq) pub struct Folders { pub cache: str, pub ssd: str, pub hdd: str }
+
+pub fn Folders.of(f: Folders, k: DiskKind) -> str { match k { .Cache => f.cache.clone(), .Ssd => f.ssd.clone(), .Hdd => f.hdd.clone() } }
+/// Each folder once.
+pub fn Folders.each(f: Folders) -> Vec<(DiskKind, str)> {
+    let out: Vec<(DiskKind, str)> = []
+    for k in [DiskKind.Ssd, DiskKind.Hdd, DiskKind.Cache] { let d = f.of(k); if !(for (_, o) in out { if o == d { break true } } else { false }) { out.push((k, d)) } }
+    out
+}
+pub fn kind_of(d: Disk) -> DiskKind { match d { .Ssd => .Ssd, .Hdd => .Hdd } }
+
+/// A folder of the settings: `$PATH_VAR` and `~` mean something, and nothing is `usual`.
+pub fn folder_of(said: str, usual: str, path_var: str, home: str) -> str {
+    let d = std.text.trim(said).replace("$$PATH_VAR", path_var)
+    if d.is_empty() || std.text.trim(said) == "$$PATH_VAR/drops" { usual.clone() } else if d.starts_with("~/") { "$home/${d[2..d.len()]}" } else { d }
+}
+
+pub fn is_partial(name: str) -> bool { name.starts_with("_") && is_hash(name[1..name.len()]) }
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }; st.kind == .File }
+pub fn size_at(path: str) -> u64 needs { std.sys.Fs } { let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }; st.len }
+
+/// Another name, and also another disk when it must be.
+pub fn move_file(from_: str, to: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if (try { std.sys.Fs.rename(from_, to)?; true } catch { std.sys.IoError { .. } => false }) { return () }
+    try { let _ = std.sys.Fs.copy_file_with(from_, to, std.sys.CopyOptions {})?; std.sys.Fs.remove(from_)? } catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "$from_ → $to: ${kind.message()}" } }
+}
+pub fn drop_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+// The rows of the router's own database: the drops that are here, and the pools that are no more.
+
+priv fn rows_under(prefix: str) -> Vec<Vec<u8>> needs { sql.Db } fails { rpcbin.Fault } {
+    let upto = "${prefix[0..prefix.len() - 1]};"
+    sql.column<Vec<u8>>(sql"SELECT value FROM osis_kv WHERE db = 0 AND key >= $prefix AND key < $upto ORDER BY key") catch { e => fail store.broken(e) }
+}
+priv fn drop_key(key: str) needs { sql.Db } fails { rpcbin.Fault } { let _ = sql"DELETE FROM osis_kv WHERE db = 0 AND key = $key".exec() catch { e => fail store.broken(e) } }
+priv fn unreadable(e: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "a stored row cannot be read: $e" } }
+
+pub fn locals() -> Vec<LocalDrop> needs { sql.Db } fails { rpcbin.Fault } {
+    let out: Vec<LocalDrop> = []
+    for b in rows_under("${KEYS}local:")? { out.push(store.row_of<LocalDrop>(b) catch { rpcbin.Malformed { what } => fail unreadable(what) }) }
+    out
+}
+pub fn keep_local(d: LocalDrop) needs { sql.Db } fails { rpcbin.Fault } { store.write_key("${KEYS}local:${d.hash}", store.row_bytes(d)) catch { e => fail store.broken(e) } }
+pub fn drop_local_row(hash: str) needs { sql.Db } fails { rpcbin.Fault } { drop_key("${KEYS}local:$hash")? }
+
+pub fn tombstone(pool: str) -> Option<Tombstone> needs { sql.Db } fails { rpcbin.Fault } {
+    let b = store.read_key("${KEYS}destroyed:$pool") catch { e => fail store.broken(e) }
+    match b { .Some(x) => .Some(store.row_of<Tombstone>(x) catch { rpcbin.Malformed { what } => fail unreadable(what) }), .None => .None }
+}
+pub fn keep_tombstone(t: Tombstone) needs { sql.Db } fails { rpcbin.Fault } { store.write_key("${KEYS}destroyed:${t.pool}", store.row_bytes(t)) catch { e => fail store.broken(e) } }
+pub fn drop_tombstone(pool: str) needs { sql.Db } fails { rpcbin.Fault } { drop_key("${KEYS}destroyed:$pool")? }
+
+// The database of a pool.
+
+pub fn pool_file(folder: str, pool: str) -> str { "$folder/$pool.sqlite" }
+/// SQLite may have two more files.
+priv const ENDS: [str; 3] = ["", "-wal", "-shm"]
+
+pub fn move_pool(from_: str, to: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if from_ == to || !is_there(from_) { return () }
+    for end in ENDS { if is_there("$from_$end") { move_file("$from_$end", "$to$end")? } }
+}
+pub fn drop_pool(path: str) needs { std.sys.Fs } { for end in ENDS { drop_file("$path$end") } }
+
+priv fn log_key(origin: str, first: u64) -> str { "${KEYS}log:$origin/${padded(first)}" }
+priv fn padded(n: u64) -> str { let x = "$n"; "${"0".repeat(20 - x.len())}$x" }
+
+pub struct Kept { pub sync: PoolSync, pub said: Vec<Said>, pub drops: Map<str, PoolDrop> }
+
+/// All of a pool that is kept in memory: how far it is, the changes about its members, and where its drops are.
+pub fn read_pool(path: str, pool: str) -> Option<Kept> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    if !is_there(path) { return .None }
+    try { provide { sql.sqlite.Open(path, readers: 1) } { store.make_tables()?; read_here(pool)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+}
+priv fn read_here(pool: str) -> Option<Kept> needs { sql.Db } fails { rpcbin.Fault } {
+    let row = store.read_key("${KEYS}sync:$pool") catch { e => fail store.broken(e) }
+    let .Some(b) = row else { return .None }
+    try {
+        let out = Kept { sync: store.row_of<PoolSync>(b)?, said: [], drops: Map.new() }
+        for r in rows_under("${KEYS}log:")? { let s = store.row_of<OpSegment>(r)?; for op in s.ops { if is_membership(op.kind) { out.said.push(Said { origin: s.origin.clone(), op: op.clone() }) } } }
+        for r in rows_under("${KEYS}drop:")? { let d = store.row_of<PoolDrop>(r)?; out.drops.insert(d.hash.clone(), d) }
+        .Some(out)
+    } catch { rpcbin.Malformed { what } => fail unreadable(what), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+}
+
+/// What one step changes of a pool. A drop without a row is gone.
+pub struct Change { pub sync: PoolSync, pub origin: str = "", pub ops: Vec<Op> = [], pub drops: Vec<(str, Option<PoolDrop>)> = [] }
+
+/// Writes it, all or nothing.
+pub fn write_pool(path: str, c: Change) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    try { provide { sql.sqlite.Open(path, readers: 1) } { store.make_tables()?; sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { write_here(c)? } }? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+}
+priv fn write_here(c: Change) needs { sql.Db } fails { rpcbin.Fault } {
+    let pool = c.sync.pool.clone()
+    try {
+        if !c.ops.is_empty() {
+            let seg = OpSegment { pool: pool.clone(), origin: c.origin.clone(), first_seq: c.ops[0].seq, last_seq: c.ops[0].seq - 1 }
+            // The last row of this log takes more when it is not full.
+            let (low, high) = (log_key(c.origin, 0), "${KEYS}log:${c.origin}0")
+            if sql"SELECT value FROM osis_kv WHERE db = 0 AND key >= $low AND key < $high ORDER BY key DESC LIMIT 1".scalar_opt<Vec<u8>>()? is .Some(b) {
+                let last = store.row_of<OpSegment>(b)?
+                if last.ops.len() < SEGMENT && last.last_seq + 1 == c.ops[0].seq { seg = last }
+            }
+            for op in c.ops {
+                if seg.ops.len() >= SEGMENT || seg.last_seq + 1 != op.seq {
+                    store.write_key(log_key(c.origin, seg.first_seq), store.row_bytes(seg))?
+                    seg = OpSegment { pool: pool.clone(), origin: c.origin.clone(), first_seq: op.seq, last_seq: op.seq - 1 }
+                }
+                seg.last_seq = op.seq
+                seg.ops.push(op.clone())
+            }
+            store.write_key(log_key(c.origin, seg.first_seq), store.row_bytes(seg))?
+        }
+        for (hash, d) in c.drops { if d is .Some(x) { store.write_key("${KEYS}drop:$hash", store.row_bytes(x))? } else { drop_key("${KEYS}drop:$hash")? } }
+        store.write_key("${KEYS}sync:$pool", store.row_bytes(c.sync))?
+    } catch { rpcbin.Malformed { what } => fail unreadable(what), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+}
+
+/// The changes of one log from `first` on, until about `most` bytes or `count` of them; and whether there are more.
+pub fn read_log(path: str, origin: str, first: u64, most: u64, count: u64) -> (Vec<Op>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+    if !is_there(path) { return ([], false) }
+    try { provide { sql.sqlite.Open(path, readers: 1) } { log_here(origin, first, most, count)? } } catch { rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data }, e => fail store.broken(e) }
+}
+priv fn log_here(origin: str, first: u64, most: u64, count: u64) -> (Vec<Op>, bool) needs { sql.Db } fails { rpcbin.Fault } {
+    try {
+        let (none, high, want) = (log_key(origin, 0), "${KEYS}log:${origin}0", log_key(origin, first))
+        // The row that holds `first` begins at it or before it.
+        let start = sql"SELECT key FROM osis_kv WHERE db = 0 AND key >= $none AND key <= $want ORDER BY key DESC LIMIT 1".scalar_opt<str>()? ?? none
+        let out: Vec<Op> = []
+        let size: u64 = 0
+        for k in sql.column<str>(sql"SELECT key FROM osis_kv WHERE db = 0 AND key >= $start AND key < $high ORDER BY key")? {
+            let .Some(b) = store.read_key(k)? else { continue }
+            for op in store.row_of<OpSegment>(b)?.ops {
+                if op.seq < first { continue }
+                let n = store.row_bytes(op).len()
+                if out.len() >= count || (size + n > most && !out.is_empty()) { return (out, true) }
+                size += n
+                out.push(op.clone())
+            }
+        }
+        (out, false)
+    } catch { rpcbin.Malformed { what } => fail unreadable(what), e => fail store.broken(e) }
+}
+
+test "a folder of the settings" {
+    assert folder_of("", "/v/drops", "/v", "/h") == "/v/drops" && folder_of("$$PATH_VAR/drops", "/v/x/drops", "/v", "/h") == "/v/x/drops"
+    assert folder_of("$$PATH_VAR/d2", "/u", "/v", "/h") == "/v/d2" && folder_of("~/d", "/u", "/v", "/h") == "/h/d" && folder_of(" /ssd ", "/u", "/v", "/h") == "/ssd"
+    assert is_partial("_${"ab".repeat(24)}") && !is_partial("_pool.sqlite") && !is_partial("ab".repeat(24))
+    assert Folders { cache: "/a", ssd: "/b", hdd: "/a" }.each().len() == 2
+    assert padded(12) == "00000000000000000012"
+}

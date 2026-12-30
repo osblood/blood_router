@@ -216,7 +216,7 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
 }
 
 /// One request that a worker answers. `tcp`: it came through the port.
-pub layer Door(tcp: bool): http.WorkerHandler needs { Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door(tcp: bool): http.WorkerHandler needs { router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let own_call = meta.route_id == OWN_RPC
         let node = if own_call { "local" } else { req.param(0) ?? "" }
@@ -242,6 +242,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { Node, router.usage.Tally, 
             // A page needs no vault, and one that is not there is no reason to show none.
             if asked.path.contains("/api/") { of.vid = vault_of(asked.query, lines, of.vid) catch { rpcbin.Fault { text, .. } => return http.Outcome.Reply(plain_reply(400, text)) } }
             let here = Asked { path: asked.path.clone(), query: asked.query.clone(), lines }
+            if asked.path == "/drops" || asked.path.starts_with("/drops/") { return router.droppool.drop_page(here, of, req.head.method == .Head, connection(meta)) }
             let first = percent_decoded(asked.path.split("/")[1])
             if first != "local" {
                 let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()

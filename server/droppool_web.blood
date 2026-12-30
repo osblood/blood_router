@@ -1,0 +1,103 @@
+/// `/drops/<hash>`: the bytes of a drop at the door. One that is here is for everybody who knows its hash; to have one pulled
+/// from a pool first, with `?pool=`, is for this Hero and its admins. There is no list.
+namespace router.droppool
+
+/// What goes in one answer, with its length. More goes as a stream, that is read as fast as it is taken.
+priv const WHOLE_MOST: u64 = 4 * MIB
+priv const REFUSAL: str = "fetching a drop from a pool is for the box and the router's admins only"
+
+priv fn field(query: str, name: str) -> str {
+    for part in query.split("&") { if part.starts_with("$name=") { let x = part[name.len() + 1..part.len()].clone(); return router.percent_decoded(x.replace("+", " ")) } }
+    ""
+}
+
+/// What `bytes=…` means for a drop of this size: the first and the last byte.
+priv fn part_of(range: str, size: u64) -> Option<(u64, u64)> {
+    let spec: str = range.strip_prefix("bytes=") ?? ""
+    if spec.contains(",") || size == 0 { return .None }
+    let ends = spec.split("-")
+    if ends.len() != 2 { return .None }
+    let got: Option<(u64, u64)> = try {
+        if ends[0].is_empty() { let n = std.text.parse_u64(ends[1])?; .Some((size - std.num.min(n, size), size - 1)) } else {
+            let first = std.text.parse_u64(ends[0])?
+            .Some((first, if ends[1].is_empty() { size - 1 } else { std.num.min(std.text.parse_u64(ends[1])?, size - 1) }))
+        }
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let .Some((a, b)) = got else { return .None }
+    if a <= b && a < size { .Some((a, b)) } else { .None }
+}
+
+/// Asks this router itself, as the one who asks: so the rights are looked at where they always are.
+priv fn pull_first(a: router.Asked, pool: str, hash: str, of: rpcbin.LocalSession) -> Option<http.Response>
+    needs { Depot, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let own = router.Box.facts().name
+    let secs = held() { mut s => std.num.max(s.conf.fetch_timeout_secs, 1) }
+    let text = "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"drop_get\",\"params\":{\"req\":{\"pool\":${router.json_text(pool)},\"hash\":\"$hash\",\"timeout_secs\":$secs}}}"
+    try {
+        let doc = std.json.Doc.parse(text) catch { _ => fail store.refused("not JSON") }
+        let said = router.forward(router.socket_at(router.Box.sockets(), own), own, "droppool", doc, of)?
+        if said.lower().contains("complete") { return .None }
+        // It goes on. How far it is tells the one who asks again whether it moves.
+        let now = clock()
+        let (why, bytes) = held() { mut s => s.progress(hash, now) }
+        let r = router.plain_reply(504, why)
+        if bytes is .Some((done, size)) { r = r.with_header("x-hero-drop-done", "$done").with_header("x-hero-drop-size", "$size") }
+        .Some(r)
+    } catch { rpcbin.Fault { code, text: said, .. } => .Some(if code == -32054 { router.plain_reply(403, REFUSAL) } else if code == NOT_FOUND || code == UNKNOWN_POOL { router.empty_reply(404) } else { router.plain_reply(502, said) }) }
+}
+
+pub fn drop_page(a: router.Asked, of: rpcbin.LocalSession, head: bool, key: u64) -> http.Outcome
+    needs { Depot, router.Taps, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    if a.path == "/drops" || a.path == "/drops/" { return .Reply(router.empty_reply(404)) }
+    let hash = router.percent_decoded(a.path["/drops/".len()..a.path.len()])
+    if hash.contains("/") { return .Reply(router.empty_reply(404)) }
+    if !is_hash(hash) { return .Reply(router.plain_reply(400, "a drop hash is 48 lowercase hex characters")) }
+    if (held() { mut s => s.complete(hash) is .None }) {
+        let pool = field(a.query, "pool")
+        if pool.is_empty() || head { return .Reply(router.empty_reply(404)) }
+        if pull_first(a, pool, hash, of) is .Some(no) { return .Reply(no) }
+    }
+    let at = router.now()
+    let found = drop_to_read(hash, at)
+    let .Some((path, size)) = found else { return .Reply(router.empty_reply(404)) }
+    let range = router.values_of(a.lines, "range")
+    let (first, end, part) = (0u64, size, false)
+    if !range.is_empty() {
+        if part_of(range[0], size) is .Some((x, y)) { first = x; end = y + 1; part = true } else if size > 0 { return .Reply(router.empty_reply(416).with_header("content-range", "bytes */$size")) }
+    }
+    let name = field(a.query, "name")
+    let kind = if name.is_empty() { "application/octet-stream" } else { router.media_of(name).split(";")[0].clone() }
+    let headers: Vec<(str, str)> = [("etag", "\"$hash\""), ("cache-control", "public, max-age=31536000, immutable"), ("accept-ranges", "bytes"), ("content-type", kind.clone())]
+    if !name.is_empty() {
+        let safe: Vec<u8> = []
+        for b in std.bytes.of_str(name) { if b >= 32 && b != 127 && b != '"' { safe.push(b) } }
+        headers.push(("content-disposition", "inline; filename=\"${std.text.from_utf8(safe) ?? "drop"}\""))
+    }
+    if part { headers.push(("content-range", "bytes $first-${end - 1}/$size")) }
+    let status: u16 = if part { 206 } else { 200 }
+    if head {
+        let r = http.Response { status, content_type: kind, headers: "", body: .SizedEmpty(end - first) }
+        for (k, v) in headers { if k != "content-type" { r = r.with_added_header(k, v) } }
+        return .Reply(r)
+    }
+    if end - first <= WHOLE_MOST {
+        let bytes = read_part(path, first, end - first) catch { std.sys.IoError { .. } => return .Reply(router.empty_reply(404)) }
+        let r = http.Response { status, content_type: kind, headers: "", body: .Bytes(bytes) }
+        for (k, v) in headers { if k != "content-type" { r = r.with_added_header(k, v) } }
+        return .Reply(r)
+    }
+    if !router.Taps.open_file(key, path, first, end) { return .Reply(router.plain_reply(503, "too many streams are open")) }
+    let h = http.ResponseHead { status }
+    for (k, v) in headers { h.headers.set(k, v) ?? () }
+    // The server cannot send a stream with its length before it: who wants to know it finds it here.
+    h.headers.set("x-hero-drop-size", "$size") ?? ()
+    .Pull { head: h, flight: http.FlightId.new(key) }
+}
+
+test "a part of a drop" {
+    assert part_of("bytes=0-4", 10) == Option.Some((0u64, 4u64)) && part_of("bytes=5-", 10) == Option.Some((5u64, 9u64)) && part_of("bytes=-3", 10) == Option.Some((7u64, 9u64))
+    assert part_of("bytes=8-99", 10) == Option.Some((8u64, 9u64)) && part_of("bytes=10-", 10) is .None && part_of("bytes=0-1,3-4", 10) is .None && part_of("bytes=0-", 0) is .None && part_of("x", 10) is .None
+    assert field("pool=a_b&name=x%20y+z.js", "name") == "x y z.js" && field("pool=a", "name") == ""
+}
