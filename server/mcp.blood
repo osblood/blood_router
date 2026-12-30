@@ -1,0 +1,215 @@
+/// Every service as tools for an agent, in the protocol MCP: `/local/<service>/mcp` has the methods of all its domains,
+/// `/local/mcp/<service>/<domain>` those of one, and `/local/mcp` only says which service fits a request.
+namespace router
+
+priv const PROTOCOL: str = "2025-03-26"
+priv const SESSION_HEADER: str = "mcp-session-id"
+priv const BETWEEN: str = "__"
+priv const FIND_TOOL: str = "find_tool"
+/// Secrets are never given to an agent.
+priv const HIDDEN: str = "secrets"
+priv const USES_SHOWN: u64 = 5
+priv const FIND_TOOLS: str = "{\"tools\":[{\"description\":\"Find which Hero service, domain and method fits a request, before connecting to any service. Describe what you want in plain words (\\\"restart the service that crashed\\\", \\\"search old logs for a timeout\\\"). Returns ranked hits per level (module, domain, method) with the rpc route to call, the sentence that matched, and a redirect when the request belongs elsewhere. Then connect to that service's MCP endpoint (/<node>/mcp/<module>).\",\"inputSchema\":{\"properties\":{\"domain\":{\"description\":\"Search inside this domain only; default all.\",\"type\":\"string\"},\"limit\":{\"description\":\"Hits per level; default 5.\",\"maximum\":50,\"minimum\":1,\"type\":\"integer\"},\"module\":{\"description\":\"Search inside this service only; default all.\",\"type\":\"string\"},\"query\":{\"description\":\"The request in natural language.\",\"type\":\"string\"},\"scope\":{\"description\":\"Deepest level to descend to; default \\\"method\\\".\",\"enum\":[\"module\",\"domain\",\"method\"],\"type\":\"string\"}},\"required\":[\"query\"],\"type\":\"object\"},\"name\":\"find_tool\"}]}"
+priv const FIND_HELP: str = "Hero router. Call find_tool with what you want to do; it answers which service (module), domain and method fits, and the MCP endpoint to connect to next."
+
+/// A name as MCP allows it: small letters, digits and `_`.
+pub fn tool_name(x: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(x.lower()) {
+        let plain = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if plain { out.push(b) } else if out.len() > 0 && out[out.len() - 1] != 95 && b < 128 { out.push(95) } else if b >= 192 && out.len() > 0 && out[out.len() - 1] != 95 { out.push(95) }
+    }
+    while out.len() > 0 && out[out.len() - 1] == 95 { let _ = out.try_pop() }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// What a tool is for: what its author wrote, and from its intent the short text and some requests it fits.
+priv fn tool_text(m: std.json.Value) -> str {
+    let own = if m.get_view("description") is .Some(d) { d.as_str() ?? "" } else { raw_text(m, "summary") }
+    let intent = sub(m, "x-hero-intent")
+    if !(intent is .Object { .. }) { return own }
+    let parts: Vec<str> = []
+    let short = clean_text(intent, "summary")
+    if !short.is_empty() && short != std.text.trim(own) { parts.push(short) }
+    if !std.text.trim(own).is_empty() { parts.push(own) }
+    let uses = [std.text.trim(p).clone() for p in texts(sub(intent, "purposes")) if !std.text.trim(p).is_empty()]
+    if uses.len() > 0 { parts.push("Use for: ${std.text.join(if uses.len() > USES_SHOWN { uses[0..USES_SHOWN].to_vec() } else { uses.clone() }, "; ")}") }
+    std.text.join(parts, "\n\n")
+}
+
+/// The tools of these domains, as JSON.
+priv fn tools_of(domains: Vec<Named>, many: bool) -> str {
+    let out: Vec<str> = []
+    for d in domains {
+        for m in elements(sub(d.node, "methods")) {
+            let name = tool_name(raw_text(m, "name"))
+            if name.is_empty() { continue }
+            let (input, _) = input_of(m, d.node)
+            out.push("{\"description\":${json_text(tool_text(m))},\"inputSchema\":$input,\"name\":${json_text(if many { "${d.key}$BETWEEN$name" } else { name })}}")
+        }
+    }
+    "{\"tools\":[${std.text.join(out, ",")}]}"
+}
+
+/// How one request over MCP is answered.
+priv struct McpAnswer { priv http: u16 = 200, priv body: str = "", priv session: str = "", priv tool: Option<str> = .None, priv sent: Option<str> = .None }
+
+priv fn mcp_ok(id: str, result: str) -> str { "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":$result}" }
+priv fn mcp_bad(id: str, code: i64, text: str) -> str { "{\"error\":{\"code\":$code,\"message\":${json_text(text)}},\"id\":$id,\"jsonrpc\":\"2.0\"}" }
+priv fn said_as_text(text: str, bad: bool) -> str { "{\"content\":[{\"text\":${json_text(text)},\"type\":\"text\"}]${if bad { ",\"isError\":true" } else { "" }}}" }
+
+/// The error of a service, for an agent to read.
+priv fn fault_text(f: rpcbin.Fault) -> str {
+    let more = if f.data is .Some(d) { "\"data\":${if (try std.json.Value.parse(d)) is .Ok(v) { canonical(v) } else { json_text(d) }}," } else { "" }
+    "Error: ${f.text}\n{\"code\":${f.code},$more\"message\":${json_text(f.text)}}"
+}
+
+priv fn new_guest() -> str needs { Diary, std.sys.Random } fails { rpcbin.Fault } { let id = router.servicedir.new_id()?; Diary.welcome(id); id }
+
+/// What a service says it is for, with its domains.
+priv fn instructions(name: str, only: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let m = std.json.Value.parse(ask_here(Box.facts().name, "catalog", "catalog_module", "{\"module\":${json_text(name)}}") ?? "null") ?? std.json.Value.Null
+    let parts: Vec<str> = []
+    if !raw_text(m, "summary").is_empty() { parts.push(raw_text(m, "summary")) }
+    if !clean_text(m, "description").is_empty() { parts.push(clean_text(m, "description")) }
+    let lines: Vec<str> = []
+    for d in elements(sub(m, "domains")) {
+        let own = raw_text(d, "domain")
+        if !only.is_empty() && own != only { continue }
+        lines.push("- $own${if raw_text(d, "summary").is_empty() { "" } else { " — ${raw_text(d, "summary")}" }} (${canonical(sub(d, "methods"))} tools)")
+    }
+    if lines.len() > 0 { parts.push("Domains:\n${std.text.join(lines, "\n")}") }
+    std.text.join(parts, "\n\n")
+}
+
+/// The documents of the domains an agent may see: of one domain, or of all.
+priv fn open_domains(path: str, only: str) -> Vec<Named> needs { std.sys.Net } fails { rpcbin.Fault } {
+    let api = std.json.Value.parse(std.text.from_utf8(rpcbin.ask_meta(path, rpcbin.META_API)?) ?? "") ?? std.json.Value.Null
+    [Named { key: d.key.clone(), node: d.node.clone() } for d in members(api) if d.key.lower() != HIDDEN && (only.is_empty() || d.key == only)]
+}
+
+/// Calls the method behind a tool.
+priv fn use_tool(path: str, name: str, only: str, id: str, params: std.json.Value, of: rpcbin.LocalSession, mut out: McpAnswer) -> str
+    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let tool = raw_text(params, "name")
+    out.tool = .Some(tool.clone())
+    if tool.is_empty() { return mcp_bad(id, -32602, "Missing tool name in params.name") }
+    let all = open_domains(path, only) catch { rpcbin.Fault { .. } => return mcp_bad(id, -32002, "Service is not healthy (status: Inactive)") }
+    for d in all {
+        let front = if only.is_empty() && all.len() > 1 { "${d.key}$BETWEEN" } else { "" }
+        if !tool.starts_with(front) { continue }
+        for m in elements(sub(d.node, "methods")) {
+            let method = raw_text(m, "name")
+            if tool_name(method) != tool[front.len()..tool.len()] { continue }
+            let given = sub(params, "arguments")
+            let call = "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":${json_text(method)},\"params\":${if given is .Null { "{}" } else { canonical(given) }}}"
+            out.sent = .Some(pretty(std.json.Value.parse(call) ?? std.json.Value.Null, ""))
+            let doc = std.json.Doc.parse(call) catch { std.json.Bad { .. } => return mcp_bad(id, -32602, "the arguments are not JSON") }
+            let said = forward(path, name, d.key, doc, of) catch { e => return mcp_ok(id, said_as_text(fault_text(e), true)) }
+            return mcp_ok(id, said_as_text(pretty(std.json.Value.parse(said) ?? std.json.Value.Null, ""), false))
+        }
+    }
+    mcp_bad(id, -32601, "Unknown tool: $tool")
+}
+
+priv fn level(hit: std.json.Value) -> u64 { match raw_text(hit, "scope") { "module" => 0, "domain" => 1, _ => 2 } }
+
+/// The one tool of the router itself. It asks its own domain `intent`.
+priv fn find_tool(id: str, params: std.json.Value, mut out: McpAnswer) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let tool = raw_text(params, "name")
+    out.tool = .Some(tool.clone())
+    if tool != FIND_TOOL { return mcp_bad(id, -32601, "Unknown tool: $tool") }
+    let a = sub(params, "arguments")
+    let (query, deepest) = (clean_text(a, "query"), clean_text(a, "scope"))
+    if query.is_empty() { return mcp_ok(id, said_as_text("Error: find_tool needs a non-empty `query`", true)) }
+    if !(deepest.is_empty() || deepest == "method" || deepest == "domain" || deepest == "module") { return mcp_ok(id, said_as_text("Error: unknown scope '$deepest': module, domain or method", true)) }
+    let most = std.num.min(std.num.max(std.text.parse_u64(canonical(sub(a, "limit"))) ?? 5, 1), 50)
+    let ask = "{\"args\":{\"query\":${json_text(query)},\"scope\":${json_text(if deepest.is_empty() { "method" } else { deepest })},\"module\":${json_text(clean_text(a, "module"))},\"domain\":${json_text(clean_text(a, "domain"))},\"limit\":$most}}"
+    let said = ask_here(Box.facts().name, "intent", "intent_match", ask) catch { rpcbin.Fault { text, .. } => return mcp_ok(id, said_as_text("Error: $text", true)) }
+    let hits: Vec<str> = []
+    let found = elements(std.json.Value.parse(said) ?? std.json.Value.Null)
+    // First which service, then which of its domains, then which method: of each the best first.
+    found.sort_by() { a, b => level(a).cmp(level(b)) }
+    for h in found {
+        let fields = ["${json_text(m.key)}:${canonical(m.node)}" for m in members(h)]
+        for k in ["domain", "method", "redirect"] { if h.get_view(k) is .None { fields.push("${json_text(k)}:\"\"") } }
+        fields.push("\"mcp\":${json_text("/local/${raw_text(h, "module")}/mcp")}")
+        hits.push("{${std.text.join(fields, ",")}}")
+    }
+    mcp_ok(id, said_as_text(pretty(std.json.Value.parse("{\"hits\":[${std.text.join(hits, ",")}]}") ?? std.json.Value.Null, ""), false))
+}
+
+/// One request over MCP. `name` is empty for the router itself.
+priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str) -> McpAnswer
+    needs { Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let out = McpAnswer {}
+    let ask = std.json.Value.parse(std.text.from_utf8(body.to_vec()) ?? "") catch { std.json.Bad { .. } => { out.body = mcp_bad("null", -32700, "Parse error: this is not JSON"); return out } }
+    let method = raw_text(ask, "method")
+    let id = if ask.get_view("id") is .Some(x) { canonical(x) } else { "" }
+    let shown = if id.is_empty() { "null" } else { id.clone() }
+    let sessions = values_of(lines, SESSION_HEADER)
+    if method != "initialize" && (sessions.len() != 1 || !Diary.is_guest(sessions[0])) { return McpAnswer { http: 404, body: mcp_bad(shown, -32001, "Missing or unknown Mcp-Session-Id") } }
+    if id.is_empty() { return McpAnswer { http: 202 } }
+    let params = sub(ask, "params")
+    if name.is_empty() {
+        out.body = match method {
+            "initialize" => { out.session = new_guest()?; mcp_ok(id, "{\"capabilities\":{\"tools\":{}},\"instructions\":${json_text(FIND_HELP)},\"protocolVersion\":\"$PROTOCOL\",\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"}}") },
+            "tools/list" => mcp_ok(id, FIND_TOOLS),
+            "tools/call" => find_tool(id, params, mut out),
+            _ => mcp_bad(id, -32601, "Method not found: $method"),
+        }
+        return out
+    }
+    let path = socket_at(Box.sockets(), name)
+    if !is_name(name) || !(std.sys.Fs.exists(path) ?? false) { out.body = mcp_bad(id, -32001, "Service not found"); return out }
+    out.body = match method {
+        "initialize" => {
+            let version = if (try rpcbin.info(path)) is .Ok(i) { i.version.clone() } else { "0.1.0" }
+            let about = if Interfaces.about(name) is .Some(a) { a.title.clone() } else { title_of(name) }
+            let help = instructions(name, only)
+            out.session = new_guest()?
+            mcp_ok(id, "{\"capabilities\":{\"tools\":{}},${if help.is_empty() { "" } else { "\"instructions\":${json_text(help)}," }}\"protocolVersion\":\"$PROTOCOL\",\"serverInfo\":{\"name\":${json_text(tool_name(about))},\"version\":${json_text(version)}}}")
+        },
+        "tools/list" => { let all = open_domains(path, only) ?? []; mcp_ok(id, tools_of(all, only.is_empty() && all.len() > 1)) },
+        "tools/call" => {
+            let of = who_sent(lines)?
+            of.r#service = "hero_router_mcp"
+            of.vid = vault_of(query, lines, of.vid)?
+            use_tool(path, name, only, id, params, of, mut out)
+        },
+        _ => mcp_bad(id, -32601, "Method not found: $method"),
+    }
+    out
+}
+
+/// The same, with a line in the diary and as an answer over HTTP.
+priv fn mcp_reply(mut req: http.Request, name: str, only: str) -> http.Outcome
+    needs { Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let from = std.sys.Clock.now()
+    let lines = header_lines(req)
+    let body = req.body_bytes()
+    // As at the other door: no key is a key we can trust.
+    if req.header("authorization") is .Some(_) { return json_reply(401, mcp_bad("null", -32054, "access keys are not written yet")) }
+    let r = mcp_answer(body, name, only, std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines) catch { rpcbin.Fault { code, text, .. } => McpAnswer { http: 400, body: mcp_bad("null", code, text) } }
+    if r.http != 404 {
+        let told = std.json.Value.parse(r.body) ?? std.json.Value.Null
+        let bad = told.get_view("error") is .Some(_) || is_yes(sub(told, "result"), "isError")
+        let ask = std.text.from_utf8(body.to_vec()) ?? ""
+        let method = if (try std.json.Value.parse(ask)) is .Ok(v) { raw_text(v, "method") } else { "?" }
+        Diary.call(McpCall { at: now(), service_name: if name.is_empty() { Box.facts().name } else { name.clone() }, method, tool: r.tool.clone(), request: ask, sent: r.sent.clone(), answer: r.body.clone(), ms: (std.sys.Clock.now() - from) / 1000000, bad })
+    }
+    if r.body.is_empty() { return http.Outcome.Reply(http.Response.bytes(r.http, [])) }
+    let accepts = std.text.join(values_of(lines, "accept"), ",").contains("text/event-stream")
+    let out = http.Response.bytes(r.http, std.bytes.of_str(if accepts && r.http == 200 { "event: message\ndata: ${r.body}\n\n" } else { r.body.clone() })).with_content_type(if accepts && r.http == 200 { "text/event-stream" } else { "application/json" })
+    http.Outcome.Reply(if r.session.is_empty() { out } else { out.with_header("mcp-session-id", r.session) })
+}
+
+test "tools from methods" {
+    assert tool_name("Hero Router: X") == "hero_router_x" && tool_name("_a--b_") == "a_b" && tool_name("é") == ""
+    let all = std.json.Value.parse("{\"d\":{\"methods\":[{\"name\":\"get.One\",\"description\":\"Gives one\",\"x-hero-intent\":{\"summary\":\"One\",\"purposes\":[\"a\",\" \",\"b\"]},\"params\":[{\"name\":\"n\",\"required\":true,\"schema\":{\"type\":\"integer\"}}]}]}}")?
+    assert tools_of(members(all), true) == "{\"tools\":[{\"description\":\"One\\n\\nGives one\\n\\nUse for: a; b\",\"inputSchema\":{\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"type\":\"object\"},\"name\":\"d__get_one\"}]}"
+    assert (try std.json.Value.parse(FIND_TOOLS)) is .Ok(_) && fault_text(rpcbin.Fault { status: 1, code: -5, text: "t", data: .Some("{\"b\":1}") }) == "Error: t\n{\"code\":-5,\"data\":{\"b\":1},\"message\":\"t\"}"
+}

@@ -9,11 +9,11 @@ import json, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 bin_, ours = sys.argv[1:]
 def ask(svc, domain, method, params=None, again=True):
-    try: r = subprocess.run([bin_, 'call', svc, domain, method] + ([json.dumps(params)] if params is not None else []), capture_output=True, text=True, timeout=10)
+    try: r = subprocess.run([bin_, 'call', svc, domain, method] + ([json.dumps(params)] if params is not None else []), capture_output=True, text=True, timeout=10 if again else 60)
     except subprocess.TimeoutExpired:
         # hero_router now and then takes much longer for what it otherwise says at once. We may not.
         if again and svc == 'hero_router': return ask(svc, domain, method, params, False)
-        return f'{svc} gives no answer in 10 s'
+        return f'{svc} gives no answer'
     return json.loads(r.stdout) if r.returncode == 0 else r.stderr.strip()
 bad = same = 0
 def compare(what, a, b):

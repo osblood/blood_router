@@ -16,7 +16,23 @@ priv fn surfaces(name: str) -> ServiceSurfaces needs { router.Box, router.Interf
     out
 }
 
-pub layer RouterApi.Live: RouterApi needs { router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+priv fn most(limit: Option<u32>) -> u64 { if limit is .Some(n) { std.num.min(std.num.max(n, 1), 500).to_u64() } else { 100 } }
+
+priv fn entry(c: router.McpCall) -> McpLogEntry {
+    McpLogEntry {
+        id: c.id, timestamp: rpcbin.Time { secs: c.at }, source_ip: "unix", service_name: c.service_name.clone(), mcp_method: c.method.clone(), tool_name: c.tool.clone(),
+        request_body: c.request.clone(), backend_request: c.sent.clone(), response_body: c.answer.clone(), duration_ms: c.ms, is_error: c.bad,
+    }
+}
+
+/// Stops as when hero_proc asks for it: what runs is finished, and this answer goes out first.
+priv fn end(code: u8) -> bool needs { router.Diary, router.Box, std.sys.Process } fails { rpcbin.Fault } {
+    router.Diary.end_with(code)
+    std.sys.Process.kill(router.Box.facts().pid.to_u64(), 15) catch { e => fail rpcbin.Fault { status: 9, code: -32603, text: "the router could not be told to stop: $e" } }
+    true
+}
+
+pub layer RouterApi.Live: RouterApi needs { router.Diary, router.catalog.Shelf, std.sys.Process, router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     fn router_status() -> RouterStatus fails { rpcbin.Fault } {
         let seen = router.scan(router.Box.sockets())
         let well: u32 = 0
@@ -37,8 +53,14 @@ pub layer RouterApi.Live: RouterApi needs { router.Box, router.Interfaces, rpcbi
         }
     }
     fn router_upgrade(req: UpgradeRequest) -> UpgradeRun fails { rpcbin.Fault } { rpcbin.not_made("router_upgrade")? }
-    fn router_restart() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_restart")? }
-    fn router_shutdown() -> bool fails { rpcbin.Fault } { rpcbin.not_made("router_shutdown")? }
+    fn router_restart() -> bool fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        end(1)?
+    }
+    fn router_shutdown() -> bool fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        end(0)?
+    }
     fn router_whoami() -> str fails { rpcbin.Fault } {
         router.Box.facts().user.clone()
     }
@@ -50,7 +72,12 @@ pub layer RouterApi.Live: RouterApi needs { router.Box, router.Interfaces, rpcbi
     fn drive_get() -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_get")? }
     fn drive_open(user_key: std.Option<str>) -> DriveState fails { rpcbin.Fault } { rpcbin.not_made("drive_open")? }
     fn drive_close() -> bool fails { rpcbin.Fault } { rpcbin.not_made("drive_close")? }
-    fn sse_status() -> SseStatus fails { rpcbin.Fault } { rpcbin.not_made("sse_status")? }
+    fn sse_status() -> SseStatus fails { rpcbin.Fault } {
+        // Who follows a stream is served by the service itself: this router keeps no stream open for others.
+        let all: Vec<str> = []
+        for x in router.scan(router.Box.sockets()) { for d in x.about.streams { all.push("${x.name}/$d") } }
+        SseStatus { discovered_channels: all }
+    }
     fn surface_get(name: str) -> ServiceSurfaces fails { rpcbin.Fault } {
         surfaces(name)
     }
@@ -58,11 +85,48 @@ pub layer RouterApi.Live: RouterApi needs { router.Box, router.Interfaces, rpcbi
         [surfaces(x.name) for x in router.scan(router.Box.sockets())]
     }
     fn pages_mine() -> std.Vec<PageMine> fails { rpcbin.Fault } { rpcbin.not_made("pages_mine")? }
-    fn mcp_endpoint_list() -> std.Vec<McpEndpoint> fails { rpcbin.Fault } { rpcbin.not_made("mcp_endpoint_list")? }
-    fn mcp_log_list(limit: std.Option<u32>) -> std.Vec<McpLogEntry> fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_list")? }
-    fn mcp_log_brief_list(limit: std.Option<u32>) -> std.Vec<McpLogBrief> fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_brief_list")? }
-    fn mcp_log_get(id: u64) -> McpLogEntry fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_get")? }
-    fn mcp_log_clear() fails { rpcbin.Fault } { rpcbin.not_made("mcp_log_clear")? }
-    fn routing_log_list(limit: std.Option<u32>) -> std.Vec<RoutingFailure> fails { rpcbin.Fault } { rpcbin.not_made("routing_log_list")? }
-    fn routing_log_clear() fails { rpcbin.Fault } { rpcbin.not_made("routing_log_clear")? }
+    fn mcp_endpoint_list() -> std.Vec<McpEndpoint> fails { rpcbin.Fault } {
+        router.catalog.Shelf.look(false)?
+        provide { router.catalog.OnShelf } {
+            try {
+                let out: Vec<McpEndpoint> = []
+                let .Some(h) = router.catalog.hero(router.catalog.LOCAL)? else { return out }
+                for s in router.catalog.services(h, .None)? {
+                    if !s.live { continue }
+                    let tools = [McpDomainInfo { domain: d.domain.clone(), tools_count: d.methods.len().to_u32() } for d in router.catalog.domains(h, s.r#service, .None)?]
+                    out.push(McpEndpoint { service_id: s.r#service.clone(), r#service: s.r#service.clone(), title: s.title.clone(), url: "/local/${s.r#service}/mcp", domains: s.domains.clone(), domain_tools: tools, tools_count: s.methods })
+                }
+                out
+            } catch { e => fail store.broken(e) }
+        }
+    }
+    fn mcp_log_list(limit: std.Option<u32>) -> std.Vec<McpLogEntry> fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        [entry(c) for c in router.Diary.calls(most(limit))]
+    }
+    fn mcp_log_brief_list(limit: std.Option<u32>) -> std.Vec<McpLogBrief> fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        [McpLogBrief {
+            id: c.id, timestamp: rpcbin.Time { secs: c.at }, service_name: c.service_name.clone(), mcp_method: c.method.clone(), tool_name: c.tool.clone(), duration_ms: c.ms, is_error: c.bad,
+            request_bytes: c.request.len(), backend_request_bytes: if c.sent is .Some(s) { .Some(s.len()) } else { .None }, response_bytes: c.answer.len(),
+        } for c in router.Diary.calls(most(limit))]
+    }
+    fn mcp_log_get(id: u64) -> McpLogEntry fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        if router.Diary.one_call(id) is .Some(c) { entry(c) } else { fail store.refused("MCP log entry not found") }
+    }
+    fn mcp_log_clear() fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        router.Diary.no_calls()
+    }
+    fn routing_log_list(limit: std.Option<u32>) -> std.Vec<RoutingFailure> fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        [RoutingFailure {
+            id: x.id, timestamp: rpcbin.Time { secs: x.at }, source_ip: "unix", method: x.method.clone(), path: x.path.clone(), service_name: x.service_name.clone(), webname: x.what.clone(), socket_name: "rpc.sock", reason: x.reason.clone(),
+        } for x in router.Diary.lost(most(limit))]
+    }
+    fn routing_log_clear() fails { rpcbin.Fault } {
+        rpcbin.Caller.who().require_admin()?
+        router.Diary.none_lost()
+    }
 }

@@ -18,7 +18,7 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | --- | --- |
 | JSON to packed calls and back, for any service, from its own definitions (`lib/json_wire`) | done; the same method ids as each running service |
 | `services` | list, find, get, OpenRPC and probe, from the sockets that are here; the reference in markdown; what each service carries (files, apps, flows), read from the service itself; sockets nobody listens on; the registry, through `lab services sync`. `service_kill` and `discovery_clean` are written, but no test runs them, since they take away sockets of this Hero. Not written: `service_html`, which needs the web files |
-| `router` | status, info, whoami, surfaces (methods only, not pages). Not: logs, MCP, drive, upgrade, restart |
+| `router` | status, info, whoami, surfaces (methods only, not pages), restart, shutdown (`hero_proc` starts it again after both), the log of MCP and of addresses that led nowhere, which are in memory. Not: drive, upgrade, the pages of a person |
 | `sessions` | open, get, may, close. Not: another Hero, groups, the rights of another machine (it has none until `remoting` is written) |
 | `users` | the rows with their rules, `user_view_*`, `user_mine`. Not: connecting devices, guest passes, callers |
 | `vault` | the registry, what a vault offers (read through `hero_foundry`), instances, `vault_watch`, and `?vid=` or `X-VID` at the door. Not: asking another Hero. Git repositories are kept and not read, and sharing is refused, both as in Rust |
@@ -33,7 +33,8 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `catalog` | what every service can do, in a database of its own (`<name>_catalog.sqlite`) where each method and type is there once: services, domains, documents, schemas with and without `$ref`, search by word and by type, versions, intent, and questions in SQL. Those run in a process of their own that is stopped after 2 seconds. A service is read again when its commit, version or methods change; hero_router keeps older texts as long as the methods are the same. A service that is gone stays, as one that does not run. Only this Hero: no network. Not written: `location_rescan_repos`, which makes definitions from `.oschema` files |
 | `signing` | not written: every method says so |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
-| The TCP door, pages, MCP, live streams | not written |
+| MCP | every service as tools at `/local/<service>/mcp` and `/local/mcp/<service>[/<domain>]`, and `find_tool` at `/local/mcp`. The tool lists are the same as those of hero_router. There is no stream from us to the agent (`GET` is refused, as MCP allows), and a service is not told that an agent calls |
+| The TCP door, pages, live streams through the door | not written |
 
 A method that is not written answers `` `name` is not written yet `` (-32601).
 

@@ -8,7 +8,7 @@ SOCKET := $(HOME)/hero/var/sockets/local/$(SERVICE)/rpc_bin.sock
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps compare live stop logs clean
+.PHONY: all build run start steps restart compare live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -30,8 +30,12 @@ start: ## put the server under hero_proc and wait until it answers
 steps: ## every step, against the server that `start` started
 	@./steps.sh $(BIN) $(SERVICE)
 
+restart: ## its own restart: not together with other tests
+	@./restart.sh $(BIN) $(SERVICE)
+
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@BIN=$(BIN) OURS=$(SERVICE) ../compatibility_test/run.sh
+	@BIN=$(BIN) OURS=$(SERVICE) ../compatibility_test/mcp.sh
 
 live: ## in the place of hero_router for some seconds: keys and other Heroes are away then. First: start
 	@./live.sh

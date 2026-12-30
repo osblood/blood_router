@@ -111,6 +111,15 @@ pub fn json_text(x: str) -> str {
     std.text.from_utf8(out.view_of().to_vec()) ?? ""
 }
 
+/// JSON with an item on each line, as serde_json writes it.
+pub fn pretty(v: std.json.Value, gap: str) -> str {
+    let more = "$gap  "
+    let parts: Vec<str> = if v.is_array() { ["$more${pretty(x, more)}" for x in elements(v)] } else { ["$more${json_text(m.key)}: ${pretty(m.node, more)}" for m in members(v)] }
+    if v.is_array() { if parts.is_empty() { "[]" } else { "[\n${std.text.join(parts, ",\n")}\n$gap]" } }
+    else if v is .Object { .. } { if parts.is_empty() { "{}" } else { "{\n${std.text.join(parts, ",\n")}\n$gap}" } }
+    else { canonical(v) }
+}
+
 /// The mark of a text: 32 hex digits.
 pub fn mark(text: str) -> str { rpcbin.hex(std.crypto.sha256(std.bytes.of_str(text))[0..16]) }
 

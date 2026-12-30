@@ -189,4 +189,19 @@ is "its apps by kind" "$(call services happ_list '{"req":{"hero":"local","kind":
 is "its reference" "$(call services service_markdown "{\"service_id\":\"$SERVICE\"}" | wc -c)" "a > 300000"
 is "it has a door of its own" "$(call services service_markdown "{\"service_id\":\"$SERVICE\"}" | grep -c 'no HTTP socket' || true)" "a == 0"
 is "the registry is asked for" "$(call services manifest_sync)$(call services manifest_sync_status)" "'running' in a or 'done' in a"
+
+# MCP: a service as tools. All of it is compared with hero_router in compatibility_test/mcp.sh; here what the router keeps of it.
+mcp() { door "$1" -d "$2" -H "mcp-session-id: ${3:-}"; }
+GUEST=$(curl -sS -m 10 -o /dev/null -D - --unix-socket "$DOOR" http://x/local/hero_proc/mcp -d '{"id":1,"method":"initialize"}' | tr -d '\r' | sed -n 's/^mcp-session-id: //Ip')
+is "an agent is let in" "${#GUEST}" "a == 36"
+is "and uses a tool" "$(mcp /local/hero_proc/mcp '{"id":7,"method":"tools/call","params":{"name":"system__ping"}}' "$GUEST")" "a['id'] == 7 and a['result']['content'][0]['text'] == 'true'"
+is "not without its session" "$(mcp /local/hero_proc/mcp '{"id":7,"method":"tools/list"}' nope)" "a['error']['code'] == -32001"
+is "secrets are no tools" "$(mcp "/local/$SERVICE/mcp" '{"id":7,"method":"tools/list"}' "$GUEST")" "len(a['result']['tools']) > 500 and not [t for t in a['result']['tools'] if t['name'].startswith('secrets__')]"
+is "what a relay sends is no call of this Hero" "$(door "/local/$SERVICE/mcp" -H "mcp-session-id: $GUEST" -H 'x-hero-peer: x' -d '{"id":7,"method":"tools/call","params":{"name":"users__user_list"}}')" "a['result']['isError'] and '-32054' in a['result']['content'][0]['text']"
+is "the call is in the log" "$(call router mcp_log_brief_list '{"limit":20}')" "[x for x in a if x.get('tool_name') == 'system__ping' and x['service_name'] == 'hero_proc' and not x['is_error']]"
+LAST=$(call router mcp_log_brief_list '{"limit":1}' | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+is "with all of it" "$(call router mcp_log_get "{\"id\":$LAST}")" "'users__user_list' in a['request_body'] and a['is_error'] and 'user_list' in a['backend_request']"
+is "an address that led nowhere too" "$(call router routing_log_list)" "[x for x in a if x['path'] == '/local/test_nope/api/system/rpc' and x['reason'] == 'no rpc.sock for api']"
+is "the logs are emptied" "$(call router mcp_log_clear)$(call router routing_log_clear)$(call router mcp_log_list)$(call router routing_log_list)" "a.replace('null', '').replace(chr(10), '') == '[][]'"
+is "every service has its place for agents" "$(call router mcp_endpoint_list)" "{x['service']: x['url'] for x in a}['hero_proc'] == '/local/hero_proc/mcp'"
 echo "$good steps are good"

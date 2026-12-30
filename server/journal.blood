@@ -1,0 +1,94 @@
+/// What the router remembers of the calls that came in at its door, until it stops: the calls of MCP, their sessions, and
+/// the addresses that led nowhere.
+namespace router
+
+pub struct McpCall {
+    pub id: u64 = 0, pub at: i64, pub service_name: str, pub method: str, pub tool: Option<str> = .None, pub request: str = "", pub sent: Option<str> = .None,
+    pub answer: str = "", pub ms: u64 = 0, pub bad: bool = false,
+}
+pub struct LostWay { pub id: u64 = 0, pub at: i64, pub method: str, pub path: str, pub service_name: str = "", pub what: str = "", pub reason: str = "" }
+
+pub struct Journal { pub calls: Vec<McpCall> = [], pub lost: Vec<LostWay> = [], pub guests: Vec<str> = [], pub calls_made: u64 = 0, pub ways_lost: u64 = 0, pub code: Option<u8> = .None }
+
+priv const MOST_CALLS: u64 = 500
+/// An answer can be a list of a thousand tools: of all together no more is kept than this.
+priv const MOST_BYTES: u64 = 8388608
+priv const MOST_LOST: u64 = 500
+priv const MOST_GUESTS: u64 = 1024
+
+pub shareable service Diary {
+    fn call(x: McpCall)
+    /// The last one first.
+    fn calls(most: u64) -> Vec<McpCall>
+    fn one_call(id: u64) -> Option<McpCall>
+    fn no_calls()
+    fn lose(x: LostWay)
+    fn lost(most: u64) -> Vec<LostWay>
+    fn none_lost()
+    fn welcome(session: str)
+    fn is_guest(session: str) -> bool
+    fn goodbye(session: str)
+    /// With which code the program ends, when a call asked for it.
+    fn end_with(code: u8)
+    fn end_code() -> Option<u8>
+}
+
+priv fn weight(x: McpCall) -> u64 { x.request.len() + x.answer.len() + (if x.sent is .Some(s) { s.len() } else { 0 }) }
+
+/// The last ones, the newest first.
+priv fn newest<T>(all: Vec<T>, most: u64, copy: |T| -> T) -> Vec<T> {
+    let out: Vec<T> = []
+    let i = all.len()
+    while i > 0 && out.len() < most { i -= 1; out.push(copy(all[i])) }
+    out
+}
+
+pub layer Diary.Kept(book: std.sync.Mutex<Journal>): Diary {
+    fn call(x: McpCall) {
+        book.with { mut b =>
+            b.calls_made += 1
+            b.calls.push(McpCall { id: b.calls_made, ..x.clone() })
+            let bytes: u64 = 0
+            for c in b.calls { bytes += weight(c) }
+            let gone: u64 = 0
+            while b.calls.len() - gone > 1 && (b.calls.len() - gone > MOST_CALLS || bytes > MOST_BYTES) { bytes -= weight(b.calls[gone]); gone += 1 }
+            if gone > 0 { b.calls = b.calls[gone..].to_vec() }
+        }
+    }
+    fn calls(most: u64) -> Vec<McpCall> { book.with { mut b => newest(b.calls, most) { x => x.clone() } } }
+    fn one_call(id: u64) -> Option<McpCall> { book.with { mut b => for c in b.calls { if c.id == id { return .Some(c.clone()) } }; .None } }
+    fn no_calls() { book.with { mut b => b.calls = [] } }
+    fn lose(x: LostWay) {
+        book.with { mut b =>
+            b.ways_lost += 1
+            b.lost.push(LostWay { id: b.ways_lost, ..x.clone() })
+            if b.lost.len() > MOST_LOST { b.lost = b.lost[1..].to_vec() }
+        }
+    }
+    fn lost(most: u64) -> Vec<LostWay> { book.with { mut b => newest(b.lost, most) { x => x.clone() } } }
+    fn none_lost() { book.with { mut b => b.lost = [] } }
+    fn welcome(session: str) { book.with { mut b => b.guests.push(session.clone()); if b.guests.len() > MOST_GUESTS { b.guests = b.guests[1..].to_vec() } } }
+    fn is_guest(session: str) -> bool { book.with { mut b => b.guests.contains(session) } }
+    fn goodbye(session: str) { book.with { mut b => b.guests = [g.clone() for g in b.guests if g != session] } }
+    fn end_with(code: u8) { book.with { mut b => b.code = .Some(code) } }
+    fn end_code() -> Option<u8> { book.with { mut b => b.code } }
+}
+
+priv fn try_diary(book: std.sync.Mutex<Journal>) -> bool {
+    provide { Diary.Kept(book) } {
+        for i in 0..510u64 { Diary.call(McpCall { at: 1, service_name: "s$i", method: "m" }) }
+        let some = Diary.calls(2)
+        Diary.call(McpCall { at: 1, service_name: "big", method: "m", answer: "x".repeat(MOST_BYTES + 1) })
+        Diary.welcome("a")
+        Diary.welcome("b")
+        Diary.goodbye("a")
+        some.len() == 2 && some[0].id == 510 && some[1].service_name == "s508" && Diary.calls(1000).len() == 1 && Diary.one_call(511) is .Some(_) && Diary.one_call(1) is .None && !Diary.is_guest("a") && Diary.is_guest("b") && Diary.end_code() is .None
+    }
+}
+
+test "only the last calls are kept, and few when they are large" {
+    let book: std.sync.Mutex<Journal> = std.sync.Mutex.new(Journal {})
+    let good = try_diary(book)
+    let _ = std.sync.Mutex.into_inner(move book)
+    assert good
+}

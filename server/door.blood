@@ -6,6 +6,10 @@ namespace router
 priv const HEALTH: u32 = 1
 priv const RPC: u32 = 2
 priv const DEFINITIONS: u32 = 3
+/// From here the addresses of MCP. Every address must have a number of its own.
+priv const MCP: u32 = 10
+priv const MCP_LEAVE: u32 = 20
+priv const MCP_AT: [str; 4] = ["/{node}/mcp", "/{node}/{service}/mcp", "/{node}/mcp/{service}", "/{node}/mcp/{service}/{domain}"]
 
 /// The headers only a relay writes. A request with one of them, whatever its value, is somebody's call: never that of
 /// this Hero itself.
@@ -171,17 +175,23 @@ priv fn header_lines(req: http.Request) -> str {
     std.text.from_utf8(req.rx.view_of()[at.off..at.off + at.len].to_vec()) ?? "x-hero-person:"
 }
 
-pub layer Door: http.WorkerHandler needs { router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door: http.WorkerHandler needs { Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let name = req.param(1) ?? ""
         let domain = req.param(2) ?? ""
-        let counted = meta.route_id == RPC && (req.param(0) ?? "") == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
+        if meta.route_id >= MCP_LEAVE { for s in values_of(header_lines(req), SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
+        if meta.route_id == MCP { return mcp_reply(mut req, "", "") }
+        let counted = (meta.route_id == RPC || meta.route_id > MCP) && (req.param(0) ?? "") == "local" && router.lazy.Bedroom.enter(name, seconds(), now()) is .Some(_)
         defer if counted { router.lazy.Bedroom.leave(name, seconds()) }
         if counted && router.lazy.manages() && router.lazy.Bedroom.rest(name).phase != .Awake {
             let problem: str = try { let _ = router.lazy.wake(name, .Request)?; "" } catch { rpcbin.Fault { text, .. } => text, std.tasks.Cancelled { .. } => "the router stops" }
             if !problem.is_empty() { return json_reply(503, error_body("null", rpcbin.Fault { status: 8, code: -32058, text: "wake_failed: $name: $problem" })) }
         }
-        let path = target(Box.sockets(), req.param(0) ?? "", name) catch { NoWay { http, text } => return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text })) }
+        let path = target(Box.sockets(), req.param(0) ?? "", name) catch { NoWay { http, text } => {
+            if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/${req.param(0) ?? ""}/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
+            return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))
+        } }
+        if meta.route_id > MCP { return mcp_reply(mut req, name, domain) }
         if meta.route_id == DEFINITIONS {
             return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
         }
@@ -210,6 +220,10 @@ pub layer Routes: http.Exchange {
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         b.add_with_plan(.Post, "/{node}/{service}/api/{domain}/rpc", RPC, .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
         b.add_with_plan(.Get, "/{node}/{service}/api/{domain}/openrpc.json", DEFINITIONS, .Worker {})?
+        for i in 0..MCP_AT.len() {
+            b.add_with_plan(.Post, MCP_AT[i], MCP + i.to_u32(), .Worker { max_bytes: .Some(rpcbin.MAX_CALL) })?
+            b.add_with_plan(.Delete, MCP_AT[i], MCP_LEAVE + i.to_u32(), .Worker {})?
+        }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH { json_reply(200, "{\"status\":\"ok\"}") } else { http.Outcome.Reply(http.Response.status(404)) }
