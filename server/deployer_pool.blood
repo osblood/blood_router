@@ -232,7 +232,7 @@ pub fn ensure_builds(node: str) needs { Yard, router.droppool.Depot, router.Node
 
 // Claims.
 
-pub fn claim(req: NodeClaim) -> NodeClaimResult needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn claim(req: NodeClaim) -> NodeClaimResult needs { router.frames.Lines, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let name = check_name(req.name)?
     if is_pool_node(name) { fail store.refused("a pool node's name is not a name to claim into") }
     let all_pools = pools()
@@ -274,7 +274,7 @@ priv fn claim_name(name: str, person: bool, most: u32) needs { Yard, router.drop
 priv fn arrival_served() needs { Yard } { yard() { mut y => let _ = y.arrivals.try_remove(0) } }
 
 /// A pool node for the claim: one that is ready, or the one that is ready before a fresh one would be.
-priv fn wait_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32)) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn wait_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32)) -> Option<NodeClaimResult> needs { router.frames.Lines, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let on: Option<str> = .None
     let from = clock()
     let waits = false
@@ -319,7 +319,7 @@ priv fn Memory.closest(m: Memory, all: Vec<DeployNode>, ps: Vec<Pool>, image: st
 }
 
 /// Hands out a pool node that is ready. `awaited`: the one that was waited for, as far as it is by now.
-priv fn take_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32), awaited: Option<str>) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn take_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32), awaited: Option<str>) -> Option<NodeClaimResult> needs { router.frames.Lines, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     Yard.claim_in()
     defer Yard.claim_out()
     let all = all_nodes()?
@@ -370,7 +370,7 @@ priv fn Memory.offer(m: Memory, all: Vec<DeployNode>, ps: Vec<Pool>, image: str,
 }
 priv fn Memory.fits(m: Memory, n: DeployNode, image: str, of: str, limits: (u64, u32)) -> bool { n.state == .Ready && n.pubkey is .Some(_) && is_pool_box(n) && image_of(n) == image && stack_of(n) == of && limits_of(n) == limits && !is_handed(n) && !m.is_going(n.name) && !m.is_busy(n.name) }
 
-priv fn hand_over(node: DeployNode, name: str, req: NodeClaim, runs: str) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn hand_over(node: DeployNode, name: str, req: NodeClaim, runs: str) -> Option<NodeClaimResult> needs { router.frames.Lines, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let from = node.name.clone()
     let silent = try { answers(from, 2)?; "" } catch { NoAnswer { why } => why }
     if !silent.is_empty() { note("pool node $from does not answer a claim: $silent"); let _ = store.put<DeployNode>(DeployNode { state: .Unreachable, state_reason: .Some("it did not answer a claim: $silent"), ..node.clone() })?; return .None }

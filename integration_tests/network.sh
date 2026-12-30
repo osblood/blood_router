@@ -388,6 +388,11 @@ is "a stack that is none" "$(dep deploy "{\"req\":{\"target\":{\"nodes\":[\"$N\"
 is "the engine of its machine" "$(dep deploy_parent_check "{\"parent\":\"$N\"}")" "a['sal_ok'] and a['engine_ok']"
 is "it is no node any more" "$(dep deploy_node_remove "{\"req\":{\"name\":\"$N\"}}")$(dep deploy_node_list_full)" "a == 'null[]' or a == '[]' or a == []"
 
+# A name that comes to mean another Hero: who holds a connection must not go on with the old one.
+S2=$(sess "{\"service\":\"test\",\"hero\":\"test-far-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}]}")
+is "a name that means another Hero now" "$(python3 "$(dirname "$0")/moved.py" "$BIN" "$SERVICE" "$AT" "$S2" "$PING" "$SELF" "$FAR" "test-far-$MARK")" "a == {'before': 0, 'held': 'closed', 'socket_gone': True, 'other': 'closed', 'back': 0}"
+SELF=$(call remoting remote_router_list_full | python3 -c "import json,sys; print(next(r['sid'] for r in json.load(sys.stdin) if r['name'] == 'test-far-$MARK'))")
+
 for r in "$ROW" "$SELF"; do call remoting remote_router_delete "{\"sid\":\"$r\"}" >/dev/null; done
 sleep 3.2
 is "its port is shut" "$(at http://127.0.0.1:$PORT/health)" "'connect' in str(a).lower()"

@@ -1,7 +1,7 @@
 /// The calls of `deployer`: Heroes on other machines and in containers.
 namespace router.deployer
 
-pub layer DeployerApi.Live: DeployerApi needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub layer DeployerApi.Live: DeployerApi needs { router.frames.Lines, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn deploy_node_add(req: NodeAdd) -> NodeAddResult fails { rpcbin.Fault } { add(req, false)? }
     fn deploy_node_update(req: NodeUpdate) -> DeployNode fails { rpcbin.Fault } { update(req)? }
     fn deploy_node_bootstrap(target: NodeSelector) -> DeployRun fails { rpcbin.Fault } { bootstrap(chosen(target)?, "bootstrap")? }

@@ -176,8 +176,38 @@ pub fn mount(node: str, name: str) needs { Lines, sql.Db, store.Place, router.Bo
     } catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "no socket at $path: ${kind.message()}" } }
 }
 
-/// A connection of a program here to a service there.
-pub struct Talk { pub conn: u64, pub raw: i32, pub hero: str, pub name: str }
+/// After a change in the list of Heroes: a name may mean another Hero now, or none. A socket goes over to the Hero its name
+/// means now, or away; the connections to the old one end, see `wait_here`.
+pub fn settle() needs { Lines, sql.Db, store.Place, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
+    let mounts = Lines.mounts()
+    if mounts.is_empty() { return () }
+    let rows = store.all<router.remoting.RemoteRouter>()?
+    for m in mounts {
+        let parts = m.path.split("/")
+        let place = parts[parts.len() - 3]
+        let now_: Option<str> = .None
+        for r in rows {
+            if r.name != place && !(place.len() == 16 && r.pubkey.starts_with(place)) { continue }
+            now_ = if (try need_reach(r, m.name)) is .Ok(_) { .Some(r.pubkey.clone()) } else { .None }
+            // A name goes before the beginning of a key.
+            if r.name == place { break }
+        }
+        if now_ is .Some(key) {
+            if key == m.hero || (try mount(place, m.name)) is .Ok(_) { continue }
+        }
+        Lines.unmount(m.path)
+        std.sys.Fs.remove(m.path) ?? ()
+    }
+}
+
+/// A connection of a program here to a service there. `door`: the listener it came in by.
+pub struct Talk { pub conn: u64, pub raw: i32, pub hero: str, pub name: str, pub door: i32 }
+
+/// Whether the socket it came in by still leads to that Hero.
+priv fn is_current(t: Talk) -> bool needs { Lines } {
+    for m in Lines.mounts() { if m.raw == t.door && m.hero == t.hero && m.name == t.name { return true } }
+    false
+}
 
 /// Whether the program at the other end is gone.
 priv fn is_gone(raw: i32) -> bool needs { std.sys.Poll } {
@@ -198,11 +228,12 @@ priv fn answer_one(t: Talk) -> bool needs { std.sys.Poll, Lines, router.sessions
         let .Some(m) = rpcbin.read_message_within(fd, rpcbin.MAX_LOCAL_CALL + 64, 60000)? else { return false }
         // Who only wanted to know something and did not wait for it: nobody is to be asked. A call is made all the same.
         if m[0] != rpcbin.KIND_CALL && is_gone(t.raw) { return false }
-        let r = reply_to(t, m)
+        // 3 as for a session that is not known: nothing was done, and who opens it again gets to the right Hero.
+        let r = if is_current(t) { reply_to(t, m) } else { refusal(3, "this name means another Hero now: open the session again") }
         let out: Vec<u8> = [rpcbin.KIND_REPLY, r.status]
         out.append_copy(r.result)
         rpcbin.send_message_within(fd, out, 60000)?
-        true
+        is_current(t)
     } catch { std.sys.IoError { .. } => false, std.tasks.Timeout { .. } => false }
 }
 
@@ -229,7 +260,8 @@ pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, boo
     }
 }
 
-priv struct Link { priv raw: i32, priv hero: str, priv name: str, priv since: i64, priv busy: bool }
+/// `over`: its door is gone, and so it is after the answer it waits for.
+priv struct Link { priv raw: i32, priv hero: str, priv name: str, priv since: i64, priv busy: bool, priv door: i32, priv over: bool }
 
 /// Waits at all sockets of other Heroes, and hands on each connection that says something.
 pub fn stand_by(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, bool)>) needs { Lines, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -255,14 +287,24 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
     let at_work: Map<u64, str> = Map.new()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     while !until.is_cancelled() {
-        for raw in Lines.dropped() { if doors.remove(raw.to_u64()) is .Some(_) { std.sys.Poll.deregister(mut p, raw) ?? () }; std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for raw in Lines.dropped() {
+            // Who came in by it talks to a Hero that the name does not mean any more.
+            for k in [k for (k, l) in links.entries() if l.door == raw] {
+                let .Some(l) = links.remove(k) else { continue }
+                if l.busy { let _ = links.insert(k, Link { over: true, ..l }); continue }
+                std.sys.Poll.deregister(mut p, l.raw) ?? ()
+                std.sys.Net.close_quiet(std.os.from_raw(l.raw))
+            }
+            if doors.remove(raw.to_u64()) is .Some(_) { std.sys.Poll.deregister(mut p, raw) ?? () }
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
         for m in Lines.mounts() { if doors.get_view(m.raw.to_u64()) is .None { watch(mut p, m.raw.to_u64(), m.raw)?; let _ = doors.insert(m.raw.to_u64(), m.clone()) } }
         let _ = std.sys.Poll.wait(mut p, mut events, .Some(20000000))?
         let at = router.now()
         while done.try_recv() is .Ok((conn, more)) {
             let _ = at_work.remove(conn)
             let .Some(l) = links.remove(conn) else { continue }
-            if !more { std.sys.Net.close_quiet(std.os.from_raw(l.raw)); continue }
+            if !more || l.over { std.sys.Net.close_quiet(std.os.from_raw(l.raw)); continue }
             watch(mut p, conn, l.raw)?
             let _ = links.insert(conn, Link { busy: false, since: at, ..l })
         }
@@ -276,7 +318,7 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
                 if links.len() >= 512 { std.sys.Net.close_quiet(std.os.from_raw(got)); continue }
                 last += 1
                 watch(mut p, last, got)?
-                let _ = links.insert(last, Link { raw: got, hero: m.hero.clone(), name: m.name.clone(), since: at, busy: false })
+                let _ = links.insert(last, Link { raw: got, hero: m.hero.clone(), name: m.name.clone(), since: at, busy: false, door: m.raw, over: false })
                 continue
             }
             let .Some(l) = links.remove(id) else { continue }
@@ -290,9 +332,9 @@ priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, do
             let later: Vec<u64> = []
             for id in waiting {
                 let .Some(l) = links.get_view(id) else { continue }
-                if may_start(l.hero, [h.clone() for (_, h) in at_work.entries()]) {
+                if (l.over && at_work.len() < HANDS) || may_start(l.hero, [h.clone() for (_, h) in at_work.entries()]) {
                     let _ = at_work.insert(id, l.hero.clone())
-                    let _ = todo.try_send(Talk { conn: id, raw: l.raw, hero: l.hero.clone(), name: l.name.clone() })
+                    let _ = todo.try_send(Talk { conn: id, raw: l.raw, hero: l.hero.clone(), name: l.name.clone(), door: l.door })
                 } else { later.push(id) }
             }
             waiting = later

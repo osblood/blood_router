@@ -100,7 +100,7 @@ priv fn drop_grant(g: AccessGrant, by: str) needs { router.deployer.Yard, sql.Db
 
 priv fn by_router(what: str, how: str) -> rpcbin.Fault { store.refused("$what is written by the router only$how") }
 
-pub layer RemotingRows.Checked: RemotingRows needs { router.deployer.Yard, RemotingRows, rpcbin.Caller, Known, sql.Db, store.Place, std.sys.Clock } {
+pub layer RemotingRows.Checked: RemotingRows needs { router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, router.deployer.Yard, RemotingRows, rpcbin.Caller, Known, sql.Db, store.Place, std.sys.Clock } {
     fn access_grant_set(data: AccessGrant) -> str fails { rpcbin.Fault } {
         sweep()?
         // An owner's word: whoever wrote it is noted, whatever the row says.
@@ -115,7 +115,9 @@ pub layer RemotingRows.Checked: RemotingRows needs { router.deployer.Yard, Remot
     }
     fn remote_router_set(data: RemoteRouter) -> str fails { rpcbin.Fault } {
         check_row(data, store.all<RemoteRouter>()?)?
-        RemotingRows.remote_router_set(data)?
+        let sid = RemotingRows.remote_router_set(data)?
+        router.frames.settle()?
+        sid
     }
     fn remote_router_delete(sid: str) -> bool fails { rpcbin.Fault } {
         if store.find<RemoteRouter>(sid)? is .Some(row) {
@@ -124,7 +126,9 @@ pub layer RemotingRows.Checked: RemotingRows needs { router.deployer.Yard, Remot
             forget_about(row.pubkey)?
             if stored_grant(row.pubkey)? is .Some(g) { drop_grant(AccessGrant { device: .Some(if std.text.trim(row.label ?? "").is_empty() { row.name.clone() } else { row.label ?? "" }), ..g.clone() }, writer())? }
         }
-        RemotingRows.remote_router_delete(sid)?
+        let gone = RemotingRows.remote_router_delete(sid)?
+        router.frames.settle()?
+        gone
     }
     fn router_profile_set(data: RouterProfile) -> str fails { rpcbin.Fault } { fail by_router("router_profile", "; set it with info_set") }
     fn router_profile_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_router("router_profile", "; set it with info_set") }

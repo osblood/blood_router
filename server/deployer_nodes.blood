@@ -46,10 +46,11 @@ priv fn join(name: str, key: str) needs { Yard, router.droppool.Depot, router.No
     names_moved()
 }
 /// A pool node gets the name of whom it is given to.
-pub fn rename_hero(from: str, to: str) needs { router.Node, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn rename_hero(from: str, to: str) needs { router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, router.Node, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
     let .Some(r) = hero_named(from)? else { fail not_found("no remote named `$from` in the remoting list") }
     if hero_named(to)? is .Some(_) { fail conflict("`$to` is already a name in the remoting list") }
     let _ = store.set<router.remoting.RemoteRouter>(router.remoting.RemoteRouter { name: router.remoting.remote_name(to)?, ..r.clone() })?
+    router.frames.settle()?
     names_moved()
 }
 priv fn forget_hero(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
