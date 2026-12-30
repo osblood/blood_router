@@ -1,0 +1,210 @@
+/// What is run on a node: the steps that make a Hero of a machine, and the script that installs services.
+namespace router.deployer
+
+pub fn node_run_name(node: str, action: str) -> str { "deployer:$node:$action" }
+pub fn deploy_run_name(stack: str, nodes: Vec<str>) -> str { "deployer:deploy:${stack_part(stack)}:${nodes_part(nodes)}" }
+pub fn stop_run_name(stack: str, nodes: Vec<str>) -> str { "deployer:stop:${stack_part(stack)}:${nodes_part(nodes)}" }
+priv fn nodes_part(nodes: Vec<str>) -> str {
+    if nodes.len() == 1 { return nodes[0].clone() }
+    let names = nodes.clone()
+    names.sort()
+    rpcbin.hex(std.crypto.sha256(std.bytes.of_str(std.text.join(names, ","))).to_vec())[0..6].clone()
+}
+priv fn stack_part(s: str) -> str { std.text.join([std.text.trim(p).clone() for p in s.split(",") if !std.text.trim(p).is_empty()], "+") }
+
+pub fn autoupdate_of(n: DeployNode) -> str { if label(n, "autoupdate") == "off" { "off" } else { "on" } }
+
+priv fn here_script(body: str) -> str { "set -u\nskip() { echo \"skip: $$*\"; exit 0; }\n$body" }
+
+/// Makes a Hero of a machine that is reached with ssh.
+pub fn bootstrap_jobs(n: DeployNode, s: NodeSsh, channel: str, repair: bool) -> Vec<Job> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let (key, _) = this_router()?
+    let name = n.name.clone()
+    [
+        Job { name: "$name/probe", at: .Ssh(s.clone()), script: "$PRELUDE$PROBE", secs: 300 },
+        Job { name: "$name/hero_image", at: .Ssh(s.clone()), script: "$PRELUDE${hero_image_body(key, name, channel, autoupdate_of(n), repair)}" },
+        Job { name: "$name/ready", at: .Ssh(s.clone()), script: "$PRELUDE$READY", secs: 720 },
+        Job { name: "$name/join", at: .Here, script: here_script(join_body(name, own_socket())), secs: 600 },
+        Job { name: "$name/verify", at: .Here, script: here_script(verify_ping_body(name, curl_target(name, "hero_proc", "system"))), secs: 300 },
+    ]
+}
+
+/// The steps that bring a node to where it answers. A container is made by a flow, not by these.
+pub fn chain_for(n: DeployNode, channel: str, repair: bool) -> Vec<Job> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if n.ssh is .Some(s) { return bootstrap_jobs(n, s, channel, repair)? }
+    if repair { fail store.refused("${n.name} has no SSH access to repair over; add it with deploy_node_update") }
+    if n.parent is .Some(_) && n.container is .Some(_) { fail store.refused("${n.name} is a container node: deploy_node_bootstrap makes it (a flow on its parent)") }
+    [Job { name: "${n.name}/verify", at: .Here, script: "curl -sS --max-time 20 -H 'content-type: application/json' ${curl_target(n.name, "hero_proc", "system")} -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}' | jq -e '.result == true'\n" }]
+}
+
+pub fn stop_jobs(node: str, members: Vec<str>) -> Vec<Job> {
+    let names = std.text.join([repo_name(m) for m in members], ",")
+    [Job { name: "$node/stop", at: .Node(node.clone()), script: "${NODE_PRELUDE}lab service ${sq(names)} stop\necho \"stopped: $names\"\n", secs: 600 }]
+}
+pub fn purge_jobs(node: str, s: NodeSsh) -> Vec<Job> { [Job { name: "$node/purge", at: .Ssh(s.clone()), script: "$PRELUDE$PURGE", secs: 600 }] }
+
+// The install of a stack on a node: one job of its hero_proc.
+
+@derive(std.Copy, std.Eq) pub enum Autoupdate { On, Off, Leave }
+pub struct InstallAsk { pub repos: Vec<str>, pub channel: str, pub reports: Vec<(str, str)> = [], pub start: bool = true, pub reset: Vec<str> = [], pub autoupdate: Autoupdate = .Leave }
+
+pub const INSTALL: str = "hero_install"
+priv const INSTALL_SECS: u64 = 7200
+/// lab itself, hero_proc and hero_router: lab installs these, never a link into the builds view.
+priv const LAB_ONLY: [str; 3] = ["lhumina_code/hero_lab", "lhumina_code/hero_proc", "lhumina_code/hero_router"]
+
+priv fn is_repo_name(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.starts_with(".") { return false }
+    for b in std.bytes.of_str(s) { if !(is_plain(b) || b == 95 || b == 45 || b == 46) { return false } }
+    true
+}
+priv fn is_plain(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+priv fn is_repo(s: str) -> bool { let p = s.split("/"); p.len() == 2 && is_repo_name(p[0]) && is_repo_name(p[1]) }
+priv fn word(s: str) -> str {
+    let bare = !s.is_empty()
+    for b in std.bytes.of_str(s) { if !(is_plain(b) || b == 95 || b == 45 || b == 46 || b == 47 || b == 44 || b == 61) { bare = false } }
+    if bare { s.clone() } else { sq(s) }
+}
+
+/// Why the request makes no script.
+priv fn check_ask(a: InstallAsk) fails { NoAnswer } {
+    if a.repos.is_empty() { fail NoAnswer { why: "nothing to install: the request names no repo" } }
+    for r in a.repos { if !is_repo(r) { fail NoAnswer { why: "not an owner/repo: `$r`" } } }
+    let good = !a.channel.is_empty()
+    for b in std.bytes.of_str(a.channel) { if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { good = false } }
+    if !good { fail NoAnswer { why: "not a channel: `${a.channel}`" } }
+    for (repo, drop) in a.reports {
+        if !a.repos.contains(repo) { fail NoAnswer { why: "a report for `$repo`, which is not installed" } }
+        let hex = !drop.is_empty()
+        for b in std.bytes.of_str(drop) { if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { hex = false } }
+        if !hex { fail NoAnswer { why: "the report of `$repo` is not a drop id: `$drop`" } }
+    }
+    for n in a.reset { if !is_repo_name(n) { fail NoAnswer { why: "not a service name: `$n`" } } }
+}
+
+/// The script, letter for letter that of hero_router: a node finds an install that goes already by what the script is.
+pub fn install_script(a: InstallAsk) -> str fails { NoAnswer } {
+    check_ask(a)?
+    let ch = word(a.channel)
+    let quality = " --ql $ch"
+    let current = a.autoupdate == .On && a.start
+    let s: Vec<str> = ["set -eu\nexport PATH=\"$$HOME/.local/bin:$${PATH_ROOT:-$$HOME/hero}/bin:$$PATH\"\n", VIEW_FNS]
+    if current { s.push(CURRENT_NOW.clone()) }
+    s.push("CORE=\"\"\nCORE_REPORTS=\"\"\nREST=\"\"\nREST_REPORTS=\"\"\n")
+    let viewed: Vec<(u64, str, str)> = []
+    for i in 0..a.repos.len() {
+        let r = a.repos[i].clone()
+        let drop = ""
+        for (k, d) in a.reports { if k == r { drop = d.lower() } }
+        let core = false
+        for x in LAB_ONLY { if x == r { core = true } }
+        let list = if core { "CORE" } else { "REST" }
+        let pinned = if drop.is_empty() { "" } else { "; ${list}_REPORTS=\"$${${list}_REPORTS:+$$${list}_REPORTS,}$r=$drop\"" }
+        if core { s.push("CORE=\"$${CORE:+$$CORE,}$r\"$pinned\n"); continue }
+        let at = if drop.is_empty() { "-" } else { drop.clone() }
+        s.push("from_view ${word(r)} $ch $at 0 1 && V$i=1 || { REST=\"$${REST:+$$REST,}$r\"$pinned; }\n")
+        viewed.push((i, r, at))
+    }
+    s.push("LAB=\"$$CORE$${CORE:+$${REST:+,}}$$REST\"\nREPORTS=\"$$CORE_REPORTS$${CORE_REPORTS:+$${REST_REPORTS:+,}}$$REST_REPORTS\"\n")
+    let none = a.reports.is_empty()
+    s.push("if [ -n \"$$LAB\" ]; then\n# a lab that takes no stack moves to the release that does first\nlab service --help 2>/dev/null | grep -q -- '<owner/repo>,...' || lab service lhumina_code/hero_lab --download$quality\n")
+    if !a.reset.is_empty() { s.push("lab service ${word(std.text.join(a.reset, ","))} stop || true\n") }
+    if a.start {
+        s.push("[ -z \"$$CORE\" ] || [ -z \"$$REST\" ] || lab service \"$$LAB\" --download$quality${report_word("REPORTS", none)}\n[ -z \"$$CORE\" ] || lab service \"$$CORE\" --download --start$quality${report_word("CORE_REPORTS", none)}\n")
+    } else { s.push("lab service \"$$LAB\" --download$quality${report_word("REPORTS", none)}\n") }
+    s.push("fi\n")
+    if current { s.push("current_now\n") }
+    if a.start { for (i, r, at) in viewed { s.push("[ -z \"$${V$i:-}\" ] || from_view ${word(r)} $ch $at 1 1 || { echo \"$r: its build left the builds view\"; exit 1; }\n") } }
+    s.push("[ -n \"$$LAB\" ] || { echo \"nothing for lab: the builds view held every repo\"; exit 0; }\n")
+    if a.start { s.push("[ -z \"$$REST\" ] || lab service \"$$REST\" --download --start$quality${report_word("REST_REPORTS", none)}\n") }
+    match a.autoupdate {
+        .On => s.push("lab service all autoupdate on --schedule || echo \"warning: self-updates not turned on\"\n"),
+        .Off => s.push("lab service all autoupdate off --schedule || echo \"warning: self-updates not turned off\"\n"),
+        .Leave => (),
+    }
+    std.text.join(s, "")
+}
+priv fn report_word(list: str, none: bool) -> str { if none { "" } else { " $${$list:+--report \"$$$list\"}" } }
+
+priv fn is_active(status: str) -> bool { match status { "pending" | "waiting_deps" | "blocked" | "starting" | "running" | "retrying" | "stopping" => true, _ => false } }
+
+priv fn installs(node: str, tags: Vec<str>, secs: u64) -> Vec<std.json.Value> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let all = [INSTALL.clone()].to_vec()
+    all.append_cloned(tags)
+    router.elements(node_call(node, "hero_proc", "jobs", "job_query", "{\"filter\":{\"tags\":${std.json.encode(all)},\"created_after\":${router.now() - 10800},\"limit\":200,\"offset\":0,\"include_archived\":false,\"archived_only\":false}}", secs)?)
+}
+priv fn active_install(node: str, secs: u64) -> Option<std.json.Value> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { for j in installs(node, [], secs)? { if is_active(router.raw_text(j, "status")) { return .Some(j.clone()) } }; .None }
+
+/// Whether the node installs something now.
+pub fn installing(node: str) -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let r: Result<Option<std.json.Value>, NoAnswer> = try { active_install(node, 2)? }; if r is .Ok(j) { j is .Some(_) } else { false } }
+
+/// Gives the install to hero_proc of the node, or finds the same one that goes there. A node that just came up may need a minute.
+pub fn install(node: str, a: InstallAsk) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let script = install_script(a)?
+    refuse_handed_now(node, "install on")?
+    let request = "request:${rpcbin.hex(std.hash.blake3(std.bytes.of_str(script)).to_vec())[0..16]}"
+    let stamp = "deploy:${rpcbin.hex(router.random(8) catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } })}"
+    let until = router.now() + 60
+    let pause: i64 = 250
+    loop {
+        let why = ""
+        match try { active_install(node, 20)? } {
+            .Ok(.Some(j)) => {
+                if router.texts(router.sub(j, "tags")).contains(request) { return router.raw_text(j, "sid") }
+                fail NoAnswer { why: "$node runs another install (job ${router.raw_text(j, "sid")}): deploy again when it has ended" }
+            },
+            .Ok(.None) => { match try { make_install(node, script, [request.clone(), stamp.clone()])? } { .Ok(sid) => return sid.clone(), .Err(e) => { why = e.why.clone() } } },
+            .Err(e) => { why = e.why.clone() },
+        }
+        for j in installs(node, [stamp.clone()], 20) catch { NoAnswer { .. } => [] } { let sid = router.raw_text(j, "sid"); if !sid.is_empty() { return sid } }
+        if router.now() >= until { fail NoAnswer { why } }
+        nap(pause)
+        pause = std.num.min(pause * 2, 2000)
+    }
+}
+priv fn make_install(node: str, script: str, more: Vec<str>) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let tags = ["deployer", INSTALL.clone()].to_vec()
+    tags.append_cloned(more)
+    let spec = "{\"name\":\"$INSTALL\",\"interpreter\":\"bash\",\"script\":${std.json.encode(script)},\"timeout_ms\":${INSTALL_SECS * 1000},\"tags\":${std.json.encode(tags)},\"description\":\"a deploy asked by hero_router: lab installs the stack\"}"
+    let said = node_call(node, "hero_proc", "jobs", "job_create", "{\"req\":{\"spec\":$spec,\"inputs\":\"\",\"retry\":1}}", 20)?
+    let sid = (said.as_str() ?? "").clone()
+    if sid.is_empty() { fail NoAnswer { why: "job_create on $node/hero_proc answered no sid: ${said.encode()}" } }
+    sid
+}
+
+/// How an install stands, and what is to be said of it.
+pub fn install_state(node: str, sid: str) -> (ChainState, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let job = node_call(node, "hero_proc", "jobs", "job_get", "{\"sid\":${std.json.encode(sid)}}", 10) catch {
+        NoAnswer { why } => return if why.starts_with("job_get on ") && (why.lower().contains("not found") || why.contains("[not_found]")) { (.Failed, "$node has no job $sid any more") } else { (.Running, "$node does not answer: $why") },
+    }
+    match router.raw_text(job, "status") {
+        "succeeded" => (.Ok, INSTALL.clone()),
+        "failed" | "cancelled" => {
+            let why = router.raw_text(job, "error")
+            if why.is_empty() { why = router.raw_text(job, "status") }
+            if job.get_view("exit_code") is .Some(c) { if c.as_i64() is .Some(n) { if n != 0 { why = "$why (exited with status $n)" } } }
+            let tail = try { log_of(node_call(node, "hero_proc", "jobs", "job_logs", "{\"req\":{\"sid\":${std.json.encode(sid)},\"lines\":20}}", 10)?.encode()) } catch { NoAnswer { .. } => [] }
+            if !tail.is_empty() { why = "$why\n${std.text.join(tail, "\n")}" }
+            (.Failed, why)
+        },
+        "pending" | "waiting_deps" | "blocked" => (.Pending, INSTALL.clone()),
+        _ => (.Running, INSTALL.clone()),
+    }
+}
+pub fn install_stop(node: str, sid: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let _ = node_call(node, "hero_proc", "jobs", "job_stop", "{\"sid\":${std.json.encode(sid)}}", 10) catch { NoAnswer { why } => { note(why); std.json.Value.Null } } }
+
+test "names of runs" {
+    assert deploy_run_name("a, b", ["n1"]) == "deployer:deploy:a+b:n1" && stop_run_name("core", ["n1"]) == "deployer:stop:core:n1"
+    assert deploy_run_name("x", ["b", "a"]) == deploy_run_name("x", ["a", "b"]) && deploy_run_name("x", ["a", "b"]).len() == "deployer:deploy:x:".len() + 6
+}
+
+test "the script that installs" {
+    let s = install_script(InstallAsk { repos: ["lhumina_code/hero_router", "a/b"], channel: "development", reports: [("a/b", "AB12")], reset: ["b"], autoupdate: .On })?
+    assert s.contains("CORE=\"$${CORE:+$$CORE,}lhumina_code/hero_router\"\n")
+    assert s.contains("from_view a/b development ab12 0 1 && V1=1 || { REST=\"$${REST:+$$REST,}a/b\"; REST_REPORTS=\"$${REST_REPORTS:+$$REST_REPORTS,}a/b=ab12\"; }\n")
+    assert s.contains("lab service b stop || true\n") && s.contains(" --ql development $${REPORTS:+--report \"$$REPORTS\"}\n") && s.contains("\ncurrent_now\n") && s.contains("autoupdate on --schedule")
+    let none: Vec<str> = []
+    for bad in [InstallAsk { repos: none, channel: "main" }, InstallAsk { repos: ["a"], channel: "main" }, InstallAsk { repos: ["a/b;rm"], channel: "main" }, InstallAsk { repos: ["a/b"], channel: "Main" }, InstallAsk { repos: ["a/b"], channel: "main", reports: [("a/b", "x")] }, InstallAsk { repos: ["a/b"], channel: "main", reset: ["$$(x)"] }] {
+        assert (try { let _ = install_script(bad)?; false } catch { NoAnswer { .. } => true })
+    }
+}

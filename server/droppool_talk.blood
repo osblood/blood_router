@@ -463,7 +463,7 @@ pub fn remember(pool: str, contacts: Vec<str>) -> KnownPool needs { Depot, route
 }
 
 /// Whom to ask about a pool: ourselves as a node of it, else the nodes we know.
-priv fn contacts(pool: str) -> Vec<str> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn contacts(pool: str) -> Vec<str> needs { Depot, router.Node, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let _ = my_key()
     if (held() { mut s => s.ours(pool) is .Some(_) }) { return [my_key()] }
     let now = clock()

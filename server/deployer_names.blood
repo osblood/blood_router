@@ -1,0 +1,163 @@
+/// Names, labels and choices of nodes: what needs nothing but the rows.
+namespace router.deployer
+
+pub const LOCAL: str = "local"
+pub const CHANNEL: str = "development"
+/// How many nodes a run bootstraps at the same time.
+pub const PARALLEL: u32 = 4
+
+pub fn conflict(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32009, text: text.clone() } }
+pub fn unreachable(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32011, text: text.clone() } }
+pub fn internal(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: text.clone() } }
+pub fn not_found(text: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: text.clone() } }
+
+/// The name of a node: also the first part of its addresses at the door.
+pub fn check_name(given: str) -> str fails { rpcbin.Fault } {
+    let name = router.remoting.remote_name(given) catch { rpcbin.Fault { text, .. } => fail store.refused(text.replace("remote router name", "node name").replace("cannot name a remote", "cannot name a node")) }
+    if name != std.text.trim(given) { fail store.refused("a node name is written in lowercase, without spaces: `$given`") }
+    if name.contains(".") { fail store.refused("a node name may only contain letters, digits, `_` and `-`: `$given`") }
+    name
+}
+
+/// A node with this label belongs to somebody else: its container may be stopped or removed, and nothing more.
+pub const HANDED: str = "handed_to_owner"
+pub const STOPPED: str = "container_stopped"
+pub const HANDED_REASON: str = "handed to its owner: this router no longer reaches it (stop or remove its container only)"
+
+pub fn label(n: DeployNode, key: str) -> str { (n.labels.get(key) ?? "").clone() }
+pub fn is_handed(n: DeployNode) -> bool { match std.text.trim(label(n, HANDED)) { "" | "0" => false, _ => true } }
+pub fn handed_error(name: str, what: str) -> rpcbin.Fault { conflict("$name was handed to its owner: this router does not $what it any more (only stop or remove its container)") }
+pub fn refuse_handed(nodes: Vec<DeployNode>, what: str) fails { rpcbin.Fault } { for n in nodes { if is_handed(n) { fail handed_error(n.name, what) } } }
+
+pub fn is_guest(n: DeployNode) -> bool { if n.container is .Some(c) { c.guest ?? false } else { false } }
+/// `w_` or `p_` and eight hex digits.
+priv fn is_marked(name: str, mark: str) -> bool {
+    let raw = std.bytes.of_str(name)
+    if raw.len() != 10 || !name.starts_with(mark) { return false }
+    for i in 2..10 { let b = raw[i]; if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+pub fn is_pool_node(name: str) -> bool { is_marked(name, "w_") }
+pub fn is_person_node(name: str) -> bool { is_marked(name, "p_") }
+
+/// The nodes that are named, and those that carry all the labels.
+pub fn select(all: Vec<DeployNode>, sel: NodeSelector) -> Vec<DeployNode> fails { rpcbin.Fault } {
+    let names = sel.nodes ?? []
+    let labels = sel.labels ?? Map.new()
+    if names.is_empty() && labels.is_empty() { fail store.refused("name the nodes: `nodes` (names), `labels`, or both") }
+    let out: Vec<DeployNode> = []
+    for name in names {
+        let found = false
+        for n in all { if n.name == name && !found { found = true; out.push(n.clone()) } }
+        if !found { fail not_found("no node named `$name`") }
+    }
+    if !labels.is_empty() {
+        for n in all {
+            let good = true
+            for (k, v) in labels.entries() { if !(n.labels.lookup(k) is .Some(x)) || label(n, k) != v { good = false } }
+            for o in out { if o.name == n.name { good = false } }
+            if good { out.push(n.clone()) }
+        }
+    }
+    if out.is_empty() { fail not_found("the selector matches no node") }
+    out.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// `[user@]host[:port]`, where an address of the newer kind stands in `[...]` when a port follows.
+pub fn parse_ssh(given: str) -> NodeSsh fails { rpcbin.Fault } {
+    let spec = std.text.trim(given).clone()
+    let user: Option<str> = .None
+    let rest = spec.clone()
+    let user_at = spec.rfind("@") ?? 0
+    if user_at > 0 || spec.starts_with("@") { let at = spec.rfind("@") ?? 0; user = .Some(spec[0..at].clone()); rest = spec[at + 1..spec.len()].clone() }
+    let host = rest.clone()
+    let port: Option<u16> = .None
+    if rest.starts_with("[") {
+        let end = rest.find("]") catch { _ => fail store.refused("unclosed `[` in `$spec`") }
+        host = rest[1..end].clone()
+        let tail = rest[end + 1..rest.len()].clone()
+        if tail.starts_with(":") { port = .Some(parse_port(tail[1..tail.len()], spec)?) }
+    } else if rest.split(":").len() == 2 {
+        let parts = rest.split(":")
+        host = parts[0].clone()
+        port = .Some(parse_port(parts[1], spec)?)
+    }
+    if host.is_empty() || user == Option.Some("") { fail store.refused("not `[user@]host[:port]`: `$spec`") }
+    NodeSsh { host, port, user }
+}
+priv fn parse_port(p: str, spec: str) -> u16 fails { rpcbin.Fault } {
+    let n = std.text.parse_u64(p) catch { _ => fail store.refused("not a port in `$spec`: `$p`") }
+    if n > 65535 { fail store.refused("not a port in `$spec`: `$p`") }
+    n.to_u16()
+}
+pub fn ssh_text(s: NodeSsh) -> str { "${s.user ?? "root"}@${s.host}:${s.port ?? 22}" }
+
+/// What the last line `key: value` of a script says that says something.
+pub fn line_value(out: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in out.split("\n") {
+        let line = std.text.trim(l)
+        if line.starts_with("$key:") { let v = std.text.trim(line[key.len() + 1..line.len()]); if !v.is_empty() { found = .Some(v.clone()) } }
+    }
+    found
+}
+
+/// A word for a shell, whatever is in it.
+pub fn sq(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+pub fn channel_name(c: Channel) -> str { match c { .Development => "development", .Integration => "integration", .Main => "main" } }
+pub fn channel_named(name: str) -> Channel { match name { "integration" => .Integration, "main" => .Main, _ => .Development } }
+pub fn state_name(s: NodeState) -> str { match s { .New => "new", .Bootstrapping => "bootstrapping", .Ready => "ready", .Failed => "failed", .Unreachable => "unreachable" } }
+
+/// The state and the label that a node keeps, whatever was read of it before.
+pub fn keep_handed(mut n: DeployNode, now: DeployNode) { if is_handed(now) { let _ = n.labels.insert(HANDED.clone(), label(now, HANDED)) } }
+pub fn keep_token(mut n: DeployNode, now: DeployNode) {
+    let token = if now.container is .Some(c) { (c.token ?? "").clone() } else { "" }
+    if token.is_empty() { return () }
+    if n.container is .Some(c) { n.container = .Some(NodeContainer { token: .Some(token), ..c.clone() }) }
+}
+pub fn mark_unreachable(mut n: DeployNode, why: str) {
+    if n.state == .New || n.state == .Ready { n.state = .Unreachable }
+    n.state_reason = .Some(why.clone())
+}
+pub fn volume_stays(n: DeployNode, asked: Option<bool>) -> bool { asked ?? is_handed(n) }
+/// A handed container is started when it stopped, and left alone after that: so is one on a handed parent.
+pub fn only_start(n: DeployNode, all: Vec<DeployNode>) -> bool {
+    if is_handed(n) { return true }
+    for p in all { if n.parent == Option.Some(p.name.clone()) && is_handed(p) { return true } }
+    false
+}
+pub fn may_revive(n: DeployNode) -> bool { n.kind == .Container && n.state != .New && n.state != .Bootstrapping && !(is_handed(n) && n.labels.contains(STOPPED)) }
+
+test "names of nodes" {
+    for good in ["box2", "box_2-a"] { assert check_name(good)? == good }
+    assert check_name(" box ")? == "box"
+    for bad in ["local", "-box", "Box2", "box.2", "", "a b"] { assert (try { let _ = check_name(bad)?; false } catch { rpcbin.Fault { .. } => true }) }
+    assert is_pool_node("w_0123abcd") && !is_pool_node("w_0123ABCD") && !is_pool_node("w_0123abc") && is_person_node("p_0123abcd") && !is_person_node("w_0123abcd")
+}
+
+priv fn a_node(name: str, labels: Vec<(str, str)>) -> DeployNode {
+    let n = DeployNode { name: name.clone(), kind: .Host, state: .New }
+    for (k, v) in labels { let _ = n.labels.insert(k.clone(), v.clone()) }
+    n
+}
+
+test "who is chosen, and who was handed over" {
+    let all = [a_node("a", [("env", "test")]), a_node("b", [("env", "prod")]), a_node("c", [("env", "test"), ("gpu", "1")])].to_vec()
+    let want: Map<str, str> = Map.new()
+    let _ = want.insert("env", "test")
+    assert [n.name.clone() for n in select(all, NodeSelector { nodes: .Some(["b"]), labels: .Some(want) })?] == ["a", "b", "c"].to_vec()
+    assert (try { let _ = select(all, NodeSelector {})?; 0 } catch { rpcbin.Fault { code, .. } => code }) == -32602
+    assert (try { let _ = select(all, NodeSelector { nodes: .Some(["x"]) })?; 0 } catch { rpcbin.Fault { code, .. } => code }) == -32002
+    assert is_handed(a_node("h", [(HANDED, "1766570000000")])) && !is_handed(a_node("h", [(HANDED, "0")])) && !is_handed(a_node("h", []))
+    assert (try { refuse_handed([a_node("h_1", [(HANDED, "1")])], "deploy to")?; "" } catch { rpcbin.Fault { text, .. } => text }).contains("h_1 was handed to its owner")
+}
+
+test "an address for ssh" {
+    let s = parse_ssh("root@[2a01::1]:2222")?
+    assert s.host == "2a01::1" && s.port == Option<u16>.Some(2222) && s.user == Option.Some("root") && ssh_text(parse_ssh("box")?) == "root@box:22"
+    assert parse_ssh("2a01::1")?.host == "2a01::1" && parse_ssh("me@box:22")?.port == Option<u16>.Some(22)
+    for bad in ["", "@box", "box:x", "[2a01::1", "box:99999"] { assert (try { let _ = parse_ssh(bad)?; false } catch { rpcbin.Fault { .. } => true }) }
+    assert line_value("a: 1\nkey:\nkey: 2 \n", "key") == Option.Some("2") && sq("a'b") == "'a'\\''b'"
+}

@@ -199,7 +199,19 @@ is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | 
 is "nothing of the core in one go" "$(dir action_run '{"request":{"names":["test_nope","hero_db"],"action":"stop"}}')" "'core service' in a"
 is "what a service used" "$(sleep 5; dir stat_list '{"name":"hero_db"}')" "len(a) > 0 and a[-1]['memory_bytes'] > 0"
 is "everything of one service" "$(dir detail_get '{"name":"hero_db"}')" "a['entry']['state'] == 'running' and a['memory_bytes'] > 0 and len(a['logs']) > 0 and a['sockets'][0]['exists']"
-is "a method that is not written says so" "$(call deployer deploy_node_warm)" "'not written yet' in a"
+# The deployer. With a pool, a claim or an arrival it would make real containers: none is asked for here.
+dep() { call deployer "$@"; }
+call secrets secret_set '{"data":{"key":"PERSON_HERO_WARM","value":"off"}}' >/dev/null
+is "nobody is waited for" "$(dep deploy_node_warm)" "a == {'arrivals': 0, 'booting': 0, 'ready': 0}"
+is "the usual pool keeps nothing" "$(dep deploy_pool_status)" "len(a) == 1 and a[0]['size'] == 0 and a[0]['wanted'] == 0 and a[0]['source'] == 'PERSON_HERO_POOL'"
+is "a pool of nothing" "$(dep deploy_pool_configure '{"req":{"size":0}}')" "a == 'error -32602: a pool keeps 1 to 16 nodes, not 0 (pool_delete for none)'"
+is "the containers of this machine" "$(dep deploy_parent_check '{"parent":"local"}')" "a['sal_ok'] and a['engine_ok']"
+is "a node needs one way to it" "$(dep deploy_node_add '{"req":{"name":"test_nope"}}')" "a == 'error -32602: give exactly one of ssh, remote, or parent'"
+is "a node that is not there" "$(dep deploy_node_probe '{"target":{"nodes":["test_nope"]}}')$(dep deploy_node_stop '{"name":"test_nope"}')" "a.count('no node named \`test_nope\`') == 2"
+is "rows that are not written by hand" "$(dep deploy_node_delete '{"sid":"x"}')$(dep deploy_record_delete '{"sid":"x"}')$(dep seed '{"dir":"/x"}')" "a.count('is written by the deployer') == 3"
+STACK=$(dep deploy_stack_set '{"data":{"name":"test_stack","selectors":["lhumina_code/hero_db","test_nope"]}}' | tr -d '"')
+is "a stack of ours" "$(dep stack_resolve '{"stack":"test_stack"}')" "a['origin'] == 'stored' and a['members'] == ['lhumina_code/hero_router', 'lhumina_code/hero_db'] and a['unresolved'] == ['test_nope']"
+is "is taken away" "$(dep deploy_stack_delete "{\"sid\":\"$STACK\"}")$(dep stack_resolve '{"stack":"test_stack"}')" "a.startswith('true') and 'test_stack' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock
 door() { curl -sS -m 10 --unix-socket "$DOOR" "http://x$1" "${@:2}" 2>&1 || true; }

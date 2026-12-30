@@ -1,0 +1,138 @@
+/// The Heroes of persons, `p_...`: each is counted while somebody uses it, and removed when nobody did for an hour. Only
+/// the router of the Hero itself removes them: two routers would count apart.
+namespace router.deployer
+
+priv const TICK_MS: i64 = 30000
+priv const IDLE_SECS: i64 = 3600
+priv const TABLE: str = "lazy.activity"
+
+/// Seconds a Hero may lie unused: `90`, `90m`, `2h`, `30s`; `.None` for `off`.
+pub fn idle_said(v: str) -> Option<i64> {
+    let t = std.text.trim(v).lower()
+    if t.is_empty() { return .Some(IDLE_SECS) }
+    if t == "off" || t == "0" { return .None }
+    let raw = std.bytes.of_str(t)
+    let k: u64 = 0
+    while k < raw.len() && raw[k] >= 48 && raw[k] <= 57 { k += 1 }
+    let n = (std.text.parse_u64(t[0..k]) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some(IDLE_SECS) }).to_i64()
+    let unit = std.text.trim(t[k..t.len()])
+    let secs = match unit { "s" | "sec" | "secs" => n, "" | "m" | "min" | "mins" => n * 60, "h" | "hour" | "hours" => n * 3600, _ => IDLE_SECS }
+    if secs == 0 { .None } else { .Some(secs) }
+}
+pub fn Person.is_due(p: Person, now: i64, idle: i64) -> bool {
+    if p.stopping || p.inside > 0 { return false }
+    if p.again is .Some(t) { if now < t { return false } }
+    let last = if p.last is .Some(a) { std.num.max(a, p.first ?? a) } else if p.first is .Some(b) { b } else { return false }
+    now - last >= idle
+}
+priv fn stop_again(failures: u32) -> i64 { match failures { 0 | 1 => 120, 2 => 240, 3 => 480, 4 => 960, _ => 1800 } }
+
+/// Somebody goes in at the door, and out.
+pub fn enter(node: str) -> bool needs { Yard, std.sys.Clock } {
+    if !is_person_node(node) { return false }
+    let now = router.now()
+    yard() { mut y => let p = y.persons.remove(node) ?? Person {}; let _ = y.persons.insert(node.clone(), Person { inside: p.inside + 1, last: .Some(now), first: p.first, stopping: p.stopping }) }
+    true
+}
+pub fn leave(node: str) needs { Yard, std.sys.Clock } {
+    let now = router.now()
+    yard() { mut y => if y.persons.remove(node) is .Some(p) { let _ = y.persons.insert(node.clone(), Person { inside: if p.inside > 0 { p.inside - 1 } else { 0 }, last: .Some(now), first: p.first, stopping: p.stopping, failures: p.failures, again: p.again }) } }
+}
+
+pub fn open_persons() needs { Yard, sql.Db } fails { rpcbin.Fault } {
+    for r in router.all_kept(TABLE)? { let at = (std.json.decode<Seen>(r.value) ?? Seen {}).last_request; yard() { mut y => let _ = y.persons.insert(r.key.clone(), Person { last: .Some(at) }); let _ = y.persons_kept.insert(r.key.clone(), at) } }
+}
+@derive(std.Json, Copy) priv struct Seen { priv last_request: i64 = 0 }
+pub fn keep_persons() needs { Yard, sql.Db } fails { rpcbin.Fault } {
+    let (news, gone) = yard() { mut y => y.persons_news() }
+    for (n, at) in news { router.keep_as(TABLE, n, std.json.encode(Seen { last_request: at }))? }
+    for n in gone { router.drop_kept(TABLE, n)? }
+}
+priv fn Memory.persons_news(mut m: Memory) -> (Vec<(str, i64)>, Vec<str>) {
+    let now: Map<str, i64> = Map.new()
+    for (n, p) in m.persons.entries() { if p.last is .Some(at) { let _ = now.insert(n.clone(), at) } }
+    let news: Vec<(str, i64)> = [(n.clone(), at) for (n, at) in now.entries() if m.persons_kept.lookup(n) != Option.Some(at)]
+    let gone: Vec<str> = [n.clone() for n in m.persons_kept.keys() if !now.contains(n)]
+    m.persons_kept = now
+    (news, gone)
+}
+
+/// The flow that removes a person's Hero, given to hero_reflex once with the two that make one.
+priv fn stop_flow() -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let known = yard() { mut y => y.stop_flow.clone() }
+    if !known.is_empty() { return known }
+    let sid = flow_import(flow_text("person_hero_stop")?, "person_hero_stop flow")?
+    let _ = flow_import(flow_text("person_hero_activate")?, "person_hero_activate flow")?
+    let _ = flow_import(flow_text("person_hero_start")?, "person_hero_start flow")?
+    yard() { mut y => y.stop_flow = sid.clone() }
+    sid
+}
+priv fn sweep_persons(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = stop_flow() ?? ""
+    let live = [n.name.clone() for n in all if is_person_node(n.name) && n.kind == .Container && n.state != .Bootstrapping && !is_handed(n)]
+    let idle = idle_said(router.told_here("PERSON_HERO_IDLE"))
+    let now = router.now()
+    let due = yard() { mut y => y.persons_due(live, idle, now) }
+    keep_persons() catch { rpcbin.Fault { text, .. } => note("persons: $text") }
+    for name in due {
+        let sid = stop_flow() catch { NoAnswer { why } => { note("cannot stop $name: $why"); continue } }
+        let run = flow_go(sid, "idle: person_hero_stop $name", "{\"person\":\"${name[2..name.len()]}\"}", LOCAL) catch { NoAnswer { why } => { yard() { mut y => y.stop_flow = "" }; note("person_hero_stop for $name not started: $why"); continue } }
+        note("$name is idle: person_hero_stop run $run")
+        yard() { mut y => y.persons.modify(name) { mut p => p.stopping = true } }
+        hand_out_work(.StopPerson { node: name.clone(), run, until: clock() + 600000 }, 2000)
+    }
+}
+priv fn Memory.persons_due(mut m: Memory, live: Vec<str>, idle: Option<i64>, now: i64) -> Vec<str> {
+    m.persons.retain() { k, p => live.contains(k) || p.stopping }
+    for n in live { let p = m.persons.remove(n) ?? Person {}; if p.first is .None { p.first = .Some(now) }; let _ = m.persons.insert(n.clone(), p) }
+    let .Some(secs) = idle else { return [] }
+    [n.clone() for n in live if (m.persons.lookup(n) ?? Person {}).is_due(now, secs)]
+}
+pub fn watch_stop(node: str, run: str, until: i64) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let end: Result<Option<bool>, NoAnswer> = try { flow_end(run)? }
+    let why = match end { .Ok(.Some(_)) => "", .Ok(.None) => if clock() < until { return .After(2000) } else { "still running after the budget" }, .Err(e) => { if !e.why.starts_with("run ") && clock() < until { return .After(2000) }; e.why.clone() } }
+    if why.is_empty() { yard() { mut y => let _ = y.persons.remove(node) }; note("$node removed"); return .Over }
+    let now = router.now()
+    yard() { mut y => y.persons.modify(node) { mut p => p.stopping = false; p.failures += 1; p.again = .Some(now + stop_again(p.failures)) } }
+    note("$node not removed (run $run), asked again: $why")
+    .Over
+}
+
+pub fn sweep() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let all = all_nodes() catch { rpcbin.Fault { .. } => return () }
+    if router.Box.facts().name == router.CONTRACT { sweep_persons(all) }
+    revive(all)
+    reap(all)
+    refill()
+}
+
+/// One step of what is to be done.
+pub fn step(w: Work) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    match w {
+        .Sweep => { sweep(); .After(TICK_MS) },
+        .Resume => { resume(); .Over },
+        .Install { run, nodes, ask } => { install_on(run, nodes, ask, Map.new()); .Over },
+        .InstallAfter { run, nodes, ask } => install_after(run, nodes, ask),
+        .WatchRun { run, nodes } => watch_run(run, nodes),
+        .WatchFlow { run, node, until } => watch_flow(run, node, until),
+        .UntilReady { node, since, made } => until_ready(node, since, made),
+        .MoveCatalog { from, to } => { move_catalog(from, to); .Over },
+        .Remove { node } => { remove_now(node); .Over },
+        .Fetch { node, pool, key, ask } => { fetch(node, pool, key, ask); .Over },
+        .Follow => follow(),
+        .Hold { looked } => hold(looked),
+        .StopPerson { node, run, until } => watch_stop(node, run, until),
+    }
+}
+
+test "when a person's Hero is idle" {
+    assert idle_said("") == Option<i64>.Some(3600) && idle_said("off") is .None && idle_said("0m") is .None && idle_said("90") == Option<i64>.Some(5400) && idle_said("2 h") == Option<i64>.Some(7200) && idle_said("30s") == Option<i64>.Some(30) && idle_said("soon") == Option<i64>.Some(3600)
+    let m = Memory {}
+    assert m.persons_due(["p_00000001"], .Some(60), 1000).is_empty() && m.persons_due(["p_00000001"], .Some(60), 1059).is_empty() && m.persons_due(["p_00000001"], .Some(60), 1060) == ["p_00000001"].to_vec()
+    m.persons.modify("p_00000001") { mut p => p.inside = 1 }
+    assert m.persons_due(["p_00000001"], .Some(60), 2000).is_empty() && m.persons_due([], .Some(60), 2000).is_empty() && m.persons.is_empty()
+    let _ = m.persons.insert("p_00000002", Person { last: .Some(5) })
+    assert m.persons_news() == ([("p_00000002", 5i64)].to_vec(), Vec<str>.new()) && m.persons_news().0.is_empty()
+    m.persons = Map.new()
+    assert m.persons_news().1 == ["p_00000002"].to_vec()
+}

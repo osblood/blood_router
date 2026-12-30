@@ -1,0 +1,207 @@
+/// The shell scripts of the deployer, as hero_router has them: a node must not see which of the two routers sent them.
+namespace router.deployer
+
+priv const BOOTSTRAP_URL: str = "https://forge.ourworld.tf/api/v1/repos/lhumina_research/hero_image/raw/scripts/bootstrap.sh"
+
+pub const PRELUDE: str = "set -u
+skip() { echo \"skip: $$*\"; exit 0; }
+SUDO=\"\"
+if [ \"$$(id -u)\" != 0 ]; then
+    if sudo -n true 2>/dev/null; then SUDO=\"sudo -n\"; else SUDO=\"none\"; fi
+fi
+as_root() {
+    if [ \"$$SUDO\" = none ]; then echo \"$$(id -un) is not root and has no sudo -n\" >&2; return 1; fi
+    $$SUDO \"$$@\"
+}
+SOCKS=/hero/var/sockets/local
+rrpc() { as_root curl -sS --max-time 30 --unix-socket \"$$SOCKS/hero_router/rpc.sock\" -H \"content-type: application/json\" \"http://localhost/api/$$1/rpc\" -d \"$$2\"; }
+"
+
+pub const NODE_PRELUDE: str = "set -u
+export PATH=\"$$HOME/.local/bin:$$HOME/hero/bin:$$PATH\"
+skip() { echo \"skip: $$*\"; exit 0; }
+SUDO=\"\"
+if [ \"$$(id -u)\" != 0 ]; then
+    if sudo -n true 2>/dev/null; then SUDO=\"sudo -n\"; else SUDO=\"none\"; fi
+fi
+# A PATH_* value only when this user can write there: a hero_proc can hand a
+# job another user's paths.
+hp() { if [ -n \"$$1\" ] && [ -w \"$$1\" ]; then echo \"$$1\"; else echo \"$$2\"; fi; }
+VAR=\"$$(hp \"$${PATH_VAR:-}\" \"$$HOME/hero/var\")\"
+SOCKS=\"$$(hp \"$${PATH_SOCKETS:-}\" \"$$HOME/hero/var/sockets\")/local\"
+rrpc() { curl -sS --max-time 30 --unix-socket \"$$SOCKS/hero_router/rpc.sock\" -H \"content-type: application/json\" \"http://localhost/api/$$1/rpc\" -d \"$$2\"; }
+"
+
+pub const PROBE: str = "echo \"uname: $$(uname -sm)\"
+grep -E '^(PRETTY_NAME|ID)=' /etc/os-release 2>/dev/null || true
+echo \"user: $$(id -un)\"
+if [ \"$$SUDO\" = none ]; then
+    echo \"$$(id -un) is not root and has no sudo -n: the Hero boots as root\"; exit 1
+fi
+if command -v apk >/dev/null 2>&1; then echo \"packages: apk\"
+elif command -v apt-get >/dev/null 2>&1; then echo \"packages: apt\"
+else echo \"neither apk nor apt-get on this host: hero_image installs with one of them\"; exit 1
+fi
+old=\"\"
+for u in /etc/systemd/system/hero_proc-*.service; do [ -e \"$$u\" ] && old=\"$${old:+$$old, }$$u\"; done
+h=\"$$(awk -F: '$$1 == \"hero\" { print $$6 }' /etc/passwd 2>/dev/null)\"
+[ -n \"$$h\" ] && [ -d \"$$h/hero\" ] && old=\"$${old:+$$old, }$$h/hero\"
+if [ -n \"$$old\" ]; then
+    echo \"an older Hero layout is on this host ($$old): purge it first (deploy_node_remove with purge)\"; exit 1
+fi
+df -h / | tail -n 1
+libc=gnu
+if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then libc=musl; fi
+echo \"platform: linux-$$libc-$$(uname -m)\"
+"
+
+pub const READY: str = "status='{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"node_status\",\"params\":{}}'
+end=$$(( $$(date +%s) + 600 ))
+while [ \"$$(date +%s)\" -lt \"$$end\" ]; do
+    key=\"$$(rrpc mycelium \"$$status\" 2>/dev/null | jq -r '.result.node_pubkey // empty' 2>/dev/null || true)\"
+    if [ -n \"$$key\" ]; then echo \"pubkey: $$key\"; exit 0; fi
+    sleep 5
+done
+echo \"the node's router did not answer with its key within 10 minutes\"; exit 1
+"
+
+pub const PURGE: str = "[ \"$$SUDO\" = none ] && { echo \"$$(id -un) is not root and has no sudo -n: nothing removed\"; exit 1; }
+if [ -f /usr/local/share/hero/install.sh ]; then
+    as_root sh /usr/local/share/hero/install.sh --remove
+    echo \"removed the Hero (hero_image)\"
+fi
+for u in /etc/systemd/system/hero_proc-*.service; do
+    [ -e \"$$u\" ] || continue
+    as_root systemctl disable --now \"$$(basename \"$$u\")\" 2>/dev/null || true
+    as_root rm -f \"$$u\"
+    echo \"removed $$u\"
+done
+for f in /etc/local.d/hero_proc-*.start; do [ -e \"$$f\" ] && as_root rm -f \"$$f\"; done
+command -v systemctl >/dev/null 2>&1 && as_root systemctl daemon-reload 2>/dev/null || true
+h=\"$$(awk -F: '$$1 == \"hero\" { print $$6 }' /etc/passwd 2>/dev/null)\"
+if [ -n \"$$h\" ] && [ -d \"$$h/hero\" ]; then
+    as_root pkill -u hero 2>/dev/null || true
+    as_root rm -rf \"$$h/hero\"
+    echo \"removed $$h/hero\"
+fi
+"
+
+pub const VIEW_FNS: str = "VAR=$${PATH_VAR:-$${PATH_ROOT:-$$HOME/hero}/var}
+BIN=$${PATH_ROOT:-$$HOME/hero}/bin
+VIEW=$$VAR/install/builds
+view_dir() {
+  if [ \"$$3\" != - ]; then [ -d \"$$VIEW/$$3/bin\" ] && echo \"$$VIEW/$$3\"; return 0; fi
+  for d in $$(ls -td \"$$VIEW\"/*/ 2>/dev/null); do
+    d=$${d%/}
+    [ -f \"$$d/record.toml\" ] || continue
+    grep -qxF \"owner = \\\"$${1%%/*}\\\"\" \"$$d/record.toml\" && grep -qxF \"repo = \\\"$${1##*/}\\\"\" \"$$d/record.toml\" \\
+      && grep -qxF \"channel = \\\"$$2\\\"\" \"$$d/record.toml\" && { echo \"$$d\"; return 0; }
+  done
+  return 0
+}
+view_link() {
+  [ \"$$(readlink \"$$2\" 2>/dev/null)\" = \"$$1\" ] && return 0
+  MOVED=1
+  mkdir -p \"$${2%/*}\" && ln -sfn \"$$1\" \"$${2%/*}/.$${2##*/}.link\"
+  if [ -d \"$$2\" ] && [ ! -L \"$$2\" ]; then rm -rf \"$$2.prev\"; mv -T \"$$2\" \"$$2.prev\" 2>/dev/null || rm -rf \"$$2\"; fi
+  mv -Tf \"$${2%/*}/.$${2##*/}.link\" \"$$2\"
+}
+from_view() {
+  [ \"$$5\" = 1 ] && [ -d \"$$VIEW\" ] && command -v jq >/dev/null 2>&1 || return 1
+  local D f n b R S ARGS DONE=\"\" KEPT=\"\"
+  MOVED=\"\"
+  D=$$(view_dir \"$$1\" \"$$2\" \"$$3\")
+  [ -n \"$$D\" ] || return 1
+  if [ \"$$4\" != 1 ]; then echo \"$$1: in the builds view ($${D##*/}), nothing to fetch\"; return 0; fi
+  for f in \"$$D\"/bin/*; do
+    [ -f \"$$f\" ] || continue
+    n=$${f##*/}; [ \"$$n\" = lab ] && continue
+    view_link \"$$f\" \"$$BIN/$$n\" || { echo \"$$1: cannot link $$BIN/$$n\"; exit 1; }
+  done
+  for b in \"$$D\"/www/*/*; do
+    [ -d \"$$b\" ] || continue
+    view_link \"$$b\" \"$$VAR/www/$${b#\"$$D\"/www/}\" || { echo \"$$1: cannot link $$VAR/www/$${b#\"$$D\"/www/}\"; exit 1; }
+  done
+  R=$$VAR/install/records/$${1##*/}.toml; S=$$VAR/install/store/$${D##*/}
+  if [ -f \"$$D/report.toml\" ] && [ ! -f \"$$S\" ]; then
+    mkdir -p \"$${S%/*}\" && cp \"$$D/report.toml\" \"$$S.new\" && mv -f \"$$S.new\" \"$$S\" || { echo \"$$1: cannot write $$S\"; exit 1; }
+  fi
+  if [ -f \"$$D/record.toml\" ] && ! grep -qF \"$${D##*/}\" \"$$R\" 2>/dev/null; then
+    mkdir -p \"$${R%/*}\" && sed -e \"s#@ROOT@#$${PATH_ROOT:-$$HOME/hero}#g\" -e \"s#@VAR@#$$VAR#g\" \\
+      -e \"s#@INSTALLED_AT@#$$(date -u +%Y-%m-%dT%H:%M:%S+00:00)#g\" \"$$D/record.toml\" > \"$$R.new\" && mv -f \"$$R.new\" \"$$R\" || { echo \"$$1: cannot write $$R\"; exit 1; }
+  fi
+  for f in \"$$D\"/bin/*; do
+    n=$${f##*/}; [ -f \"$$f\" ] && [ \"$$n\" != lab ] || continue
+    ARGS=$$(\"$$BIN/$$n\" --info 2>/dev/null | jq -r --arg n \"$$n\" '[.service.binaries[]? | select(.name == $$n) | .server_args[]?] | join(\" \")' 2>/dev/null || true)
+    [ -n \"$$ARGS\" ] || continue
+    if [ -z \"$$MOVED\" ] && hero_proc service status \"$$n\" 2>/dev/null | grep -q running; then
+      KEPT=\"$$KEPT $$n\"; continue
+    elif hero_proc service status \"$$n\" >/dev/null 2>&1; then
+      hero_proc service restart \"$$n\" >/dev/null || { echo \"$$1: restart $$n failed\"; exit 1; }
+    else
+      { hero_proc service add \"$$n\" --description \"$$1, from the builds view\" \\
+        && hero_proc service add-job \"$$n\" \"$$n\" --exec \"$$BIN/$$n $$ARGS\" \\
+        && hero_proc service start \"$$n\"; } >/dev/null || { echo \"$$1: registering $$n failed\"; exit 1; }
+    fi
+    DONE=\"$$DONE $$n\"
+  done
+  L=\"links as they were\"; [ -z \"$$MOVED\" ] || L=linked
+  echo \"$$1: $${D##*/} from the builds view, $$L; started:$${DONE:- nothing}$${KEPT:+; running as it was:$$KEPT}\"
+}
+"
+
+pub const CURRENT_NOW: str = "current_now() {
+  n=0
+  while [ $$n -lt 120 ] && pgrep -x lab -a 2>/dev/null | grep -q 'service all update'; do sleep 5; n=$$((n+1)); done
+  lab service all update || echo \"warning: not current yet: the schedule tries again\"
+}
+"
+
+priv const KEEP_IF_IT_ANSWERS: str = "ping='{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}'
+if as_root curl -sS --max-time 10 --unix-socket \"$$SOCKS/hero_proc/rpc.sock\" -H 'content-type: application/json' http://localhost/api/system/rpc -d \"$$ping\" 2>/dev/null | grep -q '\"result\"'; then
+    skip \"hero_proc answers\"
+fi
+"
+
+/// `keep`: a Hero whose hero_proc answers is left alone.
+pub fn hero_image_body(own: str, node: str, line: str, turned: str, keeps: bool) -> str {
+    let keep = if keeps { KEEP_IF_IT_ANSWERS } else { "" }
+    let url = sq("$BOOTSTRAP_URL?ref=$line")
+    let key = sq(own)
+    let label = sq("deployer:$node")
+    let autoupdate = sq(turned)
+    let channel = sq(line)
+    "${keep}url=${url}
+boot=\"$$(curl -fsSL --retry 3 \"$$url\")\" || { echo \"cannot fetch $$url\"; exit 1; }
+printf '%s\\n' \"$$boot\" | as_root env ADMINS=${key} HERO_LABEL=${label} HERO_AUTOUPDATE=${autoupdate} CHANNEL=${channel} HERO_TCP_BIND_OVERRIDE= sh -s -- --unit
+"
+}
+
+pub fn join_body(node: str, own: str) -> str {
+    let sock = sq(own)
+    let node_json = std.json.encode(node)
+    "SOCK=${sock}
+req='{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"deploy_node_probe\",\"params\":{\"target\":{\"nodes\":[${node_json}]}}}'
+for i in $$(seq 1 12); do
+    out=\"$$(curl -sS --max-time 120 --unix-socket \"$$SOCK\" -H 'content-type: application/json' http://localhost/api/deployer/rpc -d \"$$req\")\"
+    state=\"$$(echo \"$$out\" | jq -r '.result[0].state // empty')\"
+    key=\"$$(echo \"$$out\" | jq -r '.result[0].pubkey // empty')\"
+    if [ \"$$state\" = ready ] && [ -n \"$$key\" ]; then echo \"joined: ${node} = $$key\"; exit 0; fi
+    echo \"not joined yet (state $${state:-?}): $$(echo \"$$out\" | jq -c '.error // empty')\"
+    sleep 10
+done
+echo \"${node} did not join\"; exit 1
+"
+}
+
+pub fn verify_ping_body(node: str, target: str) -> str {
+    "for i in $$(seq 1 30); do
+    if curl -sS --max-time 10 -H 'content-type: application/json' ${target} \\
+        -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}' | jq -e '.result == true' >/dev/null 2>&1; then
+        echo \"${node}/hero_proc answers through this router\"; exit 0
+    fi
+    sleep 4
+done
+echo \"${node}/hero_proc does not answer through this router\"; exit 1
+"
+}

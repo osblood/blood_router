@@ -38,7 +38,7 @@ priv fn peers() -> Vec<MyceliumPeer> needs { router.Node, router.Box, std.sys.Ne
     } for p in router.elements(router.node_call("peer", "peers_get", "{}", 10000)?)]
 }
 
-priv fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { let x = n.as_i64() ?? 0; if x > 0 { x.to_u64() } else { 0 } } else { 0 } }
+pub fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { let x = n.as_i64() ?? 0; if x > 0 { x.to_u64() } else { 0 } } else { 0 } }
 
 priv fn status() -> MyceliumStatus needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let .Some(f) = router.node_here() else { return MyceliumStatus {} }
@@ -48,7 +48,7 @@ priv fn status() -> MyceliumStatus needs { router.Node, router.Box, std.sys.Net,
 }
 
 /// The settings of the node, which it gives as a text with JSON.
-priv fn node_config() -> std.json.Value needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } {
+pub fn node_config() -> std.json.Value needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } {
     let v = router.node_call("node", "config_get", "{}", 5000) ?? std.json.Value.Null
     router.sub(std.json.Value.parse(v.as_str() ?? "") ?? std.json.Value.Null, "config")
 }

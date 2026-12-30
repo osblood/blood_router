@@ -1,0 +1,161 @@
+/// What the deployer remembers while it runs, and the work it does behind the calls.
+namespace router.deployer
+
+/// What was asked of nodes after a run: whether it still goes, who refused, and what is to be said of others.
+pub struct Ask { pub going: bool, pub failed: Map<str, str> = Map.new(), pub notes: Map<str, str> = Map.new() }
+
+/// Work that goes on behind a call. One step of it is done at a time, so few hands do for many nodes.
+pub enum Work {
+    /// Looks at all nodes, again and again.
+    Sweep,
+    /// After a start: goes on with what was not ready.
+    Resume,
+    /// Asks the nodes to install.
+    Install { run: str, nodes: Vec<str>, ask: InstallAsk },
+    /// The same once the run that bootstraps them has ended.
+    InstallAfter { run: str, nodes: Vec<str>, ask: InstallAsk },
+    WatchRun { run: str, nodes: Vec<str> },
+    WatchFlow { run: str, node: str, until: i64 },
+    /// Probes a container until its Hero has joined.
+    UntilReady { node: str, since: i64, made: bool },
+    MoveCatalog { from: str, to: str },
+    Remove { node: str },
+    Fetch { node: str, pool: str, key: str, ask: InstallAsk },
+    /// Fills the pools until nothing moves any more.
+    Follow,
+    /// Keeps pool nodes that work frozen as long as a claim needs the machine.
+    Hold { looked: i64 },
+    StopPerson { node: str, run: str, until: i64 },
+}
+/// `due`: ms since 1970. `pause`: ms until the next step.
+pub struct Errand { pub work: Work, pub due: i64, pub pause: i64 = 250 }
+
+@derive(Copy) pub struct Took { pub boot: Option<i64> = .None, pub work: Option<i64> = .None }
+@derive(Copy) pub struct Full { pub cap: Option<u64>, pub at: Option<u64> = .None, pub since: i64, pub said: bool = false }
+pub struct NotRemoved { pub why: str, pub at: i64, pub times: u32 }
+pub struct Frozen { pub parent: str, pub container: str }
+/// A person's Hero: whether somebody uses it.
+@derive(Copy) pub struct Person { pub inside: u32 = 0, pub last: Option<i64> = .None, pub first: Option<i64> = .None, pub stopping: bool = false, pub failures: u32 = 0, pub again: Option<i64> = .None }
+
+pub struct Memory {
+    pub flows: Map<str, str> = Map.new(),
+    pub asking: Map<str, Ask> = Map.new(),
+    pub errands: Vec<Errand> = [],
+    // Pools, by the name of the node. Times are in ms.
+    pub brokered: Map<str, bool> = Map.new(),
+    pub removing: Map<str, bool> = Map.new(),
+    pub taking: Map<str, bool> = Map.new(),
+    pub awaited: Map<str, bool> = Map.new(),
+    pub claiming: Map<str, bool> = Map.new(),
+    pub booting: Map<str, i64> = Map.new(),
+    pub working: Map<str, i64> = Map.new(),
+    /// The deploy record, or the install job, of what a node works on. Empty: it is just being asked.
+    pub stocking: Map<str, str> = Map.new(),
+    pub fetching: Map<str, str> = Map.new(),
+    pub stock_keys: Map<str, str> = Map.new(),
+    pub fetch_keys: Map<str, str> = Map.new(),
+    pub fetch_failed: Map<str, (str, i64)> = Map.new(),
+    pub refused: Map<str, u32> = Map.new(),
+    pub not_removed: Map<str, NotRemoved> = Map.new(),
+    pub frozen: Map<str, Frozen> = Map.new(),
+    pub took: Map<str, Took> = Map.new(),
+    pub parent_said: Map<str, str> = Map.new(),
+    pub full: Map<str, Full> = Map.new(),
+    pub arrivals: Vec<i64> = [],
+    pub claimed: Vec<(str, i64)> = [],
+    pub quiet_until: i64 = 0,
+    pub waiting: u32 = 0,
+    pub ceiling_said: bool = false,
+    pub looked_frozen: bool = false,
+    pub follow_until: i64 = 0,
+    pub following: bool = false,
+    pub holding: bool = false,
+    /// Whether this machine has a container engine, and when it was asked.
+    pub engine: Option<(i64, bool)> = .None,
+    pub persons: Map<str, Person> = Map.new(),
+    pub persons_kept: Map<str, i64> = Map.new(),
+    pub stop_flow: str = "",
+}
+
+pub shareable service Yard {
+    fn take() -> Memory
+    fn put(move m: Memory)
+    fn ring()
+    fn wait_ring()
+    /// One claim at a time chooses its node.
+    fn claim_in()
+    fn claim_out()
+    /// One fills the pools at a time.
+    fn fill_in()
+    fn fill_try() -> bool
+    fn fill_out()
+}
+pub layer Yard.Kept(one: std.sync.Channel<Memory>, bell: std.sync.Channel<bool>, claims: std.sync.Channel<bool>, fills: std.sync.Channel<bool>): Yard {
+    fn take() -> Memory { one.recv() catch { std.sync.ChannelClosed { .. } => Memory {} } }
+    fn put(move m: Memory) { let _ = one.try_send(move m) }
+    fn ring() { let _ = bell.try_send(true) }
+    fn wait_ring() { let _ = bell.recv_timeout(400000000) }
+    fn claim_in() { let _ = claims.recv() catch { std.sync.ChannelClosed { .. } => false } }
+    fn claim_out() { let _ = claims.try_send(true) }
+    fn fill_in() { let _ = fills.recv() catch { std.sync.ChannelClosed { .. } => false } }
+    fn fill_try() -> bool { fills.try_recv() is .Ok(_) }
+    fn fill_out() { let _ = fills.try_send(true) }
+}
+
+/// Works on the memory. Never ask another service in here, nor call `yard` again: nobody would go on.
+pub fn yard<R>(f: (mut Memory) -> R from { f }) -> R needs { Yard } {
+    let m = Yard.take()
+    let r = f(mut m)
+    Yard.put(move m)
+    r
+}
+
+pub fn clock() -> i64 needs { std.sys.Clock } { router.signing.clock_ms() }
+pub fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("deployer: $text") }
+
+pub fn hand_out_work(work: Work, after: i64) needs { Yard, std.sys.Clock } {
+    let due = clock() + after
+    yard() { mut y => y.errands.push(Errand { work: work.clone(), due }) }
+    Yard.ring()
+}
+
+/// The one that is due the longest.
+pub fn Memory.next(mut m: Memory, now: i64) -> Option<Errand> {
+    let best: Option<u64> = .None
+    for i in 0..m.errands.len() { if m.errands[i].due <= now { if best is .Some(b) { if m.errands[i].due < m.errands[b].due { best = .Some(i) } } else { best = .Some(i) } } }
+    if best is .Some(b) { m.errands.try_remove(b) } else { .None }
+}
+
+/// What a step says: it is over, again after a pause that grows, or again after so many ms, maybe as something else.
+pub enum Then { Over, Again, After(i64), Next { work: Work, after: i64 } }
+
+pub const HANDS: u64 = 6
+/// The first work after a start: by then the other services are up as well.
+pub fn begin() needs { Yard, std.sys.Clock } { hand_out_work(.Resume, 10000); hand_out_work(.Sweep, 10000) }
+pub fn work_yard() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.is_cancelled() {
+            let now = clock()
+            if (yard() { mut y => y.next(now) }) is .Some(e) {
+                let (work, pause) = match step(e.work) {
+                    .Over => continue,
+                    .Again => (e.work.clone(), e.pause),
+                    .After(ms) => (e.work.clone(), ms),
+                    .Next { work, after } => (work, after),
+                }
+                let due = clock() + pause
+                let grown = std.num.min(e.pause * 2, 2000)
+                yard() { mut y => y.errands.push(Errand { work: work.clone(), due, pause: grown }) }
+            } else { Yard.wait_ring() }
+        }
+    }
+}
+
+test "errands go in the order they are due" {
+    let m = Memory {}
+    for (due, node) in [(30i64, "c"), (10i64, "a"), (20i64, "b")] { m.errands.push(Errand { work: .Remove { node: node.clone() }, due }) }
+    let got: Vec<str> = []
+    while m.next(20) is .Some(e) { if e.work is .Remove { node } { got.push(node.clone()) } }
+    assert got == ["a", "b"].to_vec() && m.errands.len() == 1 && m.next(29) is .None
+}

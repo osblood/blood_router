@@ -1,0 +1,229 @@
+/// How the deployer reaches others: a service of a node, hero_proc for jobs and runs, hero_reflex for flows.
+namespace router.deployer
+
+/// Why somebody did not do what was asked.
+pub struct NoAnswer { pub why: str }
+
+/// A call to a service of a node, as this Hero. `local` is this one.
+pub fn node_call(node: str, name: str, domain: str, method: str, params: str, secs: u64) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let at = "$method on $node/$name"
+    if node == LOCAL {
+        let to = if name == router.CONTRACT { router.Box.facts().name } else { name.clone() }
+        let said = with_timeout(std.time.millis((secs * 1000).to_i64())) { router.ask_here(to, domain, method, params)? } catch {
+            std.tasks.Timeout { .. } => fail NoAnswer { why: "$at: no answer within $secs s" },
+            rpcbin.Fault { code, text, .. } => fail NoAnswer { why: if code == -32058 || code == -32601 { "$at: unknown_service: $text" } else if code == -32002 { "$at: $text [not_found]" } else { "$at: $text" } },
+        }
+        return std.json.Value.parse(said) catch { _ => fail NoAnswer { why: "$at: no result" } }
+    }
+    let .Some(h) = router.far_hero(node) else { fail NoAnswer { why: "$at: HTTP 404: no Hero is named `$node` here" } }
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method)},\"params\":$params}"
+    let r = router.call_at(h, name, domain, "x-mesh-reply-timeout-secs: $secs\r\n", std.bytes.of_str(body))
+    let text = std.text.from_utf8(router.body_bytes(r.body)) ?? ""
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let http = if r.status >= 200 && r.status < 300 { "" } else { "HTTP ${r.status}: " }
+    if v.get_view("error") is .Some(e) {
+        let whole = e.to_owned()
+        let said = if e.as_str() is .Some(t) { t.clone() } else { router.raw_text(whole, "message") }
+        let word = router.raw_text(router.sub(whole, "data"), "code")
+        fail NoAnswer { why: "$at: $http$said${if word.is_empty() { "" } else { " [$word]" }}" }
+    }
+    if !http.is_empty() { fail NoAnswer { why: "$at: $http${text}" } }
+    if v.get_view("result") is .Some(x) { x.to_owned() } else { fail NoAnswer { why: "$at: no result" } }
+}
+
+pub fn answers(node: str, secs: u64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { let _ = node_call(node, "hero_proc", "system", "ping", "{}", secs)? }
+
+/// The service itself is not there, unlike one that refuses.
+pub fn no_such_service(why: str) -> bool { why.contains("unknown_service") }
+
+/// This router: its key and the name it has with others.
+pub fn this_router() -> (str, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(f) = router.node_here() else { fail internal("this router has no mycelium key: the deployer needs one to join nodes") }
+    let key = f.key.lower()
+    let info = std.json.Value.parse(router.ask_here(router.Box.facts().name, "remoting", "info_get", "{}") catch { rpcbin.Fault { .. } => "{}" }) ?? std.json.Value.Null
+    let name = router.raw_text(info, "name")
+    let good = try { router.remoting.remote_name(name)? == name } catch { rpcbin.Fault { .. } => false }
+    (key.clone(), if good { name } else { "hero_${key[0..8]}" })
+}
+
+pub fn own_socket() -> str needs { router.Box } { router.socket_at(router.Box.sockets(), router.Box.facts().name).replace("rpc_bin.sock", "rpc.sock") }
+
+/// The words for `curl` that reach a service of a node through this router.
+pub fn curl_target(node: str, name: str, domain: str) -> str needs { router.Box } { "--unix-socket ${sq(own_socket())} ${sq("http://localhost/$node/$name/api/$domain/rpc")}" }
+
+// Jobs and runs of hero_proc.
+
+pub enum Place { Here, Ssh(NodeSsh), Node(str) }
+pub struct Job { pub name: str, pub script: str, pub at: Place, pub after: str = "", pub secs: u64 = 1800 }
+pub struct Plan { pub name: str, pub tags: Vec<str>, pub jobs: Vec<Job> = [], pub at_once: u32 = 4 }
+
+@derive(std.Json) priv struct SpecTarget { priv kind: str, priv node: Option<str> = .None, priv host: Option<str> = .None, priv port: Option<u16> = .None, priv user: Option<str> = .None, priv ssh_key: Option<str> = .None }
+@derive(std.Json) priv struct SpecNeed { priv job: str, priv dep_type: str = "requires" }
+@derive(std.Json) priv struct Spec { priv name: str, priv script: str, priv interpreter: str = "bash", priv timeout_ms: u64, priv tags: Vec<str> = ["deployer"], priv depends_on: Vec<SpecNeed> = [], priv target: Option<SpecTarget> = .None }
+
+priv fn target_of(p: Place) -> Option<SpecTarget> {
+    match p {
+        .Here => .None,
+        .Ssh(s) => .Some(SpecTarget { kind: "ssh", host: .Some(s.host.clone()), port: s.port, user: s.user.clone(), ssh_key: s.ssh_key.clone() }),
+        .Node(n) => .Some(SpecTarget { kind: "router", node: .Some(n.clone()) }),
+    }
+}
+priv fn spec_of(j: Job) -> Spec { Spec { name: j.name.clone(), script: j.script.clone(), timeout_ms: j.secs * 1000, depends_on: if j.after.is_empty() { [] } else { [SpecNeed { job: j.after.clone() }] }, target: target_of(j.at) } }
+
+pub fn Plan.chain(mut p: Plan, jobs: Vec<Job>) { let last = ""; for j in jobs { p.jobs.push(Job { name: j.name.clone(), script: j.script.clone(), at: j.at.clone(), after: last.clone(), secs: j.secs }); last = j.name.clone() } }
+
+/// hero_proc asks hero_router for the way to a node: it does not know those of a router with another name, such as one for a test.
+priv fn reached_by_proc(node: str) needs { router.Box } fails { NoAnswer } { if router.Box.facts().name != router.CONTRACT { fail NoAnswer { why: "a script for `$node` goes through hero_router, and this router is ${router.Box.facts().name}" } } }
+
+/// Runs one script and gives what it printed.
+pub fn capture(at: Place, script: str, secs: u64) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    if at is .Node(n) { reached_by_proc(n)? }
+    let spec = Spec { name: "deployer_probe", script: script.clone(), timeout_ms: secs * 1000, target: target_of(at) }
+    let made = router.servicedir.proc_ask("job_create", "{\"req\":{\"spec\":${std.json.encode(spec)},\"inputs\":\"\",\"retry\":1}}") catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: "cannot start the job: $text" } }
+    let sid = std.json.decode<str>(made) ?? ""
+    let ended = router.servicedir.proc_ask("job_wait", "{\"req\":{\"sid\":${std.json.encode(sid)},\"timeout_ms\":${(secs + 5) * 1000}}}") catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: "job $sid: $text" } }
+    let status = router.raw_text(std.json.Value.parse(ended) ?? std.json.Value.Null, "status")
+    let lines = log_of(router.servicedir.proc_ask("job_logs", "{\"req\":{\"sid\":${std.json.encode(sid)}}}") catch { rpcbin.Fault { .. } => "[]" })
+    router.servicedir.proc_of("job_delete", sid) ?? ""
+    if status != "succeeded" { fail NoAnswer { why: "$status: ${std.text.join(last_of(lines, 5), " | ")}" } }
+    std.text.join(lines, "\n")
+}
+pub fn log_of(said: str) -> Vec<str> { [router.raw_text(l, "line") for l in router.elements(std.json.Value.parse(said) ?? std.json.Value.Null)] }
+priv fn last_of(xs: Vec<str>, n: u64) -> Vec<str> { let from = if xs.len() > n { xs.len() - n } else { 0 }; [x.clone() for x in xs[from..xs.len()]] }
+
+pub fn is_over(state: str) -> bool { state == "succeeded" || state == "failed" || state == "cancelled" }
+
+@derive(std.Json) pub struct RunJobName { pub name: str = "" }
+@derive(std.Json) pub struct RunJobRow { pub sid: Option<str> = .None, pub status: str = "" }
+@derive(std.Json) pub struct RunJob { pub job: RunJobRow = RunJobRow {}, pub spec: RunJobName = RunJobName {} }
+@derive(std.Json) pub struct RunState { pub sid: str = "", pub name: str = "", pub state: str = "", pub jobs: Vec<RunJob> = [] }
+
+/// A run by its name or number. `.None`: hero_proc has none.
+pub fn run_state(which: str) -> Option<RunState> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let said = router.servicedir.proc_of("run_status", which) catch { rpcbin.Fault { .. } => return .None }
+    let x = std.json.decode<RunState>(said) ?? RunState {}
+    if x.sid.is_empty() { .None } else { .Some(x) }
+}
+
+/// The runs of a name with their jobs and logs, taken away.
+pub fn clear_runs(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let all = std.json.Value.parse(router.servicedir.proc_ask("run_list_full", "{}") catch { rpcbin.Fault { .. } => "[]" }) ?? std.json.Value.Null
+    for r in router.elements(all) {
+        if router.raw_text(r, "name") != name { continue }
+        let sid = router.raw_text(r, "sid")
+        for j in router.elements(std.json.Value.parse(router.servicedir.proc_of("run_jobs", sid) catch { rpcbin.Fault { .. } => "[]" }) ?? std.json.Value.Null) {
+            let id = router.raw_text(router.sub(j, "job"), "sid")
+            if !id.is_empty() { router.servicedir.proc_of("job_delete", id) ?? "" }
+        }
+        router.servicedir.proc_of("run_delete", sid) ?? ""
+    }
+}
+
+pub fn run_url(sid: str) -> str { "/local/hero_proc/ui/?tab=runs&sel=$sid" }
+pub fn job_url(node: str, sid: str) -> str { "/$node/hero_proc/ui/?tab=jobs&sel=$sid" }
+
+/// Starts the run, or gives the one of that name that still goes.
+pub fn submit(p: Plan) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if run_state(p.name) is .Some(s) { if !is_over(s.state) { return DeployRun { url: .Some(run_url(s.sid)), run_sid: .Some(s.sid.clone()), run_name: p.name.clone(), already_running: true } } }
+    for j in p.jobs { if j.at is .Node(n) { reached_by_proc(n) catch { NoAnswer { why } => fail internal(why) } } }
+    clear_runs(p.name)
+    let jobs = [spec_of(j) for j in p.jobs]
+    let at_once = std.num.max(1, std.num.min(p.at_once, 100))
+    let spec = "{\"name\":${std.json.encode(p.name)},\"jobs\":${std.json.encode(jobs)},\"dependencies\":[],\"max_concurrency\":$at_once,\"cleanup_on_success\":false,\"archive_on_finish\":false,\"tags\":${std.json.encode(p.tags)},\"inputs\":\"\"}"
+    let said = router.servicedir.proc_ask("run_quick_submit", "{\"spec\":$spec}") catch { rpcbin.Fault { text, .. } => fail internal("cannot submit run ${p.name}: $text") }
+    let sid = std.json.decode<str>(said) ?? ""
+    DeployRun { url: .Some(run_url(sid)), run_sid: .Some(sid), run_name: p.name.clone() }
+}
+
+// Flows of hero_reflex.
+
+priv fn reflex(domain: str, method: str, params: str, secs: u64) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let said = with_timeout(std.time.millis((secs * 1000).to_i64())) { router.ask_here("hero_reflex", domain, method, params)? } catch {
+        std.tasks.Timeout { .. } => fail NoAnswer { why: "hero_reflex $domain.$method: no answer in ${secs * 1000} ms" },
+        rpcbin.Fault { text, .. } => fail NoAnswer { why: "hero_reflex $domain.$method: $text" },
+    }
+    std.json.Value.parse(said) ?? std.json.Value.Null
+}
+
+/// Gives a flow to hero_reflex, and its number there.
+pub fn flow_import(doc: str, what: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let made = reflex("define", "flow_import", "{\"req\":{\"format\":\"hflow\",\"content\":${std.json.encode(doc)},\"overwrite\":true,\"note\":\"${router.NAME} ${router.VERSION}\"}}", 60)?
+    let bad = router.texts(router.sub(made, "errors"))
+    if !bad.is_empty() { fail NoAnswer { why: "$what does not parse: ${std.text.join(bad, "; ")}" } }
+    let sid = router.raw_text(made, "flow_sid")
+    if sid.is_empty() { fail NoAnswer { why: "hero_reflex returned no dag id for the $what" } }
+    let seen = reflex("check", "check_flow", "{\"flow_sid\":${std.json.encode(sid)}}", 60)?
+    if !router.is_yes(seen, "valid") {
+        let why = ["${router.raw_text(d, "code")} ${router.raw_text(d, "location")}: ${router.raw_text(d, "message")}" for d in router.elements(router.sub(seen, "diagnostics")) if router.raw_text(d, "severity") == "error"]
+        fail NoAnswer { why: "$what does not check: ${std.text.join(why, "; ")}" }
+    }
+    sid
+}
+
+priv fn flow_go(sid: str, what: str, inputs: str, node: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let place = if node.is_empty() || node == LOCAL { "" } else { ",\"node\":${std.json.encode(node)}" }
+    let run = reflex("run", "run_flow", "{\"req\":{\"flow_sid\":${std.json.encode(sid)},\"inputs\":${std.json.encode(inputs)},\"label\":${std.json.encode(what)}$place}}", 60)?
+    let id = router.raw_text(run, "run_sid")
+    if id.is_empty() || run.get_view("started") is .Some(x) && x.as_bool() == Option.Some(false) { fail NoAnswer { why: "not started: ${std.text.join(router.texts(router.sub(run, "errors")), "; ")}" } }
+    id
+}
+
+/// Starts one of our flows on a node. It is given to hero_reflex once, and again when that lost it. `inputs` is JSON.
+pub fn flow_start(doc: str, what: str, inputs: str, node: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let known = yard() { mut y => y.flows.lookup(doc) }
+    if known is .Some(sid) { if (try { flow_go(sid, what, inputs, node)? }) is .Ok(run) { return run } }
+    let sid = flow_import(doc, what)?
+    yard() { mut y => let _ = y.flows.insert(doc.clone(), sid.clone()) }
+    flow_go(sid, what, inputs, node)?
+}
+
+/// The state of a run, and why it is so.
+pub fn flow_state(run: str) -> (str, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let r = reflex("run", "run_get", "{\"sid\":${std.json.encode(run)}}", 10)?
+    let state = router.raw_text(r, "status")
+    (if state.is_empty() { "unknown" } else { state }, std.text.trim("${router.raw_text(r, "failed_step")} ${router.raw_text(router.sub(r, "error"), "message")}").clone())
+}
+
+/// How a run stands: `.None` as long as it goes.
+pub fn flow_end(run: str) -> Option<bool> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let (state, why) = flow_state(run)?
+    match state { "succeeded" => .Some(true), "failed" | "cancelled" | "canceled" | "timed_out" => fail NoAnswer { why: "run $run $state: $why" }, _ => .None }
+}
+
+/// Waits for the end of a run.
+pub fn flow_wait(run: str, secs: i64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let until = router.now() + secs
+    let pause: i64 = 250
+    loop {
+        let late = router.now() > until
+        match try { flow_state(run)? } {
+            .Ok((state, why)) => {
+                if state == "succeeded" { return () }
+                if state == "failed" || state == "cancelled" || state == "canceled" || state == "timed_out" { fail NoAnswer { why: "run $run $state: $why" } }
+                if late { fail NoAnswer { why: "run $run still $state after ${secs}s" } }
+            },
+            .Err(e) => { if late { fail NoAnswer { why: e.why.clone() } } },
+        }
+        nap(pause)
+        pause = std.num.min(pause * 2, 2000)
+    }
+}
+pub fn flow_url(run: str) -> str { "/local/hero_reflex/ui/flow/run/$run" }
+pub fn nap(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
+pub fn flow_text(name: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { router.services.own_text("flows/$name/$name.hflow") catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } } }
+/// The flow with the node its steps run on, for a parent that is reached and does not run flows itself.
+pub fn placed(doc: str, node: str) -> str {
+    let out: Vec<str> = []
+    let done = false
+    for l in doc.split("\n") { out.push(l.clone()); if !done && l.starts_with("flow ") { out.push("node $node"); done = true } }
+    std.text.join(out, "\n")
+}
+
+test "a job as hero_proc wants it" {
+    let p = Plan { name: "x", tags: ["deployer"] }
+    p.chain([Job { name: "n/a", script: "true", at: .Here }, Job { name: "n/b", script: "true", at: .Ssh(NodeSsh { host: "h", port: .Some(22) }), secs: 5 }])
+    let text = std.json.encode([spec_of(j) for j in p.jobs])
+    assert text.contains("\"job\":\"n/a\"") && text.contains("\"kind\":\"ssh\"") && text.contains("\"timeout_ms\":5000") && text.contains("\"timeout_ms\":1800000")
+    assert placed("# x\nflow a \"b\"\nstep\n", "n1") == "# x\nflow a \"b\"\nnode n1\nstep\n"
+}

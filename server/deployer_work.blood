@@ -1,0 +1,214 @@
+/// Deploys: a stack on nodes. Each node installs by itself; the record says how far they are.
+namespace router.deployer
+
+pub fn deploy(req: DeployReq) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let targets = chosen(req.target)?
+    refuse_handed(targets, "deploy to")?
+    let (stack, added) = stack_of_name(req.stack)?
+    refuse_unresolved(stack)?
+    let reports: Vec<(str, str)> = []
+    for (key, given) in (req.reports ?? Map.new()).entries() {
+        let member: Option<str> = .None
+        for m in stack.members { if member is .None && (m == key || repo_name(m) == key) { member = .Some(m.clone()) } }
+        let .Some(m) = member else { fail store.refused("reports names `$key`, which is no member of ${stack.name}") }
+        let drop = std.text.trim(given).clone()
+        let good = drop.len() == 48
+        for b in std.bytes.of_str(drop) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { good = false } }
+        if !good { fail store.refused("reports[$key] is not a drop id (48 lowercase hex): `$drop`") }
+        reports.push((m, drop))
+    }
+    reports.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+    // The router that nobody asked for is not installed again.
+    let repos = [m.clone() for m in stack.members if !(added && is_always(m))]
+    if repos.is_empty() { fail store.refused("${stack.name} names nothing to install") }
+    let channel = channel_name(req.branch ?? .Development)
+    let ask = InstallAsk { repos, channel: channel.clone(), start: true, reset: if req.reset ?? false { [repo_name(m) for m in stack.members if !is_always(m)] } else { [] }, autoupdate: if reports.is_empty() { .On } else { .Off }, reports }
+    let _ = install_script(ask) catch { NoAnswer { why } => fail store.refused(why) }
+    let names = [n.name.clone() for n in targets]
+    let run_name = deploy_run_name(stack.name, names)
+    let unjoined = [n.clone() for n in targets if n.state != .Ready]
+    if unjoined.is_empty() {
+        asking(run_name)
+        let run = recorded(req, stack.name, names, DeployRun { run_name: run_name.clone() })?
+        hand_out_work(.Install { run: run_name, nodes: names, ask }, 0)
+        return run
+    }
+    let p = Plan { name: run_name.clone(), tags: ["deployer", "stack:${stack.name}"], at_once: if (req.parallel ?? 0) > 0 { req.parallel ?? PARALLEL } else { PARALLEL } }
+    let making: Vec<str> = []
+    for n in unjoined {
+        p.tags.push("node:${n.name}")
+        p.chain(chain_for(n, channel, false)?)
+        if n.ssh is .Some(_) || n.parent is .Some(_) { making.push(n.name.clone()) }
+    }
+    let run = submit(p)?
+    if run.already_running { return DeployRun { record: if newest_record(run_name)? is .Some(r) { r.sid.clone() } else { .None }, ..run } }
+    if !making.is_empty() { for n in making { set_state(n, .Bootstrapping) }; hand_out_work(.WatchRun { run: run_name.clone(), nodes: making }, 250) }
+    asking(run_name)
+    let out = recorded(req, stack.name, names, run)?
+    hand_out_work(.InstallAfter { run: run_name, nodes: names, ask }, 500)
+    out
+}
+priv fn asking(run: str) needs { Yard } { yard() { mut y => let _ = y.asking.insert(run.clone(), Ask { going: true }) } }
+priv fn asked(run: str, failed: Map<str, str>, notes: Map<str, str>) needs { Yard } { yard() { mut y => if failed.is_empty() && notes.is_empty() { let _ = y.asking.remove(run) } else { let _ = y.asking.insert(run.clone(), Ask { going: false, failed: failed.clone(), notes: notes.clone() }) } } }
+
+priv fn recorded(req: DeployReq, stack: str, names: Vec<str>, run: DeployRun) -> DeployRun needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    for n in names { if find_node(n)? is .Some(x) { let _ = store.put<DeployNode>(DeployNode { stack: .Some(stack.clone()), ..x.clone() })? } }
+    let r = store.put<DeployRecord>(DeployRecord { request: DeployReq { stack: stack.clone(), ..req.clone() }, stack: stack.clone(), nodes: names.clone(), run: run.clone() })?
+    DeployRun { record: r.sid.clone(), ..run.clone() }
+}
+priv fn newest_record(run: str) -> Option<DeployRecord> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let best: Option<DeployRecord> = .None
+    for r in store.all<DeployRecord>()? { if r.run.run_name != run { continue }; if best is .Some(b) { if std.text.cmp(r.created_at ?? "", b.created_at ?? "") is .Less { continue } }; best = .Some(r.clone()) }
+    best
+}
+priv fn record_of(sid: str) -> DeployRecord needs { sql.Db, store.Place } fails { rpcbin.Fault } { let id = std.text.trim(sid); store.find<DeployRecord>(id)? ?? fail not_found("no deploy record `$id`") }
+
+/// Asks the nodes to install, and writes their jobs in the record.
+pub fn install_on(run: str, nodes: Vec<str>, ask: InstallAsk, before: Map<str, str>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let failed = before.clone()
+    let notes: Map<str, str> = Map.new()
+    let jobs: Vec<NodeJob> = []
+    for node in nodes {
+        ensure_builds(node) catch { NoAnswer { why } => { let _ = notes.insert(node.clone(), why) } }
+        match try { install(node, ask)? } {
+            .Ok(job) => jobs.push(NodeJob { node: node.clone(), job: job.clone() }),
+            .Err(e) => { note("$run: $node did not take its install: ${e.why}"); let _ = failed.insert(node.clone(), e.why.clone()) },
+        }
+    }
+    if !jobs.is_empty() { try { if newest_record(run)? is .Some(r) {
+        let url = r.run.url ?? job_url(jobs[0].node, jobs[0].job)
+        let _ = store.put<DeployRecord>(DeployRecord { run: DeployRun { url: .Some(url), node_jobs: jobs, ..r.run.clone() }, ..r.clone() })?
+    } } catch { rpcbin.Fault { text, .. } => note("the record of $run is not written: $text") } }
+    asked(run, failed, notes)
+}
+pub fn install_after(run: str, nodes: Vec<str>, ask: InstallAsk) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let s = run_state(run)
+    if s is .Some(x) { if !is_over(x.state) { return .Again } }
+    let joined: Vec<str> = []
+    let failed: Map<str, str> = Map.new()
+    for n in nodes {
+        let ready = if (find_node(n) ?? Option<DeployNode>.None) is .Some(x) { if s is .Some(r) { if x.state == .Bootstrapping && r.state == "succeeded" { probe(x, .None).state == .Ready } else { x.state == .Ready } } else { false } } else { false }
+        if ready { joined.push(n.clone()) } else { let _ = failed.insert(n.clone(), if s is .None { "the bootstrap run is gone" } else { "not joined: its bootstrap did not finish (see the run)" }) }
+    }
+    install_on(run, joined, ask, failed)
+    .Over
+}
+
+pub fn deploy_stop(req: DeployStop) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let targets = chosen(req.target)?
+    refuse_handed(targets, "stop services on")?
+    let (stack, _) = stack_of_name(req.stack)?
+    refuse_unresolved(stack)?
+    let members = [repo_name(m) for m in stack.members if !is_always(m)]
+    if members.is_empty() { fail store.refused("${stack.name} has no members besides hero_router, which stays up") }
+    for n in targets { if n.state != .Ready { fail store.refused("${n.name} has not joined: nothing to stop through the router") } }
+    let runs: Vec<FlowRun> = []
+    for n in targets {
+        let sid = try { flow_start(flow_text("deployer_stop")?, "deployer_stop", "{\"services\":${std.json.encode(members)}}", n.name)? } catch { NoAnswer { why } => fail internal("${n.name}: $why") }
+        runs.push(FlowRun { node: n.name.clone(), on: n.name.clone(), run: sid })
+    }
+    DeployRun { url: .Some(flow_url(runs[0].run)), run_name: stop_run_name(stack.name, [n.name.clone() for n in targets]), flow_runs: runs }
+}
+
+pub fn deploy_forget(sid: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let r = record_of(sid)?
+    for j in r.run.node_jobs { install_stop(j.node, j.job) }
+    let run = std.text.trim(r.run.run_sid ?? "").clone()
+    if !run.is_empty() { router.servicedir.proc_of("run_kill", run) ?? "" }
+    clear_runs(r.run.run_name)
+    if !store.delete<DeployRecord>(r.sid ?? "")? { fail not_found("deploy record `$sid` is already gone") }
+}
+
+pub fn deploy_status(sid: str) -> DeployStatus needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let r = record_of(sid)?
+    if r.run.node_jobs.is_empty() && !r.run.flow_runs.is_empty() { return DeployStatus { state: .Gone, nodes: [NodeDeployState { node: n.clone(), state: .Pending } for n in r.nodes], record: r } }
+    let ask = yard() { mut y => y.asking.lookup(r.run.run_name) }
+    let run = std.text.trim(r.run.run_sid ?? "").clone()
+    let local = if run.is_empty() { Option<RunState>.None } else { run_state(run) }
+    let nodes = [state_of(n, r, ask, local) for n in r.nodes]
+    DeployStatus { state: whole_state([n.state for n in nodes]), nodes, record: r }
+}
+/// One that goes makes the deploy going; one that waits too, when others are further.
+pub fn whole_state(all: Vec<ChainState>) -> DeployState {
+    let (running, pending, failed, others) = (false, false, false, false)
+    for s in all { match s { .Running => { running = true }, .Pending => { pending = true }, .Failed | .Skipped => { failed = true; others = true }, .Ok => { others = true } } }
+    if running || (pending && others) { .Running } else if pending { .Pending } else if failed { .Failed } else { .Succeeded }
+}
+priv fn state_of(node: str, r: DeployRecord, ask: Option<Ask>, local: Option<RunState>) -> NodeDeployState needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for j in r.run.node_jobs {
+        if j.node != node { continue }
+        let (state, said) = install_state(node, j.job)
+        let told = if ask is .Some(a) { (a.notes.get(node) ?? "").clone() } else { "" }
+        return NodeDeployState { node: node.clone(), state, job: if told.is_empty() { said } else if state == .Failed { "$told\n$said" } else { "$said; $told" }, node_url: .Some(job_url(node, j.job)), node_run: .Some(j.job.clone()) }
+    }
+    if ask is .Some(a) { if a.failed.lookup(node) is .Some(why) { return NodeDeployState { node: node.clone(), state: .Failed, job: why } } }
+    let (state, job) = local_state(node, local, if ask is .Some(a) { a.going } else { false })
+    NodeDeployState { node: node.clone(), state, job }
+}
+/// How far the run here is with a node that was not asked yet.
+pub fn local_state(node: str, local: Option<RunState>, going: bool) -> (ChainState, str) {
+    let active = false
+    let now = ""
+    if local is .Some(s) {
+        active = !is_over(s.state)
+        for j in s.jobs {
+            let parts = j.spec.name.split("/")
+            if parts.len() < 2 || parts[0] != node { continue }
+            if j.job.status == "failed" || j.job.status == "cancelled" { return (.Failed, j.spec.name[node.len() + 1..j.spec.name.len()].clone()) }
+            if !is_over(j.job.status) && now.is_empty() { now = j.spec.name[node.len() + 1..j.spec.name.len()].clone() }
+        }
+    }
+    if !now.is_empty() { (.Running, now) } else if going { (.Running, "asking the node to install") } else if active { (.Pending, "waiting for the bootstraps") } else { (.Failed, "this router restarted before it asked the node to install: deploy again") }
+}
+
+// The pane of hero_proc of a node, in a browser.
+
+priv const FORWARD_FROM: u16 = 19900
+priv fn pane(origin: str, node: str) -> str { "$origin/$node/hero_proc/ui/" }
+priv fn tunnel(node: str) -> str { "deployer_fwd_$node" }
+
+pub fn login(req: LoginReq) -> Vec<LoginInfo> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let targets = chosen(req.target)?
+    refuse_handed(targets, "log in to")?
+    let taken: Vec<u16> = []
+    let out: Vec<LoginInfo> = []
+    for n in targets {
+        if (req.mode ?? .Peer) == .Forward { out.push(forward(n, req.port, mut taken)?); continue }
+        out.push(LoginInfo { node: n.name.clone(), mode: .Peer, url: pane("http://127.0.0.1:9988", n.name), note: if n.state == .Ready { .None } else { .Some("the node is ${state_name(n.state)}: the link answers once it has joined") } })
+    }
+    out
+}
+priv fn forward(n: DeployNode, asked: Option<u16>, mut taken: Vec<u16>) -> LoginInfo needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let .Some(s) = n.ssh.clone() else { fail store.refused("${n.name} has no SSH access: a forward needs it (use peer)") }
+    let name = tunnel(n.name)
+    let bind = ""
+    let status = ""
+    for t in router.elements(ssh_call("ssh_tunnel_list", "{}")?) { if router.raw_text(t, "name") == name { bind = router.raw_text(t, "bind"); status = router.raw_text(t, "status") } }
+    let open_at: Option<u16> = if bind.is_empty() { .None } else { let p = bind.split(":"); .Some(std.num.min(std.text.parse_u64(p[p.len() - 1]) ?? FORWARD_FROM.to_u64(), 65535).to_u16()) }
+    let port = if asked is .Some(p) { p } else if open_at is .Some(p) { p } else if n.forward_port is .Some(p) { p } else { free_forward(taken)? }
+    taken.push(port)
+    let told: Option<str> = .None
+    if open_at == Option.Some(port) { if status != "running" { told = .Some("forward $status") } } else {
+        if open_at is .Some(_) { close_tunnel(name) }
+        let out = capture(.Ssh(s.clone()), "${PRELUDE}S=\"$$SOCKS/hero_router/rpc.sock\"\nif [ -S \"$$S\" ] && [ -w \"$$S\" ]; then echo \"sock: $$S\"; fi\n", 30) ?? ""
+        let there = line_value(out, "sock") ?? ""
+        let to = if there.starts_with("/") { ",\"dest_socket\":${std.json.encode(there)}" } else { "" }
+        let _ = ssh_call("ssh_tunnel_open", "{\"req\":{${ssh_params(s)},\"name\":\"$name\",\"mode\":\"local\",\"bind_port\":$port,\"dest_port\":9988$to,\"health_path\":\"/\"}}")?
+        told = .Some("forward opening")
+    }
+    if n.forward_port != Option.Some(port) { let _ = store.put<DeployNode>(DeployNode { forward_port: .Some(port), ..n.clone() })? }
+    LoginInfo { node: n.name.clone(), mode: .Forward, url: pane("http://127.0.0.1:$port", LOCAL), note: told }
+}
+priv fn close_tunnel(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let _ = ssh_call("ssh_tunnel_close", "{\"sid\":\"$name\"}") catch { rpcbin.Fault { text, .. } => { note(text); std.json.Value.Null } } }
+priv fn free_forward(taken: Vec<u16>) -> u16 needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let used = [n.forward_port ?? 0 for n in all_nodes()?]
+    for i in 0..1000u16 { let p = FORWARD_FROM + i; if !used.contains(p) && !taken.contains(p) && router.is_free_port(p) { return p } }
+    fail internal("no free local port from 19900 to 20899")
+}
+pub fn logout(req: LogoutReq) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { let targets = chosen(req.target)?; if req.mode == .Forward { for n in targets { close_tunnel(tunnel(n.name)) } } }
+
+test "how a deploy stands" {
+    assert whole_state([.Ok, .Ok]) == .Succeeded && whole_state([.Ok, .Pending]) == .Running && whole_state([.Pending]) == .Pending && whole_state([.Failed, .Ok]) == .Failed && whole_state([.Failed, .Running]) == .Running
+    let s = RunState { sid: "1", state: "running", jobs: [RunJob { job: RunJobRow { status: "succeeded" }, spec: RunJobName { name: "n/probe" } }, RunJob { job: RunJobRow { status: "running" }, spec: RunJobName { name: "n/join" } }, RunJob { job: RunJobRow { status: "failed" }, spec: RunJobName { name: "m/join" } }] }
+    assert local_state("n", .Some(s.clone()), true) == (ChainState.Running, "join") && local_state("m", .Some(s.clone()), true) == (ChainState.Failed, "join") && local_state("o", .Some(s.clone()), true).1.contains("asking") && local_state("o", .Some(s.clone()), false).0 == .Pending && local_state("o", .None, false).0 == .Failed
+}

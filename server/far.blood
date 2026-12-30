@@ -145,7 +145,7 @@ priv fn page_far(h: FarHero, s: Surface, method: str, a: Asked) -> http.Response
 }
 
 /// A stream of another Hero. Its first answer comes here, the rest through `Taps`.
-priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome needs { Node, Taps, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome needs { router.deployer.Yard, Node, Taps, Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let query = if a.query.is_empty() { "" } else { ",\"query\":${json_text(a.query)}" }
     let sent = "{\"v\":1,\"kind\":\"stream\",\"op\":\"open\",\"path\":${json_text(s.path())}$query,\"headers\":${headers_out(a.lines, [prefix_of(h, s, a)], ["range"])}}"
     try {
@@ -153,7 +153,9 @@ priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome n
         let v = std.json.Value.parse(std.text.from_utf8(bytes) ?? "") ?? std.json.Value.Null
         let first = read_piece(bytes, "chunk_b64")?
         if !is_yes(v, "open") { return .Reply(as_response(first, first.body, false)) }
-        if !Taps.open_far(key, Far { to: h.pubkey.clone(), session: raw_text(v, "session") }, now()) { return .Reply(plain_reply(429, "router: too many live streams")) }
+        if !Taps.open_far(key, Far { to: h.pubkey.clone(), session: raw_text(v, "session"), name: h.name.clone() }, now()) { return .Reply(plain_reply(429, "router: too many live streams")) }
+        // It is used until its stream ends.
+        let _ = router.deployer.enter(h.name)
         if !first.body.is_empty() { Taps.pour_raw(key, first.body, now()) }
         flowing(key)
     } catch { Lost { http, text } => .Reply(far_error(http, text)) }
@@ -161,7 +163,7 @@ priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome n
 
 /// The answer to a GET or HEAD of an address of another Hero. `rest` is what comes after its name.
 pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64) -> http.Outcome
-    needs { Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     if rest.is_empty() || rest == "/" {
         return .Reply(text_reply(200, "application/json", "{\"description\":${std.json.encode(h.description)},\"destination\":\"${h.pubkey}\",\"note\":\"the machine RPC surface and a service's UI bundle cross the mycelium bus; this router cannot list the remote's services, ask the remote itself\",\"remote\":${json_text(h.name)},\"rpc\":\"/${h.name}/<service>/api/<domain>/rpc\",\"services\":${std.json.encode(h.services ?? [])},\"ui\":\"/${h.name}/<service>/ui/\"}"))

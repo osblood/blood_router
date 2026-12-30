@@ -1,26 +1,26 @@
-/// What the domain `deployer` does. This file is yours: `oschema` made it once, and never writes it again.
+/// The calls of `deployer`: Heroes on other machines and in containers.
 namespace router.deployer
 
-pub layer DeployerApi.Live: DeployerApi {
-    fn deploy_node_add(req: NodeAdd) -> NodeAddResult fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_add")? }
-    fn deploy_node_update(req: NodeUpdate) -> DeployNode fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_update")? }
-    fn deploy_node_bootstrap(target: NodeSelector) -> DeployRun fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_bootstrap")? }
-    fn deploy_node_repair(target: NodeSelector) -> DeployRun fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_repair")? }
-    fn deploy_node_probe(target: NodeSelector) -> std.Vec<DeployNode> fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_probe")? }
-    fn deploy_node_stop(name: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_stop")? }
-    fn deploy_node_remove(req: NodeRemove) fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_remove")? }
-    fn deploy_node_claim(req: NodeClaim) -> NodeClaimResult fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_claim")? }
-    fn deploy_node_warm() -> NodeWarmResult fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_warm")? }
-    fn deploy_parent_check(parent: str) -> ParentEngineInfo fails { rpcbin.Fault } { rpcbin.not_made("deploy_parent_check")? }
-    fn deploy_pool_configure(req: PoolSet) -> PoolInfo fails { rpcbin.Fault } { rpcbin.not_made("deploy_pool_configure")? }
-    fn deploy_pool_remove(req: PoolDelete) fails { rpcbin.Fault } { rpcbin.not_made("deploy_pool_remove")? }
-    fn deploy_pool_status() -> std.Vec<PoolInfo> fails { rpcbin.Fault } { rpcbin.not_made("deploy_pool_status")? }
-    fn stack_list() -> std.Vec<StackInfo> fails { rpcbin.Fault } { rpcbin.not_made("stack_list")? }
-    fn stack_resolve(stack: str) -> StackInfo fails { rpcbin.Fault } { rpcbin.not_made("stack_resolve")? }
-    fn deploy(req: DeployReq) -> DeployRun fails { rpcbin.Fault } { rpcbin.not_made("deploy")? }
-    fn deploy_stop(req: DeployStop) -> DeployRun fails { rpcbin.Fault } { rpcbin.not_made("deploy_stop")? }
-    fn deploy_status(sid: str) -> DeployStatus fails { rpcbin.Fault } { rpcbin.not_made("deploy_status")? }
-    fn deploy_forget(sid: str) fails { rpcbin.Fault } { rpcbin.not_made("deploy_forget")? }
-    fn deploy_node_login(req: LoginReq) -> std.Vec<LoginInfo> fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_login")? }
-    fn deploy_node_logout(req: LogoutReq) fails { rpcbin.Fault } { rpcbin.not_made("deploy_node_logout")? }
+pub layer DeployerApi.Live: DeployerApi needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn deploy_node_add(req: NodeAdd) -> NodeAddResult fails { rpcbin.Fault } { add(req, false)? }
+    fn deploy_node_update(req: NodeUpdate) -> DeployNode fails { rpcbin.Fault } { update(req)? }
+    fn deploy_node_bootstrap(target: NodeSelector) -> DeployRun fails { rpcbin.Fault } { bootstrap(chosen(target)?, "bootstrap")? }
+    fn deploy_node_repair(target: NodeSelector) -> DeployRun fails { rpcbin.Fault } { bootstrap(chosen(target)?, "repair")? }
+    fn deploy_node_probe(target: NodeSelector) -> std.Vec<DeployNode> fails { rpcbin.Fault } { let all = chosen(target)?; refuse_handed(all, "probe")?; [probe(n, .None) for n in all] }
+    fn deploy_node_stop(name: str) -> bool fails { rpcbin.Fault } { stop_node(name)? }
+    fn deploy_node_remove(req: NodeRemove) fails { rpcbin.Fault } { remove(req)? }
+    fn deploy_node_claim(req: NodeClaim) -> NodeClaimResult fails { rpcbin.Fault } { claim(req)? }
+    fn deploy_node_warm() -> NodeWarmResult fails { rpcbin.Fault } { warm()? }
+    fn deploy_parent_check(parent: str) -> ParentEngineInfo fails { rpcbin.Fault } { check_parent(parent) }
+    fn deploy_pool_configure(req: PoolSet) -> PoolInfo fails { rpcbin.Fault } { pool_configure(req)? }
+    fn deploy_pool_remove(req: PoolDelete) fails { rpcbin.Fault } { pool_remove(req)? }
+    fn deploy_pool_status() -> std.Vec<PoolInfo> fails { rpcbin.Fault } { pool_list()? }
+    fn stack_list() -> std.Vec<StackInfo> fails { rpcbin.Fault } { stacks()? }
+    fn stack_resolve(stack: str) -> StackInfo fails { rpcbin.Fault } { let (s, _) = stack_of_name(stack)?; s }
+    fn deploy(req: DeployReq) -> DeployRun fails { rpcbin.Fault } { router.deployer.deploy(req)? }
+    fn deploy_stop(req: DeployStop) -> DeployRun fails { rpcbin.Fault } { router.deployer.deploy_stop(req)? }
+    fn deploy_status(sid: str) -> DeployStatus fails { rpcbin.Fault } { router.deployer.deploy_status(sid)? }
+    fn deploy_forget(sid: str) fails { rpcbin.Fault } { router.deployer.deploy_forget(sid)? }
+    fn deploy_node_login(req: LoginReq) -> std.Vec<LoginInfo> fails { rpcbin.Fault } { login(req)? }
+    fn deploy_node_logout(req: LogoutReq) fails { rpcbin.Fault } { logout(req)? }
 }

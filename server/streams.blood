@@ -11,7 +11,7 @@ priv const TURN_NS: u64 = 100000000
 priv const START_MS: u64 = 10000
 
 /// A stream of another Hero: that one, and the number of the stream there. Its next part is asked for again and again.
-@derive(std.Eq) pub struct Far { pub to: str, pub session: str }
+@derive(std.Eq) pub struct Far { pub to: str, pub session: str, pub name: str }
 
 /// One stream: `raw` is its connection to the service, and for one of another Hero nothing yet.
 pub struct Tap { pub raw: i32, pub name: str,
@@ -212,12 +212,12 @@ pub service Bell { fn ring() }
 pub layer Bell.Server(server: http.ServerHandle): Bell { fn ring() { server.wake() } }
 
 /// Listens to all streams of one door until the door closes. `bells` gives what wakes its server.
-pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let server = bells.recv() catch { std.sync.ChannelClosed { .. } => return () }
     listen_for(server)
     http.ServerHandle.release(move server)
 }
-priv fn listen_for(server: http.ServerHandle) needs { Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } { provide { Bell.Server(server) } { listen_on() } }
+priv fn listen_for(server: http.ServerHandle) needs { router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } { provide { Bell.Server(server) } { listen_on() } }
 
 /// Asks another Hero for what comes next in a stream. The number is where its answer comes.
 priv fn ask_next(f: Far) -> Option<i32> needs { Node, Box, std.sys.Net } { ask_only(node_socket(), "/api/message/rpc", step_request(f, "poll", .Some(STEP_SECS))) }
@@ -233,7 +233,7 @@ priv fn far_heard(raw: i32) -> (Vec<u8>, bool) needs { std.sys.Net } {
 }
 
 /// Until its task is cancelled, or nothing can come any more.
-pub fn listen_on() needs { Node, Bell, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn listen_on() needs { router.deployer.Yard, Node, Bell, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return () }
     let lines: Map<u64, i32> = Map.new()
     let fars: Map<u64, Far> = Map.new()
@@ -244,7 +244,7 @@ pub fn listen_on() needs { Node, Bell, Taps, Box, router.lazy.Bedroom, std.sys.N
             if lines.is_empty() && !Taps.wait() { break }
             let (fresh, left) = Taps.news()
             for g in left {
-                if fars.remove(g.id) is .Some(f) { if ask_only(node_socket(), "/api/message/rpc", step_request(f, "close", .None)) is .Some(n) { close_it(n) } } else { router.lazy.Bedroom.leave(g.name, seconds()) }
+                if fars.remove(g.id) is .Some(f) { router.deployer.leave(f.name); if ask_only(node_socket(), "/api/message/rpc", step_request(f, "close", .None)) is .Some(n) { close_it(n) } } else { router.lazy.Bedroom.leave(g.name, seconds()) }
                 // One that ended by itself is closed already.
                 if lines.remove(g.id) is .Some(raw) { std.sys.Poll.deregister(mut poll, raw) ?? (); hang_up(raw) }
             }

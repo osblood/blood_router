@@ -328,6 +328,20 @@ for g in json.load(sys.stdin):
     if g['subject'] == '$US' and g.get('sid'): print(g['sid'])" | while read -r g; do far remoting access_grant_delete "{\"sid\":\"$g\"}" >/dev/null; done
 
 call remoting access_grant_delete "{\"sid\":\"$GRANT\"}" >/dev/null
+# The other one of ours as a node of the deployer: only looked at, nothing is installed there.
+dep() { call deployer "$@"; }
+N=test-far-$MARK
+RIGHT=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"admin\":true,\"access\":[]}}" | tr -d '"')
+is "a Hero that has joined is a node" "$(dep deploy_node_add "{\"req\":{\"name\":\"$N\",\"remote\":\"$N\"}}")" "a['node']['state'] == 'ready' and a['node']['pubkey'] == '$FAR'"
+is "once" "$(dep deploy_node_add "{\"req\":{\"name\":\"$N\",\"remote\":\"$N\"}}")" "'exists' in a"
+is "with labels" "$(dep deploy_node_update "{\"req\":{\"name\":\"$N\",\"labels\":{\"env\":\"test\"}}}")" "a['labels'] == {'env': 'test'}"
+is "found by its label, and it answers" "$(dep deploy_node_probe '{"target":{"labels":{"env":"test"}}}')" "len(a) == 1 and a[0]['name'] == '$N' and a[0]['state'] == 'ready'"
+is "its pane" "$(dep deploy_node_login "{\"req\":{\"target\":{\"nodes\":[\"$N\"]}}}")" "a[0]['url'].endswith('/$N/hero_proc/ui/')"
+is "a tunnel needs SSH" "$(dep deploy_node_login "{\"req\":{\"target\":{\"nodes\":[\"$N\"]},\"mode\":\"forward\"}}")" "'has no SSH access' in a"
+is "a stack that is none" "$(dep deploy "{\"req\":{\"target\":{\"nodes\":[\"$N\"]},\"stack\":\"test_nope\"}}")" "a.startswith('error') and 'test_nope' in a"
+is "the engine of its machine" "$(dep deploy_parent_check "{\"parent\":\"$N\"}")" "a['sal_ok'] and a['engine_ok']"
+is "it is no node any more" "$(dep deploy_node_remove "{\"req\":{\"name\":\"$N\"}}")$(dep deploy_node_list_full)" "a == 'null[]' or a == '[]' or a == []"
+
 for r in "$ROW" "$SELF"; do call remoting remote_router_delete "{\"sid\":\"$r\"}" >/dev/null; done
 sleep 3.2
 is "its port is shut" "$(at http://127.0.0.1:$PORT/health)" "'connect' in str(a).lower()"

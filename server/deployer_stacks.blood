@@ -1,0 +1,100 @@
+/// Stacks: what is installed together. One is a stored list, a set of lab, a tag, or services by name.
+namespace router.deployer
+
+/// In every stack: without it a node cannot be reached.
+priv const ALWAYS: str = "lhumina_code/hero_router"
+pub fn repo_name(repo: str) -> str { let p = repo.split("/"); p[p.len() - 1].clone() }
+pub fn is_always(member: str) -> bool { repo_name(member) == "hero_router" }
+
+/// The members, with the router in front when nobody named it.
+priv fn finish(members: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let there = false
+    for m in members { if is_always(m) { there = true } }
+    if !there { out.push(ALWAYS.clone()) }
+    for m in members { if !out.contains(m) { out.push(m.clone()) } }
+    out
+}
+
+pub fn check_stack(s: DeployStack) fails { rpcbin.Fault } {
+    check_name(s.name) catch { rpcbin.Fault { text, .. } => fail store.refused(text.replace("node name", "stack name")) }
+    let some = false
+    for x in s.selectors { if !std.text.trim(x).is_empty() { some = true } }
+    if !some { fail store.refused("a stack needs at least one selector: a deployment, tag, service name or comma list") }
+    if router.servicedir.find_deployment(s.name) is .Some(_) { fail store.refused("`${s.name}` is a lab deployment; give the stack another name") }
+}
+
+struct Found { members: Vec<str> = [], unresolved: Vec<str> = [] }
+fn Found.add(mut f: Found, repo: str) { if !f.members.contains(repo) { f.members.push(repo.clone()) } }
+fn Found.add_set(mut f: Found, d: router.servicedir.Deployment) { for s in router.servicedir.in_order(d.services) { if s.repo.contains("/") { f.add(s.repo) } else { f.unresolved.push(s.name.clone()) } } }
+
+fn repo_of(name: str, all: Vec<router.Manifest>) -> Option<str> {
+    for m in all { for s in m.services { if s.name == name { return slug_of(m) } } }
+    if router.servicedir.find_repo(name, all) is .Some(m) { slug_of(m) } else { .None }
+}
+fn slug_of(m: router.Manifest) -> Option<str> { if m.forge_org.is_empty() || m.forge_repo.is_empty() { .None } else { .Some("${m.forge_org}/${m.forge_repo}") } }
+
+fn find_members(selectors: Vec<str>, all: Vec<router.Manifest>) -> Found {
+    let f = Found {}
+    for line in selectors { for part in line.split(",") {
+        let sel = std.text.trim(part).clone()
+        if sel.is_empty() { continue }
+        if sel.contains("/") { f.add(sel); continue }
+        if router.servicedir.find_deployment(sel) is .Some(d) { f.add_set(d); continue }
+        let names: Vec<str> = try { router.servicedir.resolve(sel, all)? } catch { router.servicedir.NoSuch { .. } => [] }
+        if names.is_empty() { f.unresolved.push(sel); continue }
+        for n in names { if repo_of(n, all) is .Some(r) { f.add(r) } else { f.unresolved.push(n.clone()) } }
+    } }
+    f
+}
+
+fn stored_stack(s: DeployStack, all: Vec<router.Manifest>) -> StackInfo {
+    let f = find_members(s.selectors, all)
+    StackInfo { name: s.name.clone(), origin: .Stored, description: (s.description ?? "").clone(), members: f.members.clone(), unresolved: f.unresolved.clone() }
+}
+
+pub fn stacks() -> Vec<StackInfo> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let out: Vec<StackInfo> = []
+    for d in router.servicedir.all_deployments() {
+        let f = Found {}
+        f.add_set(d)
+        out.push(StackInfo { name: d.name.clone(), origin: .Deployment, description: if d.extends.is_empty() { "lab deployment" } else { "lab deployment, extends ${d.extends}" }, members: finish(f.members), unresolved: f.unresolved.clone() })
+    }
+    let rows = store.all<DeployStack>()?
+    if rows.is_empty() { return out }
+    let all = router.read_manifests(router.Box.facts().home, CHANNEL).all
+    for s in rows { let x = stored_stack(s, all); out.push(StackInfo { members: finish(x.members), ..x.clone() }) }
+    out
+}
+
+/// The stack of this name, and whether the router was added because nobody asked for it.
+pub fn stack_of_name(given: str) -> (StackInfo, bool) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let info = named(std.text.trim(given).clone())?
+    let added = true
+    for m in info.members { if is_always(m) { added = false } }
+    (StackInfo { members: finish(info.members), ..info.clone() }, added)
+}
+priv fn named(name: str) -> StackInfo needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    if name.is_empty() { fail store.refused("name a stack") }
+    let all = router.read_manifests(router.Box.facts().home, CHANNEL).all
+    for s in store.all<DeployStack>()? { if s.name == name { return stored_stack(s, all) } }
+    if router.servicedir.find_deployment(name) is .Some(d) {
+        let f = Found {}
+        f.add_set(d)
+        return StackInfo { name: name.clone(), origin: .Deployment, description: "lab deployment", members: f.members.clone(), unresolved: f.unresolved.clone() }
+    }
+    let f = find_members([name.clone()], all)
+    let tag = !name.contains(",") && router.servicedir.all_tags(all).contains(name)
+    StackInfo { name: name.clone(), origin: if tag { .Tag } else { .List }, members: f.members.clone(), unresolved: f.unresolved.clone() }
+}
+
+pub fn refuse_unresolved(s: StackInfo) fails { rpcbin.Fault } { if !s.unresolved.is_empty() { fail store.refused("${s.name} has members that resolve to nothing: ${std.text.join(s.unresolved, ", ")}") } }
+
+test "what a stack holds" {
+    assert finish(["a/b", "a/b"]) == ["lhumina_code/hero_router", "a/b"].to_vec() && finish(["x/hero_router", "a/b"]) == ["x/hero_router", "a/b"].to_vec()
+    let f = find_members(["a/b, no_such_thing_here", "core"], [])
+    assert f.members[0] == "a/b" && f.members.len() > 3 && f.unresolved == ["no_such_thing_here"].to_vec()
+    assert (try { check_stack(DeployStack { name: "core", selectors: ["a/b"] })?; "" } catch { rpcbin.Fault { text, .. } => text }).contains("is a lab deployment")
+    assert (try { check_stack(DeployStack { name: "mine", selectors: [" "] })?; "" } catch { rpcbin.Fault { text, .. } => text }).contains("at least one selector")
+    check_stack(DeployStack { name: "mine", selectors: ["a/b"] })?
+}

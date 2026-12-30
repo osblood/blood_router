@@ -289,7 +289,7 @@ priv fn letter_hand()
 
 /// All that answers other Heroes, until its task is cancelled.
 pub fn answer_heroes()
-    needs { router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
@@ -302,7 +302,7 @@ pub fn answer_heroes()
 
 /// A layer can only lend what came in as a param.
 priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>)
-    needs { router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     provide { Taps.Kept(water, bell) } {
         provide { Readers.Kept(reads) } {

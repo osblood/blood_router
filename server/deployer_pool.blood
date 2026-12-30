@@ -1,0 +1,913 @@
+/// Warm pools: containers that are up already, so that who needs a Hero has one at once.
+namespace router.deployer
+
+priv const MOST_POOL: u32 = 16
+priv const BOOT_MOST: i64 = 600000
+priv const WARM_MS: i64 = 600000
+priv const FETCH_AGAIN: i64 = 600000
+priv const FULL_MS: i64 = 1800000
+priv const ENGINE_MS: i64 = 60000
+priv const QUIET_MS: i64 = 8000
+priv const HOLD_MOST: i64 = 60000
+priv const FOLLOW_MS: i64 = 120000
+priv const BOOT_GUESS: i64 = 15000
+priv const WORK_GUESS: i64 = 25000
+priv const STEP_MS: i64 = 250
+priv const STOCK_TRIES: u32 = 6
+pub const POOL_LABEL: str = "pool"
+pub const POOL_NAME: str = "person_hero"
+priv const STACK_LABEL: str = "pool_stack"
+priv const STOCKED: str = "pool_stocked"
+priv const STOCK_BUILDS: str = "pool_stock_builds"
+priv const FETCHED: str = "pool_fetched"
+priv const GUEST_IMAGE: str = "hero_os_minimal:"
+priv const HOST_FULL: str = "has its most guests here already"
+priv const NO_ENGINE: str = "this box has no container engine of its own"
+priv const NO_GUESTS: str = "this box keeps no guest pool on a parent right now (it has no container engine of its own)"
+priv const AT_CEILING: str = "this Hero runs its most temporary Heroes already; try again later"
+priv const BUILDS: str = "hero_builds"
+
+/// One pool: a stored one, or the usual one, whose size is a setting.
+pub struct Pool { pub image: str, pub stack: str = "", pub fetch: str = "", pub fetch_pool: str = "", pub reports: Vec<(str, str)> = [], pub size: u32 = 0, pub source: str = "PERSON_HERO_POOL", pub parent: str = "local", pub memory_mb: u64 = 0, pub cpu: u32 = 0, pub stocker: str = "" }
+
+pub fn usual_image() -> str { "hero_os_core:$CHANNEL" }
+pub fn image_or_usual(image: Option<str>) -> str { let i = std.text.trim(image ?? "").clone(); if i.is_empty() { usual_image() } else { i } }
+priv fn norm(list: str) -> str { std.text.join(parts_of(list), ",") }
+priv fn parts_of(list: str) -> Vec<str> { [std.text.trim(m).clone() for m in list.split(",") if !std.text.trim(m).is_empty()] }
+priv fn joined(list: Option<Vec<str>>) -> str { norm(std.text.join(list ?? [], ",")) }
+priv fn or_local(parent: Option<str>) -> str { let p = std.text.trim(parent ?? "").clone(); if p.is_empty() { LOCAL.clone() } else { p } }
+
+priv fn image_of(n: DeployNode) -> str { image_or_usual(if n.container is .Some(c) { c.image.clone() } else { .None }) }
+priv fn stack_of(n: DeployNode) -> str { norm(label(n, STACK_LABEL)) }
+priv fn parent_of(n: DeployNode) -> str { or_local(n.parent) }
+priv fn stocked(n: DeployNode) -> bool { let s = stack_of(n); s.is_empty() || label(n, STOCKED) == s }
+priv fn has_fetched(n: DeployNode) -> bool { n.labels.contains(FETCHED) }
+priv fn limits_of(n: DeployNode) -> (u64, u32) { if n.container is .Some(c) { (c.memory_mb ?? 0, c.cpu ?? 0) } else { (0, 0) } }
+priv fn spec_limits(c: Option<ContainerSpec>) -> (u64, u32) { if c is .Some(x) { (x.memory_mb ?? 0, x.cpu ?? 0) } else { (0, 0) } }
+priv fn some_word(x: str) -> Option<str> { if x.is_empty() { .None } else { .Some(x.clone()) } }
+priv fn box_of(n: DeployNode) -> str { let c = if n.container is .Some(x) { x.name.clone() } else { "" }; if c.is_empty() { "hero_${n.name}" } else { c } }
+priv fn is_pool_box(n: DeployNode) -> bool { is_pool_node(n.name) && n.kind == .Container }
+priv fn is_coming(n: DeployNode) -> bool { n.state == .New || n.state == .Bootstrapping }
+priv fn channel_of(image: str) -> str { let p = image.split(":"); match p[p.len() - 1] { "integration" => "integration", "main" => "main", _ => CHANNEL.clone() } }
+
+// Settings.
+
+pub fn size_said(v: str) -> u32 { std.num.min(std.text.parse_u64(std.text.trim(v)) ?? 0, MOST_POOL.to_u64()).to_u32() }
+/// Empty is the usual number, `off` none.
+pub fn count_said(v: str, usual: u32) -> u32 { let t = std.text.trim(v); if t.lower() == "off" { 0 } else { std.num.min(std.text.parse_u64(t) ?? usual.to_u64(), 100000).to_u32() } }
+priv fn warm_most() -> u32 needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { std.num.min(count_said(router.told_here("PERSON_HERO_WARM"), 2), MOST_POOL) }
+priv fn persons_most() -> u32 needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { count_said(router.told_here("PERSON_HERO_MAX"), 8) }
+
+pub fn pools_from(rows: Vec<DeployPool>, usual_size: u32) -> Vec<Pool> {
+    let out: Vec<Pool> = []
+    for r in rows {
+        let p = Pool {
+            image: image_or_usual(.Some(r.image.clone())), stack: norm(r.stack), fetch: norm(r.fetch ?? ""), fetch_pool: std.text.trim(r.fetch_pool ?? "").clone(), reports: sorted(r.reports), size: std.num.min(r.size, MOST_POOL),
+            source: "deploy_pool_configure", parent: or_local(r.parent), memory_mb: r.memory_mb ?? 0, cpu: r.cpu ?? 0, stocker: std.text.trim(r.stocker ?? "").clone(),
+        }
+        if pool_at(out, p.image, p.stack) is .None { out.push(p) }
+    }
+    if pool_at(out, usual_image(), "") is .None { out.push(Pool { image: usual_image(), size: usual_size }) }
+    out.sort_by() { a, b => std.text.cmp("${a.image}\n${a.stack}", "${b.image}\n${b.stack}") }
+    out
+}
+priv fn sorted(m: Map<str, str>) -> Vec<(str, str)> { let out = [(k.clone(), v.clone()) for (k, v) in m.entries()]; out.sort_by() { a, b => std.text.cmp(a.0, b.0) }; out }
+priv fn pool_at(all: Vec<Pool>, image: str, stack: str) -> Option<Pool> { for p in all { if p.image == image && p.stack == stack { return .Some(p.clone()) } }; .None }
+priv fn pool_near(all: Vec<Pool>, image: str, stack: str) -> Option<Pool> { if pool_at(all, image, stack) is .Some(p) { .Some(p) } else { pool_at(all, image, "") } }
+priv fn pools() -> Vec<Pool> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { pools_from(store.all<DeployPool>() catch { rpcbin.Fault { text, .. } => { note("cannot read the warm pools: $text"); [] } }, size_said(router.told_here("PERSON_HERO_POOL"))) }
+
+/// The image of who comes unannounced: that of a pool on another machine, when there is one.
+priv fn arrival_image(all: Vec<Pool>) -> str { for p in all { if p.stack.is_empty() && p.size > 0 && p.parent != LOCAL { return p.image.clone() } }; usual_image() }
+priv fn claim_image(named: Option<str>, all: Vec<Pool>) -> str {
+    let i = std.text.trim(named ?? "").clone()
+    if !i.is_empty() { return i }
+    for p in all { if p.stack.is_empty() && p.size > 0 && p.parent != LOCAL { return p.image.clone() } }
+    for p in all { if p.size > 0 && p.parent != LOCAL { return p.image.clone() } }
+    usual_image()
+}
+priv fn claim_stack(named: str, image: str, all: Vec<Pool>) -> str {
+    if !named.is_empty() { return named.clone() }
+    for p in all { if p.image == image && !p.stack.is_empty() && p.size > 0 && p.parent != LOCAL { return p.stack.clone() } }
+    ""
+}
+pub fn wanted(all: Vec<Pool>, image: str, stack: str, arrivals: u32) -> u32 {
+    let size = if pool_at(all, image, stack) is .Some(p) { p.size } else { 0 }
+    std.num.min(size + if stack.is_empty() && image == arrival_image(all) { arrivals } else { 0 }, MOST_POOL)
+}
+
+/// What is fetched ahead, as one word: it changes with the builds.
+priv fn builds_key(fetch: str, reports: Vec<(str, str)>) -> str {
+    if reports.is_empty() { return fetch.clone() }
+    let text = std.text.join(["$r=$d\n" for (r, d) in reports], "")
+    "$fetch@${rpcbin.hex(std.hash.blake3(std.bytes.of_str(text)).to_vec())[0..16]}"
+}
+priv fn reports_for(members: str, reports: Vec<(str, str)>) -> Vec<(str, str)> { let m = parts_of(members); [(r.clone(), d.clone()) for (r, d) in reports if m.contains(r)] }
+priv fn stock_key(stack: str, reports: Vec<(str, str)>) -> str { let mine = reports_for(stack, reports); if mine.is_empty() { "" } else { builds_key("", mine) } }
+
+// What holds a pool back.
+
+pub fn Memory.claimed_now(m: Memory, all: Vec<DeployNode>) -> u32 {
+    let names: Vec<str> = [n.name.clone() for n in all if is_person_node(n.name)]
+    for k in m.claiming.keys() { if !names.contains(k) { names.push(k.clone()) } }
+    names.len().to_u32()
+}
+priv fn Memory.arrivals_now(mut m: Memory, now: i64) -> u32 { m.arrivals = [t for t in m.arrivals if t > now]; m.arrivals.len().to_u32() }
+priv fn Memory.claim_live(m: Memory, now: i64) -> bool { m.waiting > 0 || m.quiet_until > now }
+priv fn Memory.at_work(m: Memory) -> u64 { let n: u64 = 0; for k in m.fetching.keys() { if !m.removing.contains(k) { n += 1 } }; for k in m.stocking.keys() { if !m.removing.contains(k) { n += 1 } }; n }
+priv fn Memory.may_work(m: Memory, node: str, at_once: u64, now: i64) -> bool { !m.taking.contains(node) && !m.awaited.contains(node) && !m.claim_live(now) && m.at_work() < at_once }
+priv fn Memory.is_busy(m: Memory, node: str) -> bool { m.fetching.contains(node) || m.stocking.contains(node) }
+priv fn Memory.is_going(m: Memory, node: str) -> bool { m.removing.contains(node) || m.taking.contains(node) }
+priv fn mean(old: Option<i64>, sample: i64) -> i64 { if old is .Some(o) { (o * 3 + sample) / 4 } else { sample } }
+
+/// A host that says how many guests it takes: `... has its most guests here already (3 of 3)`.
+priv fn host_said(why: str) -> Option<Option<u64>> {
+    let at = why.find(HOST_FULL) catch { std.NotFound { .. } => return .None }
+    let rest = std.text.trim(why[at + HOST_FULL.len()..why.len()]).clone()
+    if !rest.starts_with("(") { return .Some(Option<u64>.None) }
+    let of = rest.find(" of ") catch { std.NotFound { .. } => return .Some(Option<u64>.None) }
+    let digits = ""
+    for b in std.bytes.of_str(rest[of + 4..rest.len()]) { if b >= 48 && b <= 57 { digits = "$digits${b - 48}" } else { break } }
+    let cap: Option<u64> = if digits.is_empty() { .None } else { .Some(std.text.parse_u64(digits) ?? 0) }
+    .Some(cap)
+}
+pub fn made_failed(parent: str, why: str) needs { Yard, std.sys.Clock } {
+    let .Some(cap) = host_said(why) else { return () }
+    let now = clock()
+    yard() { mut y => let said = if y.full.get_view(parent) is .Some(f) { f.said } else { false }; let _ = y.full.insert(parent.clone(), Full { cap, since: now, said }) }
+}
+/// The parent refused a guest a while ago, and none has gone since.
+priv fn host_full(all: Vec<DeployNode>, parent: str) -> bool needs { Yard, std.sys.Clock, std.sys.Stdio } {
+    let on: u64 = 0
+    for n in all { if n.kind == .Container && n.state != .Failed && parent_of(n) == parent { on += 1 } }
+    let now = clock()
+    let (full, news) = yard() { mut y => y.full_at(parent, on, now) }
+    if news { note(if full { "pools make no new node on $parent: it holds this router's most guests ($on)" } else { "pools make nodes on $parent again" }) }
+    full
+}
+priv fn Memory.full_at(mut m: Memory, parent: str, on: u64, now: i64) -> (bool, bool) {
+    let .Some(f) = m.full.lookup(parent) else { return (false, false) }
+    let at = f.at ?? on
+    let limit = std.num.min(f.cap ?? at, at)
+    if now - f.since < FULL_MS && on >= limit { let _ = m.full.insert(parent.clone(), Full { cap: f.cap, at: .Some(at), since: f.since, said: true }); return (true, !f.said) }
+    if now - f.since < FULL_MS { let _ = m.full.insert(parent.clone(), Full { cap: f.cap, at: .Some(at), since: f.since, said: f.said }) }
+    let said = f.said
+    let _ = m.full.remove(parent)
+    (false, said)
+}
+
+/// Whether this machine makes containers itself. Asked once a minute; no answer changes nothing.
+priv fn engine_here() -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let known = yard() { mut y => y.engine }
+    let now = clock()
+    if known is .Some((at, has)) { if now - at < ENGINE_MS { return has } }
+    let info = check_parent(LOCAL)
+    let before = if known is .Some((_, has)) { has } else { true }
+    let has = if info.engine_ok { true } else if (info.error ?? "").lower().contains("no container engine") { false } else { before }
+    yard() { mut y => y.engine = .Some((now, has)) }
+    if has != before { note(if has { "this box has a container engine again" } else { "$NO_ENGINE: no pool or claim node is made on `local`" }) }
+    has
+}
+/// Why nothing is made on a parent now.
+priv fn parent_trouble(all: Vec<DeployNode>, parent: str, engine: bool) -> Option<str> {
+    if parent == LOCAL { return if engine { .None } else { .Some(NO_ENGINE.clone()) } }
+    for n in all {
+        if n.name != parent { continue }
+        if is_handed(n) { return .Some("the parent `$parent` was handed to its owner: nothing is made on it") }
+        return if n.state == .Ready { .None } else { .Some("the parent `$parent` is ${state_name(n.state)}, not ready") }
+    }
+    .Some("no deploy node is named `$parent`")
+}
+priv fn note_parent(image: str, stack: str, parent: str, why: Option<str>) needs { Yard, std.sys.Stdio } {
+    let key = "$image|$stack"
+    let now = why ?? ""
+    let was = yard() { mut y => let old = (y.parent_said.get(key) ?? "").clone(); if now.is_empty() { let _ = y.parent_said.remove(key) } else { let _ = y.parent_said.insert(key.clone(), now.clone()) }; old }
+    if was != now { note(if now.is_empty() { "the parent $parent of pool $image `$stack` is ready again" } else { "pool $image `$stack` makes no container: $now" }) }
+}
+
+// The pool of builds that a node reads from.
+
+priv fn droppool(node: str, method: str, params: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(node, router.CONTRACT, "droppool", method, params, 30)? }
+priv fn tell_pool(node: str, pool: str, contacts: Vec<str>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let why: Vec<str> = []
+    for c in contacts { if (try { droppool(node, "pool_introduce", "{\"req\":{\"name\":${std.json.encode(pool)},\"contact\":\"$c\",\"local_name\":\"$BUILDS\"}}")? }) is .Err(e) { why.push("through $c: ${e.why}") } else { return () } }
+    fail NoAnswer { why: if why.is_empty() { "no pool node of `$pool` to introduce it through" } else { std.text.join(why, "; ") } }
+}
+/// Tells a node of the pool of ours that its warm builds come from. `false`: not yet.
+priv fn introduce(node: str, pool: str) -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if handed_now(node) { return false }
+    if pool.is_empty() { return true }
+    try {
+        let (key, _) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
+        for k in router.elements(droppool(node, "known_pool_list_full", "{}") catch { NoAnswer { .. } => std.json.Value.Null }) {
+            if router.raw_text(k, "name") != BUILDS { continue }
+            let far = router.raw_text(k, "remote")
+            if (if far.is_empty() { BUILDS.clone() } else { far }) == pool && router.texts(router.sub(k, "contacts")).contains(key) { return true }
+            let sid = router.raw_text(k, "sid")
+            if !sid.is_empty() { let _ = droppool(node, "known_pool_delete", "{\"sid\":${std.json.encode(sid)}}") catch { NoAnswer { .. } => std.json.Value.Null } }
+            break
+        }
+        tell_pool(node, pool, [key])?
+        true
+    } catch { NoAnswer { why } => { note("$node: pool $pool not introduced to it yet: $why"); false } }
+}
+/// Tells a node of the pool this Hero reads its builds from, when it knows none.
+pub fn ensure_builds(node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    refuse_handed_now(node, "give a builds pool to")?
+    let until = clock() + 30000
+    let pause: i64 = 250
+    let known: Vec<std.json.Value> = []
+    loop {
+        match try { droppool(node, "known_pool_list_full", "{}")? } {
+            .Ok(k) => { known = router.elements(k); break },
+            .Err(e) => { if clock() >= until { fail NoAnswer { why: "pool $BUILDS not introduced: its router did not list the pools it knows: ${e.why}" } } },
+        }
+        nap(pause)
+        pause = std.num.min(pause * 2, 2000)
+    }
+    for k in known { if router.raw_text(k, "name") == BUILDS { return () } }
+    if (try { droppool(node, "pool_info", "{\"name\":\"$BUILDS\"}")? }) is .Ok(_) { return () }
+    let (pool, contacts): (str, Vec<str>) = try { (router.droppool.wire_name(BUILDS)?, router.droppool.contacts(BUILDS)?) } catch { rpcbin.Fault { .. } => fail NoAnswer { why: "pool $BUILDS not introduced: the node knows none, and this router reads its builds from none" } }
+    tell_pool(node, pool, contacts) catch { NoAnswer { why } => fail NoAnswer { why: "pool $BUILDS not introduced: $why" } }
+}
+
+// Claims.
+
+pub fn claim(req: NodeClaim) -> NodeClaimResult needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let name = check_name(req.name)?
+    if is_pool_node(name) { fail store.refused("a pool node's name is not a name to claim into") }
+    let all_pools = pools()
+    let named: Option<str> = if req.container is .Some(c) { c.image.clone() } else { .None }
+    let image = claim_image(named, all_pools)
+    let spec = req.container.clone()
+    if std.text.trim(named ?? "").is_empty() && image != usual_image() { spec = .Some(ContainerSpec { image: .Some(image.clone()), ..(req.container ?? ContainerSpec {}).clone() }) }
+    let person = is_person_node(name)
+    let stack = if person { claim_stack(joined(req.stack), image, all_pools) } else { joined(req.stack) }
+    let near = pool_near(all_pools, image, stack)
+    let parent = if near is .Some(p) { p.parent.clone() } else { LOCAL.clone() }
+    if parent == LOCAL && !engine_here() { fail conflict(NO_GUESTS) }
+    let most = persons_most()
+    claim_name(name, person, most)?
+    defer if person { yard() { mut y => let _ = y.claiming.remove(name) } }
+    let limits = spec_limits(spec)
+    if limits.0 == 0 && limits.1 == 0 { if near is .Some(p) { limits = (p.memory_mb, p.cpu) } }
+    if wait_warm(name, req, image, stack, limits)? is .Some(r) { return NodeClaimResult { wants: parts_of(stack), ..r.clone() } }
+    let c = (spec ?? ContainerSpec {}).clone()
+    let made = add(NodeAdd { name: name.clone(), parent: .Some(parent.clone()), container: .Some(ContainerSpec { memory_mb: if limits.0 > 0 { .Some(limits.0) } else { .None }, cpu: if limits.1 > 0 { .Some(limits.1) } else { .None }, ..c }), labels: req.labels.clone() }, parent != LOCAL) catch {
+        rpcbin.Fault { status, code, text, data } => {
+            if find_node(name)? is .Some(_) { remove(NodeRemove { name: name.clone(), purge: .Some(false) }) catch { rpcbin.Fault { text, .. } => note("the row of claim $name, which made nothing, was not removed: $text") } }
+            fail rpcbin.Fault { status, code, text, data }
+        },
+    }
+    arrival_served()
+    NodeClaimResult { node: made.node.clone(), claimed: false, run: made.run.clone(), wants: parts_of(stack) }
+}
+/// Keeps the name for this claim, when there is room for one more person.
+priv fn claim_name(name: str, person: bool, most: u32) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    Yard.claim_in()
+    defer Yard.claim_out()
+    let all = all_nodes()?
+    for n in all { if n.name == name { fail conflict("a node named `$name` exists") } }
+    if !person { return () }
+    let room = yard() { mut y => let good = y.claimed_now(all) < most; if good { let _ = y.claiming.insert(name.clone(), true) }; good }
+    if !room { fail conflict(AT_CEILING) }
+}
+priv fn arrival_served() needs { Yard } { yard() { mut y => let _ = y.arrivals.try_remove(0) } }
+
+/// A pool node for the claim: one that is ready, or the one that is ready before a fresh one would be.
+priv fn wait_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32)) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let on: Option<str> = .None
+    let from = clock()
+    let waits = false
+    let budget: i64 = 0
+    defer if waits { yard() { mut y => if y.waiting > 0 { y.waiting -= 1 }; if on is .Some(o) { let _ = y.awaited.remove(o) } } }
+    loop {
+        if take_warm(name, req, image, stack, limits, on)? is .Some(r) { return .Some(r) }
+        let all = all_nodes()?
+        let ps = pools()
+        let now = clock()
+        let .Some((node, _)) = (yard() { mut y => y.closest(all, ps, image, stack, limits, now) }) else { return .None }
+        if !waits {
+            waits = true
+            budget = yard() { mut y => y.waiting += 1; let t = if y.took.get_view("$image|") is .Some(x) { (x.boot ?? BOOT_GUESS) + (x.work ?? WORK_GUESS) } else { BOOT_GUESS + WORK_GUESS }; t }
+            hold_soon()
+        }
+        if clock() - from >= budget { return .None }
+        if on != Option.Some(node.clone()) { let old = on.clone(); yard() { mut y => if old is .Some(o) { let _ = y.awaited.remove(o) }; let _ = y.awaited.insert(node.clone(), true) }; on = .Some(node.clone()) }
+        advance(all, ps, node)
+        nap(STEP_MS)
+    }
+}
+
+/// The pool node that is ready the soonest, and in how many ms.
+priv fn Memory.closest(m: Memory, all: Vec<DeployNode>, ps: Vec<Pool>, image: str, stack: str, limits: (u64, u32), now: i64) -> Option<(str, i64)> {
+    let best: Option<(str, i64)> = .None
+    let fetches = if pool_at(ps, image, "") is .Some(p) { !p.fetch.is_empty() } else { false }
+    for n in all {
+        let of = stack_of(n)
+        if !is_pool_box(n) || image_of(n) != image || !(of == stack || of.is_empty()) || limits_of(n) != limits || is_handed(n) || m.is_going(n.name) { continue }
+        let t = if m.took.get_view("$image|$of") is .Some(x) { (x.boot ?? BOOT_GUESS, x.work ?? WORK_GUESS) } else { (BOOT_GUESS, WORK_GUESS) }
+        let work = if of.is_empty() && !fetches { 0 } else { t.1 }
+        let left = if is_coming(n) { std.num.max(0, t.0 - (now - (m.booting.get(n.name) ?? now))) + work }
+            else if n.state != .Ready { continue }
+            else if m.is_busy(n.name) { std.num.max(0, work - (now - (m.working.get(n.name) ?? now))) }
+            else if (!stocked(n) || (of.is_empty() && work > 0 && !has_fetched(n))) && !m.fetch_failed.contains(n.name) { work }
+            else { continue }
+        if best is .Some((_, d)) { if d <= left { continue } }
+        best = .Some((n.name.clone(), left))
+    }
+    best
+}
+
+/// Hands out a pool node that is ready. `awaited`: the one that was waited for, as far as it is by now.
+priv fn take_warm(name: str, req: NodeClaim, image: str, stack: str, limits: (u64, u32), awaited: Option<str>) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    Yard.claim_in()
+    defer Yard.claim_out()
+    let all = all_nodes()?
+    let ps = pools()
+    let bare = pool_at(ps, image, "")
+    let fetched_now = if bare is .Some(p) { builds_key(p.fetch, p.reports) } else { "" }
+    let offer = yard() { mut y => y.offer(all, ps, image, stack, limits, awaited) }
+    for (node, runs) in offer {
+        let from = node.name.clone()
+        let now = clock()
+        let mine = yard() { mut y => if y.is_busy(from) { false } else { let _ = y.taking.insert(from.clone(), true); y.quiet_until = now + QUIET_MS; y.claimed.push((name.clone(), now)); true } }
+        if !mine { continue }
+        let out: Result<Option<NodeClaimResult>, rpcbin.Fault> = try { hand_over(node, name, req, runs)? }
+        let given = out is .Ok(x) && x is .Some(_)
+        if !given { yard() { mut y => let _ = y.taking.remove(from) } }
+        let .Some(r) = out? else { continue }
+        arrival_served()
+        hold_soon()
+        follow_soon()
+        let fetched: Option<Map<str, str>> = .None
+        if runs.is_empty() && bare is .Some(p) { if !p.reports.is_empty() && label(node, FETCHED) == fetched_now { let m: Map<str, str> = Map.new(); for (k, v) in p.reports { let _ = m.insert(k.clone(), v.clone()) }; fetched = .Some(m) } }
+        return .Some(NodeClaimResult { fetched, ..r })
+    }
+    .None
+}
+/// The nodes a claim may have, the best first, with the stack each runs.
+priv fn Memory.offer(m: Memory, all: Vec<DeployNode>, ps: Vec<Pool>, image: str, stack: str, limits: (u64, u32), awaited: Option<str>) -> Vec<(DeployNode, str)> {
+    let out: Vec<(DeployNode, str)> = []
+    let kinds = if stack.is_empty() { [stack.clone()].to_vec() } else { [stack.clone(), ""].to_vec() }
+    for of in kinds {
+        let p = pool_at(ps, image, of) ?? Pool { image: image.clone() }
+        let fetches = of.is_empty() && !p.fetch.is_empty()
+        let key = if of.is_empty() { builds_key(p.fetch, p.reports) } else { stock_key(of, p.reports) }
+        let good: Vec<DeployNode> = [n.clone() for n in all if m.fits(n, image, of, limits) && stocked(n) && !(fetches && !has_fetched(n))]
+        for rank in 0..4u64 {
+            for n in good {
+                let current = if of.is_empty() { !fetches || label(n, FETCHED) == key } else { key.is_empty() || label(n, STOCK_BUILDS) == key }
+                if (if current { 0u64 } else { 2 }) + (if m.brokered.contains(n.name) { 0 } else { 1 }) == rank { out.push((n.clone(), of.clone())) }
+            }
+        }
+    }
+    if awaited is .Some(w) {
+        let there = false
+        for (n, _) in out { if n.name == w { there = true } }
+        if !there { for n in all { if n.name == w && (m.fits(n, image, stack, limits) || m.fits(n, image, "", limits)) { out.push((n.clone(), if stack_of(n) == stack && stocked(n) { stack.clone() } else { "" })) } } }
+    }
+    out
+}
+priv fn Memory.fits(m: Memory, n: DeployNode, image: str, of: str, limits: (u64, u32)) -> bool { n.state == .Ready && n.pubkey is .Some(_) && is_pool_box(n) && image_of(n) == image && stack_of(n) == of && limits_of(n) == limits && !is_handed(n) && !m.is_going(n.name) && !m.is_busy(n.name) }
+
+priv fn hand_over(node: DeployNode, name: str, req: NodeClaim, runs: str) -> Option<NodeClaimResult> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let from = node.name.clone()
+    let silent = try { answers(from, 2)?; "" } catch { NoAnswer { why } => why }
+    if !silent.is_empty() { note("pool node $from does not answer a claim: $silent"); let _ = store.put<DeployNode>(DeployNode { state: .Unreachable, state_reason: .Some("it did not answer a claim: $silent"), ..node.clone() })?; return .None }
+    let told = try { rename_hero(from, name)?; "" } catch { rpcbin.Fault { text, .. } => text }
+    if !told.is_empty() { note("pool node $from not renamed to $name: $told"); return .None }
+    let n = store.put<DeployNode>(DeployNode { name: name.clone(), labels: (req.labels ?? Map.new()).clone(), ..node.clone() })?
+    hand_out_work(.MoveCatalog { from: from.clone(), to: name.clone() }, 0)
+    let brokered = yard() { mut y => y.brokered.remove(from) is .Some(_) }
+    note("pool node $from handed out as $name")
+    .Some(NodeClaimResult { node: n, claimed: true, brokered, stack: parts_of(runs) })
+}
+priv fn location(method: str, node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let _ = node_call(LOCAL, router.CONTRACT, "catalog", method, "{\"loc\":{\"location\":${std.json.encode(node)}}}", 60) catch { NoAnswer { why } => { note(why); std.json.Value.Null } } }
+pub fn move_catalog(from: str, to: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    location("location_drop", from)
+    location("location_rescan", to)
+    if (find_node(to) ?? Option<DeployNode>.None) is .None { location("location_drop", to) }
+}
+
+/// Goes on with the node a claim waits for, without looking at the others.
+priv fn advance(all: Vec<DeployNode>, ps: Vec<Pool>, node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !Yard.fill_try() { return () }
+    defer Yard.fill_out()
+    for n in all {
+        if n.name != node || n.state != .Ready { continue }
+        let .Some(p) = pool_at(ps, image_of(n), stack_of(n)) else { return () }
+        let (fetching, stocking) = yard() { mut y => (y.fetching.contains(node), y.stocking.contains(node)) }
+        if p.stack.is_empty() { if !p.fetch.is_empty() && (fetching || label(n, FETCHED) != builds_key(p.fetch, p.reports)) { preload(n, p, 1) } } else {
+            let key = stock_key(p.stack, p.reports)
+            if stocking || !stocked(n) || (!key.is_empty() && label(n, STOCK_BUILDS) != key) { stock(n, p, 1) }
+        }
+    }
+}
+
+// Pool nodes that work stand still as long as a claim needs the machine.
+
+priv fn hold_soon() needs { Yard, std.sys.Clock } { if (yard() { mut y => let was = y.holding; y.holding = true; !was }) { hand_out_work(.Hold { looked: clock() }, 0) } }
+priv fn engine_call(parent: str, method: str, container: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { let _ = sal(parent, method, "{\"req\":{\"id\":${std.json.encode(container)}}}", 10)? }
+pub fn hold(looked: i64) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let seen = looked
+    if clock() - looked >= 1000 { seen = clock(); hold_while_set_up() }
+    let now = clock()
+    if (yard() { mut y => y.claim_live(now) }) { freeze(); return .Next { work: .Hold { looked: seen }, after: STEP_MS } }
+    thaw()
+    let end = clock()
+    if (yard() { mut y => if y.claim_live(end) { false } else { y.holding = false; true } }) { .Over } else { .Next { work: .Hold { looked: seen }, after: 0 } }
+}
+/// A claimed node that installs keeps the machine a little longer.
+priv fn hold_while_set_up() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let names = yard() { mut y => y.claimed = [(n.clone(), at) for (n, at) in y.claimed if now - at < HOLD_MOST]; [n.clone() for (n, _) in y.claimed] }
+    for name in names {
+        let busy = installing(name)
+        let t = clock()
+        yard() { mut y => if busy { y.quiet_until = std.num.max(y.quiet_until, t + 1000 + STEP_MS) } else if y.quiet_until <= t + STEP_MS { y.claimed = [(n.clone(), at) for (n, at) in y.claimed if n != name] } }
+    }
+}
+priv fn freeze() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let all = all_nodes() catch { rpcbin.Fault { .. } => return () }
+    let some = yard() { mut y => y.to_freeze(all) }
+    for n in some {
+        let c = box_of(n)
+        engine_call(LOCAL, "container_pause", c) catch { NoAnswer { why } => { note("pool node ${n.name} not frozen: $why"); continue } }
+        yard() { mut y => let _ = y.frozen.insert(n.name.clone(), Frozen { parent: LOCAL.clone(), container: c.clone() }) }
+    }
+}
+priv fn Memory.to_freeze(m: Memory, all: Vec<DeployNode>) -> Vec<DeployNode> {
+    let works = [n.clone() for n in all if is_pool_box(n) && parent_of(n) == LOCAL && ((m.fetching.contains(n.name) && !(m.fetching.get(n.name) ?? "").is_empty()) || m.stocking.contains(n.name))]
+    [n.clone() for n in works if !m.awaited.contains(n.name) && !m.is_going(n.name) && !m.frozen.contains(n.name)]
+}
+priv fn thaw() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let some = yard() { mut y => let all = y.frozen.clone(); y.frozen = Map.new(); all }
+    for (node, f) in some.entries() { engine_call(f.parent, "container_unpause", f.container) catch { NoAnswer { why } => { note("pool node $node not thawed, asked again: $why"); yard() { mut y => let _ = y.frozen.insert(node.clone(), Frozen { parent: f.parent.clone(), container: f.container.clone() }) } } } }
+}
+/// Those that were left frozen by a router that stopped.
+priv fn thaw_left(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (holding, looked, some) = yard() { mut y => (y.holding, y.looked_frozen, !y.frozen.is_empty()) }
+    if holding { return () }
+    if some { thaw() }
+    if looked { return () }
+    let ours = [box_of(n) for n in all if is_pool_box(n) && parent_of(n) == LOCAL]
+    if !ours.is_empty() {
+        let listed = sal(LOCAL, "container_list", "{\"req\":{\"all\":true}}", 30) catch { NoAnswer { .. } => return () }
+        for c in router.elements(listed) { if router.raw_text(c, "state") == "paused" && ours.contains(box_name(c)) { engine_call(LOCAL, "container_unpause", box_name(c)) catch { NoAnswer { why } => note(why) } } }
+    }
+    yard() { mut y => y.looked_frozen = true }
+}
+
+// Filling the pools.
+
+pub fn follow_soon() needs { Yard, std.sys.Clock } { let until = clock() + FOLLOW_MS; if (yard() { mut y => y.follow_until = until; let was = y.following; y.following = true; !was }) { hand_out_work(.Follow, 250) } }
+pub fn follow() -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    refill()
+    let all = all_nodes() catch { rpcbin.Fault { .. } => [] }
+    let now = clock()
+    if (yard() { mut y => if now >= y.follow_until || y.settled(all, now) { y.following = false; true } else { false } }) { .Over } else { .Again }
+}
+priv fn Memory.settled(m: Memory, all: Vec<DeployNode>, now: i64) -> bool {
+    if m.at_work() > 0 || !m.frozen.is_empty() || m.claim_live(now) { return false }
+    for n in all { if is_pool_box(n) && !m.removing.contains(n.name) && !(n.state == .Ready && stocked(n) && m.brokered.contains(n.name)) { return false } }
+    true
+}
+
+/// How a pass finds the pools: `busy` counts what was started in it.
+priv struct Pass { priv all: Vec<DeployNode>, priv box: Vec<DeployNode>, priv ps: Vec<Pool>, priv at_once: u64, priv grow: bool, priv started: u64 = 0 }
+
+pub fn refill() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    Yard.fill_in()
+    defer Yard.fill_out()
+    let all = all_nodes() catch { rpcbin.Fault { text, .. } => { note("cannot read the nodes: $text"); return () } }
+    let ps = pools()
+    let box = [n.clone() for n in all if is_pool_box(n) && !is_handed(n)]
+    let now = clock()
+    let arrivals = yard() { mut y => y.arrivals_now(now) }
+    let keys: Vec<(str, str)> = [(p.image.clone(), p.stack.clone()) for p in ps]
+    for n in box { let k = (image_of(n), stack_of(n)); if !keys.contains(k) { keys.push(k) } }
+    let any = !box.is_empty()
+    for (i, s) in keys { if wanted(ps, i, s, arrivals) > 0 { any = true } }
+    if !any { return () }
+    thaw_left(all)
+    let most = persons_most()
+    let (grow, news) = yard() { mut y => let g = y.claimed_now(all) < most; let changed = y.ceiling_said == g; y.ceiling_said = !g; (g, changed) }
+    if news { note(if grow { "pools make nodes again: under PERSON_HERO_MAX" } else { "pools make no new node: PERSON_HERO_MAX ($most) person nodes run already" }) }
+    let stale = yard() { mut y => y.tidy(box, now) }
+    for n in box { if n.state == .Failed || n.state == .Unreachable || stale.contains(n.name) { remove_soon(n.name) } }
+    let pass = Pass { all, box, ps, at_once: 1, grow }
+    for (image, stack) in keys { if pass.is_drained(image, stack, wanted(pass.ps, image, stack, arrivals)) { pass.at_once = 2 } }
+    for (image, stack) in keys { fill_one(mut pass, image, stack, wanted(pass.ps, image, stack, arrivals)) }
+}
+/// Less than half of what is wanted is ready.
+priv fn Pass.is_drained(p: Pass, image: str, stack: str, want: u32) -> bool {
+    let fetches = if pool_at(p.ps, image, "") is .Some(x) { stack.is_empty() && !x.fetch.is_empty() } else { false }
+    let warm: u32 = 0
+    for n in p.box { if image_of(n) == image && stack_of(n) == stack && n.state == .Ready && stocked(n) && (!fetches || has_fetched(n)) { warm += 1 } }
+    want > 0 && warm * 2 < want
+}
+
+/// Forgets nodes that are gone. Gives those that boot too long.
+priv fn Memory.tidy(mut m: Memory, box: Vec<DeployNode>, now: i64) -> Vec<str> {
+    let names = [n.name.clone() for n in box]
+    m.brokered.retain() { k, _ => names.contains(k) }
+    m.booting.retain() { k, _ => names.contains(k) }
+    m.taking.retain() { k, _ => names.contains(k) }
+    m.stocking.retain() { k, _ => names.contains(k) }
+    m.fetching.retain() { k, _ => names.contains(k) }
+    m.fetch_keys.retain() { k, _ => names.contains(k) }
+    m.stock_keys.retain() { k, _ => names.contains(k) }
+    m.fetch_failed.retain() { k, _ => names.contains(k) }
+    m.refused.retain() { k, _ => names.contains(k) }
+    m.working.retain() { k, _ => names.contains(k) }
+    m.awaited.retain() { k, _ => names.contains(k) }
+    m.not_removed.retain() { k, _ => names.contains(k) }
+    if !m.holding { m.frozen.retain() { k, _ => names.contains(k) } }
+    let stale: Vec<str> = []
+    for n in box {
+        if is_coming(n) {
+            let since = m.booting.get(n.name) ?? now
+            let _ = m.booting.insert(n.name.clone(), since)
+            if now - since >= BOOT_MOST { stale.push(n.name.clone()) }
+        } else if m.booting.remove(n.name) is .Some(since) { if n.state == .Ready { m.took_boot("${image_of(n)}|${stack_of(n)}", now - since) } }
+    }
+    stale
+}
+priv fn Memory.took_boot(mut m: Memory, key: str, ms: i64) { let t = m.took.lookup(key) ?? Took {}; let _ = m.took.insert(key.clone(), Took { boot: .Some(mean(t.boot, ms)), work: t.work }) }
+priv fn Memory.took_work(mut m: Memory, node: str, key: str, now: i64) { if m.working.remove(node) is .Some(since) { let t = m.took.lookup(key) ?? Took {}; let _ = m.took.insert(key.clone(), Took { boot: t.boot, work: .Some(mean(t.work, now - since)) }) } }
+
+/// Nodes that are not ready yet and will be: no more than one or two at a time, or none is ready soon.
+priv fn Memory.on_their_way(m: Memory, box: Vec<DeployNode>, ps: Vec<Pool>) -> u64 {
+    let count: u64 = 0
+    for n in box {
+        if m.removing.contains(n.name) { continue }
+        let fetches = if pool_at(ps, image_of(n), "") is .Some(p) { !p.fetch.is_empty() } else { false }
+        let unfetched = n.state == .Ready && stack_of(n).is_empty() && !has_fetched(n) && fetches && !m.fetch_failed.contains(n.name)
+        if is_coming(n) || (n.state == .Ready && !stocked(n)) || unfetched || m.is_busy(n.name) { count += 1 }
+    }
+    count
+}
+
+priv fn fill_one(mut pass: Pass, image: str, stack: str, want: u32) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let p = pool_at(pass.ps, image, stack) ?? Pool { image: image.clone(), stack: stack.clone() }
+    let near = pool_near(pass.ps, image, stack)
+    let parent = if near is .Some(x) { x.parent.clone() } else { LOCAL.clone() }
+    let mine = [n.clone() for n in pass.box if image_of(n) == image && stack_of(n) == stack]
+    if want == 0 { let going = yard() { mut y => [n.name.clone() for n in mine if y.is_going(n.name)] }; for n in mine { if !going.contains(n.name) { remove_soon(n.name) } }; return () }
+    let trouble = parent_trouble(pass.all, parent, parent != LOCAL || engine_here())
+    note_parent(image, stack, parent, trouble)
+    if parent == LOCAL && trouble is .None { replace_older(image, want, mine) }
+    if !stack.is_empty() { restock(mine, p, pass.at_once) }
+    let ready = yard() { mut y => [n.clone() for n in mine if n.state == .Ready && stocked(n) && !y.removing.contains(n.name)] }
+    if ready.len() > want.to_u64() { let extra = too_many(ready, want.to_u64()); for n in extra { remove_soon(n) } } else {
+        introduce_brokers(ready)
+        make_more(mut pass, p, mine, ready, want, parent, trouble is .None, if near is .Some(x) { (x.memory_mb, x.cpu) } else { (0, 0) })
+    }
+    if stack.is_empty() && !p.fetch.is_empty() { fetch_ahead(mine, p, pass.at_once) }
+}
+/// Those above what is wanted, first the ones no broker knows.
+priv fn too_many(ready: Vec<DeployNode>, want: u64) -> Vec<str> needs { Yard } {
+    Yard.claim_in()
+    defer Yard.claim_out()
+    let order = yard() { mut y => let free = [n.name.clone() for n in ready if !y.taking.contains(n.name)]; let a = [n.clone() for n in free if !y.brokered.contains(n)]; a.append_move([n.clone() for n in free if y.brokered.contains(n)]); a }
+    let n = std.num.min(ready.len() - want, order.len())
+    [x.clone() for x in order[0..n]]
+}
+priv fn restock(mine: Vec<DeployNode>, p: Pool, at_once: u64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let key = stock_key(p.stack, p.reports)
+    for n in mine {
+        if n.state != .Ready { continue }
+        // One that is ready with older builds is stocked again, as long as another can be claimed meanwhile.
+        let (going, busy, others, again) = yard() { mut y => y.beside(n.name, mine) }
+        if going { continue }
+        let current = key.is_empty() || label(n, STOCK_BUILDS) == key
+        if !stocked(n) || busy || (!current && !again && others > 0) { stock(n, p, at_once) }
+    }
+}
+/// Of a node: whether it is removed, whether it works, how many others can be claimed, and whether one of them is stocked again.
+priv fn Memory.beside(m: Memory, name: str, mine: Vec<DeployNode>) -> (bool, bool, u64, bool) {
+    let others: u64 = 0
+    let again = false
+    for o in mine { if o.name != name && o.state == .Ready && stocked(o) { if m.stocking.contains(o.name) { again = true } else if !m.is_going(o.name) { others += 1 } } }
+    (m.removing.contains(name), m.stocking.contains(name), others, again)
+}
+priv fn introduce_brokers(ready: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for n in ready {
+        if (yard() { mut y => y.brokered.contains(n.name) || y.frozen.contains(n.name) }) { continue }
+        let why = try { add_broker(n.name)?; hand_market_door(n.name)?; "" } catch { NoAnswer { why } => why }
+        if why.is_empty() { yard() { mut y => let _ = y.brokered.insert(n.name.clone(), true) } } else { note("pool node ${n.name}: its broker is not added yet: $why") }
+    }
+}
+priv fn make_more(mut pass: Pass, p: Pool, mine: Vec<DeployNode>, ready: Vec<DeployNode>, want: u32, parent: str, good: bool, limits: (u64, u32)) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = clock()
+    let (failed, coming, live, way) = yard() { mut y => y.count(mine, pass.box, pass.ps, now) }
+    if failed > 1 || !pass.grow || !good || host_full(pass.all, parent) { return () }
+    let claimable: u64 = 0
+    for n in ready { if p.fetch.is_empty() || !p.stack.is_empty() || has_fetched(n) { claimable += 1 } }
+    if live && (claimable > 0 || coming > 0) { return () }
+    let at_once: u64 = if !live && claimable * 2 < want.to_u64() { 2 } else { 1 }
+    for _ in 0..to_start(ready.len() + coming, want.to_u64(), pass.started + way, at_once) {
+        let name = "w_${rpcbin.hex(router.random(4) catch { rpcbin.Fault { .. } => return () })}"
+        let labels: Map<str, str> = Map.new()
+        let _ = labels.insert(POOL_LABEL.clone(), POOL_NAME.clone())
+        if !p.stack.is_empty() { let _ = labels.insert(STACK_LABEL.clone(), p.stack.clone()) }
+        let c = ContainerSpec { name: .Some("hero_$name"), image: .Some(p.image.clone()), memory_mb: if limits.0 > 0 { .Some(limits.0) } else { .None }, cpu: if limits.1 > 0 { .Some(limits.1) } else { .None } }
+        let _ = add(NodeAdd { name: name.clone(), parent: .Some(parent.clone()), container: .Some(c), labels: .Some(labels) }, parent != LOCAL) catch { rpcbin.Fault { text, .. } => { note("pool node $name not started: $text"); return () } }
+        let at = clock()
+        yard() { mut y => let _ = y.booting.insert(name.clone(), at) }
+        pass.started += 1
+        note("pool node $name starts from ${p.image} `${p.stack}`")
+    }
+}
+/// How many failed, how many come, whether a claim goes on, and how many of all pools are on their way.
+priv fn Memory.count(m: Memory, mine: Vec<DeployNode>, box: Vec<DeployNode>, ps: Vec<Pool>, now: i64) -> (u64, u64, bool, u64) {
+    let failed: u64 = 0
+    let coming: u64 = 0
+    for n in mine {
+        if n.state == .Failed || n.state == .Unreachable || m.removing.contains(n.name) || m.not_removed.contains(n.name) { failed += 1 }
+        if (is_coming(n) || (n.state == .Ready && !stocked(n))) && !m.removing.contains(n.name) { coming += 1 }
+    }
+    (failed, coming, m.claim_live(now), m.on_their_way(box, ps))
+}
+pub fn to_start(have: u64, want: u64, busy: u64, at_once: u64) -> u64 { if have >= want || busy >= at_once { 0 } else { std.num.min(want - have, at_once - busy) } }
+
+priv fn image_id(x: str) -> str { let t = std.text.trim(x).lower(); (t.strip_prefix("sha256:") ?? t).clone() }
+priv fn same_image(a: str, b: str) -> bool { !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a)) }
+/// Replaces one ready node that was made of an older build of its image, when another is ready.
+priv fn replace_older(image: str, want: u32, mine: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let ready = yard() { mut y => [n.clone() for n in mine if n.state == .Ready && !y.is_going(n.name) && !y.frozen.contains(n.name)] }
+    if ready.len() < want.to_u64() || ready.len() < 2 { return () }
+    let (now, listed) = try { (image_id(router.raw_text(router.sub(sal(LOCAL, "image_inspect", "{\"req\":{\"image\":${std.json.encode(image)}}}", 30)?, "summary"), "id")), sal(LOCAL, "container_list", "{\"req\":{\"all\":true}}", 30)?) } catch { NoAnswer { .. } => return () }
+    if now.is_empty() { return () }
+    let of: Map<str, str> = Map.new()
+    for c in router.elements(listed) { let _ = of.insert(box_name(c), image_id(router.raw_text(c, "image_id"))) }
+    for n in ready {
+        let id = (of.get(box_of(n)) ?? "").clone()
+        if id.is_empty() || same_image(id, now) { continue }
+        let others = yard() { mut y => let k: u64 = 0; for m in ready { if m.name != n.name && stocked(m) && !y.is_busy(m.name) { k += 1 } }; k }
+        if others > 0 { note("pool node ${n.name} is of an older build of $image: replaced"); remove_soon(n.name) }
+        return ()
+    }
+}
+
+/// Installs the stack of a pool on a node, or looks how that goes.
+priv fn stock(n: DeployNode, p: Pool, at_once: u64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if !p.stocker.is_empty() { return () }
+    let now = clock()
+    let (run, may, still) = yard() { mut y => (y.stocking.lookup(n.name), y.may_work(n.name, at_once, now), y.frozen.contains(n.name)) }
+    if run is .Some(sid) {
+        if still { return () }
+        let s = deploy_status(sid) catch { rpcbin.Fault { .. } => return () }
+        if s.state == .Succeeded {
+            let key = yard() { mut y => y.stock_keys.remove(n.name) ?? "" }
+            let row = n.clone()
+            let _ = row.labels.insert(STOCKED.clone(), p.stack.clone())
+            if !key.is_empty() { let _ = row.labels.insert(STOCK_BUILDS.clone(), key) }
+            let _ = save(row)
+            let at = clock()
+            yard() { mut y => let _ = y.stocking.remove(n.name); y.took_work(n.name, "${p.image}|${p.stack}", at) }
+            note("pool node ${n.name} is ready with ${p.stack}")
+        } else if s.state == .Failed || s.state == .Cancelled {
+            note("pool node ${n.name}: installing ${p.stack} failed; made again")
+            yard() { mut y => let _ = y.stocking.remove(n.name); let _ = y.working.remove(n.name) }
+            remove_soon(n.name)
+        }
+        return ()
+    }
+    if !may { return () }
+    let silent = try { answers(n.name, 5)?; "" } catch { NoAnswer { why } => why }
+    if !silent.is_empty() { let _ = save(DeployNode { state: .Unreachable, state_reason: .Some("it did not answer before its stack: $silent"), ..n.clone() }); return () }
+    if !introduce(n.name, p.fetch_pool) { return () }
+    let reports: Map<str, str> = Map.new()
+    for (k, v) in reports_for(p.stack, p.reports) { reports.insert(k.clone(), v.clone()) }
+    let key = stock_key(p.stack, p.reports)
+    let req = DeployReq { target: NodeSelector { nodes: .Some([n.name.clone()]) }, stack: p.stack.clone(), branch: .Some(channel_named(channel_of(p.image))), reports: if reports.is_empty() { .None } else { .Some(reports) } }
+    let told = try { let r = deploy(req)?; let record = (r.record ?? "").clone(); let at = clock(); yard() { mut y => let _ = y.stock_keys.insert(n.name.clone(), key.clone()); let _ = y.stocking.insert(n.name.clone(), record.clone()); let _ = y.working.insert(n.name.clone(), at) }; "" } catch { rpcbin.Fault { text, .. } => text }
+    if told.is_empty() { return () }
+    let tries = yard() { mut y => let t = (y.refused.get(n.name) ?? 0) + 1; let _ = y.refused.insert(n.name.clone(), t); t }
+    note("pool node ${n.name}: ${p.stack} was not handed to it ($tries): $told")
+    if tries >= STOCK_TRIES { remove_soon(n.name) }
+}
+
+priv fn fetch_ahead(mine: Vec<DeployNode>, p: Pool, at_once: u64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let key = builds_key(p.fetch, p.reports)
+    let again = yard() { mut y => let some = false; for n in mine { if y.fetching.contains(n.name) && has_fetched(n) { some = true } }; some }
+    for n in mine {
+        if n.state != .Ready || label(n, FETCHED) == key { continue }
+        let (fetching, others) = yard() { mut y => let k: u64 = 0; for m in mine { if m.name != n.name && m.state == .Ready && has_fetched(m) && !y.fetching.contains(m.name) && !y.is_going(m.name) { k += 1 } }; (y.fetching.contains(n.name), k) }
+        if has_fetched(n) && !fetching { if again || others == 0 { continue }; again = true }
+        preload(n, p, at_once)
+    }
+}
+/// Brings the files of what may be claimed to a node, or looks how that goes.
+priv fn preload(n: DeployNode, p: Pool, at_once: u64) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let key = builds_key(p.fetch, p.reports)
+    let now = clock()
+    let (run, start, still) = yard() { mut y => y.begin_fetch(n.name, key, at_once, now) }
+    if start {
+        let reports = reports_for(p.fetch, p.reports)
+        let ask = InstallAsk { repos: parts_of(p.fetch), channel: channel_of(p.image), start: false, autoupdate: if reports.is_empty() { .Leave } else { .Off }, reports }
+        hand_out_work(.Fetch { node: n.name.clone(), pool: p.fetch_pool.clone(), key, ask }, 0)
+        return ()
+    }
+    let .Some(job) = run else { return () }
+    if job.is_empty() || still { return () }
+    let (state, why) = install_state(n.name, job)
+    if state == .Ok {
+        let was = yard() { mut y => y.fetch_keys.remove(n.name) ?? p.fetch.clone() }
+        let row = n.clone()
+        let _ = row.labels.insert(FETCHED.clone(), was)
+        let _ = save(row)
+        let at = clock()
+        yard() { mut y => let _ = y.fetching.remove(n.name); y.took_work(n.name, "${p.image}|", at) }
+    } else if state == .Failed {
+        note("pool node ${n.name}: fetching ${p.fetch} failed, asked again when a build moves or in 10 minutes: $why")
+        let at = clock()
+        yard() { mut y => let _ = y.fetching.remove(n.name); let _ = y.working.remove(n.name); let k = y.fetch_keys.remove(n.name) ?? p.fetch.clone(); let _ = y.fetch_failed.insert(n.name.clone(), (k, at)) }
+    }
+}
+/// The fetch that goes on, whether one is to begin, and whether the node is frozen.
+priv fn Memory.begin_fetch(mut m: Memory, node: str, key: str, at_once: u64, now: i64) -> (Option<str>, bool, bool) {
+    if m.fetching.lookup(node) is .Some(run) { return (.Some(run), false, m.frozen.contains(node)) }
+    if m.fetch_failed.get_view(node) is .Some(f) { if f.0 == key && now - f.1 < FETCH_AGAIN { return (.None, false, false) } }
+    if !m.may_work(node, at_once, now) { return (.None, false, false) }
+    let _ = m.fetching.insert(node.clone(), "")
+    let _ = m.working.insert(node.clone(), now)
+    (.None, true, false)
+}
+pub fn fetch(node: str, pool: str, key: str, ask: InstallAsk) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let why = try {
+        if !introduce(node, pool) { fail NoAnswer { why: "its pool is not introduced yet" } }
+        if pool.is_empty() { ensure_builds(node) catch { NoAnswer { why } => note("$node fetches without a builds pool: $why") } }
+        let job = install(node, ask)?
+        yard() { mut y => let _ = y.fetching.insert(node.clone(), job.clone()); let _ = y.fetch_keys.insert(node.clone(), key.clone()) }
+        ""
+    } catch { NoAnswer { why } => why }
+    if !why.is_empty() { note("pool node $node: its fetch was not handed to it: $why"); yard() { mut y => let _ = y.fetching.remove(node); let _ = y.working.remove(node) } }
+}
+
+priv fn again_after(times: u32) -> i64 { match times { 0 | 1 => 60000, 2 => 120000, 3 => 300000, _ => 600000 } }
+priv fn remove_soon(name: str) needs { Yard, std.sys.Clock } {
+    let now = clock()
+    let go = yard() { mut y =>
+        let waits = if y.not_removed.get_view(name) is .Some(r) { now - r.at < again_after(r.times) } else { false }
+        if waits || y.removing.contains(name) { false } else { let _ = y.removing.insert(name.clone(), true); true }
+    }
+    if go { hand_out_work(.Remove { node: name.clone() }, 0) }
+}
+pub fn remove_now(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let why = try {
+        let all = all_nodes()?
+        for n in all { if n.name == name { if parent_trouble(all, parent_of(n), true) is .Some(t) { fail internal(t) } } }
+        remove(NodeRemove { name: name.clone(), purge: .Some(true) })?
+        ""
+    } catch { rpcbin.Fault { text, .. } => text }
+    let now = clock()
+    let said = yard() { mut y =>
+        let _ = y.removing.remove(name)
+        let _ = y.brokered.remove(name)
+        let old = y.not_removed.remove(name)
+        if why.is_empty() { false } else { let (was, times) = if old is .Some(o) { (o.why.clone(), o.times + 1) } else { ("", 1u32) }; let _ = y.not_removed.insert(name.clone(), NotRemoved { why: why.clone(), at: now, times }); was == why }
+    }
+    if why.is_empty() { note("pool node $name removed") } else if !said { note("pool node $name not removed, asked again later: $why") }
+}
+
+/// Makes this Hero a broker of the machines a node may ask for, when the node has my_metal.
+priv fn add_broker(node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let (key, _) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
+    let have = node_call(node, "my_metal", "brokers", "broker_list", "{}", 30) catch { NoAnswer { why } => { if no_such_service(why) { return () }; fail NoAnswer { why } } }
+    for b in router.elements(have) { if router.raw_text(b, "key").lower() == key { return () } }
+    let name = ""
+    for r in router.elements(node_call(node, router.CONTRACT, "remoting", "remote_router_list_full", "{}", 30)?) { if router.raw_text(r, "pubkey").lower() == key { name = router.raw_text(r, "name") } }
+    if name.is_empty() { fail NoAnswer { why: "this box's key is not in the node's remoting list" } }
+    let _ = node_call(node, "my_metal", "brokers", "broker_add", "{\"req\":{\"key\":\"$key\",\"name\":${std.json.encode(name)}}}", 30)?
+}
+/// The address of the market here, for a node that has one of its own.
+priv fn hand_market_door(node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let said = node_call(LOCAL, "hero_cloud_marketplace", "market", "market_door", "{}", 30) catch { NoAnswer { why } => { if no_such_service(why) { return () }; fail NoAnswer { why } } }
+    let door = std.text.trim(said.as_str() ?? "").clone()
+    if door.is_empty() { return () }
+    let _ = node_call(node, "hero_cloud_marketplace", "market", "market_door_set", "{\"value\":${std.json.encode(door)}}", 30) catch { NoAnswer { why } => { if no_such_service(why) { return () }; fail NoAnswer { why } } }
+}
+
+// The calls about pools.
+
+priv fn counted(all: Vec<DeployNode>, image: str, stack: str) -> (u32, u32) needs { Yard } {
+    let going = yard() { mut y => [k.clone() for k in y.removing.keys()] }
+    let ready: u32 = 0
+    let booting: u32 = 0
+    for n in all { if is_pool_box(n) && !going.contains(n.name) && image_of(n) == image && stack_of(n) == stack { if n.state == .Ready && stocked(n) { ready += 1 } else if n.state == .Ready || is_coming(n) { booting += 1 } } }
+    (ready, booting)
+}
+/// Somebody may come: one more node is kept ready for ten minutes.
+pub fn warm() -> NodeWarmResult needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let most = warm_most()
+    let now = clock()
+    yard() { mut y => if y.arrivals_now(now) < most { y.arrivals.push(now + WARM_MS) } }
+    refill()
+    follow_soon()
+    let (ready, booting) = counted(all_nodes()?, arrival_image(pools()), "")
+    let end = clock()
+    NodeWarmResult { arrivals: yard() { mut y => y.arrivals_now(end) }, ready, booting }
+}
+
+priv fn spaced(x: str) -> bool { for b in std.bytes.of_str(x) { if b == 32 || (b >= 9 && b <= 13) { return true } }; false }
+pub fn pool_configure(req: PoolSet) -> PoolInfo needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let image = image_or_usual(req.image)
+    let stack = joined(req.stack)
+    let fetch = if stack.is_empty() { joined(req.fetch) } else { "" }
+    if spaced(image) || spaced(stack) { fail store.refused("an image name and a stack have no spaces: `$image` `$stack`") }
+    if spaced(fetch) { fail store.refused("a fetch list has no spaces: `$fetch`") }
+    if req.size < 1 || req.size > MOST_POOL { fail store.refused("a pool keeps 1 to $MOST_POOL nodes, not ${req.size} (pool_delete for none)") }
+    let parent = or_local(req.parent)
+    let all = all_nodes()?
+    if parent == LOCAL { if !engine_here() { fail store.refused("$NO_ENGINE: a pool on `$LOCAL` would make containers that never start; name a parent (a deploy node with an engine)") } } else {
+        let known = false
+        for n in all { if n.name == parent { known = true } }
+        if !known { fail store.refused("no deploy node is named `$parent` (deploy_node_add it first)") }
+        if !image.starts_with(GUEST_IMAGE) { fail store.refused("a pool on the parent `$parent` starts from a `$GUEST_IMAGE<channel>` image, not `$image`") }
+    }
+    let sid: Option<str> = .None
+    for r in store.all<DeployPool>()? { if image_or_usual(.Some(r.image.clone())) == image && norm(r.stack) == stack { sid = r.sid.clone() } }
+    let limits = (req.memory_mb ?? 0, req.cpu ?? 0)
+    let _ = store.put<DeployPool>(DeployPool {
+        sid, image: image.clone(), stack: stack.clone(), size: req.size, fetch: some_word(fetch), fetch_pool: some_word(std.text.trim(req.fetch_pool ?? "")), reports: (req.reports ?? Map.new()).clone(), parent: if parent == LOCAL { .None } else { .Some(parent.clone()) },
+        memory_mb: if limits.0 > 0 { .Some(limits.0) } else { .None }, cpu: if limits.1 > 0 { .Some(limits.1) } else { .None }, stocker: if stack.is_empty() { .None } else { some_word(std.text.trim(req.stocker ?? "")) },
+    })?
+    // Those that were made on another parent, or with other limits.
+    let other = yard() { mut y => [n.name.clone() for n in all if is_pool_box(n) && image_of(n) == image && stack_of(n) == stack && (parent_of(n) != parent || limits_of(n) != limits) && !y.is_going(n.name)] }
+    for n in other { remove_soon(n) }
+    refill()
+    follow_soon()
+    for p in pool_list()? { if p.image == image && p.stack == parts_of(stack) { return p.clone() } }
+    fail internal("the pool of `$image` `$stack` was not stored")
+}
+pub fn pool_remove(req: PoolDelete) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let image = image_or_usual(req.image)
+    let stack = joined(req.stack)
+    let found = false
+    for r in store.all<DeployPool>()? { if image_or_usual(.Some(r.image.clone())) == image && norm(r.stack) == stack { found = true; let _ = store.delete<DeployPool>(r.sid ?? "")? } }
+    if !found { fail not_found("no warm pool of `$image` with stack `$stack` is stored") }
+    refill()
+    follow_soon()
+}
+pub fn pool_list() -> Vec<PoolInfo> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let ps = pools()
+    let all = all_nodes()?
+    let now = clock()
+    let (arrivals, claimed) = yard() { mut y => (y.arrivals_now(now), y.claimed_now(all)) }
+    let most = persons_most()
+    let here = false
+    for p in ps { if p.parent == LOCAL { here = true } }
+    let engine = !here || engine_here()
+    let out: Vec<PoolInfo> = []
+    for p in ps {
+        let (ready, booting) = counted(all, p.image, p.stack)
+        let reports: Map<str, str> = Map.new()
+        for (k, v) in p.reports { let _ = reports.insert(k.clone(), v.clone()) }
+        out.push(PoolInfo {
+            image: p.image.clone(), stack: parts_of(p.stack), fetch: parts_of(p.fetch), fetch_pool: some_word(p.fetch_pool), reports, size: p.size, source: p.source.clone(), wanted: wanted(ps, p.image, p.stack, arrivals), ready, booting,
+            parent: p.parent.clone(), parent_ready: parent_trouble(all, p.parent, engine) is .None, memory_mb: p.memory_mb, cpu: p.cpu, stocker: p.stocker.clone(), claimed, claimed_max: most,
+        })
+    }
+    out
+}
+
+priv fn a_pool_node(name: str, state: NodeState, labels: Vec<(str, str)>) -> DeployNode {
+    let n = DeployNode { name: name.clone(), kind: .Container, state, parent: .Some("local"), pubkey: .Some("k"), container: .Some(NodeContainer { name: "hero_$name" }) }
+    for (k, v) in labels { let _ = n.labels.insert(k.clone(), v.clone()) }
+    n
+}
+
+test "pools as they are stored and wanted" {
+    let ps = pools_from([DeployPool { image: "hero_os_minimal:main", stack: " a/b , c/d", size: 40, parent: .Some("h") }], 3)
+    assert ps.len() == 2 && ps[0].image == usual_image() && ps[0].size == 3 && ps[1].stack == "a/b,c/d" && ps[1].size == 16 && ps[1].parent == "h"
+    assert wanted(ps, usual_image(), "", 2) == 5 && wanted(ps, "other", "", 2) == 0 && claim_image(.None, ps) == "hero_os_minimal:main" && claim_stack("", "hero_os_minimal:main", ps) == "a/b,c/d"
+    assert size_said("x") == 0 && size_said("99") == 16 && count_said("", 8) == 8 && count_said("off", 8) == 0 && count_said("3", 8) == 3
+    assert to_start(0, 3, 0, 2) == 2 && to_start(2, 3, 1, 1) == 0 && to_start(3, 3, 0, 2) == 0 && channel_of("x:main") == "main" && channel_of("x") == "development"
+}
+
+test "which pool node a claim gets" {
+    let m = Memory {}
+    let (a, b, c, d) = (a_pool_node("w_0000000a", .Ready, []), a_pool_node("w_0000000b", .Ready, []), a_pool_node("w_0000000c", .Ready, [(STACK_LABEL, "x/y"), (STOCKED, "x/y")]), a_pool_node("w_0000000d", .Bootstrapping, []))
+    let _ = m.brokered.insert("w_0000000b", true)
+    let _ = m.booting.insert("w_0000000d", 5000)
+    let all = [a, b, c, d].to_vec()
+    let ps = pools_from([], 2)
+    assert [n.name.clone() for (n, _) in m.offer(all, ps, usual_image(), "x/y", (0, 0), .None)] == ["w_0000000c", "w_0000000b", "w_0000000a"].to_vec()
+    assert m.closest(all, ps, usual_image(), "", (0, 0), 10000) == Option.Some(("w_0000000d", 10000i64))
+    let _ = m.removing.insert("w_0000000b", true)
+    assert m.offer(all, ps, usual_image(), "", (0, 0), .None).len() == 1 && m.on_their_way(all, ps) == 1 && m.offer(all, ps, usual_image(), "", (512, 0), .None).is_empty()
+}
+
+test "a pool rests when a host is full, and after a fetch that failed" {
+    assert host_said("w: has its most guests here already (3 of 3)") == Option.Some(Option<u64>.Some(3)) && host_said("no") is .None
+    let m = Memory {}
+    let _ = m.full.insert("h", Full { cap: .Some(3), since: 0 })
+    assert m.full_at("h", 3, 1000) == (true, true) && m.full_at("h", 3, 2000) == (true, false) && m.full_at("h", 2, 3000) == (false, true) && m.full_at("h", 3, 4000) == (false, false)
+    assert m.begin_fetch("n", "k", 1, 1000).1 && m.begin_fetch("n", "k", 1, 1000) == (Option.Some(""), false, false) && !m.begin_fetch("o", "k", 1, 1000).1
+    let _ = m.fetching.remove("n")
+    let _ = m.fetch_failed.insert("n", ("k", 1000))
+    assert !m.begin_fetch("n", "k", 1, 2000).1 && m.begin_fetch("n", "k2", 1, 2000).1
+    assert m.tidy([a_pool_node("w_0000000d", .New, [])], 1000).is_empty() && m.tidy([a_pool_node("w_0000000d", .New, [])], 601000) == ["w_0000000d"].to_vec() && m.fetching.is_empty()
+}

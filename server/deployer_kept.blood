@@ -1,0 +1,47 @@
+/// The rows of `deployer`: nodes, pools and records are written by what makes them; stacks are checked before they are kept.
+namespace router.deployer
+
+priv fn by_deployer(what: str, how: str) -> rpcbin.Fault { store.refused("$what is written by the deployer; $how") }
+
+pub layer DeployerRows.Checked: DeployerRows needs { DeployerRows } {
+    fn deploy_node_get(sid: str) -> DeployNode fails { rpcbin.Fault } { DeployerRows.deploy_node_get(sid)? }
+    fn deploy_node_set(data: DeployNode) -> str fails { rpcbin.Fault } { fail by_deployer("deploy_node_set", "use deploy_node_add / deploy_node_update / deploy_node_remove") }
+    fn deploy_node_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_deployer("deploy_node_delete", "use deploy_node_add / deploy_node_update / deploy_node_remove") }
+    fn deploy_node_list() -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_node_list()? }
+    fn deploy_node_list_full() -> std.Vec<DeployNode> fails { rpcbin.Fault } { DeployerRows.deploy_node_list_full()? }
+    fn deploy_node_exists(sid: str) -> bool fails { rpcbin.Fault } { DeployerRows.deploy_node_exists(sid)? }
+    fn deploy_node_find(params: std.Option<DeployNodeFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_node_find(params)? }
+    fn deploy_node_page(req: std.Option<DeployNodePageReq>) -> SidPage fails { rpcbin.Fault } { DeployerRows.deploy_node_page(req)? }
+    fn deploy_node_page_full(req: std.Option<DeployNodePageReq>) -> DeployNodePageResult fails { rpcbin.Fault } { DeployerRows.deploy_node_page_full(req)? }
+    fn deploy_pool_get(sid: str) -> DeployPool fails { rpcbin.Fault } { DeployerRows.deploy_pool_get(sid)? }
+    fn deploy_pool_set(data: DeployPool) -> str fails { rpcbin.Fault } { fail by_deployer("deploy_pool_set", "use deploy_pool_configure / deploy_pool_remove") }
+    fn deploy_pool_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_deployer("deploy_pool_delete", "use deploy_pool_configure / deploy_pool_remove") }
+    fn deploy_pool_list() -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_pool_list()? }
+    fn deploy_pool_list_full() -> std.Vec<DeployPool> fails { rpcbin.Fault } { DeployerRows.deploy_pool_list_full()? }
+    fn deploy_pool_exists(sid: str) -> bool fails { rpcbin.Fault } { DeployerRows.deploy_pool_exists(sid)? }
+    fn deploy_pool_find(params: std.Option<DeployPoolFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_pool_find(params)? }
+    fn deploy_pool_page(req: std.Option<DeployPoolPageReq>) -> SidPage fails { rpcbin.Fault } { DeployerRows.deploy_pool_page(req)? }
+    fn deploy_pool_page_full(req: std.Option<DeployPoolPageReq>) -> DeployPoolPageResult fails { rpcbin.Fault } { DeployerRows.deploy_pool_page_full(req)? }
+    fn deploy_record_get(sid: str) -> DeployRecord fails { rpcbin.Fault } { DeployerRows.deploy_record_get(sid)? }
+    fn deploy_record_set(data: DeployRecord) -> str fails { rpcbin.Fault } { fail by_deployer("deploy_record_set", "use deploy / deploy_forget") }
+    fn deploy_record_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_deployer("deploy_record_delete", "use deploy / deploy_forget") }
+    fn deploy_record_list() -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_record_list()? }
+    fn deploy_record_list_full() -> std.Vec<DeployRecord> fails { rpcbin.Fault } { DeployerRows.deploy_record_list_full()? }
+    fn deploy_record_exists(sid: str) -> bool fails { rpcbin.Fault } { DeployerRows.deploy_record_exists(sid)? }
+    fn deploy_record_find(params: std.Option<DeployRecordFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_record_find(params)? }
+    fn deploy_record_page(req: std.Option<DeployRecordPageReq>) -> SidPage fails { rpcbin.Fault } { DeployerRows.deploy_record_page(req)? }
+    fn deploy_record_page_full(req: std.Option<DeployRecordPageReq>) -> DeployRecordPageResult fails { rpcbin.Fault } { DeployerRows.deploy_record_page_full(req)? }
+    fn deploy_stack_get(sid: str) -> DeployStack fails { rpcbin.Fault } { DeployerRows.deploy_stack_get(sid)? }
+    fn deploy_stack_set(data: DeployStack) -> str fails { rpcbin.Fault } { let d = data.clone(); check_stack(d)?; DeployerRows.deploy_stack_set(d)? }
+    fn deploy_stack_delete(sid: str) -> bool fails { rpcbin.Fault } { DeployerRows.deploy_stack_delete(sid)? }
+    fn deploy_stack_list() -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_stack_list()? }
+    fn deploy_stack_list_full() -> std.Vec<DeployStack> fails { rpcbin.Fault } { DeployerRows.deploy_stack_list_full()? }
+    fn deploy_stack_exists(sid: str) -> bool fails { rpcbin.Fault } { DeployerRows.deploy_stack_exists(sid)? }
+    fn deploy_stack_find(params: std.Option<DeployStackFindParams>) -> std.Vec<str> fails { rpcbin.Fault } { DeployerRows.deploy_stack_find(params)? }
+    fn deploy_stack_page(req: std.Option<DeployStackPageReq>) -> SidPage fails { rpcbin.Fault } { DeployerRows.deploy_stack_page(req)? }
+    fn deploy_stack_page_full(req: std.Option<DeployStackPageReq>) -> DeployStackPageResult fails { rpcbin.Fault } { DeployerRows.deploy_stack_page_full(req)? }
+    fn export(dir: str) -> i64 fails { rpcbin.Fault } { DeployerRows.export(dir)? }
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } { fail by_deployer("seed", "use deploy_node_add, deploy_stack_set and deploy") }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { fail by_deployer("apply", "use deploy_node_add, deploy_stack_set and deploy") }
+    fn plan(dir: str) -> i64 fails { rpcbin.Fault } { DeployerRows.plan(dir)? }
+}

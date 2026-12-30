@@ -1,0 +1,567 @@
+/// The nodes: how one is added, made, joined, looked at and removed.
+namespace router.deployer
+
+/// A minute of a node that says nothing on its log is enough; ten minutes until it has joined.
+priv const SILENT_MS: i64 = 60000
+priv const JOIN_MS: i64 = 600000
+priv const NOTE: str = "deployer: the router that deploys this node"
+priv const TOKEN: str = "org.hero.deployer.token"
+
+pub fn all_nodes() -> Vec<DeployNode> needs { sql.Db, store.Place } fails { rpcbin.Fault } { let all = store.all<DeployNode>()?; all.sort_by() { a, b => std.text.cmp(a.name, b.name) }; all }
+pub fn find_node(name: str) -> Option<DeployNode> needs { sql.Db, store.Place } fails { rpcbin.Fault } { for n in store.having<DeployNode>([store.word_cell("name", name)])? { if n.name == name { return .Some(n.clone()) } }; .None }
+pub fn node_named(name: str) -> DeployNode needs { sql.Db, store.Place } fails { rpcbin.Fault } { find_node(name)? ?? fail not_found("no node named `$name`") }
+pub fn chosen(sel: NodeSelector) -> Vec<DeployNode> needs { sql.Db, store.Place } fails { rpcbin.Fault } { select(all_nodes()?, sel)? }
+/// Writes a node, without what another task wrote of it meanwhile that must stay.
+pub fn save(given: DeployNode) -> DeployNode needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } {
+    let n = given.clone()
+    try {
+        if find_node(n.name)? is .Some(now) { keep_token(mut n, now); keep_handed(mut n, now) }
+        store.put<DeployNode>(n)?
+    } catch { rpcbin.Fault { text, .. } => { note("cannot write the node ${n.name}: $text"); n } }
+}
+pub fn set_state(name: str, state: NodeState) needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } {
+    try { if find_node(name)? is .Some(n) { let _ = store.put<DeployNode>(DeployNode { state, state_reason: if state == .Ready { .None } else { n.state_reason.clone() }, ..n.clone() })? } } catch { rpcbin.Fault { text, .. } => note("cannot write the state of $name: $text") }
+}
+pub fn handed_now(name: str) -> bool needs { sql.Db, store.Place } { try { if find_node(name)? is .Some(n) { is_handed(n) } else { false } } catch { rpcbin.Fault { .. } => false } }
+pub fn refuse_handed_now(name: str, what: str) needs { sql.Db, store.Place } fails { NoAnswer } { if handed_now(name) { fail NoAnswer { why: handed_error(name, what).text } } }
+
+// The other Heroes this one knows.
+
+priv fn hero_named(name: str) -> Option<router.remoting.RemoteRouter> needs { sql.Db, store.Place } fails { rpcbin.Fault } { for r in store.having<router.remoting.RemoteRouter>([store.word_cell("name", name)])? { if r.name == name { return .Some(r.clone()) } }; .None }
+/// The door asks again who is known.
+priv fn names_moved() needs { router.Node } { router.Node.know([], 0) }
+
+/// Puts the key of a node in the list of Heroes, under its name.
+priv fn join(name: str, key: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let told = try {
+        if hero_named(name)? is .Some(r) {
+            if r.pubkey == key.lower() { return () }
+            fail store.refused("`$name` is already the name of ${router.remoting.short_key(r.pubkey)} in the remoting list")
+        }
+        if router.remoting.row_of(key.lower())? is .Some(r) { fail store.refused("the node's key is already in the remoting list as `${r.name}`; remove that row or add the node under that name") }
+        let _ = router.ask_here(router.Box.facts().name, "remoting", "remote_router_set", "{\"data\":{\"pubkey\":\"${key.lower()}\",\"name\":${std.json.encode(name)},\"note\":\"added by the deployer\",\"ui_source_local\":true}}")?
+        ""
+    } catch { rpcbin.Fault { text, .. } => text }
+    if !told.is_empty() { fail NoAnswer { why: told } }
+    names_moved()
+}
+/// A pool node gets the name of whom it is given to.
+pub fn rename_hero(from: str, to: str) needs { router.Node, sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let .Some(r) = hero_named(from)? else { fail not_found("no remote named `$from` in the remoting list") }
+    if hero_named(to)? is .Some(_) { fail conflict("`$to` is already a name in the remoting list") }
+    let _ = store.set<router.remoting.RemoteRouter>(router.remoting.RemoteRouter { name: router.remoting.remote_name(to)?, ..r.clone() })?
+    names_moved()
+}
+priv fn forget_hero(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let me = router.Box.facts().name
+    let told = try {
+        if hero_named(name)? is .Some(r) { let _ = router.ask_here(me, "remoting", "remote_router_delete", "{\"sid\":${std.json.encode(r.sid ?? "")}}")?; names_moved() }
+        let _ = router.ask_here(me, "catalog", "location_drop", "{\"loc\":{\"location\":${std.json.encode(name)}}}")?
+        ""
+    } catch { rpcbin.Fault { text, .. } => text }
+    if !told.is_empty() { note("forgetting $name: $told") }
+}
+
+// The engine of a parent, through its hero_system_sal.
+
+pub fn sal(parent: str, method: str, params: str, secs: u64) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "container", method, params, secs)? }
+priv fn guest(parent: str, method: str, name: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "guest", method, "{\"req\":{\"name\":${std.json.encode(name)}}}", 30)? }
+priv fn guest_key(info: std.json.Value) -> Option<str> { router.hex_key(std.text.trim(router.raw_text(info, "ready_key")), 64) }
+
+/// The token on a container: nothing when it has none, or when there is no such container (then `false`).
+priv fn token_on(parent: str, container: str) -> (bool, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let info = sal(parent, "container_inspect", "{\"req\":{\"id\":${std.json.encode(container)}}}", 30) catch { NoAnswer { why } => { if why.ends_with(" [not_found]") { return (false, "") }; fail NoAnswer { why } } }
+    let raw = std.json.Value.parse(router.raw_text(info, "raw_json")) ?? std.json.Value.Null
+    for v in [router.sub(router.sub(info, "summary"), "labels"), router.sub(info, "labels"), router.sub(router.sub(raw, "Config"), "Labels")] { if v.get_view(TOKEN) is .Some(x) { if x.as_str() is .Some(t) { return (true, t.clone()) } } }
+    (true, "")
+}
+priv fn made_here(label: str, token: str) -> bool {
+    let a = std.bytes.of_str(label)
+    let b = std.bytes.of_str(token)
+    if a.is_empty() || a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d = d | (a[i] ^ b[i]) }
+    d == 0
+}
+priv fn ensure_made_here(parent: str, container: str, token: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    if !made_here(token_on(parent, container)?.1, token) { fail NoAnswer { why: "`$container` was not created by this router: nothing was run in it" } }
+}
+
+priv fn over(op: std.json.Value) -> bool { router.is_yes(op, "done") || is_over(router.raw_text(op, "state")) }
+
+/// Runs a script in a container and gives what it printed.
+priv fn exec_in(parent: str, container: str, script: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let op = sal(parent, "container_exec", "{\"req\":{\"id\":${std.json.encode(container)},\"cmd\":[\"sh\",\"-c\",${std.json.encode(script)}],\"user\":\"hero\",\"timeout_ms\":60000}}", 30)?
+    let id = router.raw_text(op, "op_id")
+    let until = router.now() + 75
+    while !over(op) {
+        if id.is_empty() || router.now() >= until { fail NoAnswer { why: "container_exec in `$container` did not finish" } }
+        op = node_call(parent, "hero_system_sal", "op", "op_wait", "{\"req\":{\"op_id\":${std.json.encode(id)},\"timeout_ms\":20000}}", 30)?
+    }
+    printed(container, op)?
+}
+priv fn printed(container: str, op: std.json.Value) -> str fails { NoAnswer } {
+    if router.raw_text(op, "state") != "succeeded" {
+        let why = router.raw_text(router.sub(op, "error"), "message")
+        fail NoAnswer { why: "container_exec in `$container`: ${if why.is_empty() { router.raw_text(op, "state") } else { why }}" }
+    }
+    let res = std.json.Value.parse(router.raw_text(op, "result_json")) catch { _ => fail NoAnswer { why: "container_exec in `$container` gave no result" } }
+    if router.is_yes(res, "success") { return router.raw_text(res, "stdout") }
+    fail NoAnswer { why: "in `$container` the probe exited ${router.sub(res, "exit_code").encode()}: ${std.text.trim(router.raw_text(res, "stderr"))}" }
+}
+
+// What a node says of itself.
+
+priv const PLATFORM: str = "libc=gnu
+if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then libc=musl; fi
+echo \"platform: linux-$$libc-$$(uname -m)\"
+"
+priv const HOST_KEY: str = "rrpc mycelium '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"node_status\",\"params\":{}}' \\
+    | jq -r '\"pubkey: \" + (.result.node_pubkey // \"\")'
+"
+priv const OVERLAY: str = "myc=\"$$SOCKS/mycelium/rpc.sock\"
+if [ -S \"$$myc\" ]; then
+    printf 'overlay: '
+    curl -sS --max-time 10 --unix-socket \"$$myc\" -H 'content-type: application/json' \\
+        http://localhost/api/node/rpc -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"info_get\",\"params\":{}}' | tr -d '\\n'
+    echo
+fi
+"
+priv const CONTAINER_KEY: str = "printf 'status: '
+curl -sS --max-time 20 --unix-socket \"$$SOCKS/hero_router/rpc.sock\" -H 'content-type: application/json' \\
+    http://localhost/api/mycelium/rpc -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"node_status\",\"params\":{}}' | tr -d '\\n'
+echo
+"
+
+/// Of the network between Heroes: 0400::/7.
+priv fn overlay_address(out: str) -> Option<str> {
+    let r = router.sub(std.json.Value.parse(line_value(out, "overlay") ?? "") ?? std.json.Value.Null, "result")
+    for k in ["node_address", "node_ip"] {
+        let a = std.text.trim(router.raw_text(r, k)).lower()
+        let first = a.split(":")[0].clone()
+        if a.contains(":") && (std.num.parse_u64_radix(first, 16) ?? 0) & 0xfe00 == 0x400 { return .Some(a) }
+    }
+    .None
+}
+priv fn platform_of(name: str) -> Option<str> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { line_value(capture(.Node(name.clone()), "$NODE_PRELUDE$PLATFORM", 60) ?? "", "platform") }
+
+/// The key a Hero prints on its log when its router is up.
+pub fn key_in_log(log: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in log.split("\n") {
+        let line = std.text.trim(l)
+        for mark in ["hero: ready ", "hero: router key "] { if line.starts_with(mark) { if router.hex_key(std.text.trim(line[mark.len()..line.len()]), 64) is .Some(k) { found = .Some(k) } } }
+    }
+    found
+}
+priv fn key_from_log(n: DeployNode) -> Option<str> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let (.Some(parent), .Some(c)) = (n.parent.clone(), n.container.clone()) else { fail NoAnswer { why: "not a container node" } }
+    if is_guest(n) { return guest_key(guest(parent, "guest_inspect", c.name)?) }
+    let logs = sal(parent, "container_logs", "{\"req\":{\"id\":${std.json.encode(c.name)},\"tail\":2000}}", 10)?
+    if key_in_log(router.raw_text(logs, "stdout")) is .Some(k) { return .Some(k) }
+    key_in_log(router.raw_text(logs, "stderr"))
+}
+
+/// The key of a node that did not join yet, and its platform when that came with it. `seen`: the key on its log.
+priv fn read_key(n: DeployNode, seen: Option<str>) -> (str, Option<str>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let token = if n.container is .Some(c) { (c.token ?? "").clone() } else { "" }
+    if n.parent is .Some(parent) && n.container is .Some(c) {
+        if seen is .Some(k) { if !is_guest(n) { ensure_made_here(parent, c.name, token)? }; return (k.clone(), .None) }
+        if is_guest(n) { return (guest_key(guest(parent, "guest_inspect", c.name)?) ?? fail NoAnswer { why: "the Hero in `${c.name}` printed no router key yet" }, .None) }
+        ensure_made_here(parent, c.name, token)?
+        let out = exec_in(parent, c.name, "$NODE_PRELUDE$PLATFORM$CONTAINER_KEY")?
+        let status = std.json.Value.parse(line_value(out, "status") ?? "") ?? std.json.Value.Null
+        let key = router.hex_key(router.raw_text(router.sub(status, "result"), "node_pubkey"), 64) ?? fail NoAnswer { why: "the router in `${c.name}` has no mycelium key yet" }
+        return (key, line_value(out, "platform"))
+    }
+    if seen is .Some(_) { fail NoAnswer { why: "only a container node prints its key on a log" } }
+    let .Some(s) = n.ssh.clone() else { fail NoAnswer { why: "no SSH and no parent: the node can only be reached through its router" } }
+    let out = capture(.Ssh(s), "$PRELUDE$PLATFORM$HOST_KEY", 60)?
+    (router.hex_key(line_value(out, "pubkey") ?? "", 64) ?? fail NoAnswer { why: "the node's router has no mycelium key yet" }, line_value(out, "platform"))
+}
+
+// This router as an admin of the node.
+
+priv fn grant_call(grant: Option<std.json.Value>, key: str) -> str {
+    if grant is .Some(g) { return "{\"data\":${with_admin(g)}}" }
+    "{\"data\":{\"subject\":\"$key\",\"admin\":true,\"access\":[],\"note\":\"$NOTE\"}}"
+}
+priv fn with_admin(g: std.json.Value) -> str { "{${std.text.join(["${std.json.encode(m.key)}:${m.node.encode()}" for m in router.members(g) if m.key != "admin"], ",")},\"admin\":true}" }
+priv fn name_call(key: str, name: str) -> str { "{\"data\":{\"pubkey\":\"$key\",\"name\":${std.json.encode(name)},\"note\":\"$NOTE\",\"ui_source_local\":true}}" }
+priv fn grant_in(rows: std.json.Value, key: str) -> Option<std.json.Value> { for g in router.elements(rows) { if router.raw_text(g, "subject").lower() == key { return .Some(g.clone()) } }; .None }
+
+/// Asks the router in a container, from inside it.
+priv fn inside(parent: str, container: str, method: str, params: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    let out = std.text.trim(exec_in(parent, container, "${NODE_PRELUDE}curl -sS --max-time 20 --unix-socket \"$$SOCKS/hero_router/rpc.sock\" -H 'content-type: application/json' http://localhost/api/remoting/rpc -d ${sq(call)}\n")?).clone()
+    let v = std.json.Value.parse(out) catch { _ => fail NoAnswer { why: "no JSON-RPC answer: $out" } }
+    if v.get_view("result") is .Some(r) { if !r.is_null() { return r.to_owned() } }
+    let why = router.raw_text(router.sub(v, "error"), "message")
+    fail NoAnswer { why: if why.is_empty() { "no result" } else { why } }
+}
+/// Makes this router an admin in a container it made.
+priv fn trust_inside(parent: str, container: str, token: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let (key, me) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
+    ensure_made_here(parent, container, token)?
+    if (try { inside(parent, container, "access_grant_set", grant_call(.None, key))? }) is .Err(first) {
+        let .Some(g) = grant_in(inside(parent, container, "access_grant_list_full", "{}")?, key) else { fail NoAnswer { why: first.why.clone() } }
+        if !router.is_yes(g, "admin") { let _ = inside(parent, container, "access_grant_set", grant_call(.Some(g), key))? }
+    }
+    for name in [me, "hero_${key[0..8]}"] { if (try { inside(parent, container, "remote_router_set", name_call(key, name))? }) is .Ok(_) { return () } }
+    note("admin in $container, but no remoting row there names this router")
+}
+/// The same through the network, for a node that knows us.
+priv fn trust_over(node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let (key, me) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
+    let rows = router.elements(node_call(node, router.CONTRACT, "remoting", "remote_router_list_full", "{}", 30)?)
+    let known = false
+    let taken = false
+    for r in rows { if router.raw_text(r, "pubkey").lower() == key { known = true }; if router.raw_text(r, "name") == me { taken = true } }
+    let grant = grant_in(node_call(node, router.CONTRACT, "remoting", "access_grant_list_full", "{}", 30)?, key)
+    let admin = if grant is .Some(g) { router.is_yes(g, "admin") } else { false }
+    if !admin { let _ = node_call(node, router.CONTRACT, "remoting", "access_grant_set", grant_call(grant, key), 30)? }
+    if !known { let _ = node_call(node, router.CONTRACT, "remoting", "remote_router_set", name_call(key, if taken { "hero_${key[0..8]}" } else { me }), 30)? }
+}
+
+/// Looks at a node: joins it when it can, and says how it is. `seen`: the key on its log.
+pub fn probe(given: DeployNode, seen: Option<str>) -> DeployNode needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let n = given.clone()
+    let known = try { if find_node(n.name)? is .Some(now) { keep_handed(mut n, now) }; hero_named(n.name)? } catch { rpcbin.Fault { text, .. } => { n.state_reason = .Some(text); return n } }
+    if is_handed(n) { n.state_reason = .Some(HANDED_REASON.clone()); return save(n) }
+    n.probed_at = .Some(rpcbin.Time { secs: router.now() })
+    let joined = known is .Some(_)
+    if known is .Some(r) { if n.pubkey is .None { n.pubkey = .Some(r.pubkey.clone()) } } else {
+        let (key, platform) = read_key(n, seen) catch { NoAnswer { why } => { mark_unreachable(mut n, "cannot read its router key: $why"); return save(n) } }
+        if n.platform is .None { n.platform = platform }
+        join(n.name, key) catch { NoAnswer { why } => { n.state_reason = .Some("cannot add its key to the remoting list: $why"); return save(n) } }
+        n.pubkey = .Some(key)
+    }
+    let was_ready = n.state == .Ready
+    let trusted = was_ready || n.container is .None
+    let prepared = false
+    if !was_ready && !is_guest(n) && !handed_now(n.name) {
+        if n.parent is .Some(parent) && n.container is .Some(c) { prepared = try { trust_inside(parent, c.name, c.token ?? "")?; true } catch { NoAnswer { why } => { note("${n.name}: this router is no admin in its container yet: $why"); false } } }
+    }
+    let until = clock() + if joined { 0 } else { 30000 }
+    let pause: i64 = 250
+    let why: Option<str> = .None
+    loop {
+        why = try { answers(n.name, if joined { 10 } else { 2 })?; Option<str>.None } catch { NoAnswer { why } => .Some(why) }
+        if why is .None || clock() >= until { break }
+        nap(pause)
+        pause = std.num.min(pause * 2, 2000)
+    }
+    if why is .Some(text) { mark_unreachable(mut n, "its router does not answer through this one: $text"); return save(n) }
+    if handed_now(n.name) { n.state_reason = .Some(HANDED_REASON.clone()); return save(n) }
+    if !was_ready && !prepared {
+        let landed = try { trust_over(n.name)?; true } catch { NoAnswer { why } => { note("${n.name}: its router does not hold our row: $why"); false } }
+        if !landed && !trusted { n.state_reason = .Some("it answers, but its router does not hold this router's grant and row yet"); return save(n) }
+    }
+    n.state = .Ready
+    n.state_reason = .None
+    if n.platform is .None { n.platform = platform_of(n.name) }
+    if !was_ready { let out = capture(.Node(n.name.clone()), "$NODE_PRELUDE$OVERLAY", 60) ?? ""; if !out.is_empty() { n.address = overlay_address(out) } }
+    save(n)
+}
+
+// Adding and making.
+
+priv fn no_word(x: Option<str>) -> Option<str> { let t = std.text.trim(x ?? "").clone(); if t.is_empty() { .None } else { .Some(t) } }
+priv fn ssh_params(s: NodeSsh) -> str { "\"host\":${std.json.encode(s.host)},\"port\":${std.json.encode(s.port)},\"user\":${std.json.encode(s.user)},\"ssh_key\":${std.json.encode(s.ssh_key)}" }
+pub fn ssh_call(method: str, params: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { node_call(LOCAL, "hero_proc", "ssh", method, params, 60) catch { NoAnswer { why } => fail internal(why) } }
+
+pub fn add(req: NodeAdd, guest: bool) -> NodeAddResult needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let name = check_name(req.name)?
+    if find_node(name)? is .Some(_) { fail conflict("a node named `$name` exists") }
+    let given: u64 = 0
+    for x in [req.ssh is .Some(_), req.remote is .Some(_), req.parent is .Some(_)] { if x { given += 1 } }
+    if given != 1 { fail store.refused("give exactly one of ssh, remote, or parent") }
+    let fresh_key = req.ssh_key_new ?? false
+    if req.ssh is .None && (req.ssh_key is .Some(_) || fresh_key) { fail store.refused("ssh_key and ssh_key_new go with ssh") }
+    let labels = (req.labels ?? Map.new()).clone()
+    let start = req.bootstrap ?? true
+    if req.remote is .Some(remote) {
+        if remote != name { fail store.refused("a remote is added under its own name: name `$remote`, not `$name`") }
+        let .Some(row) = hero_named(remote)? else { fail not_found("no remote named `$remote` in the remoting list") }
+        answers(remote, 10) catch { NoAnswer { why } => fail unreachable("$remote does not answer through this router: $why") }
+        return NodeAddResult { node: store.put<DeployNode>(DeployNode { name: name.clone(), kind: .Host, labels, state: .Ready, pubkey: .Some(row.pubkey.clone()), platform: platform_of(name) })? }
+    }
+    if req.parent is .Some(parent) {
+        if hero_named(name)? is .Some(r) { fail conflict("`$name` is already the name of ${router.remoting.short_key(r.pubkey)} in the remoting list; pick another name") }
+        if parent != LOCAL && node_named(parent)?.state != .Ready { fail store.refused("the parent `$parent` is not ready; bootstrap it first") }
+        let c = req.container ?? ContainerSpec {}
+        let box = NodeContainer { name: no_word(c.name) ?? "hero_$name", image: no_word(c.image), memory_mb: if (c.memory_mb ?? 0) > 0 { c.memory_mb } else { .None }, cpu: if (c.cpu ?? 0) > 0 { c.cpu } else { .None }, guest: if guest { .Some(true) } else { .None } }
+        let n = store.put<DeployNode>(DeployNode { name: name.clone(), kind: .Container, parent: .Some(parent.clone()), container: .Some(box), labels, state: .New })?
+        let run: Option<DeployRun> = if start { .Some(bootstrap([n], "bootstrap")?) } else { .None }
+        return NodeAddResult { node: node_named(name)?, run }
+    }
+    let s = parse_ssh(req.ssh ?? "")?
+    s.ssh_key = no_word(req.ssh_key)
+    let public: Option<str> = .None
+    if fresh_key {
+        let key_name = "deployer_$name"
+        let made = ssh_call("ssh_key_generate", "{\"req\":{\"name\":\"$key_name\",\"comment\":\"deployer@$name\"}}")?
+        public = .Some(router.raw_text(made, "public_key"))
+        s.ssh_key = .Some(key_name)
+    } else {
+        let seen = ssh_call("ssh_test", "{\"req\":{${ssh_params(s)}}}")?
+        if !router.is_yes(seen, "ok") { fail unreachable("SSH to ${ssh_text(s)} failed: ${router.raw_text(seen, "error")}") }
+    }
+    let n = store.put<DeployNode>(DeployNode { name: name.clone(), kind: .Host, ssh: .Some(s), labels, state: .New })?
+    let run: Option<DeployRun> = if start && !fresh_key { .Some(bootstrap([n], "bootstrap")?) } else { .None }
+    NodeAddResult { node: node_named(name)?, public_key: public, run }
+}
+
+pub fn update(req: NodeUpdate) -> DeployNode needs { sql.Db, store.Place, std.sys.Clock } fails { rpcbin.Fault } {
+    let was = node_named(req.name)?
+    let n = was.clone()
+    if req.ssh is .Some(s) {
+        if std.text.trim(s.host).is_empty() { fail store.refused("ssh needs a host") }
+        if n.kind == .Container { fail store.refused("a container node is reached through its parent, not over SSH") }
+        n.ssh = .Some(s.clone())
+    }
+    if req.labels is .Some(l) { n.labels = l.clone(); if !is_handed(n) { keep_handed(mut n, was) } }
+    store.put<DeployNode>(n)?
+}
+
+/// Makes Heroes of the nodes. Each container has a flow of its own; the others go in one run.
+pub fn bootstrap(nodes: Vec<DeployNode>, action: str) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    refuse_handed(nodes, action)?
+    let last: Option<DeployRun> = .None
+    let rest: Vec<DeployNode> = []
+    for n in nodes { if n.ssh is .None && n.parent is .Some(_) && n.container is .Some(_) && action != "repair" { last = .Some(make_container(n)?) } else { rest.push(n.clone()) } }
+    if rest.is_empty() { return last ?? fail store.refused("no node to bootstrap") }
+    let names = [n.name.clone() for n in rest]
+    let p = Plan { name: if rest.len() == 1 { node_run_name(names[0], action) } else { deploy_run_name(action, names).replace("deployer:deploy:", "deployer:") }, tags: ["deployer"] }
+    for n in rest { p.tags.push("node:${n.name}"); p.chain(chain_for(n, CHANNEL, action == "repair")?) }
+    let run = submit(p)?
+    if !run.already_running { for n in names { set_state(n, .Bootstrapping) }; hand_out_work(.WatchRun { run: run.run_name.clone(), nodes: names }, 250) }
+    run
+}
+
+/// The token of the container that a run makes, and whether it is a new one.
+priv fn token_for(n: DeployNode, parent: str, c: NodeContainer) -> (str, bool) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+    let token = (c.token ?? "").clone()
+    let there = if is_guest(n) {
+        let info = guest(parent, "guest_inspect", c.name) catch { NoAnswer { why } => fail NoAnswer { why: "cannot tell whether the guest `${c.name}` exists, so the bootstrap stops: $why" } }
+        if router.is_yes(info, "exists") && token.is_empty() { fail NoAnswer { why: "the guest `${c.name}` exists but this router holds no token for it; remove the node with purge (`deploy_node_remove {purge: true}`) and add it again" } }
+        false
+    } else {
+        let (is_there, on_it) = token_on(parent, c.name) catch { NoAnswer { why } => fail NoAnswer { why: "cannot tell whether the container `${c.name}` exists, so the bootstrap stops: $why" } }
+        is_there && !made_here(on_it, token)
+    }
+    if there { fail NoAnswer { why: "the container `${c.name}` exists but was not created by this router; remove the node with purge (`deploy_node_remove {purge: true}`) and add it again (`deploy_node_add`)" } }
+    if !token.is_empty() { return (token, false) }
+    (rpcbin.hex(router.random(16) catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }), true)
+}
+
+/// How a container on this machine reaches our mycelium node, without the public ones.
+priv fn bus_peer(parent: str) -> str needs { router.Node, router.Box, std.sys.Net, std.tasks.Tasks } {
+    if parent != LOCAL { return "" }
+    let port = router.mycelium.number(router.mycelium.node_config(), "tcp_listen_port")
+    if port == 0 { "" } else { "tcp://host.containers.internal:$port" }
+}
+priv fn builds_here(parent: str) -> str needs { router.Box, std.sys.Fs } {
+    let sockets = router.Box.sockets()
+    let view = "${sockets.strip_suffix("/sockets") ?? sockets}/install/builds"
+    if parent == LOCAL && (std.sys.Fs.exists(view) ?? false) { view } else { "" }
+}
+
+priv fn make_container(n: DeployNode) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let parent = (n.parent ?? LOCAL).clone()
+    let c = n.container ?? NodeContainer {}
+    if handed_now(parent) { fail handed_error(parent, "make containers on") }
+    let (key, _) = this_router()?
+    let (token, fresh) = token_for(n, parent, c) catch { NoAnswer { why } => { set_state(n.name, .Failed); fail store.refused("${n.name}: $why") } }
+    if fresh { let row = node_named(n.name)?; if row.container is .Some(x) { row.container = .Some(NodeContainer { token: .Some(token.clone()), ..x.clone() }) }; let _ = store.put<DeployNode>(row)? }
+    let turned = if label(n, POOL_LABEL) == POOL_NAME { "off" } else { autoupdate_of(n) }
+    let host = n.name.replace("_", "-").replace(".", "-")
+    if host.len() > 63 { host = host[0..63].clone() }
+    let same = "\"name\":${std.json.encode(c.name)},\"image\":${std.json.encode(image_or_usual(c.image))},\"hostname\":\"$host\",\"token\":\"$token\",\"bus_peer\":\"${bus_peer(parent)}\",\"memory_bytes\":${(c.memory_mb ?? 0) * 1048576},\"cpus\":${c.cpu ?? 0}"
+    let what = if is_guest(n) { "deployer_guest" } else { "deployer_container" }
+    let inputs = if is_guest(n) { "{$same,\"autoupdate\":${turned == "on"}}" } else { "{$same,\"owner\":\"$key\",\"autoupdate\":\"$turned\",\"builds\":${std.json.encode(builds_here(parent))}}" }
+    let run = try { let doc = flow_text(what)?; flow_start(if is_guest(n) { placed(doc, parent) } else { doc }, what, inputs, parent)? } catch { NoAnswer { why } => { set_state(n.name, .Failed); fail internal("${n.name}: $why") } }
+    let url = flow_url(run)
+    let _ = store.put<DeployNode>(DeployNode { last_run_sid: .Some(run.clone()), last_run_url: .Some(url.clone()), state: .Bootstrapping, ..node_named(n.name)? })?
+    note("started $what flow $run for ${n.name} on $parent")
+    hand_out_work(.WatchFlow { run: run.clone(), node: n.name.clone(), until: clock() + 4200000 }, 250)
+    DeployRun { url: .Some(url), run_name: node_run_name(n.name, "bootstrap"), flow_runs: [FlowRun { node: n.name.clone(), on: parent, run }] }
+}
+
+pub fn check_parent(given: str) -> ParentEngineInfo needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let parent = if std.text.trim(given).is_empty() { LOCAL.clone() } else { std.text.trim(given).clone() }
+    let v = sal(parent, "engine_info", "{\"target\":{}}", 10) catch {
+        NoAnswer { why } => {
+            let sal_ok = true
+            for mark in ["503", "404", "socket_absent", "unknown_service", "not found", "does not answer"] { if why.contains(mark) { sal_ok = false } }
+            return ParentEngineInfo { parent, sal_ok, error: .Some(why) }
+        },
+    }
+    ParentEngineInfo { parent, sal_ok: true, engine_ok: true, engine_kind: word_in(v, "kind"), engine_name: word_in(v, "name"), engine_version: word_in(v, "version"), containers: count_in(v, "containers"), running: count_in(v, "running") }
+}
+priv fn word_in(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { if x.as_str() is .Some(t) { return .Some(t.clone()) } }; .None }
+priv fn count_in(v: std.json.Value, key: str) -> Option<u32> { if v.get_view(key) is .Some(x) { if x.as_i64() is .Some(n) { return .Some(std.num.max(n, 0).to_u32()) } }; .None }
+
+// Stopping and removing.
+
+pub fn stop_node(name: str) -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let n = node_named(name)?
+    if !is_handed(n) { fail store.refused("$name was not handed to its owner: stop its services with deploy_stop, or remove it") }
+    if is_guest(n) { fail store.refused("$name is a guest container: its parent has no stop for it, remove it instead") }
+    let (.Some(parent), .Some(c)) = (n.parent.clone(), n.container.clone()) else { fail store.refused("$name is no container node: there is no container of it on this host to stop") }
+    if handed_now(parent) { fail handed_error(parent, "stop containers on") }
+    let said = sal(parent, "container_stop", "{\"req\":{\"id\":${std.json.encode(c.name)}}}", 90) catch { NoAnswer { why } => fail internal("$name: $why") }
+    let _ = n.labels.insert(STOPPED.clone(), "${clock()}")
+    n.state_reason = .Some("$HANDED_REASON; its container was stopped at ${time_text(router.now())}")
+    let _ = save(n)
+    said.as_bool() ?? true
+}
+
+/// The node goes from the list. With `purge` its container, or the Hero on its machine, goes too.
+pub fn remove(req: NodeRemove) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let n = node_named(req.name)?
+    let is_box = n.parent is .Some(_) && n.container is .Some(_)
+    if req.purge ?? false {
+        if is_handed(n) && !is_box { fail handed_error(n.name, "purge (remove its row without purge)") }
+        if n.parent is .Some(p) { if handed_now(p) { fail handed_error(p, "remove containers on") } }
+        if n.parent is .Some(parent) && n.container is .Some(c) { if !(c.token ?? "").is_empty() {
+            let keep = volume_stays(n, req.keep_volume)
+            let what = if is_guest(n) { "deployer_guest_purge" } else { "deployer_container_purge" }
+            let inputs = "{\"name\":${std.json.encode(c.name)},${if is_guest(n) { "\"volume\":${!keep}" } else { "\"keep_volume\":$keep" }}}"
+            try { let doc = flow_text(what)?; flow_wait(flow_start(if is_guest(n) { placed(doc, parent) } else { doc }, what, inputs, parent)?, 300)? } catch { NoAnswer { why } => fail internal("${n.name}: $why") }
+        } }
+        let jobs: Vec<Job> = []
+        if !is_box {
+            if n.ssh is .Some(s) { jobs = purge_jobs(n.name, s) } else if n.stack is .Some(st) {
+                let members = try { stack_of_name(st)?.0.members } catch { rpcbin.Fault { .. } => [] }
+                if !members.is_empty() { jobs = stop_jobs(n.name, members) }
+            }
+        }
+        if !jobs.is_empty() { let p = Plan { name: node_run_name(n.name, "remove"), tags: ["deployer", "node:${n.name}"] }; p.chain(jobs); let _ = submit(p)? }
+        if n.container is .Some(_) || n.ssh is .Some(_) { forget_hero(n.name) }
+    }
+    if !store.delete<DeployNode>(n.sid ?? "")? { fail not_found("node `${n.name}` was removed meanwhile") }
+}
+
+// The steps of the work behind the calls.
+
+/// One look at the run that bootstraps nodes.
+pub fn watch_run(run: str, nodes: Vec<str>) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(s) = run_state(run) else { return .Over }
+    if !is_over(s.state) { return .Again }
+    for name in nodes { if (find_node(name) ?? Option<DeployNode>.None) is .Some(n) { if n.state == .Bootstrapping { if s.state == "succeeded" { let _ = probe(n, .None) } else { set_state(name, .Failed) } } } }
+    .Over
+}
+pub fn watch_flow(run: str, node: str, until: i64) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let end: Result<Option<bool>, NoAnswer> = try { flow_end(run)? }
+    let why = match end {
+        .Ok(.Some(_)) => return .Next { work: .UntilReady { node: node.clone(), since: clock(), made: true }, after: 0 },
+        .Ok(.None) => if clock() < until { return .Again } else { "the run still goes after 70 minutes" },
+        .Err(e) => { if !e.why.starts_with("run ") && clock() < until { return .Again }; e.why.clone() },
+    }
+    note("$node: its container flow failed: $why")
+    if (find_node(node) ?? Option<DeployNode>.None) is .Some(n) { made_failed(n.parent ?? LOCAL, why) }
+    set_state(node, .Failed)
+    .Over
+}
+/// `made`: a node that does not join in time is unreachable; one that was only started again keeps what is said of it.
+pub fn until_ready(name: str, since: i64, made: bool) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(n) = (find_node(name) ?? Option<DeployNode>.None) else { return .Over }
+    let read: Result<Option<str>, NoAnswer> = try { key_from_log(n)? }
+    let quiet = read is .Ok(k) && k is .None && clock() - since < SILENT_MS
+    let now = if quiet { n } else { probe(n, if read is .Ok(k) { k.clone() } else { .None }) }
+    if now.state == .Ready { return .Over }
+    if clock() - since < JOIN_MS { return .Again }
+    if made { note("$name: the container runs but its Hero did not join in time"); set_state(name, .Unreachable) }
+    .Over
+}
+pub fn resume() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for n in all_nodes() catch { rpcbin.Fault { .. } => [] } {
+        if n.state != .Bootstrapping { continue }
+        let run = node_run_name(n.name, "bootstrap")
+        if n.kind == .Container && n.ssh is .None { hand_out_work(.UntilReady { node: n.name.clone(), since: clock(), made: true }, 0) } else if run_state(run) is .Some(_) { hand_out_work(.WatchRun { run, nodes: [n.name.clone()] }, 250) } else { let _ = probe(n, .None) }
+    }
+}
+
+/// Containers of ours that no node names any more. One without the key of its router is only known by its name, so
+/// only the router of the Hero itself takes those away.
+pub fn reap(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (own, _) = this_router() catch { rpcbin.Fault { .. } => return () }
+    let listed = sal(LOCAL, "container_list", "{\"req\":{\"all\":true}}", 30) catch { NoAnswer { .. } => return () }
+    for c in router.elements(listed) {
+        let name = box_name(c)
+        let labels = router.sub(c, "labels")
+        if name.is_empty() || router.raw_text(labels, "org.hero.deployer") != "node" { continue }
+        let whose = router.raw_text(labels, "org.hero.deployer.router")
+        let ours = if whose.is_empty() { router.Box.facts().name == router.CONTRACT && name.starts_with("hero_w_") } else { whose.lower() == own }
+        let token = router.raw_text(labels, TOKEN)
+        for n in all { if n.container is .Some(x) { if x.name == name || (!token.is_empty() && x.token == Option.Some(token.clone())) { ours = false } } }
+        if !ours || router.now() - made_at(c) < 900 { continue }
+        let gone = try { let _ = sal(LOCAL, "container_remove", "{\"req\":{\"id\":${std.json.encode(name)},\"force\":true,\"volumes\":true}}", 60)?; "removed" } catch { NoAnswer { why } => "not removed: $why" }
+        note("container $name, which no node names any more: $gone")
+    }
+}
+pub fn box_name(c: std.json.Value) -> str { let n = router.raw_text(c, "name"); if n.starts_with("/") { n[1..n.len()].clone() } else { n } }
+/// When a container was made. One that does not say is taken for new.
+priv fn made_at(c: std.json.Value) -> i64 needs { std.sys.Clock } {
+    if c.get_view("created") is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+        if v.as_str() is .Some(t) { if secs_of(t) is .Some(n) { return n } }
+    }
+    router.now()
+}
+
+/// Starts containers again that stopped by themselves, as after a restart of the machine.
+pub fn revive(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let listed: Map<str, Map<str, str>> = Map.new()
+    for n in all {
+        if !may_revive(n) { continue }
+        let (.Some(parent), .Some(c)) = (n.parent.clone(), n.container.clone()) else { continue }
+        let state = ""
+        if is_guest(n) {
+            let ready = false
+            for p in all { if p.name == parent && p.state == .Ready { ready = true } }
+            if !ready { continue }
+            let info = guest(parent, "guest_inspect", c.name) catch { NoAnswer { .. } => continue }
+            if !router.is_yes(info, "exists") || router.is_yes(info, "running") { continue }
+            state = router.raw_text(info, "state")
+        } else {
+            if !listed.contains(parent) {
+                let states: Map<str, str> = Map.new()
+                for x in router.elements(sal(parent, "container_list", "{\"req\":{\"all\":true}}", 30) catch { NoAnswer { .. } => std.json.Value.Null }) { let _ = states.insert(box_name(x), router.raw_text(x, "state")) }
+                let _ = listed.insert(parent.clone(), states)
+            }
+            state = ((listed.get(parent) ?? Map.new()).get(c.name) ?? "").clone()
+        }
+        if state != "exited" && state != "created" && state != "dead" { continue }
+        let at = time_text(router.now())
+        let only = only_start(n, all)
+        let told = try {
+            if is_guest(n) { let _ = guest(parent, "guest_start", c.name)? } else { let _ = sal(parent, "container_start", "{\"req\":{\"id\":${std.json.encode(c.name)}}}", 60)? }
+            if !only { hand_out_work(.UntilReady { node: n.name.clone(), since: clock(), made: false }, 1000) }
+            "its container had stopped ($state; the host restarted?) and was started again at $at"
+        } catch { NoAnswer { why } => "its container is $state and could not be started again ($at): $why" }
+        note("${n.name}: $told")
+        let _ = save(DeployNode { state: if only { n.state } else { .Unreachable }, state_reason: .Some(if only { "$HANDED_REASON; $told" } else { told }), ..n.clone() })
+    }
+}
+
+/// `2026-05-01 10:00:00 UTC`
+pub fn time_text(secs: i64) -> str { let t = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1000000000 }); "${t[0..10]} ${t[11..19]} UTC" }
+pub fn secs_of(text: str) -> Option<i64> { let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return .None }; .Some(t.ns / 1000000000) }
+
+test "times and keys" {
+    assert time_text(1767225600) == "2026-01-01 00:00:00 UTC" && secs_of("2026-01-01T02:00:00.5+02:00") == Option<i64>.Some(1767225600) && secs_of("2026-01-01T00:00:00Z") == Option<i64>.Some(1767225600) && secs_of("yesterday") is .None
+    assert time_text(951782400 + 86399) == "2000-02-29 23:59:59 UTC"
+    let k = "ab".repeat(32)
+    assert key_in_log("x\nhero: router key $k\nhero: ready nothing\n") == Option.Some(k) && key_in_log("hero: ready") is .None
+    assert made_here("abc", "abc") && !made_here("", "") && !made_here("abc", "abd")
+    assert overlay_address("overlay: {\"result\":{\"node_address\":\"x\",\"node_ip\":\"400:1::2\"}}") == Option.Some("400:1::2") && overlay_address("overlay: {\"result\":{\"node_ip\":\"2a01::1\"}}") is .None
+}
+
+test "this router stays an admin with what it had" {
+    let g = std.json.Value.parse("{\"subject\":\"k\",\"admin\":false,\"access\":[1]}")?
+    assert grant_call(.Some(g), "k") == "{\"data\":{\"access\":[1],\"subject\":\"k\",\"admin\":true}}"
+    let op = std.json.Value.parse("{\"state\":\"succeeded\",\"result_json\":\"{\\\"success\\\":true,\\\"stdout\\\":\\\"hi\\\"}\"}")?
+    assert over(op) && printed("c", op)? == "hi"
+}

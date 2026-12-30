@@ -216,7 +216,7 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
 }
 
 /// One request that a worker answers. `tcp`: it came through the port.
-pub layer Door(tcp: bool): http.WorkerHandler needs { router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Door(tcp: bool): http.WorkerHandler needs { router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let own_call = meta.route_id == OWN_RPC
         let node = if own_call { "local" } else { req.param(0) ?? "" }
@@ -247,7 +247,7 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.droppool.Depot, Nod
             if first != "local" {
                 let rest = asked.path[asked.path.split("/")[1].len() + 1..asked.path.len()].clone()
                 if is_us(first) { return visit(Asked { path: "/local$rest", query: here.query.clone(), lines: here.lines.clone() }, of, connection(meta)) }
-                if far_hero(first) is .Some(h) { return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta)) }
+                if far_hero(first) is .Some(h) { let used = router.deployer.enter(h.name); defer if used { router.deployer.leave(h.name) }; return visit_far(h, rest, if req.head.method == .Head { "HEAD" } else { "GET" }, here, connection(meta)) }
             }
             return visit(here, of, connection(meta))
         }
@@ -260,6 +260,8 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.droppool.Depot, Nod
         if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
         if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
         if node != "local" { if far_hero(node) is .Some(h) {
+            let used = router.deployer.enter(h.name)
+            defer if used { router.deployer.leave(h.name) }
             if meta.route_id == DEFINITIONS { return visit_far(h, asked.path[node.len() + 1..asked.path.len()].clone(), "GET", Asked { path: asked.path.clone(), query: asked.query.clone(), lines }, connection(meta)) }
             if meta.route_id > MCP { return http.Outcome.Reply(far_error(501, "`mcp` does not cross the bus: ask `${h.name}` itself")) }
             return http.Outcome.Reply(call_at(h, req.param(1) ?? "", domain, lines, req.body_bytes()))
@@ -295,8 +297,10 @@ pub layer Door(tcp: bool): http.WorkerHandler needs { router.droppool.Depot, Nod
 
 /// A request at the port of another Hero, whose address says its name by now.
 priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str) -> http.Outcome
-    needs { Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
+    let used = router.deployer.enter(h.name)
+    defer if used { router.deployer.leave(h.name) }
     let rest = a.path[h.name.len() + 1..a.path.len()].clone()
     let lines = counted_lines(true, false, a)
     if meta.route_id == RPC { return http.Outcome.Reply(call_at(h, req.param(1) ?? "", req.param(2) ?? "", lines, req.body_bytes())) }
