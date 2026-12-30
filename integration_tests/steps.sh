@@ -123,6 +123,10 @@ is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"t
 is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
 is "a client in Python" "$(call codegen python_client '{"req":{"service":"hero_proc","domain":"jobs"}}' | python3 -c 'import json,sys; compile(json.load(sys.stdin), "client", "exec"); print("\"it compiles\"")')" "a == 'it compiles'"
 is "no client of an unknown domain" "$(call codegen js_client '{"req":{"service":"hero_proc","domain":"test_nope"}}')" "a.startswith(\"error -32602: No OpenRPC spec for 'hero_proc' domain 'test_nope' (known domains: \")"
+for f in hflow jsflow pyflow; do
+    doc=$(call codegen "${f}_code" '{"req":{"service":"hero_proc","domain":"system"}}')
+    is "hero_reflex finds no fault in the $f with every call" "$("$BIN" call hero_reflex check check_document "{\"req\":{\"format\":\"$f\",\"content\":$doc,\"save\":false}}" 2>&1)" "a['valid'] and not a['diagnostics']"
+done
 # A service of this test alone, which only sleeps: the jobs of the service directory start and stop it.
 NAP=test_directory_nap
 hero_proc -q service add $NAP --description "test of blood_router: make -C integration_tests clean"

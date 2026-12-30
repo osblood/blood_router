@@ -28,16 +28,16 @@ pub layer CodegenApi.Live: CodegenApi needs { router.Box, std.sys.Net, std.sys.F
     fn python_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { interface_of(req.r#service, texts_of(req, move nobody(req))?, .Python)? }
     fn js_client(req: CodegenArgs) -> str fails { rpcbin.Fault } { client_of(req.r#service, texts_of(req, move nobody(req))?, .Js)? }
     fn js_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { interface_of(req.r#service, texts_of(req, move nobody(req))?, .Js)? }
-    fn hflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_interface")? }
-    fn hflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions")? }
-    fn hflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_instructions_naked")? }
-    fn hflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("hflow_code")? }
-    fn jsflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_interface")? }
-    fn jsflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_instructions")? }
-    fn jsflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_instructions_naked")? }
-    fn jsflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("jsflow_code")? }
-    fn pyflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_interface")? }
-    fn pyflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_instructions")? }
-    fn pyflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_instructions_naked")? }
-    fn pyflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { rpcbin.not_made("pyflow_code")? }
+    fn hflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Hflow, .Interface, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn hflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Hflow, .Guide, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn hflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Hflow, .Naked, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn hflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Hflow, .Code, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn jsflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Jsflow, .Interface, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn jsflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Jsflow, .Guide, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn jsflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Jsflow, .Naked, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn jsflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Jsflow, .Code, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn pyflow_interface(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Pyflow, .Interface, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn pyflow_instructions(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Pyflow, .Guide, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn pyflow_instructions_naked(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Pyflow, .Naked, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
+    fn pyflow_code(req: CodegenArgs) -> str fails { rpcbin.Fault } { flow_paper(.Pyflow, .Code, req.r#service, texts_of(req, store.refused("Service not found"))?)? }
 }

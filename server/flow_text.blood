@@ -1,0 +1,495 @@
+/// The fixed parts of the documents about flows: what each language is, and how to run one. `%name%` is filled in.
+namespace router.codegen
+
+/// hflow in short, up to the example of a call.
+pub const HFLOW_START: [str; 9] = [
+    "## hflow in short",
+    "",
+    "hflow is the flow language of hero_compiler (served by the hero_reflex service). One document is one **flow**: named steps that hero_compiler compiles, type-checks against every service's oschema, and runs as a graph — a step starts as soon as the steps it reads have finished. The full language (branches, joins, `each`, `loop`, error handlers, retries, text blocks) is described in the **`hflow` skill** in `hero_skills`. This section is what you need to call `%callee%`.",
+    "",
+    "```hflow",
+    "# What this flow does. A comment directly above an item is its description.",
+    "flow my_flow \"A short title\"",
+    "",
+    "input name: string          # an input; any bare name that is not a step is one too",
+]
+
+/// The example of a call.
+pub const HFLOW_CALL: [str; 5] = [
+    "",
+    "# A call step: service.domain.method(...), keyword arguments only.",
+    "%call%",
+    "",
+    "output %step%        # publish a step's value as an output of the flow",
+]
+
+/// What comes after the example.
+pub const HFLOW_REST: [str; 10] = [
+    "```",
+    "",
+    "- **Calls** always spell `%callee%%middle%.<method>` and take keyword arguments only. The step's value is the method's result; later steps use it by the step's name, which also orders them.",
+    "- **Argument values** are CEL expressions: `'text'`, `42`, `true`, `[1, 2]`, records `{name='x', limit=5}`, a step (`jobs`), a field of one (`job.sid`), an input (`name`), or text blocks `\"\"\"…{{expr}}…\"\"\"`.",
+    "- **Transforms** are steps whose right-hand side is any other expression: `failed = jobs.filter(j, j.status == 'failed')`, `n = size(failed)`, `label = n > 0 ? 'some' : 'none'`. Write `and`, `or`, `not`. The full CEL library is there: `math.sum(xs)`, `math.greatest(xs)`, `xs.sortBy(j, j.pid)`, `xs.slice(0, 5)`, `xs.distinct()`, `xs.last().orValue(d)`, `m[?'k'].orValue(0)`, `lists.range(n)`, `xs.transformList(i, x, …)`, `xs.reduce(acc, x, 0, acc + x)`, `cel.bind(v, e, body)`, `'%s: %.2f'.format([a, x])`, `timestamp('…') + duration('1h')` (hero_reflex's `docs/hero_reflex_specs/06_cel.md` lists it all). `int` and `double` never mix implicitly.",
+    "- **Helpers** are pure functions every expression can call: `fn failed_count(jobs: [Job]) -> int = jobs.filter(j, j.status == 'failed').size()`, then `n = failed_count(jobs)` (positional arguments; a helper sees only its parameters and the helpers above it).",
+    "- **Types are checked before anything runs.** Each argument must fit the parameter's type listed below. Conversions that cannot fail (int → string, `T` → `[T]`) are applied for you; anything else is an error with a suggested fix.",
+    "- **Inputs** may be declared (`input limit: int = 50  # why`) or just used; on save hero_reflex adds the inferred `input` lines. **Outputs**: `output name = expr`.",
+    "- **Modifiers** go on indented lines under a step: `timeout 10s`, `retry 3 backoff 1s`, `after other_step`, `when route.arm`.",
+    "- **Comments** are doc comments: `#` lines directly above an item. A comment followed by a blank line, or on a modifier line, is an error.",
+]
+
+/// jsflow in short, up to the example of a call.
+pub const JSFLOW_START: [str; 11] = [
+    "## jsflow in short",
+    "",
+    "jsflow is a hero_compiler **flow written as plain JavaScript**: one top-level `async function`. hero_reflex parses it — it is **never executed as JavaScript** — and lowers it, through an allowlist, onto the same flow hflow and pyflow describe. From there it is one thing: hero_reflex type-checks every call against every service's oschema, then runs the steps as a graph, a step starting as soon as what it waits for has finished. Files end in `.jsflow`; the language is specified in hero_reflex's repo, `docs/hero_reflex_specs/04_language/11_jsdag.md`. This section is what you need to call `%callee%`.",
+    "",
+    "```js",
+    "/**",
+    " * What this flow does: the text before the first tag is its description.",
+    " * @title A short title",
+    " * @param {string} name - an input; its type may be left out (it is inferred)",
+    " */",
+    "async function my_flow({ name }) {",
+]
+
+/// The example of a call.
+pub const JSFLOW_CALL: [str; 4] = [
+    "  // A call step. The comment directly above a statement is its description.",
+    "%call%",
+    "",
+    "  return { %step% };   // the flow's outputs",
+]
+
+/// What comes after the example.
+pub const JSFLOW_REST: [str; 89] = [
+    "}",
+    "```",
+    "",
+    "**The document**",
+    "",
+    "- Optional helper `function`s (see **Helpers**), then one `async function`: its name is the flow's name, its one destructured parameter lists the inputs (`{ service, limit = 50 }` — a default is a literal), and a final `return { … }` lists the outputs (`return { jobs, count: failed.length }`).",
+    "- The JSDoc block above it is the header: description, `@title`, `@folder ops/sync`, `@tags a, b`, and `@param {type} name - text` per input (`@param {int} [limit]` is optional).",
+    "- No `import` / `require`, no `eval`, `fetch`, globals, classes, `this`, `new` (except `new Set` in `[...new Set(xs)]`), `while` or `switch`; `for…of` only as a sequential for-each or inside a helper. The only effects are calls into the catalog and other flows, each authorised when it runs. A name that is not an input, a step, a service, a flow or a builtin is an error.",
+    "",
+    "**Calls**",
+    "",
+    "- `const x = await %callee%%middle%.<method>({ arg: value, … })` — one record of named arguments (`()` when there are none). The step is called `x`, and later steps use its value by that name. A bare `await …;` is a step too, named after the method.",
+    "- Argument values are expressions: `'text'`, `42`, `true`, `[1, 2]`, records `{ name: 'x', limit: 5 }`, an input (`name`), a step (`jobs`), a field of one (`job.sid`), a template literal (`` `job $${job.sid}` ``).",
+    "- `const r = await other_flow({ job: x })` runs another stored flow as one step.",
+    "",
+    "**Order and parallelism** — `await` keeps its JavaScript meaning: code written after an awaited call runs after it, even when it does not use its result. To run work in parallel, do what JavaScript does:",
+    "",
+    "```js",
+    "// both start at once; the next line waits for both",
+    "const [logs, stats] = await Promise.all([",
+    "  hero_proc.logs.log_tail({ filter: { service: name, limit: 100 } }),",
+    "  hero_proc.system.stats(),",
+    "]);",
+    "",
+    "const usage = hero_proc.jobs.service_stats({ name });    // start now (a promise)…",
+    "const counters = await hero_proc.system.system_job_stats();",
+    "const live = await usage;                                // …wait later; the step is `live`",
+    "```",
+    "",
+    "**Transforms** — any other `const` is a pure step, computed from its data: `const failed = jobs.filter(j => j.status === 'failed')`, `const n = failed.length`, `const label = n > 0 ? 'some' : 'none'`. Expressions are stored as CEL and most everyday JavaScript works:",
+    "",
+    "- operators: `=== !== == != < <= > >= && || ! ?: + - * / % **`, optional chaining and defaults `a?.b`, `m?.[k]`, `x ?? d`, `a.b !== undefined` (field present)",
+    "- lists: `.length`, `.filter .map .some .every .includes .reduce((acc, x) => …, init)`, `(x, i) =>` for the index, `.slice(a, b)`, `.at(0)` / `.at(-1)`, `.flat()`, `.toSorted()`, `.toReversed()`, `[...new Set(xs)]`, `Math.max(...xs)`, `Math.min(a, b)`, `Math.abs/ceil/floor/round/trunc/sign/sqrt/pow`",
+    "- maps: `Object.keys(m)`, `Object.values(m)`, `Object.entries(m).map(([k, v]) => …)`, `Object.fromEntries(xs.map(x => [key, val]))`, computed keys `{ [k]: v }`",
+    "- text: `.startsWith .endsWith .trim() .split() .join() .toLowerCase() .toUpperCase() .indexOf .lastIndexOf .slice .substring .charAt .replace .replaceAll`, `x.toFixed(2)`, `/re/.test(s)`, `String() Number() parseInt() parseFloat()`",
+    "- with CEL's names where JavaScript has no idiom: `math.sum(xs)`, `lists.range(n)`, `xs.sortBy(x => x.key)`, `xs.existsOne(x => p)`, `xs.count(v)`, `sets.contains(a, b)`, `cel.bind(v, e, body)`",
+    "- time: `timestamp('2026-10-10T12:00:00Z')`, `duration('1h30m')`; `t + d`, `t2 - t1` (a duration), comparisons; `t.getHours()`, `t.getDayOfWeek()`, `d.getMinutes()` (`getMonth()` is 0-based); time zones are offsets (`t.getHours('+02:00')`); there is no `Date.now()`, pass the time in as an input",
+    "",
+    "hero_reflex's `docs/hero_reflex_specs/06_cel.md` lists the whole library. Types follow the backend, not JavaScript: `int` and `number` are distinct (`Math.max(1, 2.5)` is refused), `int / int` divides whole, and `+` never converts (`` `$${n} jobs` `` or `String(n)`). `.at(-1)`, `a?.b` and `m?.[k]` may be absent: in a required argument add `?? default`. Refused: other spread, `typeof`, bit operators, regex flags, mutating methods (`.sort()`, `.reverse()`, `.push` outside a helper), assignments inside expressions.",
+    "",
+    "**For each item** — `const out = await Promise.all(items.map(item => body_flow({ job: item })))`: one run of the flow `body_flow` per item (`(item, index) =>` gives the index too); `@parallel 4` and `@mode collect` set how. One at a time, in order:",
+    "",
+    "```js",
+    "const rs = [];",
+    "for (const item of items) {",
+    "  rs.push(await body_flow({ job: item }));   // the step is `rs`; without a result list it is body_flow_each",
+    "}",
+    "```",
+    "",
+    "**Branches** — `route: if (c) none: { … } else some: { … }` is a branch step `route` with arms `none` / `some` (unlabelled: `branch`, arms `then` / `else`); every step inside an arm runs only on that arm. A `let x;` before it, assigned in several arms, is a join named `x`. An `if` without `else` and without a label guards every step inside it.",
+    "",
+    "**Errors** — `try { x = await …; } catch (e) { why = e.message; }`: the `try` holds exactly one step; the steps in `catch` run only when it failed, and must use `e`.",
+    "",
+    "**Loops** — `let s = { … }; do { s = await body_flow(s); } while (cond);` with `@max N` on the `let` (required); besides the for-each above, there is no other loop.",
+    "",
+    "**Helpers** — a top-level plain `function` (not `async`) is a pure helper, callable from every expression of the flow (`const n = failed_cost(jobs, 100)`). It sees only its parameters and the helpers above it; `@param {T}` per parameter and `@returns {T}` are required. Its body may use `const`, `if … return`, and a `for…of` loop that updates one `let` accumulator; it is stored as one CEL expression:",
+    "",
+    "```js",
+    "/**",
+    " * Total cost of the failed jobs, capped.",
+    " * @param {Job[]} jobs",
+    " * @param {int} limit",
+    " * @returns {int}",
+    " */",
+    "function failed_cost(jobs, limit) {",
+    "  let total = 0;",
+    "  for (const j of jobs) {",
+    "    if (j.status === 'failed') total += j.cost;",
+    "  }",
+    "  if (total > limit) return limit;",
+    "  return total;",
+    "}",
+    "```",
+    "",
+    "**Modifiers** — JSDoc tags in the comment directly above a statement, several per line allowed:",
+    "",
+    "```js",
+    "/**",
+    " * fetch the job, and poll until it finished",
+    " * @expect job.status === 'succeeded'",
+    " * @retry 20 every 250ms",
+    " * @timeout 10s",
+    " */",
+    "const job = await hero_proc.jobs.job_get({ sid });",
+    "```",
+    "",
+    "`@timeout 10s`, `@retry 3 backoff 1s max 30s`, `@expect <expr>`, `@guard <expr>`, `@after a, b`, `@when route.arm`, `@label \"…\"`, `@node n`, `@max 50`, `@parallel 4`, `@mode collect`, `@delay 5s`, `@type {T}`, `@validate {T}`. **Every comment line that starts with `@` is a tag**, so a line of prose never does.",
+    "",
+    "**Types** are checked before anything runs: each argument must fit the parameter's type listed below. Conversions that cannot fail (int → string, `T` → `T[]`) are applied for you; anything else is an error with a suggested fix. In JSDoc a type is written `string`, `int`, `number`, `boolean`, `Job[]`, `?Job`, `Record<string, Job>`, or by its full name `%callee%%middle%.Job`; `u32`, `u64` and `i32` are integer ranges.",
+]
+
+/// pyflow in short, up to the example of a call.
+pub const PYFLOW_START: [str; 13] = [
+    "## pyflow in short",
+    "",
+    "pyflow is a hero_compiler **flow written as plain Python**: one top-level `async def`. hero_reflex parses it — it is **never executed as Python** — and lowers it, through an allowlist, onto the same flow hflow and jsflow describe. From there it is one thing: hero_reflex type-checks every call against every service's oschema, then runs the steps as a graph, a step starting as soon as what it waits for has finished. Files end in `.pyflow`; the language is specified in hero_reflex's repo, `docs/hero_reflex_specs/04_language/13_pydag.md`. This section is what you need to call `%callee%`.",
+    "",
+    "```python",
+    "async def my_flow(name: str):",
+    "    \"\"\"What this flow does: the docstring is the header.",
+    "",
+    "    Args:",
+    "        name: an input; its annotation may be left out (the type is inferred)",
+    "",
+    "    @title A short title",
+    "    \"\"\"",
+]
+
+/// The example of a call.
+pub const PYFLOW_CALL: [str; 4] = [
+    "    # A call step. The comment directly above a statement is its description.",
+    "%call%",
+    "",
+    "    return {\"%step%\": %step%}  # the flow's outputs",
+]
+
+/// What comes after the example.
+pub const PYFLOW_REST: [str; 146] = [
+    "```",
+    "",
+    "**The document**",
+    "",
+    "- Optional `import asyncio` / `import re` / `import math` / `import functools` lines, then pure helper `def`s (see **Helpers**), then one `async def`: its name is the flow's name, its parameters are the inputs (`service: str, limit: int = 50` — a default is a literal; `= None` makes an input optional), and a final `return {\"name\": value, …}` lists the outputs, with string keys.",
+    "- The docstring is the header: description, a Google-style `Args:` section (`name: text` or `name (type): text`), then tags `@title …`, `@folder ops/sync`, `@tags a, b`, `@on_failure continue`, `@limits parallel 8, timeout 10m`.",
+    "- No other imports, no `lambda` (except as a `sorted` key or in `functools.reduce`), walrus, tuples, sets as values, bit operators, `open` / `eval` / `exec` / `print`, no `while` but the one `while True` form; `for` only as a sequential for-each or inside a helper. The only effects are calls into the catalog and other flows, each authorised when it runs. A name that is not an input, a step, a service, a flow or a builtin is an error.",
+    "",
+    "**Calls**",
+    "",
+    "- `x = await %callee%%middle%.<method>(arg=value, …)` — keyword arguments only. The step is called `x`, and later steps use its value by that name. A bare `await …` is a step too, named after the method.",
+    "- A name that is a Python keyword: an argument is written `**{\"from\": x}`; a method (or domain) takes a trailing underscore — `await hero_db.kvs.import_(…)` calls the method `import`.",
+    "- Argument values are expressions: `\"text\"`, `42`, `True`, `None`, `[1, 2]`, dicts `{\"name\": \"x\", \"limit\": 5}`, an input (`name`), a step (`jobs`), a field of one (`job.sid`, or `job[\"from\"]` for a keyword), an f-string (`f\"job {job.sid}\"`).",
+    "- `r = await other_flow(job=x)` runs another stored flow as one step.",
+    "",
+    "**Order and parallelism** — `await` keeps its meaning: code written after an awaited call runs after it, even when it does not use its result. To run work in parallel, do what asyncio does:",
+    "",
+    "```python",
+    "# both start at once; the next line waits for both",
+    "logs, stats = await asyncio.gather(",
+    "    hero_proc.logs.log_tail(filter={\"service\": name, \"limit\": 100}),",
+    "    hero_proc.system.stats(),",
+    ")",
+    "",
+    "usage = asyncio.create_task(hero_proc.jobs.service_stats(name=name))  # start now…",
+    "counters = await hero_proc.system.system_job_stats()",
+    "live = await usage                                                    # …wait later",
+    "```",
+    "",
+    "A call that is neither awaited nor wrapped in `asyncio.create_task` is refused: a Python coroutine only runs when awaited.",
+    "",
+    "**Transforms** — any other assignment is a pure step, computed from its data: `failed = [j for j in jobs if j.status == \"failed\"]`, `n = len(failed)`, `label = \"some\" if n > 0 else \"none\"`. Expressions are stored as CEL and most everyday Python works:",
+    "",
+    "- operators: `== != < <= > >=` (chains `a < b < c`), `and or not`, `x if c else y`, `+ - * / % // **`, `in` / `not in` (lists, dicts, text), `is None` / `is not None`",
+    "- builtins: `len str int float abs round sum min max sorted reversed range enumerate`, `list(set(xs))` (dedupe), `hasattr(a, \"f\")`, `getattr(a, \"f\", default)`; `import math` gives `math.floor ceil trunc sqrt pow`",
+    "- collections: `xs[0]`, `xs[-1]`, slices `xs[a:b]` / `xs[::-1]`, comprehensions `[f(x) for x in xs if p]`, `[f(i, x) for i, x in enumerate(xs)]`, `[e for k, v in d.items()]`, dict comprehensions `{k: e for k, v in d.items()}` / `{x.name: x for x in xs}`, `any(…)` / `all(…)`, `sum(x.n for x in xs)`, `max(x.n for x in xs)`, `sorted(xs, key=lambda x: x.n, reverse=True)`, `d.get(\"k\", default)`, `d.keys()` / `d.values()`, `xs.count(v)`, `functools.reduce(lambda acc, x: acc + x.n, xs, 0)`",
+    "- text: f-strings with specs `f\"{x:.2f} {n:d} {n:x}\"`, `.startswith .endswith .strip() .split(t) .lower() .upper() .find(t) .rfind(t) .replace(a, b) .count(t)`, `sep.join(xs)`, `re.search(r, s)`, `s[0]`, `s[a:b]`",
+    "- time: `timestamp(\"2026-10-10T12:00:00Z\")`, `duration(\"1h30m\")`; `t + d`, `t2 - t1` (a duration), comparisons; `t.getHours()`, `t.getDayOfWeek()`, `t.getFullYear()`, `d.getMinutes()` (CEL getters; `getMonth()` is 0-based); time zones are offsets (`t.getHours(\"+02:00\")`); there is no `now()`, pass the time in as an input",
+    "- any CEL function in its CEL spelling also works: `xs.flatten()`, `xs.first()`, `x.orValue(d)`, `sets.contains(a, b)`, `cel.bind(v, e, body)`, `'%s: %d'.format([a, b])` — hero_reflex's `docs/hero_reflex_specs/06_cel.md` lists them all",
+    "",
+    "Types follow the backend, not Python: `int` and `float` are distinct (`max(1, 2.5)` and `x ** 2` with a float `x` are refused, write `x ** 2.0`), `int / int` divides whole, `+` never converts (`f\"{n} jobs\"` or `str(n)`), conditions must be `bool`. `xs[-1]` and `d.get(k)` may be absent: in a required argument give a default (`d.get(k, 0)`) or test `len(xs) > 0` first. A slice past the end is an error, not shorter. Refused: bit operators, tuples, sets as values, `round(x, n)`, format specs with width (`:>10`), `range` with a step.",
+    "",
+    "**For each item** — `out = await asyncio.gather(*(body_flow(job=item) for item in items))`: one run of the flow `body_flow` per item, in parallel (`for index, item in enumerate(items)` gives the index too); `@parallel 4` and `@mode collect` set how. One at a time, in order: `out = [await body_flow(job=item) for item in items]`, or, when nothing reads the results,",
+    "",
+    "```python",
+    "for item in items:",
+    "    await body_flow(job=item)   # the step is called body_flow_each",
+    "```",
+    "",
+    "**Branches** — `if / elif / else` is a branch step: name it with `# @branch route` above the `if` and its arms with a trailing `# @arm none` on each header (default `choice`, arms `then`, `elif1`, …, `else`); every step inside an arm runs only on that arm. A name assigned in several arms is a join (`x: T` on its own line before the `if` gives its type). An `if` without `else` and without `@branch` guards every step inside it.",
+    "",
+    "**Errors** — `try: x = await …` then `except Exception as e: why = e.message`: the `try` holds exactly one step; the steps in `except` run only when it failed, and must use `e`.",
+    "",
+    "**Loops** — `s = {\"round\": 0, \"job\": start}` with `# @max N` above it (required), immediately followed by `while True:` whose body is `s = await body_flow(**s)` then `if <until>: break`.",
+    "",
+    "**Helpers** — a top-level `def` without `await` is a pure helper, callable from every expression of the flow (`n = failed_count(jobs)`). It sees only its parameters and the helpers above it; parameter and result types are required. Its body may bind names, return early, and fold over a list with a `for` loop that updates one accumulator; it is stored as one CEL expression:",
+    "",
+    "```python",
+    "def failed_cost(jobs: list[Job], limit: int) -> int:",
+    "    \"\"\"Total cost of the failed jobs, capped.\"\"\"",
+    "    total = 0",
+    "    for j in jobs:",
+    "        if j.status == \"failed\":",
+    "            total += j.cost",
+    "    if total > limit:",
+    "        return limit",
+    "    return total",
+    "```",
+    "",
+    "**Modifiers** — tags in the `#` comment lines directly above a statement:",
+    "",
+    "```python",
+    "# fetch the job, and poll until it finished",
+    "# @expect job.status == \"succeeded\"",
+    "# @retry 20 every 250ms",
+    "# @timeout 10s",
+    "job = await hero_proc.jobs.job_get(sid=sid)",
+    "```",
+    "",
+    "`@timeout 10s`, `@retry 3 backoff 1s max 30s`, `@expect <expr>`, `@guard <expr>`, `@after a, b`, `@when route.arm`, `@label \"…\"`, `@node n`, `@max 50`, `@parallel 4`, `@mode collect`, `@delay 5s`, `@type T`, `@validate T`. **Every comment line that starts with `@` is a tag**, so a line of prose never does.",
+    "",
+    "**Types** are checked before anything runs: each argument must fit the parameter's type listed below. Conversions that cannot fail (int → str, `T` → `list[T]`) are applied for you; anything else is an error with a suggested fix. A type is written as a Python annotation — `str`, `int`, `float`, `bool`, `list[Job]`, `dict[str, Job]`, `Job | None`, `Literal[\"a\", \"b\"]`, `Any` — and a named type by its full name `%callee%%middle%.Job` (a step's type usually as an annotation: `failed: list[Job] = …`); `u32`, `u64` and `i32` are integer ranges.",
+    "",
+    "### Rules the checker enforces",
+    "",
+    "hero_reflex checks every value against the exact oschema type before anything runs. These rules prevent the most common first-draft errors, each with a form that passes:",
+    "",
+    "**1. Ids and counts that go into a service are `u64` / `u32`, not `int`.** An input annotated `int` cannot be passed where a method wants `u64` or `u32` (`CONSTRAINT_WIDER`). Annotate the input with the integer range type the method takes:",
+    "",
+    "```python",
+    "async def task_deps(task_id: u64, limit: u32 = 20):",
+    "    \"\"\"Delete a task node and list the remaining tasks.\"\"\"",
+    "    removed = await hero_db.graphdb.graph_node_del(req={\"node_id\": task_id})",
+    "    left = await hero_db.graphdb.graph_node_find(req={\"node_type\": \"task\", \"limit\": limit})",
+    "    return {\"removed\": removed, \"left\": left}",
+    "```",
+    "",
+    "**2. Narrow optional or wider result fields with `# @validate T` before using them.** A result field that may be absent (`NotRequired` or `T | None`), or has a wider type than the next call wants, must be extracted into its own step with `# @validate <type>` above it (`OPTIONAL_VALUE`, `CONSTRAINT_WIDER`):",
+    "",
+    "```python",
+    "async def new_task(title: str):",
+    "    \"\"\"Create a task node, then set its state using the id it got.\"\"\"",
+    "    added = await hero_db.graphdb.graph_node_add(req={\"node_type\": \"task\", \"properties\": [{\"key\": \"title\", \"value\": title}]})",
+    "    # @validate u64",
+    "    task_id = added.node_id",
+    "    ok = await hero_db.graphdb.graph_node_set(req={\"node_id\": task_id, \"key\": \"state\", \"value\": \"open\"})",
+    "    return {\"task_id\": task_id, \"ok\": ok}",
+    "```",
+    "",
+    "The same applies to lists: put `# @validate list[u64]` above `ids = found.node_ids`.",
+    "",
+    "**3. Guard every list index, even inside a branch that checked the length.** Write `first = ids[0] if len(ids) > 0 else 0` (with `# @validate u64` above it when the next call wants `u64`).",
+    "",
+    "**4. A branch assigns one name in every arm and never returns inside an arm.** Declare the joined name first (`outcome: Any`), label the branch and its arms, produce the same kind of value in every arm (two call results are fine; a call result in one arm and a plain string in another is refused), and return once at the end:",
+    "",
+    "```python",
+    "async def close_task(title: str):",
+    "    \"\"\"Close the first task with this title, or open a new one when there is none.\"\"\"",
+    "    found = await hero_db.graphdb.graph_node_find(req={\"node_type\": \"task\", \"prop_key\": \"title\", \"prop_op\": \"eq\", \"prop_value\": title})",
+    "    # @validate list[u64]",
+    "    ids = found.node_ids",
+    "    outcome: Any",
+    "    # @branch route",
+    "    if len(ids) > 0:  # @arm found",
+    "        # @validate u64",
+    "        first = ids[0] if len(ids) > 0 else 0",
+    "        outcome = await hero_db.graphdb.graph_node_set(req={\"node_id\": first, \"key\": \"state\", \"value\": \"closed\"})",
+    "    else:  # @arm missing",
+    "        outcome = await hero_db.graphdb.graph_node_add(req={\"node_type\": \"task\", \"properties\": [{\"key\": \"title\", \"value\": title}]})",
+    "    return {\"outcome\": outcome}",
+    "```",
+    "",
+    "**5. \"Repeat until\" is one step with `# @retry N` and `# @expect cond`, not a loop.** A `while True` loop needs a separate stored body flow, which one document cannot define. Retry the call until its result meets the condition:",
+    "",
+    "```python",
+    "async def wait_for_ready(job: str):",
+    "    \"\"\"Poll a job's hash until its state field is ready, at most 20 tries, 1s apart.\"\"\"",
+    "    # @expect state == \"ready\"",
+    "    # @retry 20 every 1s",
+    "    state = await hero_db.kvs.redis_hget(req={\"key\": job, \"field\": \"state\"})",
+    "    return {\"state\": state}",
+    "```",
+    "",
+    "**6. No for-each over a list in one document.** `asyncio.gather(*(body_flow(...) for x in xs))` needs a separate stored body flow, which one document cannot define. Return the list itself (ids, names), or build a list with a comprehension from data you already have (`failed_sids = [j.sid for j in jobs if j.status == \"failed\"]`), instead of calling a method once per item.",
+    "",
+    "**7. Reserved input and step names.** Input and step names match `[a-z][a-z0-9_]*` and must not be reserved: avoid `in`, `err`, `item`, `index`, `input`, `output`, `branch`, `join`, `loop`, `flow`, `dag`, `each`, `validate`, `until`, `asyncio`, `re`, and Python keywords. Use names like `index_name` or `item_id` instead.",
+]
+
+/// How a flow is checked, kept and run.
+pub const RUN_IT: [str; 36] = [
+    "## Run it with hero_reflex",
+    "",
+    "hero_compiler, served by the hero_reflex service, stores, checks and runs flows. Reach it through hero_router (`http://localhost:9988` on this machine), JSON-RPC 2.0 over HTTP `POST` to `/local/hero_reflex/api/<domain>/rpc`, with named parameters. A %lang% document (`.%ending%`) goes in as `\"format\": \"%lang%\"`; hero_reflex lowers it onto the same flow every language shares, so checking, running and the UI work the same whatever it was written in.",
+    "",
+    "| Step | Domain | Method | Params | Gives |",
+    "|---|---|---|---|---|",
+    "| check a draft (nothing saved) | `check` | `check_document` | `{\"req\": {\"format\": \"%lang%\", \"content\": \"<doc>\", \"save\": false}}` | `valid`, `diagnostics` (`code`, `step`, `message`, `suggestion`) |",
+    "| save it | `define` | `flow_import` | `{\"req\": {\"format\": \"%lang%\", \"content\": \"<doc>\", \"overwrite\": true, \"note\": \"\"}}` | `flow_sid`, `revision`, `errors` |",
+    "| check + start | `run` | `run_flow` | `{\"req\": {\"flow_sid\": \"<sid>\", \"inputs\": \"{\\\"name\\\": \\\"x\\\"}\", \"label\": \"\"}}` | `started`, `run_sid`, `errors` |",
+    "| status + outputs | `run` | `run_get` | `{\"sid\": \"<run_sid>\"}` | `status`, `counts`, `failed_step`, `error`, `outputs.preview` |",
+    "| follow step by step | `run` | `run_events` | `{\"req\": {\"run_sid\": \"<run_sid>\", \"after_seq\": 0, \"limit\": 200, \"step_id\": \"\", \"kinds\": []}}` | `events`, `next_seq` (pass back as `after_seq`), `done` |",
+    "| one step in full | `run` | `run_step` | see the `run` domain | the step's args, result and error |",
+    "| a full payload | `run` | `run_payload` | `{\"req\": {\"run_sid\": \"<run_sid>\", \"ref\": \"<outputs.ref>\", \"offset\": 0, \"limit\": 0}}` | `data` (JSON text), `eof` |",
+    "| the document back | `define` | `flow_export` | `{\"req\": {\"flow_sid\": \"<flow_sid>\", \"revision\": 0, \"format\": \"%lang%\", \"canonical\": false}}` | the document text; any language works: `hflow`, `jsflow`, `pyflow`, `tomlflow`, `json` |",
+    "",
+    "A run's `status` is `queued`, `running`, `succeeded`, `failed`, `cancelling`, `cancelled` or `unknown`; stop following when `run_events` says `done`. A failed run names the step in `failed_step` and the reason in `error` (`class`, `message`).",
+    "",
+    "```bash",
+    "R=http://localhost:9988/local/hero_reflex/api",
+    "rpc() { curl -s -H 'content-type: application/json' \"$$R/$$1/rpc\" -d \"$$2\"; echo; }",
+    "",
+    "# check, then save my_flow.%ending% (python3 only JSON-encodes the file)",
+    "req() { python3 -c 'import json,sys; print(json.dumps({\"jsonrpc\":\"2.0\",\"id\":1,\"method\":sys.argv[1],\"params\":{\"req\":{\"format\":\"%lang%\",\"content\":open(sys.argv[2]).read(),**json.loads(sys.argv[3])}}}))' \"$$@\"; }",
+    "rpc check \"$$(req check_document my_flow.%ending% '{\"save\":false}')\"",
+    "# → {\"result\":{\"valid\":true,\"diagnostics\":[], …}}",
+    "rpc define \"$$(req flow_import my_flow.%ending% '{\"overwrite\":true,\"note\":\"\"}')\"",
+    "# → {\"result\":{\"flow_sid\":\"0007\",\"errors\":[],\"revision\":1}}",
+    "",
+    "rpc run '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"run_flow\",\"params\":{\"req\":{\"flow_sid\":\"0007\",\"inputs\":\"{\\\"name\\\":\\\"x\\\"}\",\"label\":\"\"}}}'",
+    "# → {\"result\":{\"started\":true,\"run_sid\":\"0001\", …}}",
+    "",
+    "rpc run '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"run_get\",\"params\":{\"sid\":\"0001\"}}'",
+    "# → {\"result\":{\"status\":\"succeeded\",\"outputs\":{\"preview\":\"{…}\", …}, …}}",
+    "```",
+    "",
+    "To watch it instead, open hero_reflex's UI at `http://localhost:9988/local/hero_reflex/ui/`: the flow on a canvas, its runs, and each step's state, arguments and result as the run progresses.",
+]
+
+/// What stands above the calls of the reference flow.
+pub const HFLOW_HEAD: [str; 4] = [
+    "#",
+    "# Each step calls one method with every REQUIRED argument set to a placeholder",
+    "# of the right type ('' / 0 / false / [] / a record of its required fields).",
+    "# Optional arguments are listed in the step's comment: add them as name=value.",
+]
+
+/// The same, when the remarks had to be cut.
+pub const HFLOW_BRIEF: [str; 3] = [
+    "# This domain is large: each step comment is cut to its first sentence and",
+    "# the argument types, so the document stays within the 256 KiB hero_reflex",
+    "# reads. The guide has every description in full.",
+]
+
+/// The last lines above the calls.
+pub const HFLOW_TAIL: [str; 8] = [
+    "# The document checks against the catalog, but it is a reference, not a",
+    "# workflow to run as is: copy the steps you need into your own flow.",
+    "#",
+    "# Interface: %files%/interface.hflow",
+    "# Guide:     %files%/instructions.md",
+    "# Language:  the hflow skill (hero_skills)",
+    "flow %flow% \"%prefix%: every method, one step each\"",
+    "tags reference",
+]
+
+/// What stands above the calls of the reference flow.
+pub const JSFLOW_HEAD: [str; 4] = [
+    "//",
+    "// Each step calls one method with every REQUIRED argument set to a placeholder",
+    "// of the right type ('' / 0 / false / [] / a record of its required fields).",
+    "// Optional arguments are listed in the step's comment: add them as name: value.",
+]
+
+/// The same, when the remarks had to be cut.
+pub const JSFLOW_BRIEF: [str; 3] = [
+    "// This domain is large: each step comment is cut to its first sentence and",
+    "// the argument types, so the document stays within the 256 KiB hero_reflex",
+    "// reads. The guide has every description in full.",
+]
+
+/// The last lines above the calls.
+pub const JSFLOW_TAIL: [str; 14] = [
+    "// The steps are awaited one after another, so each waits for the one before;",
+    "// in your own flow, start independent calls together with Promise.all.",
+    "// The document checks against the catalog, but it is a reference, not a",
+    "// workflow to run as is: copy the steps you need into your own flow.",
+    "//",
+    "// Interface: %files%/interface.d.ts",
+    "// Guide:     %files%/instructions.md",
+    "",
+    "/**",
+    " * %prefix%: every method, one step each.",
+    " * @title %prefix%: every method, one step each",
+    " * @tags reference",
+    " */",
+    "async function %flow%() {",
+]
+
+/// What stands above the calls of the reference flow.
+pub const PYFLOW_HEAD: [str; 4] = [
+    "#",
+    "# Each step calls one method with every REQUIRED argument set to a placeholder",
+    "# of the right type (\"\" / 0 / False / [] / a dict of its required fields).",
+    "# Optional arguments are listed in the step's comment: add them as name=value.",
+]
+
+/// The same, when the remarks had to be cut.
+pub const PYFLOW_BRIEF: [str; 3] = [
+    "# This domain is large: each step comment is cut to its first sentence and",
+    "# the argument types, so the document stays within the 256 KiB hero_reflex",
+    "# reads. The guide has every description in full.",
+]
+
+/// The last lines above the calls.
+pub const PYFLOW_TAIL: [str; 15] = [
+    "# The steps are awaited one after another, so each waits for the one before;",
+    "# in your own flow, start independent calls together with asyncio.gather.",
+    "# The document checks against the catalog, but it is a reference, not a",
+    "# workflow to run as is: copy the steps you need into your own flow.",
+    "#",
+    "# Interface: %files%/interface.pyi",
+    "# Guide:     %files%/instructions.md",
+    "",
+    "",
+    "async def %flow%():",
+    "    \"\"\"%prefix%: every method, one step each.",
+    "",
+    "    @title %prefix%: every method, one step each",
+    "    @tags reference",
+    "    \"\"\"",
+]
+
+/// Above the declarations for jsflow.
+pub const JSFLOW_TYPES: [str; 6] = [
+    "// jsflow interface — TypeScript declarations of what a jsflow document can call.",
+    "// Not a document: each declaration says what",
+    "//     const x = await <service>.<domain>.<method>({ arg: value, … });",
+    "// takes and what the step's value is. A flow keeps int and number apart",
+    "// (int / int divides whole); the integer ranges below are ints.",
+    "type int = number;",
+]
+
+/// Above the declarations for pyflow.
+pub const PYFLOW_TYPES: [str; 6] = [
+    "# pyflow interface — a Python stub of what a pyflow document can call.",
+    "# Not a document: each declaration says what",
+    "#     x = await <service>.<domain>.<method>(arg=value, …)",
+    "# takes and what the step's value is. A flow keeps int and float apart",
+    "# (int / int divides whole); the integer ranges below are ints.",
+    "from typing import Any, Literal, NotRequired, TypedDict",
+]
+
+/// Words that cannot be the name of a step in hflow.
+pub const HFLOW_WORDS: [str; 26] = ["flow", "dag", "as", "input", "output", "fn", "branch", "join", "each", "validate", "loop", "else", "until", "and", "or", "not", "true", "false", "null", "True", "False", "None", "in", "err", "item", "index"]
+
+/// Words that cannot be the name of a step in jsflow.
+pub const JSFLOW_WORDS: [str; 54] = ["arguments", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield", "json", "yaml", "sh", "text"]
+
+/// Words that cannot be the name of a step in pyflow.
+pub const PYFLOW_WORDS: [str; 15] = ["len", "str", "int", "float", "bool", "hasattr", "text", "any", "all", "enumerate", "asyncio", "re", "match", "case", "type"]
+
+/// The words of Python that no name can be.
+pub const PY_KEYWORDS: [str; 35] = ["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"]

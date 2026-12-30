@@ -1,0 +1,670 @@
+/// The documents about flows for a service: its interface, a guide with and without the general parts, and a flow with every call.
+namespace router.codegen
+
+@derive(Copy, std.Eq) pub enum Paper { Interface, Guide, Naked, Code }
+
+/// hero_reflex reads no document larger than this.
+priv const MOST_PAPER: u64 = 262144
+priv const REMARK_WIDTH: u64 = 80
+priv const CALL_WIDTH: u64 = 88
+priv const MOST_SAID: u64 = 300
+priv const MOST_FIELD_SAID: u64 = 120
+
+priv fn paper_name(p: Paper, f: Flow) -> str {
+    match p {
+        .Guide => "instructions.md",
+        .Naked => "instructions_naked.md",
+        .Interface => match f { .Hflow => "interface.hflow", .Jsflow => "interface.d.ts", .Pyflow => "interface.pyi" },
+        .Code => "code.${f.name()}",
+    }
+}
+
+// What a domain has, with its types already written in the language.
+
+priv struct Arg { priv name: str, priv of: str, priv must: bool, priv default: Option<str>, priv text: str }
+priv struct Call { priv name: str, priv step: str, priv text: str, priv uses: Vec<str>, priv not_for: Vec<str>, priv args: Vec<Arg>, priv gives: str, priv silent: bool, priv gives_text: str, priv fill: Vec<str>, priv kind: str, priv line: str }
+priv struct Kind { priv name: str, priv text: str, priv body: str, priv fields: Vec<Arg>, priv choices: Vec<str>, priv record: bool, priv helper: bool, priv filter: bool }
+priv struct Book {
+    priv flow: Flow, priv owner: str, priv name: str, priv prefix: str, priv version: str, priv mark: str, priv text: str, priv uses: Vec<str>,
+    priv calls: Vec<Call>, priv kinds: Vec<Kind>, priv numbers: Vec<str>, priv files: str, priv width: u64,
+}
+
+/// What each record has in the same way is said once.
+priv fn is_common(kind: str) -> bool { kind is "get" | "set" | "delete" | "exists" | "list" | "list_full" | "find" | "page" | "page_full" }
+
+priv fn py_part(x: str) -> str { if is_word_of(x, PY_KEYWORDS) { "${x}_" } else { x.clone() } }
+
+/// A name for a flow or a step.
+priv fn step_name(x: str) -> str {
+    let out = ""
+    for c in x.lower().chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else { out.push("_") } }
+    let b = std.bytes.of_str(out)
+    if b.is_empty() || b[0] < 97 || b[0] > 122 { "m_$out" } else { out }
+}
+
+priv fn free_step(f: Flow, name: str, owner: str, mut used: Set<str>) -> str {
+    let id = step_name(name)
+    let own = match f { .Hflow => false, .Jsflow => is_word_of(id, JSFLOW_WORDS), .Pyflow => is_word_of(id, PYFLOW_WORDS) || is_word_of(id, PY_KEYWORDS) }
+    if own || is_word_of(id, HFLOW_WORDS) || id == owner { id.push("_step") }
+    let base = id.clone()
+    let n: u64 = 2
+    while !used.insert(id.clone()) { id = "${base}_$n"; n += 1 }
+    id
+}
+
+priv fn intents(s: std.json.Value, key: str) -> Vec<str> { [std.text.trim(t).clone() for t in router.texts(router.sub(router.sub(s, "x-hero-intent"), key)) if !std.text.trim(t).is_empty()] }
+
+/// Every type a schema refers to, in the order of the text.
+priv fn refs_in(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Object { .. } => {
+            if named_type(v) is .Some(n) { out.push(n) }
+            for m in router.members(v) { if m.key != "$$ref" { refs_in(m.node, mut out) } }
+        },
+        .List { .. } => for x in router.elements(v) { refs_in(x, mut out) },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+    }
+}
+
+/// The types that these schemas need, each once, one inside another after it.
+priv fn needed(roots: Vec<std.json.Value>, schemas: std.json.Value) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let todo: Vec<std.json.Value> = []
+    for i in 0..roots.len() { todo.push(roots[roots.len() - 1 - i].clone()) }
+    while todo.try_pop() is .Some(s) {
+        let names: Vec<str> = []
+        refs_in(s, mut names)
+        for n in names { if schemas.get_view(n) is .Some(body) { if seen.insert(n.clone()) { out.push(n.clone()); todo.push(body.to_owned()) } } }
+    }
+    out
+}
+
+priv fn arg_of(name: str, s: std.json.Value, depth: i64, must: bool, text: str, f: Flow) -> Arg { Arg { name: name.clone(), of: type_of(s, depth, f), must, default: default_of(s, f), text: std.text.trim(text).clone() } }
+
+priv fn book_of(f: Flow, owner: str, d: DomainText, alone: bool) -> Book fails { rpcbin.Fault } {
+    let doc = std.json.Value.parse(d.text) catch { std.json.Bad { .. } => fail store.refused(if alone { "Invalid JSON" } else { "Invalid JSON for domain '${d.name}'" }) }
+    let methods = router.sub(doc, "methods")
+    if !methods.is_array() { fail store.refused("No methods array in OpenRPC spec") }
+    let schemas = router.sub(router.sub(doc, "components"), "schemas")
+    let info = router.sub(doc, "info")
+    let version = router.sub(info, "version").as_str() ?? "0.0.0"
+    let b = Book {
+        flow: f, owner: owner.clone(), name: d.name.clone(), prefix: "$owner.${d.name}", version, mark: mark_of([d.clone()]), text: router.said_of(info), uses: intents(info, "purposes"),
+        calls: [], kinds: [], numbers: [], files: "/local/$owner/${f.name()}/${d.name}", width: 0,
+    }
+    let used: Set<str> = Set.new()
+    let numbers: Set<str> = Set.new()
+    let filters: Set<str> = Set.new()
+    let roots: Vec<std.json.Value> = []
+    let told: Vec<std.json.Value> = []
+    for m in router.elements(methods) {
+        let .Some(name) = router.sub(m, "name").as_str() else { continue }
+        let kind = router.raw_text(m, "x-crud-kind")
+        let common = is_common(kind)
+        let args: Vec<Arg> = []
+        let fill: Vec<str> = []
+        for p in router.elements(router.sub(m, "params")) {
+            let s = router.sub(p, "schema")
+            if !common || kind == "set" { told.push(s.clone()) }
+            if kind == "find" { if named_type(s) is .Some(n) { let _ = filters.insert(n) } }
+            numbers_in(s, 0, mut numbers)
+            let own = router.sub(p, "name").as_str() ?? "arg"
+            let must = router.is_yes(p, "required")
+            args.push(arg_of(own, s, 0, must, router.raw_text(p, "description"), f))
+            if must { fill.push(given(own, example_of(s, own, schemas, [], f), f)) }
+            roots.push(s)
+        }
+        let result = router.sub(m, "result")
+        let s = router.sub(result, "schema")
+        if !common || kind == "get" { told.push(s.clone()) }
+        let silent = s.is_null()
+        if !silent { numbers_in(s, 0, mut numbers) }
+        let c = Call {
+            step: free_step(f, name, owner, mut used), text: router.method_text(m), uses: intents(m, "purposes"), not_for: intents(m, "not_for"), args,
+            gives: if !silent { type_of(s, 0, f) } else if f == .Pyflow { "None" } else { "void" }, silent, gives_text: router.clean_text(result, "description"), fill, kind, line: "", name,
+        }
+        if !silent { roots.push(s) }
+        c.line = b.line_of(c)
+        b.width = std.num.max(b.width, wide(c.line))
+        b.calls.push(c)
+    }
+    b.width = std.num.min(b.width, 100)
+    let known: Set<str> = Set.new()
+    for n in needed(told, schemas) { let _ = known.insert(n.clone()) }
+    for n in needed(roots, schemas) {
+        let s = router.sub(schemas, n)
+        numbers_in(s, 0, mut numbers)
+        let must = router.texts(router.sub(s, "required"))
+        b.kinds.push(Kind {
+            text: router.clean_text(s, "description"), body: form_of(s, 0, f), choices: choices_of(s), record: is_record(s), helper: !known.contains(n), filter: filters.contains(n), name: n.clone(),
+            fields: [arg_of(p.key, p.node, 1, is_word_of(p.key, must), router.raw_text(p.node, "description"), f) for p in router.members(router.sub(s, "properties"))],
+        })
+    }
+    b.numbers = [n.clone() for n in numbers.items_view()]
+    b
+}
+
+/// An argument with its value.
+priv fn given(name: str, value: str, f: Flow) -> str {
+    match f {
+        .Hflow => "$name=$value",
+        .Jsflow => "${key_in(name, f)}: $value",
+        .Pyflow => if is_py_name(name) { "$name=$value" } else { "**{${text_in(name, f)}: $value}" },
+    }
+}
+
+/// How a method is written in a call.
+priv fn Book.callee(b: Book, method: str) -> str { if b.flow == .Pyflow { "${py_part(b.owner)}.${py_part(b.name)}.${py_part(method)}" } else { "${b.prefix}.$method" } }
+
+/// A method as it is declared.
+priv fn Book.line_of(b: Book, c: Call) -> str {
+    match b.flow {
+        .Hflow => {
+            let all = ["${a.name}${if a.must { "" } else { "?" }}: ${a.of}${if a.default is .Some(d) { " = $d" } else { "" }}" for a in c.args]
+            "${b.prefix}.${c.name}(${std.text.join(all, ", ")})${if c.silent { "" } else { " -> ${c.gives}" }}"
+        },
+        .Jsflow => {
+            let all = ["${key_in(a.name, b.flow)}${if a.must { "" } else { "?" }}: ${a.of}${if a.default is .Some(d) { " /* = ${d.replace("*/", "*\\/")} */" } else { "" }}" for a in c.args]
+            let must = false
+            for a in c.args { if a.must { must = true } }
+            "${key_in(c.name, b.flow)}(${if all.is_empty() { "" } else { "args${if must { "" } else { "?" }}: { ${std.text.join(all, "; ")} }" }}): Promise<${c.gives}>;"
+        },
+        .Pyflow => {
+            let all: Vec<str> = if c.args.is_empty() { [] } else { ["*"] }
+            for a in c.args {
+                let name = if is_py_name(a.name) { a.name.clone() } else { "${a.name}_" }
+                all.push(if a.default is .Some(d) { "$name: ${a.of} = $d" } else if a.must { "$name: ${a.of}" } else { "$name: ${maybe_py(a.of)} = None" })
+            }
+            "async def ${py_part(c.name)}(${std.text.join(all, ", ")}) -> ${c.gives}: ..."
+        },
+    }
+}
+
+/// A method as a step, with a value for each argument that must be there.
+priv fn Book.step_of(b: Book, c: Call, indent: str) -> str {
+    let to = b.callee(c.name)
+    let each = fn_lines(c.fill, "$indent${if b.flow == .Jsflow { "  " } else { "    " }}")
+    match b.flow {
+        .Hflow => if c.fill.is_empty() { "$indent${c.step} = $to()" } else { "$indent${c.step} = $to(\n$each$indent)" },
+        .Jsflow => {
+            let head = "${indent}const ${c.step} = await $to("
+            if c.fill.is_empty() { return "$head);" }
+            let one = "$head{ ${std.text.join(c.fill, ", ")} });"
+            if wide(one) <= CALL_WIDTH { one } else { "$head{\n$each$indent});" }
+        },
+        .Pyflow => {
+            let head = "$indent${c.step} = await $to("
+            let one = "$head${std.text.join(c.fill, ", ")})"
+            if c.fill.is_empty() || wide(one) <= CALL_WIDTH { one } else { "$head\n$each$indent)" }
+        },
+    }
+}
+
+priv fn fn_lines(all: Vec<str>, indent: str) -> str { std.text.join(["$indent$a,\n" for a in all], "") }
+
+// Texts.
+
+priv fn cut_to(x: str, most: u64) -> str {
+    if wide(x) <= most { return x.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in x.chars() { if n + 1 < most { out.push_char(c) }; n += 1 }
+    "${end_trimmed(out)}…"
+}
+
+priv fn end_trimmed(x: str) -> str {
+    let b = std.bytes.of_str(x)
+    let n = b.len()
+    while n > 0 && (b[n - 1] == 32 || (b[n - 1] >= 9 && b[n - 1] <= 13)) { n -= 1 }
+    x[0..n].clone()
+}
+
+priv fn first_sentence(x: str) -> str {
+    let flat = router.one_line(x)
+    cut_to(if flat.contains(". ") { flat[0..(flat.find(". ") ?? 0) + 1].clone() } else { flat }, MOST_SAID)
+}
+
+priv fn cell(x: str) -> str { router.one_line(x).replace("|", "\\|") }
+
+/// How far a line is in.
+priv fn depth_of(x: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(x) { if b != 32 && b != 9 { return n }; n += 1 }; n }
+
+/// A line in pieces of this width; the next pieces are `hang` in. In JavaScript and Python no piece starts with a tag.
+priv fn pieces(line: str, width: u64, hang: u64, tags: bool) -> Vec<str> {
+    if wide(line) <= width { return [line.clone()] }
+    let out: Vec<str> = []
+    let now = line[0..depth_of(line)].clone()
+    let n = wide(now)
+    let has = false
+    for w in line.split(" ") {
+        if w.is_empty() { continue }
+        let size = wide(w)
+        if has && n + 1 + size > width && !(tags && w.starts_with("@")) {
+            out.push(now.clone())
+            now = " ".repeat(hang)
+            n = hang
+            has = false
+        }
+        if has { now.push(" "); n += 1 }
+        now.push(w)
+        n += size
+        has = true
+    }
+    if has { out.push(now) }
+    out
+}
+
+/// A text as a remark.
+priv fn remark(f: Flow, text: str, indent: str) -> str {
+    let out: Vec<str> = []
+    let tags = f != .Hflow
+    let sign = f.remark()
+    for raw in router.lines_of(text) {
+        let line = end_trimmed(raw)
+        if line.is_empty() { out.push("$indent$sign"); continue }
+        let lead = depth_of(line)
+        let rest = line[lead..line.len()].clone()
+        if tags && rest.starts_with("@") {
+            let end = rest.find(" ") ?? rest.len()
+            line = "${line[0..lead]}`${rest[0..end]}`${rest[end..rest.len()]}"
+        }
+        let hang = if rest.starts_with("- ") { lead + 2 } else if lead > 0 { lead + 4 } else { 0 }
+        for p in pieces(line, std.num.max(REMARK_WIDTH - indent.len() - sign.len() - 1, 20), hang, tags) { out.push("$indent$sign $p") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The number that a text says after these words.
+priv fn number_after(text: str, words: str) -> Option<str> {
+    if !text.contains(words) { return .None }
+    let at = (text.find(words) ?? 0) + words.len()
+    let digits = ""
+    for b in std.bytes.of_str(text)[at..] { if b < 48 || b > 57 { break }; digits.push("${b - 48}") }
+    if digits.is_empty() { .None } else { .Some(digits) }
+}
+
+/// The fields a search can filter on, when its text names them.
+priv fn filter_fields(text: str) -> Option<str> {
+    let flat = router.one_line(text)
+    let words = "`@index` field ("
+    if !flat.contains(words) { return .None }
+    let at = (flat.find(words) ?? 0) + words.len()
+    let rest = flat[at..flat.len()].clone()
+    let list = std.text.trim(rest[0..rest.find(")") ?? 0]).clone()
+    if list.is_empty() { .None } else { .Some(list) }
+}
+
+// The interface.
+
+priv fn Book.declared(b: Book, c: Call) -> str {
+    let said = if c.kind == "find" { if filter_fields(c.text) is .Some(l) { "filters on these `@index` fields only: $l" } else { "" } } else if is_common(c.kind) { "" } else { cut_to(router.one_line(c.text), MOST_SAID) }
+    if said.is_empty() { return c.line.clone() }
+    let n = wide(c.line)
+    "${c.line}${" ".repeat(if n < b.width { b.width - n } else { 0 })}  ${b.flow.remark()} $said"
+}
+
+/// The text of the first method of this kind. None: there is none.
+priv fn Book.common(b: Book, kind: str) -> Option<str> { for c in b.calls { if c.kind == kind { return .Some(c.text.clone()) } }; .None }
+
+/// What every record of the domain has in the same way.
+priv fn Book.common_text(b: Book, indent: str) -> str {
+    let records = [c.gives.clone() for c in b.calls if c.kind == "get" && !c.silent]
+    if records.is_empty() { return "" }
+    let has = fn_has(b)
+    let lines: Vec<str> = ["Generated CRUD, the same for every record X (${std.text.join(records, ", ")}); written bare below:"]
+    lines.push("  X_get(sid) -> X${if has.contains("exists") { " · X_exists(sid) -> bool" } else { "" }}${if has.contains("delete") { " · X_delete(sid) -> bool" } else { "" }}")
+    if has.contains("set") { lines.push("  X_set(data: X) -> sid: the only write (upsert): no sid creates the row and mints one, a server-issued sid updates it") }
+    if has.contains("list") || has.contains("list_full") { lines.push("  X_list() -> [sid] · X_list_full() -> [X]: every row, unbounded; on a large collection use X_find or X_page") }
+    if b.common("find") is .Some(t) {
+        let cap = if number_after(t, "more than ") is .Some(n) { "; more than $n matches is refused (-32602, `too_many_matches`), narrow the filter" } else { "" }
+        lines.push("  X_find(params?: XFindParams) -> [sid]: rows matching every filter given, each field optional$cap")
+    }
+    if has.contains("page") || has.contains("page_full") {
+        let ids = number_after(b.common("page") ?? "", "ceiling of ")
+        let rows = number_after(b.common("page_full") ?? "", "ceiling of ")
+        let one = (ids ?? (rows ?? "")).clone()
+        let limits = if ids is .Some(a) && rows is .Some(z) { "; `limit` omitted = the ceiling ($a sids / $z rows), above it is refused (-32602)" } else if one.is_empty() { "" } else { "; `limit` omitted = the ceiling ($one), above it is refused (-32602)" }
+        lines.push("  X_page(req?: XPageReq) -> SidPage · X_page_full(req?: XPageReq) -> XPageResult: one window (`filter`, `limit`, `offset`, `order`)$limits")
+        lines.push("    walk with `next_offset` until it is absent; a short page is not the end")
+    }
+    std.text.join(["$indent${b.flow.remark()} $l\n" for l in lines], "")
+}
+
+priv fn fn_has(b: Book) -> Set<str> { let out: Set<str> = Set.new(); for c in b.calls { let _ = out.insert(c.kind.clone()) }; out }
+
+/// A type as it is declared.
+priv fn Book.kind_line(b: Book, k: Kind) -> str {
+    let f = b.flow
+    let out = if filter_form(k, f) is .Some(x) { x } else {
+        match f {
+            .Hflow => "${k.name} = ${k.body}",
+            .Jsflow => "type ${k.name} = ${k.body};",
+            .Pyflow => if k.record {
+                let all = ["${text_in(a.name, f)}: ${if a.must { a.of.clone() } else { "NotRequired[${a.of}]" }}" for a in k.fields]
+                "${k.name} = TypedDict(${text_in(k.name, f)}, {${std.text.join(all, ", ")}})"
+            } else { "${k.name} = ${k.body}" },
+        }
+    }
+    let said = first_sentence(k.text)
+    if said.is_empty() { out } else { "$out  ${f.remark()} $said" }
+}
+
+/// The filter of a search: its fields together when they have the same type.
+priv fn filter_form(k: Kind, f: Flow) -> Option<str> {
+    if !k.filter || f == .Pyflow || !k.record || k.fields.len() < 2 { return .None }
+    let forms: Vec<str> = []
+    for a in k.fields { if a.must { return .None }; if !is_word_of(a.of, forms) { forms.push(a.of.clone()) } }
+    if f == .Hflow {
+        let each = ["$t: ${std.text.join([a.name.clone() for a in k.fields if a.of == t], ", ")}" for t in forms]
+        return .Some("${k.name} = {<field>?: <filter>}, every field optional; the filter per field: ${std.text.join(each, " · ")}")
+    }
+    let each = ["Partial<Record<${std.text.join([text_in(a.name, f) for a in k.fields if a.of == t], " | ")}, $t>>" for t in forms]
+    .Some("type ${k.name} = ${std.text.join(each, " & ")};")
+}
+
+priv fn put_kinds(b: Book, indent: str, fields: bool, mut out: std.bytes.Bytes) {
+    let sign = b.flow.remark()
+    if b.kinds.is_empty() { return }
+    put(mut out, "")
+    put(mut out, "$indent$sign ── types ──")
+    for k in b.kinds {
+        put(mut out, "$indent${b.kind_line(k)}")
+        if !fields || k.helper { continue }
+        for a in k.fields { let said = cut_to(first_sentence(a.text), MOST_FIELD_SAID); if !said.is_empty() { put(mut out, "$indent$sign   ${a.name}: $said") } }
+    }
+}
+
+priv fn put_interface(b: Book, fields: bool, mut out: std.bytes.Bytes) {
+    let f = b.flow
+    let said = router.one_line(b.text)
+    let at = match f { .Pyflow => "    ", .Hflow | .Jsflow => "" }
+    let sign = "$at${f.remark()}"
+    put(mut out, "$sign ${b.prefix} — ${f.name()} interface, ${b.calls.len()} methods")
+    if !said.is_empty() { put(mut out, if f == .Hflow { "# $said" } else { remark(f, said, at) }) }
+    put(mut out, "$sign spec v${b.version} · hash ${b.mark}")
+    put(mut out, sign)
+    match f {
+        .Hflow => {
+            put(mut out, "# Call a method as one step of an hflow document, keyword arguments only:")
+            put(mut out, "#     name = ${b.prefix}.<method>(arg=value, …)")
+            put(mut out, "# `arg?:` optional · `= v` default · `-> T` the step's result type.")
+            put(mut out, "# Guide: ${b.files}/instructions.md · language: the hflow skill.")
+            put(mut out, "")
+            put(mut out, "# ── methods ──")
+            out.push_str(b.common_text(""))
+            for c in b.calls { put(mut out, b.declared(c)) }
+            put_kinds(b, "", fields, mut out)
+        },
+        .Jsflow => {
+            put(mut out, "// Call a method as one step, one record of named arguments (none: `()`):")
+            put(mut out, "//     const name = await ${b.prefix}.<method>({ arg: value, … });")
+            put(mut out, "// `arg?:` optional · `/* = v */` default · `Promise<T>`: the step's value is a T.")
+            put(mut out, "// In JSDoc (`@param`, `@type`, `@validate`) a type here is `${b.prefix}.<Type>`.")
+            put(mut out, "// Guide: ${b.files}/instructions.md")
+            put(mut out, "declare namespace ${b.prefix} {")
+            put(mut out, "  // ── methods ──")
+            out.push_str(b.common_text("  "))
+            put(mut out, "  interface Methods {")
+            for c in b.calls { put(mut out, "    ${b.declared(c)}") }
+            put(mut out, "  }")
+            put_kinds(b, "  ", fields, mut out)
+            put(mut out, "}")
+        },
+        .Pyflow => {
+            put(mut out, "    # Call a method as one step, keyword arguments only:")
+            put(mut out, "    #     name = await ${b.callee("<method>")}(arg=value, …)")
+            put(mut out, "    # `= None` optional · `= v` default · `-> T` the step's value is a T.")
+            put(mut out, "    # In an annotation (an input, `@type`, `@validate`) a type here is")
+            put(mut out, "    # `${b.prefix}.<Type>`.")
+            put(mut out, "    # Guide: ${b.files}/instructions.md")
+            put(mut out, "    class ${py_part(b.name)}:")
+            put(mut out, "        # ── methods ──")
+            out.push_str(b.common_text("        "))
+            for c in b.calls { put(mut out, "        ${b.declared(c)}") }
+            put_kinds(b, "        ", fields, mut out)
+        },
+    }
+}
+
+priv fn interface_text(all: Vec<Book>, fields: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let f = all[0].flow
+    let numbers: Set<str> = Set.new()
+    for b in all { for n in b.numbers { let _ = numbers.insert(n.clone()) } }
+    let names = [n.clone() for n in numbers.items_view()]
+    names.sort_by() { a, z => std.text.cmp(a, z) }
+    match f {
+        .Hflow => {},
+        .Jsflow => { put_all(mut out, JSFLOW_TYPES, []); for n in names { put(mut out, "type $n = int;") }; put(mut out, "") },
+        .Pyflow => { put_all(mut out, PYFLOW_TYPES, []); put(mut out, ""); for n in names { put(mut out, "$n = int") }; put(mut out, ""); put(mut out, "class ${py_part(all[0].owner)}:") },
+    }
+    let first = true
+    for b in all { if !first && f != .Jsflow { put(mut out, "") }; put_interface(b, fields, mut out); first = false }
+    squeezed(out)
+}
+
+// The flow with every call.
+
+priv fn Book.step_text(b: Book, c: Call, indent: str, short: bool) -> str {
+    let out = "${b.prefix}.${c.name}"
+    let said = if short { first_sentence(c.text) } else { c.text.clone() }
+    if !said.is_empty() { out.push(" — $said") }
+    out.push("\n\n")
+    if c.args.is_empty() { out.push("Arguments: none\n") } else {
+        out.push("Arguments:\n")
+        let heads = ["${a.name}${if a.must { "" } else { "?" }}: ${a.of}" for a in c.args]
+        let width: u64 = 0
+        for h in heads { width = std.num.max(width, wide(h)) }
+        width = std.num.min(width, 48)
+        for i in 0..heads.len() {
+            let a = c.args[i].clone()
+            let n = wide(heads[i])
+            let text = if short { "" } else { router.one_line(a.text) }
+            out.push("  ${heads[i]}${" ".repeat(if n < width { width - n } else { 0 })}  (${if a.must { "required" } else { "optional" }}${if a.default is .Some(d) { ", default $d" } else { "" }})${if text.is_empty() { "" } else { " $text" }}\n")
+        }
+    }
+    out.push("Returns: ${c.gives}")
+    if !c.gives_text.is_empty() && !short { out.push(" — ${router.one_line(c.gives_text)}") }
+    out.push("\n")
+    if !short {
+        if !c.uses.is_empty() { out.push("Use it to:\n"); for p in c.uses { out.push("  - $p\n") } }
+        if !c.not_for.is_empty() { out.push("Not for:\n"); for p in c.not_for { out.push("  - $p\n") } }
+    }
+    remark(b.flow, end_trimmed(out), indent)
+}
+
+priv fn code_text(b: Book, short: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let f = b.flow
+    let sign = f.remark()
+    let fill: Vec<(str, str)> = [("prefix", b.prefix.clone()), ("files", b.files.clone()), ("flow", step_name("${b.owner}_${b.name}_reference"))]
+    put(mut out, "$sign ${b.prefix} — reference document: every method of the domain as one call step.")
+    if !b.text.is_empty() { put(mut out, sign); put(mut out, remark(f, b.text, "")) }
+    match f { .Hflow => put_all(mut out, HFLOW_HEAD, fill), .Jsflow => put_all(mut out, JSFLOW_HEAD, fill), .Pyflow => put_all(mut out, PYFLOW_HEAD, fill) }
+    if short { match f { .Hflow => put_all(mut out, HFLOW_BRIEF, fill), .Jsflow => put_all(mut out, JSFLOW_BRIEF, fill), .Pyflow => put_all(mut out, PYFLOW_BRIEF, fill) } }
+    match f { .Hflow => { put_all(mut out, HFLOW_TAIL, fill); put(mut out, "") }, .Jsflow => put_all(mut out, JSFLOW_TAIL, fill), .Pyflow => put_all(mut out, PYFLOW_TAIL, fill) }
+    let indent = match f { .Hflow => "", .Jsflow => "  ", .Pyflow => "    " }
+    for c in b.calls { put(mut out, b.step_text(c, indent, short)); put(mut out, b.step_of(c, indent)); put(mut out, "") }
+    if f == .Jsflow { put(mut out, "}") }
+    squeezed(out)
+}
+
+// The guides.
+
+priv fn put_list(all: Vec<str>, mut out: std.bytes.Bytes) { for x in all { put(mut out, "- $x") }; put(mut out, "") }
+
+priv fn row(cells: Vec<str>) -> str { "| ${std.text.join(cells, " | ")} |" }
+
+/// `whole`: of all domains of a service, not of one.
+priv fn put_files(b: Book, at: str, whole: bool, mut out: std.bytes.Bytes) {
+    let f = b.flow
+    let interface = paper_name(.Interface, f)
+    let code = paper_name(.Code, f)
+    let more = match f { .Hflow => "", .Jsflow => " (TypeScript declarations: the type syntax JSDoc uses)", .Pyflow => " (a Python stub: the annotation syntax pyflow uses)" }
+    put(mut out, "| File | What it holds |")
+    put(mut out, "|---|---|")
+    put(mut out, "| [`$interface`]($at/$interface) | ${if whole { "every domain's" } else { "every" }} signature and type, one line each$more |")
+    put(mut out, "| [`instructions.md`]($at/instructions.md) | this guide |")
+    put(mut out, "| [`instructions_naked.md`]($at/instructions_naked.md) | this guide without the generic parts (essentials, how to run): only ${if whole { "the domains, to glue several services" } else { "this domain, to glue several" }} together |")
+    put(mut out, if whole { "| `$at/<domain>/…` | the same files for one domain, and `$code`: one reference flow per domain (a document is one flow) |" } else { "| [`$code`]($at/$code) | a checkable ${f.name()} document: one commented call step per method |" })
+    put(mut out, "")
+    put(mut out, "The same files exist for every language hero_compiler reads — hflow, jsflow and pyflow — at `…/hflow/…`, `…/jsflow/…` and `…/pyflow/…`; one flow can be written in any of them.")
+    put(mut out, "")
+}
+
+/// The language in short, with a call of this domain as its example.
+priv fn put_language(b: Book, callee: str, middle: str, mut out: std.bytes.Bytes) {
+    let f = b.flow
+    let indent = match f { .Hflow => "", .Jsflow => "  ", .Pyflow => "    " }
+    let fill: Vec<(str, str)> = [("callee", callee.clone()), ("middle", middle.clone()), ("prefix", b.prefix.clone())]
+    match f { .Hflow => put_all(mut out, HFLOW_START, fill), .Jsflow => put_all(mut out, JSFLOW_START, fill), .Pyflow => put_all(mut out, PYFLOW_START, fill) }
+    let shown: Option<Call> = .None
+    for c in b.calls { if shown is .None && !c.fill.is_empty() { shown = .Some(c.clone()) } }
+    if shown is .None && !b.calls.is_empty() { shown = .Some(b.calls[0].clone()) }
+    if shown is .Some(c) {
+        fill.push(("step", c.step.clone()))
+        fill.push(("call", b.step_of(c, indent)))
+        match f { .Hflow => put_all(mut out, HFLOW_CALL, fill), .Jsflow => put_all(mut out, JSFLOW_CALL, fill), .Pyflow => put_all(mut out, PYFLOW_CALL, fill) }
+    }
+    match f { .Hflow => put_all(mut out, HFLOW_REST, fill), .Jsflow => put_all(mut out, JSFLOW_REST, fill), .Pyflow => put_all(mut out, PYFLOW_REST, fill) }
+    put(mut out, "")
+}
+
+priv fn put_args(first: str, all: Vec<Arg>, mut out: std.bytes.Bytes) {
+    put(mut out, "| $first | Type | Required | Default | Description |")
+    put(mut out, "|---|---|---|---|---|")
+    for a in all { put(mut out, row(["`${a.name}`", "`${cell(a.of)}`", if a.must { "yes" } else { "no" }, if a.default is .Some(d) { "`${cell(d)}`" } else { "" }, cell(a.text)])) }
+}
+
+/// The methods and the types. `naked`: with full names and without links, so that several fit in one text.
+priv fn put_reference(b: Book, h: str, naked: bool, mut out: std.bytes.Bytes) {
+    let f = b.flow
+    put(mut out, "$h Methods")
+    put(mut out, "")
+    put(mut out, "| Method | What it does |")
+    put(mut out, "|---|---|")
+    for c in b.calls { put(mut out, row([if naked { "`${c.name}`" } else { "[`${c.name}`](#${c.name})" }, cell(first_sentence(c.text))])) }
+    for c in b.calls {
+        put(mut out, "")
+        put(mut out, "$h# ${if naked { "${b.prefix}." } else { "" }}${c.name}")
+        put(mut out, "")
+        if !c.text.is_empty() { put(mut out, c.text); put(mut out, "") }
+        put(mut out, "```${match f { .Hflow => "hflow", .Jsflow => "js", .Pyflow => "python" }}")
+        put(mut out, b.step_of(c, ""))
+        put(mut out, "```")
+        put(mut out, "")
+        if c.args.is_empty() { put(mut out, "Arguments: none.") } else { put_args("Argument", c.args, mut out) }
+        put(mut out, "")
+        put(mut out, "**Returns** `${c.gives}`${if c.gives_text.is_empty() { "" } else { " — ${c.gives_text}" }}")
+        put(mut out, "")
+        if !c.uses.is_empty() { put(mut out, "**Use it to:**"); put_list(c.uses, mut out) }
+        if !c.not_for.is_empty() { put(mut out, "**Not for:**"); put_list(c.not_for, mut out) }
+    }
+    put(mut out, "")
+    if b.kinds.is_empty() { return }
+    let how = match f {
+        .Hflow => "In a call, a record is written `{field=value, …}`",
+        .Jsflow => "In a call, a record is written `{ field: value, … }`; in JSDoc a type is named `${b.prefix}.<Type>`",
+        .Pyflow => "In a call, a record is a dict `{\"field\": value, …}`; in an annotation a type is named `${b.prefix}.<Type>`",
+    }
+    put(mut out, "$h Types")
+    put(mut out, "")
+    put(mut out, "The named types the methods take and return. $how; fields marked optional may be left out.")
+    for k in b.kinds {
+        put(mut out, "")
+        put(mut out, "$h# ${k.name}")
+        put(mut out, "")
+        if !k.text.is_empty() { put(mut out, k.text); put(mut out, "") }
+        if !k.fields.is_empty() { put_args("Field", k.fields, mut out) } else if !k.choices.is_empty() { put(mut out, "One of: ${std.text.join(["`'$c'`" for c in k.choices], ", ")}") } else if !k.record { put(mut out, "Same as `${cell(k.body)}`.") } else { put(mut out, "A record with no fields: `{}`.") }
+    }
+    put(mut out, "")
+}
+
+priv fn put_run(f: Flow, mut out: std.bytes.Bytes) { put_all(mut out, RUN_IT, [("lang", f.name()), ("ending", f.name())]); put(mut out, "") }
+
+priv fn guide_text(b: Book) -> str {
+    let out = std.bytes.Bytes.new()
+    put(mut out, "# Writing ${b.flow.name()} for `${b.prefix}`")
+    put(mut out, "")
+    if !b.text.is_empty() { put(mut out, b.text); put(mut out, "") }
+    put(mut out, "This guide is generated by hero_router from the OpenRPC spec of service `${b.owner}`, domain `${b.name}` (v${b.version}, hash `${b.mark}`). Every description, argument and type below comes from that spec, which is generated from the service's oschema.")
+    put(mut out, "")
+    put_files(b, b.files, false, mut out)
+    if !b.uses.is_empty() { put(mut out, "## Use this domain to"); put(mut out, ""); put_list(b.uses, mut out) }
+    put_language(b, b.prefix, "", mut out)
+    put_reference(b, "##", false, mut out)
+    put_run(b.flow, mut out)
+    put(mut out, "You can also call `${b.prefix}` directly, without a flow: JSON-RPC to `/local/${b.owner}/api/${b.name}/rpc`.")
+    squeezed(out)
+}
+
+priv fn put_naked(b: Book, mut out: std.bytes.Bytes) {
+    put(mut out, "## `${b.prefix}`")
+    put(mut out, "")
+    if !b.text.is_empty() { put(mut out, b.text); put(mut out, "") }
+    put(mut out, "Calls: `${b.callee("<method>")}(${if b.flow == .Jsflow { "{ arg: value, … }" } else { "arg=value, …" }})` · spec v${b.version}, hash `${b.mark}`")
+    put(mut out, "")
+    if !b.uses.is_empty() { put(mut out, "### Use this domain to"); put(mut out, ""); put_list(b.uses, mut out) }
+    put_reference(b, "###", true, mut out)
+}
+
+priv fn whole_guide(all: Vec<Book>) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = all[0].clone()
+    let f = b.flow
+    let code = paper_name(.Code, f)
+    put(mut out, "# Writing ${f.name()} for `${b.owner}`")
+    put(mut out, "")
+    put(mut out, "This guide is generated by hero_router from the OpenRPC specs of service `${b.owner}`, ${all.len()} domains. Every description, argument and type below comes from those specs, which are generated from the service's oschema.")
+    put(mut out, "")
+    put_files(b, "/local/${b.owner}/${f.name()}", true, mut out)
+    put(mut out, "## Domains")
+    put(mut out, "")
+    put(mut out, "| Domain | What it is for | Files |")
+    put(mut out, "|---|---|---|")
+    for x in all { put(mut out, row(["`${x.prefix}`", cell(x.text), "[guide](${x.files}/instructions.md) · [$code](${x.files}/$code)"])) }
+    put(mut out, "")
+    put_language(b, b.owner, ".<domain>", mut out)
+    for x in all { put_naked(x, mut out); put(mut out, "") }
+    put_run(f, mut out)
+    put(mut out, "You can also call any domain of `${b.owner}` directly, without a flow: JSON-RPC to `/local/${b.owner}/api/<domain>/rpc`.")
+    squeezed(out)
+}
+
+/// At most one empty line between two others, none at the ends, and no spaces at the end of a line.
+priv fn squeezed(text: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    let all = text.view_of()
+    let from: u64 = 0
+    while from < all.len() {
+        let end = from
+        while end < all.len() && all[end] != 10 { end += 1 }
+        let last = end
+        while last > from && (all[last - 1] == 32 || (all[last - 1] >= 9 && all[last - 1] <= 13)) { last -= 1 }
+        if last == from { gap = true } else {
+            if gap && out.len() > 0 { out.push_str("\n") }
+            gap = false
+            out.push_bytes(all[from..last])
+            out.push_str("\n")
+        }
+        from = end + 1
+    }
+    finished(out)
+}
+
+/// One document. `all`: the domains it is about, at least one.
+pub fn flow_paper(f: Flow, p: Paper, owner: str, all: Vec<DomainText>) -> str fails { rpcbin.Fault } {
+    if all.is_empty() { fail store.refused("No OpenRPC spec for '$owner'") }
+    let alone = all.len() == 1
+    if p == .Code && !alone { fail store.refused("${paper_name(p, f)} is one flow, so it is per domain: name one of ${std.text.join([d.name.clone() for d in all], ", ")}") }
+    let books: Vec<Book> = []
+    for d in all { books.push(book_of(f, owner, d, alone)?) }
+    match p {
+        .Interface => { let full = interface_text(books, true); if full.len() <= MOST_PAPER { full } else { interface_text(books, false) } },
+        .Code => { let full = code_text(books[0], false); if full.len() <= MOST_PAPER { full } else { code_text(books[0], true) } },
+        .Guide => if alone { guide_text(books[0]) } else { whole_guide(books) },
+        .Naked => { let out = std.bytes.Bytes.new(); for b in books { put_naked(b, mut out); put(mut out, "") }; squeezed(out) },
+    }
+}

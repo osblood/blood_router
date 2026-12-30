@@ -1,0 +1,413 @@
+/// Types and values from a JSON schema, as the three languages for flows write them.
+namespace router.codegen
+
+@derive(Copy, std.Eq) pub enum Flow { Hflow, Jsflow, Pyflow }
+
+pub fn Flow.name(f: Flow) -> str { match f { .Hflow => "hflow", .Jsflow => "jsflow", .Pyflow => "pyflow" } }
+pub fn Flow.remark(f: Flow) -> str { if f == .Jsflow { "//" } else { "#" } }
+
+/// Deeper than this a type is only named by its kind.
+priv const MOST_DEPTH: i64 = 4
+
+pub fn is_word_of(x: str, words: [str]) -> bool { for w in words { if x == w { return true } }; false }
+
+priv fn is_small(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_letter(b: u8) -> bool { is_small(b) || (b >= 65 && b <= 90) }
+
+/// Small letters, digits and `_`, a small letter first.
+priv fn is_plain(x: str) -> bool {
+    let first = true
+    for b in std.bytes.of_str(x) { if !(is_small(b) || (!first && (is_digit(b) || b == 95))) { return false }; first = false }
+    !first
+}
+
+/// A name of a language: letters, digits, `_` and `also`.
+priv fn is_name_with(x: str, also: u8) -> bool {
+    let first = true
+    for b in std.bytes.of_str(x) { if !(is_letter(b) || b == 95 || b == also || (!first && is_digit(b))) { return false }; first = false }
+    !first
+}
+
+pub fn is_py_name(x: str) -> bool { is_name_with(x, 95) && !is_word_of(x, PY_KEYWORDS) }
+
+pub fn quoted(x: str, by: str) -> str { "$by${x.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace(by, "\\$by")}$by" }
+
+/// A name as the key of a record.
+pub fn key_in(x: str, f: Flow) -> str {
+    match f {
+        .Hflow => x.clone(),
+        .Jsflow => if is_name_with(x, 36) { x.clone() } else { quoted(x, "'") },
+        .Pyflow => quoted(x, "\""),
+    }
+}
+
+// Values.
+
+pub fn list_in(all: Vec<str>) -> str { "[${std.text.join(all, ", ")}]" }
+
+pub fn record_in(all: Vec<(str, str)>, f: Flow) -> str {
+    if all.is_empty() { return "{}" }
+    if f == .Jsflow { return "{ ${std.text.join(["${key_in(k, f)}: $v" for (k, v) in all], ", ")} }" }
+    let plain = f == .Hflow
+    for (k, _) in all { if !is_plain(k) { plain = false } }
+    if plain { return "{${std.text.join(["$k=$v" for (k, v) in all], ", ")}}" }
+    "{${std.text.join(["${quoted(k, if f == .Pyflow { "\"" } else { "'" })}: $v" for (k, v) in all], ", ")}}"
+}
+
+pub fn text_in(x: str, f: Flow) -> str { quoted(x, if f == .Pyflow { "\"" } else { "'" }) }
+priv fn nothing_in(f: Flow) -> str { if f == .Pyflow { "None" } else { "null" } }
+priv fn yes_in(yes: bool, f: Flow) -> str { if f == .Pyflow { if yes { "True" } else { "False" } } else if yes { "true" } else { "false" } }
+
+pub fn value_in(v: std.json.Value, f: Flow) -> str {
+    match v {
+        .Null => nothing_in(f),
+        .Bool { value } => yes_in(value, f),
+        .Number { .. } => v.encode(),
+        .Str { value } => text_in(value, f),
+        .List { .. } => list_in([value_in(x, f) for x in router.elements(v)]),
+        .Object { .. } => record_in([(m.key.clone(), value_in(m.node, f)) for m in router.members(v)], f),
+    }
+}
+
+/// What a param is without a value, when that says something: not nothing, no, zero or empty.
+pub fn default_of(s: std.json.Value, f: Flow) -> Option<str> {
+    let .Some(d) = s.get_view("default") else { return .None }
+    let says = match d {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => (d.as_f64() ?? 1.0) != 0.0,
+        .Str { value } => !value.is_empty(),
+        .List { .. } | .Object { .. } => d.len() > 0,
+    }
+    if says { .Some(value_in(d, f)) } else { .None }
+}
+
+// Types.
+
+/// The kind of a schema, and whether it may also be null.
+pub fn kind_of(s: std.json.Value) -> (str, bool) {
+    let t = router.sub(s, "type")
+    if t.as_str() is .Some(one) { return (one, false) }
+    if t.is_array() {
+        let null = false
+        let first: Option<str> = .None
+        for n in router.texts(t) { if n == "null" { null = true } else if first is .None { first = .Some(n.clone()) } }
+        return if first is .Some(one) { (one, null) } else { ("null", false) }
+    }
+    if router.sub(s, "properties").is_object() || router.sub(s, "additionalProperties").is_object() { return ("object", false) }
+    (if router.sub(s, "items").is_object() { "array" } else { "" }, false)
+}
+
+/// The values a type is limited to. None: it is not.
+pub fn choices_of(s: std.json.Value) -> Vec<str> { router.texts(router.sub(s, "enum")) }
+
+/// The type a schema refers to.
+pub fn named_type(s: std.json.Value) -> Option<str> {
+    let .Some(r) = s.get_view("$$ref") else { return .None }
+    let parts = (r.as_str() ?? "").split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { .None } else { .Some(last) }
+}
+
+priv fn is_ref(s: std.json.Value) -> bool { if s.get_view("$$ref") is .Some(r) { r.as_str() is .Some(_) } else { false } }
+
+/// A whole number by its limits.
+priv fn number_of(s: std.json.Value) -> str {
+    if router.sub(s, "pattern").as_str() is .Some(_) { return "int" }
+    if router.sub(s, "format").as_str() is .Some(_) { return "int" }
+    let .Some(low) = router.sub(s, "minimum").as_i64() else { return "int" }
+    let .Some(high) = router.sub(s, "maximum").as_i64() else { return if low == 0 { "u64" } else { "int" } }
+    if low == 0 && high == 4294967295 { "u32" } else if low == -2147483648 && high == 2147483647 { "i32" } else { "int" }
+}
+
+/// A record with the fields it names, or none.
+pub fn is_record(s: std.json.Value) -> bool {
+    let (kind, null) = kind_of(s)
+    kind == "object" && !null && choices_of(s).is_empty() && (router.sub(s, "properties").is_object() || !router.sub(s, "additionalProperties").is_object())
+}
+
+priv fn any_in(f: Flow) -> str { if f == .Pyflow { "Any" } else { "any" } }
+
+pub fn maybe_py(t: str) -> str { if t == "Any" || t == "None" || t.ends_with(" | None") { t.clone() } else { "$t | None" } }
+
+priv fn or_null(t: str, f: Flow) -> str {
+    match f {
+        .Hflow => if t.contains(" ") && !t.starts_with("{") && !t.starts_with("[") { "($t)?" } else { "$t?" },
+        .Jsflow => "$t | null",
+        .Pyflow => maybe_py(t),
+    }
+}
+
+/// A type where it is used: by its name when it has one.
+pub fn type_of(s: std.json.Value, depth: i64, f: Flow) -> str { if is_ref(s) { named_type(s) ?? any_in(f) } else { form_of(s, depth, f) } }
+
+/// What a type is made of.
+pub fn form_of(s: std.json.Value, depth: i64, f: Flow) -> str {
+    let (kind, null) = kind_of(s)
+    let choices = choices_of(s)
+    let out = if !choices.is_empty() {
+        match f {
+            .Hflow => std.text.join(["'$c'" for c in choices], " | "),
+            .Jsflow => std.text.join([quoted(c, "'") for c in choices], " | "),
+            .Pyflow => "Literal[${std.text.join([quoted(c, "\"") for c in choices], ", ")}]",
+        }
+    } else {
+        match kind {
+            "string" => if f == .Pyflow { "str" } else { "string" },
+            "integer" => number_of(s),
+            "number" => if f == .Pyflow { "float" } else { "number" },
+            "boolean" => if f == .Jsflow { "boolean" } else { "bool" },
+            "null" => nothing_in(f),
+            "array" => list_type(s, depth, f),
+            "object" => record_type(s, depth, f),
+            _ => any_in(f),
+        }
+    }
+    if null { or_null(out, f) } else { out }
+}
+
+priv fn list_type(s: std.json.Value, depth: i64, f: Flow) -> str {
+    if depth > MOST_DEPTH { return match f { .Hflow => "[…]", .Jsflow => "any[]", .Pyflow => "list[Any]" } }
+    let items = router.sub(s, "items")
+    let of = if items.is_null() { any_in(f) } else { type_of(items, depth + 1, f) }
+    match f { .Hflow => "[$of]", .Jsflow => if of.contains(" | ") { "($of)[]" } else { "$of[]" }, .Pyflow => "list[$of]" }
+}
+
+priv fn record_type(s: std.json.Value, depth: i64, f: Flow) -> str {
+    let props = router.sub(s, "properties")
+    if !props.is_object() {
+        let more = router.sub(s, "additionalProperties")
+        if more.is_object() {
+            let of = type_of(more, depth + 1, f)
+            return match f { .Hflow => "{string: $of}", .Jsflow => "Record<string, $of>", .Pyflow => "dict[str, $of]" }
+        }
+        return if f == .Pyflow { "dict[str, Any]" } else { "{}" }
+    }
+    if depth > MOST_DEPTH { return match f { .Hflow => "{…}", .Jsflow => "object", .Pyflow => "dict[str, Any]" } }
+    let all = router.members(props)
+    if all.is_empty() { return if f == .Pyflow { "dict[str, Any]" } else { "{}" } }
+    // Python has no way to write a record in the middle of a type: it stands there as hflow writes it, as a text.
+    if f == .Pyflow { return quoted(record_type(s, depth, .Hflow), "\"") }
+    let must = router.texts(router.sub(s, "required"))
+    let fields = ["${key_in(p.key, f)}${if is_word_of(p.key, must) { "" } else { "?" }}: ${type_of(p.node, depth + 1, f)}" for p in all]
+    if f == .Hflow { "{${std.text.join(fields, ", ")}}" } else { "{ ${std.text.join(fields, "; ")} }" }
+}
+
+/// The limited whole numbers that a type names.
+pub fn numbers_in(s: std.json.Value, depth: i64, mut out: Set<str>) {
+    if is_ref(s) || !choices_of(s).is_empty() { return }
+    let (kind, _) = kind_of(s)
+    if kind == "integer" { let n = number_of(s); if n != "int" { let _ = out.insert(n) } }
+    if kind == "array" && depth <= MOST_DEPTH { numbers_in(router.sub(s, "items"), depth + 1, mut out) }
+    if kind != "object" { return }
+    let props = router.sub(s, "properties")
+    if !props.is_object() { numbers_in(router.sub(s, "additionalProperties"), depth + 1, mut out); return }
+    if depth <= MOST_DEPTH { for p in router.members(props) { numbers_in(p.node, depth + 1, mut out) } }
+}
+
+// A value for a param that must be there, so that the document can be checked.
+
+/// Deeper than this a type that holds itself is left empty.
+priv const MOST_NAMES: u64 = 16
+
+pub fn example_of(s: std.json.Value, name: str, schemas: std.json.Value, within: Vec<str>, f: Flow) -> str {
+    if is_ref(s) {
+        let .Some(own) = named_type(s) else { return nothing_in(f) }
+        let .Some(body) = schemas.get_view(own) else { return nothing_in(f) }
+        if is_word_of(own, within) || within.len() > MOST_NAMES { return "{}" }
+        let deeper = within.clone()
+        deeper.push(own)
+        return example_of(body, name, schemas, deeper, f)
+    }
+    let choices = choices_of(s)
+    if !choices.is_empty() { return text_in(choices[0], f) }
+    let (kind, _) = kind_of(s)
+    match kind {
+        "string" => text_in(example_text(s, name), f),
+        "integer" => "${std.num.max(router.sub(s, "minimum").as_i64() ?? 0, 0)}",
+        "number" => "0",
+        "boolean" => yes_in(false, f),
+        "array" => list_in([example_of(router.sub(s, "items"), name, schemas, within, f) for _ in 0..std.num.min(router.sub(s, "minItems").as_u64() ?? 0, 3)]),
+        "object" => {
+            let must = router.texts(router.sub(s, "required"))
+            record_in([(p.key.clone(), example_of(p.node, p.key, schemas, within, f)) for p in router.members(router.sub(s, "properties")) if is_word_of(p.key, must)], f)
+        },
+        _ => nothing_in(f),
+    }
+}
+
+/// How many characters a text has.
+pub fn wide(x: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(x) { if (b & 192) != 128 { n += 1 } }; n }
+
+/// A text that the limits of a schema allow. Empty when none was found.
+pub fn example_text(s: std.json.Value, name: str) -> str {
+    let least = router.sub(s, "minLength").as_u64() ?? 0
+    let most = router.sub(s, "maxLength").as_u64()
+    let pattern = router.sub(s, "pattern").as_str()
+    if pattern is .None && least == 0 { return "" }
+    let tries: Vec<str> = [name.lower(), "x", "0", "0000", "2026-01-01 00:00:00", "x".repeat(least)]
+    let rule: Option<regex.Matcher> = .None
+    if pattern is .Some(p) {
+        rule = .Some(regex.Matcher.compile(p, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return "" })
+        tries.push(text_for(p) ?? "")
+    }
+    for t in tries {
+        let n = wide(t)
+        if n == 0 || n < least { continue }
+        if most is .Some(m) { if n > m { continue } }
+        if rule is .Some(r) { if !regex.is_match(r, t) { continue } }
+        return t.clone()
+    }
+    ""
+}
+
+/// Builds the shortest simple text for a pattern: the first way of each choice, as few times as is allowed.
+priv struct Builder { priv p: Vec<u32>, priv at: u64 }
+
+priv fn Builder.now(b: Builder) -> Option<u32> { if b.at < b.p.len() { .Some(b.p[b.at]) } else { .None } }
+priv fn Builder.takes(mut b: Builder, c: u32) -> bool { if b.now() == .Some(c) { b.at += 1; true } else { false } }
+
+/// A character as a text. Empty when its number is no character.
+priv fn one_of(c: u32) -> str { let out = ""; if std.text.Char.check(c) is .Some(x) { out.push_char(x) }; out }
+
+/// None: this pattern holds something that is not known here.
+priv fn text_for(p: str) -> Option<str> {
+    let b = Builder { p: [], at: 0 }
+    for c: u32 in p.chars() { b.p.push(c) }
+    let out = b.choice()?
+    if b.at == b.p.len() { .Some(out) } else { .None }
+}
+
+priv fn Builder.choice(mut b: Builder) -> Option<str> {
+    let first = b.row()?
+    while b.takes('|') { let _ = b.row()? }
+    .Some(first)
+}
+
+priv fn Builder.row(mut b: Builder) -> Option<str> {
+    let out = ""
+    while b.now() is .Some(c) {
+        if c == '|' || c == ')' { break }
+        let one = b.one()?
+        let times = b.times()?
+        out.push(one.repeat(std.num.min(times, 64)))
+    }
+    .Some(out)
+}
+
+/// How often at least.
+priv fn Builder.times(mut b: Builder) -> Option<u64> {
+    let n: u64 = 1
+    if b.takes('*') || b.takes('?') { n = 0 } else if b.takes('+') { n = 1 } else if b.takes('{') {
+        let digits = ""
+        let more = true
+        while more {
+            let c = b.now()?
+            b.at += 1
+            if c == '}' { more = false } else if c == ',' { while !b.takes('}') { let _ = b.now()?; b.at += 1 }; more = false } else { digits.push(one_of(c)) }
+        }
+        n = std.text.parse_u64(digits) ?? 0
+    } else { return .Some(1) }
+    let _ = b.takes('?')
+    .Some(n)
+}
+
+priv fn Builder.one(mut b: Builder) -> Option<str> {
+    let c = b.now()?
+    b.at += 1
+    let out = ""
+    match c {
+        '^' | '$' => {},
+        '.' => out.push("a"),
+        '(' => {
+            if b.takes('?') && !b.takes(':') { return .None }
+            out = b.choice()?
+            if !b.takes(')') { return .None }
+        },
+        '[' => out.push(one_of(b.set()?)),
+        '\\' => { let e = b.now()?; b.at += 1; if e != 'b' { out.push(one_of(escaped(e)?)) } },
+        _ => out.push(one_of(c)),
+    }
+    .Some(out)
+}
+
+/// The first simple character of what `\x` stands for.
+priv fn escaped(e: u32) -> Option<u32> {
+    match e {
+        'd' => .Some('0'),
+        'w' | 'D' | 'S' => .Some('a'),
+        's' | 't' => .Some('\t'),
+        'W' => .Some('-'),
+        'n' => .Some('\n'),
+        'r' => .Some('\r'),
+        _ => { let one = one_of(e); if is_name_with(one, 95) || is_digit(std.bytes.of_str(one)[0]) { .None } else { .Some(e) } },
+    }
+}
+
+priv const SIMPLE: str = "ax01AX-_."
+
+/// A character of `[...]`: a simple one when it is in it, else the first.
+priv fn Builder.set(mut b: Builder) -> Option<u32> {
+    let not = b.takes('^')
+    let ways: Vec<(u32, u32)> = []
+    let first = true
+    while first || b.now()? != ']' {
+        first = false
+        let from = b.now()?
+        b.at += 1
+        if from == '\\' {
+            let e = b.now()?
+            b.at += 1
+            match e {
+                'd' => { ways.push(('0', '9')); continue },
+                'w' => { ways.push(('0', '9')); ways.push(('A', 'Z')); ways.push(('_', '_')); ways.push(('a', 'z')); continue },
+                's' => { ways.push(('\t', '\r')); ways.push((' ', ' ')); continue },
+                'u' => { from = b.by_number()? },
+                _ => { from = escaped(e)? },
+            }
+        } else if from == '[' { return .None }
+        let to = from
+        if b.now()? == '-' && b.at + 1 < b.p.len() && b.p[b.at + 1] != ']' {
+            b.at += 1
+            to = b.now()?
+            b.at += 1
+            if to == '\\' { let e = b.now()?; b.at += 1; to = if e == 'u' { b.by_number()? } else { escaped(e)? } }
+        }
+        ways.push((from, to))
+    }
+    b.at += 1
+    for c in SIMPLE.chars() { if within(c, ways) != not { return .Some(c) } }
+    if not { for n in 33..127 { let c = n.to_u32(); if !within(c, ways) { return .Some(c) } }; return .None }
+    for (low, _) in ways { if low > ' ' { return .Some(low) } }
+    for (low, _) in ways { return .Some(low) }
+    .None
+}
+
+priv fn within(c: u32, ways: Vec<(u32, u32)>) -> bool { for (low, high) in ways { if c >= low && c <= high { return true } }; false }
+
+/// The four digits after `\u`.
+priv fn Builder.by_number(mut b: Builder) -> Option<u32> {
+    let n: u32 = 0
+    for _ in 0..4 {
+        let c = b.now()?
+        b.at += 1
+        let digit = if c >= '0' && c <= '9' { c - 48 } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { return .None }
+        n = n * 16 + digit
+    }
+    .Some(n)
+}
+
+test "an example text fits the pattern it is for" {
+    for (p, name, want) in [("^[0-9]+$$", "sid", "0"), ("^[0-9a-z]{4,6}$$", "sid", "0000"), ("^\\(-?\\d+\\.?\\d*,\\d+\\)$$", "at", "(0,0)"), ("^(ab|cd)-[^a-z]{2}$$", "x", "ab-00"), ("^\\p{L}{3}!$$", "x", ""), ("[", "x", "")] {
+        let s = std.json.Value.parse("{\"type\":\"string\",\"pattern\":${std.json.encode(p)}}")?
+        assert example_text(s, name) == want
+    }
+}
+
+test "a type is written in each language" {
+    let s = std.json.Value.parse("{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]},\"b-c\":{\"type\":\"array\",\"items\":{\"enum\":[\"x\",\"y\"]}},\"n\":{\"type\":\"integer\",\"minimum\":0}}}")?
+    assert form_of(s, 0, .Hflow) == "{a: string?, b-c?: ['x' | 'y'], n?: u64}"
+    assert form_of(s, 0, .Jsflow) == "{ a: string | null; 'b-c'?: ('x' | 'y')[]; n?: u64 }"
+    assert form_of(s, 0, .Pyflow) == "\"{a: string?, b-c?: ['x' | 'y'], n?: u64}\""
+}
