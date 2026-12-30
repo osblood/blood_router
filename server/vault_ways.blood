@@ -1,13 +1,10 @@
-/// What the vaults ask and remember: hero_foundry, the key of this Hero, what was read of a repository, and who follows.
+/// What the vaults need of the rest: the key of this Hero, and who follows.
 namespace router.vault
 
-/// What a repository holds. Each part is read when somebody asks for it.
-pub struct Scan { pub tip: str = "", pub osis: Option<Vec<(str, str)>> = .None, pub collections: Option<Vec<(str, str, str)>> = .None }
-
 /// What is remembered while the router runs.
-pub struct Memory { pub scans: Map<str, Scan>, pub last: Map<u64, str>, pub own: str = "" }
+pub struct Memory { pub own: str = "" }
 
-pub fn no_memory() -> Memory { Memory { scans: Map.new(), last: Map.new() } }
+pub fn no_memory() -> Memory { Memory {} }
 
 /// The topic of `vault_watch`.
 pub const CHANGES: str = "vault"
@@ -17,13 +14,6 @@ pub service Ways {
     fn ask(name: str, domain: str, method: str, params: str) -> str fails { rpcbin.Fault }
     /// The router key of this Hero, or nothing when it was never known here.
     fn own_key() -> str
-    /// What was read of a branch when it was at this commit.
-    fn scan_at(repo: str, branch: str, tip: str) -> Scan
-    fn keep_scan(repo: str, branch: str, scan: Scan)
-    fn forget_scans()
-    /// Remembers what a vault offers. True when it offered something else before.
-    fn note(vid: u16, all: str) -> bool
-    fn forget(vid: u16)
     fn changed(vid: u16, name: str)
 }
 
@@ -47,20 +37,5 @@ pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Node, r
         memory.with { mut m => m.own = key.clone() }
         key
     }
-    fn scan_at(repo: str, branch: str, tip: str) -> Scan {
-        memory.with { mut m =>
-            match m.scans.get_view("$repo\n$branch") { .Some(s) => if s.tip == tip { s.to_owned() } else { Scan { tip: tip.clone() } }, .None => Scan { tip: tip.clone() } }
-        }
-    }
-    fn keep_scan(repo: str, branch: str, scan: Scan) { memory.with { mut m => let _ = m.scans.insert("$repo\n$branch", scan.clone()) } }
-    fn forget_scans() { memory.with { mut m => m.scans.clear() } }
-    fn note(vid: u16, all: str) -> bool {
-        memory.with { mut m =>
-            let before = m.last.remove(vid.to_u64())
-            let _ = m.last.insert(vid.to_u64(), all.clone())
-            match before { .Some(b) => b != all, .None => false }
-        }
-    }
-    fn forget(vid: u16) { memory.with { mut m => let _ = m.last.remove(vid.to_u64()) } }
     fn changed(vid: u16, name: str) { rpcbin.Live.publish(CHANGES, "vault.changed", "{\"vid\":$vid,\"name\":${std.json.encode(name)}}") }
 }

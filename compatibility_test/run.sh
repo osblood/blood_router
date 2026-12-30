@@ -77,9 +77,10 @@ for m, p in [('remote_view_get', {'pubkey': 'x'}), ('remote_view_get', {'pubkey'
 for m, p in [('user_of', {'router_key': K}), ('user_of', {'router_key': 'x'}), ('user_caller_take', {'req': {'flow': 'test0', 'service': 'test_x'}}), ('user_caller_set', {'req': {'flow': 'no', 'service': 'test_x', 'router_key': K}}),
              ('user_caller_set', {'req': {'flow': 'test0', 'service': 'test_x', 'router_key': 'x'}}), ('user_guest_pass', {'user_key': 'x'}), ('user_device_remove', {'req': {'user_key': '7e57' + '0' * 36, 'router_key': 'x'}})]:
     both(f'{m} {p}', 'users', m, p)
-for m, p in [('vault_list', None), ('vault_get', {'key': '0'}), ('vault_get', {'key': 'test_nope'}), ('vault_get', {'key': '70000'}), ('vault_foundry_repos', None), ('vault_contents', {'vid': 0}),
-             ('vault_contents', {'vid': 9999}), ('vault_preview', {'repos': [{'foundry': {'name': 'default'}}, {'git': {'url': 'u'}}, {'foundry': {'name': 'test_not_here'}}]}), ('vault_preview', {'repos': [{}]}),
-             ('vault_osis', {'req': {'vid': 9999, 'category': 'x'}}), ('vault_osis', {'req': {'vid': 0, 'category': 'A b'}}), ('vault_reset', {'confirm': 'no'}), ('vault_archive', {'vid': 0}), ('vault_remove', {'vid': 0}),
+# Not what is in a repository: ours never asks Foundry.
+for m, p in [('vault_list', None), ('vault_get', {'key': '0'}), ('vault_get', {'key': 'test_nope'}), ('vault_get', {'key': '70000'}),
+             ('vault_contents', {'vid': 9999}), ('vault_preview', {'repos': [{}]}),
+             ('vault_osis', {'req': {'vid': 9999, 'category': 'x'}}), ('vault_osis', {'req': {'vid': 0, 'category': 'A b'}}), ('vault_archive', {'vid': 0}), ('vault_remove', {'vid': 0}),
              ('vault_repo_add', {'req': {'vid': 0, 'name': 'x'}}), ('vault_instance_create', {'req': {'vid': 0, 'category': 'x', 'instance': 'y'}}), ('vault_share', {'req': {'vid': 0, 'peer': {}}}), ('vault_shares', {'vid': 0}),
              ('vault_incoming', None), ('vault_decline', {'id': 'x'}), ('vault_copy', {'req': {'id': 'x', 'name': 'y'}})]:
     both(f'{m} {p}', 'vault', m, p)

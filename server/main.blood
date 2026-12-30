@@ -214,7 +214,6 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
 {
     provide { rpcbin.Live.On(bus.state, bus.due), router.frames.Lines.Kept(book), router.messages.Post.Kept(mail, bus.state), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
-            let around = fork { watch_vaults(vaults) }
             let sleepers = fork { router.lazy.watch() }
             let published = fork { router.aimodels.follow_defaults() }
             let films = fork { router.aimodels.watch_films() }
@@ -229,7 +228,6 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
             let sampler = fork { router.servicedir.sample() }
             let hands = [fork { hand(n, line, todo, done) } for n in 0..router.servicedir.HANDS + router.aimodels.HANDS + router.drive.HANDS + router.frames.HANDS + router.droppool.TASKS + router.deployer.HANDS]
             let code = provide { App(server.methods, vaults, turns) } { rpcbin.serve_until_told(server, bus, watch) }
-            std.tasks.Task.cancel(move around)
             std.tasks.Task.cancel(move sleepers)
             std.tasks.Task.cancel(move sampler)
             std.tasks.Task.cancel(move heroes)
@@ -253,18 +251,6 @@ priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.Si
 
 priv fn share_secrets(vaults: std.sync.Mutex<router.vault.Memory>) needs { router.secrets.Circle, rpcbin.Live, Node, router.usage.Tally, Interfaces, Upstream, rpcbin.Sessions, sql.Db, Sealer, Box, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     provide { router.vault.Ways.Here(vaults) } { router.secrets.share_rounds() }
-}
-
-/// Looks at the vaults again and again, for who follows them. A hero_foundry that is not there is left alone.
-priv fn watch_vaults(vaults: std.sync.Mutex<router.vault.Memory>) needs { Node, Box, Interfaces, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    provide { router.vault.Ways.Here(vaults) } {
-        scope {
-            let until = std.tasks.scope_token()
-            while !until.wait_timeout(router.vault.WATCH_SECS * 1000000000) {
-                if std.sys.Fs.exists(socket_at(Box.sockets(), router.vault.FOUNDRY)) ?? false { router.vault.look_around() }
-            }
-        }
-    }
 }
 
 /// Calls that run at the same time, at each of the three doors and behind them. Blood runs 256 threads at most in a program, and

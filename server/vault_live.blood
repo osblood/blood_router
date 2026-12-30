@@ -1,13 +1,12 @@
-/// What the domain `vault` does: the named sets of repositories, and what each offers. A vault holds no data and gives no
-/// rights; it says which collections and which instances of a service belong to one body of work.
+/// What the domain `vault` does: the named sets of repositories, and where each app keeps its data in one. A vault holds no
+/// data and gives no rights. All of it is in the database of this router: Foundry is never asked, since Foundry itself needs
+/// a router to start. An app makes its repository and its marker there itself.
 namespace router.vault
 
-/// How far the search for collections goes below the root, and how many folders it opens.
-priv const WALK_DEEP: u64 = 5
-priv const WALK_DIRS: u64 = 400
-pub const WATCH_SECS: u64 = 30
 /// What a caller says to mean it.
 priv const RESET_WORDS: str = "delete everything"
+priv const NOT_LOOKED: str = "The router does not look into repositories: Foundry knows whether it is there and what is in it."
+priv const ASK_FOUNDRY: str = "The router does not ask Foundry: ask Foundry itself for repositories and what is in them."
 
 // The registry: one row for each vault, by its number.
 
@@ -106,6 +105,7 @@ priv fn put_new(v: Vault) -> Vault needs { sql.Db } fails { rpcbin.Fault } {
 priv fn clear_in() -> Vec<Vault> needs { sql.Db } fails { rpcbin.Fault } {
     let all = stored()?
     for v in all { router.drop_kept("vault", row_key(v.vid))? }
+    for r in router.all_kept(DATA)? { router.drop_kept(DATA, r.key)? }
     all
 }
 
@@ -116,193 +116,94 @@ priv fn clear() -> Vec<Vault> needs { sql.Db } fails { rpcbin.Fault } {
     }
 }
 
-priv fn tell(v: Vault) needs { Ways } { Ways.forget(v.vid); Ways.changed(v.vid, v.name) }
+priv fn tell(v: Vault) needs { Ways } { Ways.changed(v.vid, v.name) }
 
-// What is in a repository.
+// Where the data of an app is: one row for each vault and category, so there are never two.
 
-/// The children of a folder. One that is not there has none.
-priv fn children(repo: str, branch: str, dir: str) -> Vec<FileEntry> needs { Ways } fails { rpcbin.Fault } {
-    list_dir(repo, branch, dir) catch { rpcbin.Fault { status, code, text, data } => {
-        let f = rpcbin.Fault { status, code, text, data }
-        if is_away(f) { fail f }
-        []
-    } }
+priv const DATA: str = "vault_data"
+/// Every name this router gave to a repository, also for a vault that is gone: the repository may still be there.
+priv const GIVEN: str = "vault_repo_given"
+
+/// `foundry` of vault 0 has no introducer: that is this Hero, whatever its key is.
+@derive(std.Json) priv struct Place { priv category: str, priv instance: str, priv path: str, priv foundry: FoundryRepo }
+
+priv fn place_key(vid: u16, category: str) -> str { "${row_key(vid)}/$category" }
+priv fn read_place(text: str) -> Place fails { rpcbin.Fault } { std.json.decode<Place>(text) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "a row of a vault's data is unreadable" } } }
+priv fn keep_place(vid: u16, p: Place) needs { sql.Db } fails { rpcbin.Fault } { router.keep_as(DATA, place_key(vid, p.category), std.json.encode(p))? }
+priv fn places(vid: u16) -> Vec<Place> needs { sql.Db } fails { rpcbin.Fault } {
+    [read_place(r.value)? for r in router.all_kept(DATA)? if r.key.starts_with("${row_key(vid)}/")]
+}
+priv fn new_place(category: str, instance: str, repo: FoundryRepo) -> Place { Place { category: category.clone(), instance: instance.clone(), path: "_osis/$category/$instance", foundry: repo.clone() } }
+
+/// The row as the vault offers it: only while the vault has the repository, and its patterns let it through.
+priv fn offered(v: Vault, p: Place, own: str) -> Option<OsisInstance> {
+    if v.vid == 0 { return .Some(OsisInstance { category: p.category.clone(), instance: p.instance.clone(), repo: own_repo(p.foundry.name, own), path: p.path.clone() }) }
+    for r in v.repos {
+        let .Some(f) = r.foundry else { continue }
+        if f.name != p.foundry.name || f.introducer != p.foundry.introducer || f.branch != p.foundry.branch { continue }
+        let sel = selection(r) catch { rpcbin.Fault { .. } => continue }
+        if sel.has(osis_address(p.category, p.instance)) { return .Some(OsisInstance { vid: v.vid, category: p.category.clone(), instance: p.instance.clone(), repo: r.clone(), path: p.path.clone() }) }
+    }
+    .None
 }
 
-priv fn has_marker(files: Vec<FileEntry>) -> bool { for f in files { if !f.is_dir && f.name == MARKER { return true } }; false }
+/// What is known of a list of repositories without looking into them.
+priv fn repos_of(repos: Vec<VaultRepo>) -> Vec<VaultRepoStatus> {
+    [if r.foundry is .Some(_) { VaultRepoStatus { repo: r.clone(), available: true, note: NOT_LOOKED } } else {
+        VaultRepoStatus { repo: r.clone(), note: "Git repositories are not read yet (next phase): this entry is kept and offers nothing for now." }
+    } for r in repos]
+}
 
-/// `_osis/<category>/<instance>/.osis_instance`, and under the older name `osis/`.
-priv fn read_osis(repo: str, branch: str) -> Vec<(str, str)> needs { Ways } fails { rpcbin.Fault } {
-    let out: Vec<(str, str)> = []
-    for root in ["_osis", "osis"] {
-        for cat in children(repo, branch, root)? {
-            if !cat.is_dir || !is_slug(cat.name) { continue }
-            for inst in children(repo, branch, cat.path)? {
-                if !inst.is_dir || !is_slug(inst.name) || out.contains((cat.name.clone(), inst.name.clone())) { continue }
-                if has_marker(children(repo, branch, inst.path)?) { out.push((cat.name.clone(), inst.name.clone())) }
-            }
-        }
-    }
-    out.sort_by() { a, b => let c = std.text.cmp(a.0, b.0); if c != .Equal { c } else { std.text.cmp(a.1, b.1) } }
+pub fn contents(v: Vault) -> VaultContents needs { Ways, sql.Db } fails { rpcbin.Fault } {
+    let own = Ways.own_key()
+    let osis: Vec<OsisInstance> = []
+    for p in places(v.vid)? { if offered(v, p, own) is .Some(i) { osis.push(i) } }
+    VaultContents { osis, repos: repos_of(v.repos) }
+}
+
+/// A repository name that no vault has or had. Remembered at once.
+priv fn give_name(name: str) -> str needs { sql.Db } fails { rpcbin.Fault } {
+    let taken_ = [r.key.clone() for r in router.all_kept(GIVEN)?]
+    for v in stored()? { for r in v.repos { if r.foundry is .Some(f) { taken_.push(f.name.clone()) } } }
+    let out = free_repo_name(name, taken_)
+    router.keep_as(GIVEN, out, name)?
     out
 }
 
-priv fn first_line(text: str) -> str { for l in text.split("\n") { let t = std.text.trim(l); if !t.is_empty() { return t.clone() } }; "" }
-
-/// Every `.collection_<type>`, as `(type, name, folder)`.
-priv fn read_collections(repo: str, branch: str) -> Vec<(str, str, str)> needs { Ways } fails { rpcbin.Fault } {
-    let out: Vec<(str, str, str)> = []
-    let queue: Vec<(str, u64)> = [("", 0)]
-    let at: u64 = 0
-    while at < queue.len() && at < WALK_DIRS {
-        let (dir, deep) = queue[at].clone()
-        at += 1
-        for e in children(repo, branch, dir)? {
-            if e.is_dir {
-                let inner = dir.is_empty() && (e.name == "_osis" || e.name == "osis" || e.name == "_meta")
-                if deep < WALK_DEEP && !e.name.starts_with(".") && !inner { queue.push((e.path.clone(), deep + 1)) }
-                continue
-            }
-            if !e.name.starts_with(COLLECTION) || e.name.len() == COLLECTION.len() { continue }
-            let named = first_line(read_text(repo, branch, e.path) ?? "")
-            let parts = dir.split("/")
-            let name = if !named.is_empty() { named } else if dir.is_empty() { repo.clone() } else { parts[parts.len() - 1].clone() }
-            out.push((e.name[COLLECTION.len()..e.name.len()].clone(), name, dir.clone()))
-        }
+/// Gives a category its place in a vault, and the vault a repository when it has none. True when a row changed.
+priv fn place_in(vid: u16, category: str, named: str, own: str) -> (OsisInstance, bool) needs { sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let v = get(vid)?
+    let key = place_key(vid, category)
+    let had: Option<Place> = if router.kept(DATA, key)? is .Some(t) { .Some(read_place(t)?) } else { .None }
+    let instance = if !named.is_empty() { named.clone() } else if vid == 0 { SYSTEM } else { v.name.clone() }
+    if had is .Some(p) { if (named.is_empty() || p.instance == named) { if offered(v, p, own) is .Some(i) { return (i, false) } } }
+    if v.state == .Archived { fail is_archived(v) }
+    if vid == 0 {
+        let p = new_place(category, instance, FoundryRepo { name: system_repo(category) })
+        keep_place(vid, p)?
+        return (system_instance(category, own), true)
     }
-    out
-}
-
-/// What a repository holds now. It is read again when the branch has another last commit.
-priv fn scan(repo: str, branch: str, collections: bool) -> Scan needs { Ways } fails { rpcbin.Fault } {
-    let s = Ways.scan_at(repo, branch, branch_tip(repo, branch)?)
     let more = false
-    if s.osis is .None { s.osis = .Some(read_osis(repo, branch)?); more = true }
-    if collections && s.collections is .None { s.collections = .Some(read_collections(repo, branch)?); more = true }
-    if more { Ways.keep_scan(repo, branch, s) }
-    s
+    if first_foundry(v) is .None { v.repos.push(own_repo(give_name(v.name)?, own)); more = true }
+    let address = osis_address(category, instance)
+    let at = entry_for(v, address)?
+    if !selection(v.repos[at])?.includes(address) { v.repos[at].include.push(address); more = true }
+    if more { let _ = next_in(v)? }
+    let .Some(f) = v.repos[at].foundry else { fail offers_none(v, category) }
+    let p = new_place(category, instance, f)
+    keep_place(vid, p)?
+    (OsisInstance { vid, category: category.clone(), instance, repo: v.repos[at].clone(), path: p.path.clone() }, true)
 }
 
-// What a vault offers.
-
-/// `complete`: every repository could be asked. When not, it is not remembered and nobody is told.
-priv struct Offer { priv all: VaultContents, priv complete: bool }
-
-priv fn offer(vid: u16, repos: Vec<VaultRepo>, whole_hero: bool) -> Offer needs { Ways } {
-    let all = VaultContents {}
-    let complete = true
-    let found: Vec<OsisInstance> = []
-    for r in repos {
-        let .Some(f) = r.foundry else {
-            all.repos.push(VaultRepoStatus { repo: r.clone(), note: "Git repositories are not read yet (next phase): this entry is kept and offers nothing for now." })
-            continue
-        }
-        let sel = selection(r) catch { rpcbin.Fault { text, .. } => { all.repos.push(VaultRepoStatus { repo: r.clone(), available: true, note: text }); continue } }
-        let s = scan(f.name, f.branch, true) catch { rpcbin.Fault { status, code, text, data } => {
-            let why = rpcbin.Fault { status, code, text, data }
-            if !is_missing(why) { complete = false }
-            all.repos.push(VaultRepoStatus { repo: r.clone(), note: if is_missing(why) { "not available here: this Hero holds no copy of Foundry repository ${f.name}" } else { told(why) } })
-            continue
-        } }
-        all.repos.push(VaultRepoStatus { repo: r.clone(), available: true })
-        if !whole_hero {
-            for (c, i) in s.osis ?? [] {
-                if sel.has(osis_address(c, i)) { found.push(OsisInstance { vid, category: c.clone(), instance: i.clone(), repo: r.clone(), path: "_osis/$c/$i" }) }
-            }
-        }
-        for (kind, name, path) in s.collections ?? [] {
-            if sel.has(collection_address(kind, name)) { all.collections.push(Collection { kind: kind.clone(), name: name.clone(), repo: r.clone(), path: path.clone() }) }
-        }
+/// In one transaction: two apps that ask at once get the same place.
+priv fn place(vid: u16, category: str, named: str) -> OsisInstance needs { Ways, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
+    let own = Ways.own_key()
+    let (out, is_new) = try { sql.tx_write() { tx => provide { sql.InTx(tx.id()) } { place_in(vid, category, named, own)? } }? } catch {
+        rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+        e => fail store.broken(e),
     }
-    if whole_hero {
-        let there = repositories() catch { rpcbin.Fault { .. } => { complete = false; [] } }
-        for name in [SHARED_REPO, "hero_communicator"] {
-            if !there.contains(name) { continue }
-            let s = scan(name, "", false) catch { rpcbin.Fault { status, code, text, data } => {
-                if !is_missing(rpcbin.Fault { status, code, text, data }) { complete = false }
-                continue
-            } }
-            for c in system_offers(name, s.osis ?? []) { found.push(system_instance(c, Ways.own_key())) }
-        }
-    }
-    let categories: Vec<str> = []
-    for i in found { if !categories.contains(i.category) { categories.push(i.category.clone()) } }
-    categories.sort()
-    for c in categories {
-        let list = sorted_once([i.clone() for i in found if i.category == c])
-        if list.len() == 1 { all.osis.push(list[0].clone()) } else {
-            all.conflicts.push(c.clone())
-            for i in list { all.conflicting.push(i.clone()) }
-        }
-    }
-    all.collections.sort_by() { a, b =>
-        let kind = std.text.cmp(a.kind, b.kind)
-        let name = std.text.cmp(a.name, b.name)
-        if kind != .Equal { kind } else if name != .Equal { name } else { std.text.cmp(a.path, b.path) }
-    }
-    Offer { all, complete }
-}
-
-priv fn note(v: Vault, o: Offer) needs { Ways } {
-    if !o.complete { return () }
-    if Ways.note(v.vid, "${std.json.encode(o.all.collections)}${std.json.encode(o.all.osis)}${std.json.encode(o.all.conflicts)}") { Ways.changed(v.vid, v.name) }
-}
-
-pub fn contents(v: Vault) -> VaultContents needs { Ways } {
-    let o = offer(v.vid, v.repos, v.vid == 0)
-    note(v, o)
-    o.all
-}
-
-/// One look at every vault in use: who follows hears of a change that somebody made in a repository.
-pub fn look_around() needs { Ways, sql.Db } {
-    for v in list() catch { rpcbin.Fault { .. } => [] } { if v.state == .Active { let _ = contents(v) } }
-}
-
-priv fn of_category(all: Vec<OsisInstance>, category: str) -> Vec<OsisInstance> { [i.clone() for i in all if i.category == category] }
-
-/// Refuses repositories that would give a vault two instances of one category.
-priv fn check_selection(v: Vault, repos: Vec<VaultRepo>) needs { Ways } fails { rpcbin.Fault } {
-    if v.vid == 0 { return () }
-    let c = offer(v.vid, repos, false).all
-    if !c.conflicts.is_empty() { fail offers_more(v, c.conflicts[0], of_category(c.conflicting, c.conflicts[0]), true) }
-}
-
-// What is made.
-
-/// A refusal of hero_foundry, as one of ours.
-priv fn as_ours(before: str, f: rpcbin.Fault) -> rpcbin.Fault { refused("$before${told(f)}") }
-
-priv fn there_now() -> Vec<str> needs { Ways } fails { rpcbin.Fault } {
-    repositories() catch { rpcbin.Fault { status, code, text, data } => fail as_ours("", rpcbin.Fault { status, code, text, data }) }
-}
-
-priv fn make_repo(name: str, about: str) needs { Ways } fails { rpcbin.Fault } {
-    create_repository(name, about) catch { rpcbin.Fault { status, code, text, data } => fail as_ours("creating Foundry repository $name: ", rpcbin.Fault { status, code, text, data }) }
-}
-
-/// Whether it had to be made.
-priv fn need_repo(name: str, about: str) -> bool needs { Ways } fails { rpcbin.Fault } {
-    if there_now()?.contains(name) { return false }
-    make_repo(name, about)?
-    true
-}
-
-/// Whether the marker had to be written.
-priv fn need_marker(repo: str, branch: str, category: str, instance: str) -> bool needs { Ways } fails { rpcbin.Fault } {
-    let dir = "_osis/$category/$instance"
-    if has_marker(list_dir(repo, branch, dir) catch { rpcbin.Fault { .. } => [] }) { return false }
-    write_text(repo, branch, "$dir/$MARKER", "$category\n$instance\n") catch { rpcbin.Fault { status, code, text, data } =>
-        fail as_ours("writing $dir/$MARKER in $repo: ", rpcbin.Fault { status, code, text, data }) }
-    true
-}
-
-priv fn need_system_instance(category: str) -> OsisInstance needs { Ways } fails { rpcbin.Fault } {
-    let repo = system_repo(category)
-    let made = need_repo(repo, if repo == SHARED_REPO { SHARED_ABOUT } else { "OSIS data of category $category on this Hero" })?
-    let marked = need_marker(repo, "", category, SYSTEM)?
-    if made || marked { tell(system_vault()) }
-    system_instance(category, Ways.own_key())
+    if is_new { tell(get(vid)?) }
+    out
 }
 
 priv fn create(req: VaultCreateReq) -> Vault needs { Ways, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
@@ -315,16 +216,8 @@ priv fn create(req: VaultCreateReq) -> Vault needs { Ways, sql.Db, std.sys.Clock
         vid: req.vid, name: name.clone(), label: if label.is_empty() { name.clone() } else { label.clone() }, about: std.text.trim(req.about).clone(), state: .Active,
         repos: [put_right(r, own)? for r in req.repos], origin: .Own, version: 1, created_at: time(), updated_at: time(),
     }
-    // The number is not known yet, and does not matter for this.
-    let any = v.clone()
-    any.vid = 65535
-    check_selection(any, v.repos)?
     for x in list()? { if x.name == name { fail name_taken(name) } }
-    if v.repos.is_empty() {
-        let repo = free_repo_name(name, there_now()?)
-        let _ = need_repo(repo, "Data of ${title(v)}")?
-        v.repos = [own_repo(repo, own)]
-    }
+    if v.repos.is_empty() { v.repos = [own_repo(give_name(name)?, own)] }
     let made = put_new(v)?
     tell(made)
     made
@@ -337,9 +230,7 @@ priv fn update(req: VaultUpdateReq) -> Vault needs { Ways, sql.Db, std.sys.Clock
     if req.about is .Some(a) { v.about = std.text.trim(a).clone() }
     if req.repos is .Some(rs) {
         let own = Ways.own_key()
-        let repos = [put_right(r, own)? for r in rs]
-        check_selection(v, repos)?
-        v.repos = repos
+        v.repos = [put_right(r, own)? for r in rs]
     }
     let out = put_next(v)?
     tell(out)
@@ -356,21 +247,17 @@ priv fn set_state(vid: u16, state: VaultState) -> Vault needs { Ways, sql.Db, st
     out
 }
 
-/// The one instance of a category in a vault. An app that opens in a vault of ours for the first time gets it here.
+/// The one place of a category in a vault. An app that opens in a vault of ours for the first time gets it here.
 priv fn osis(vid: u16, asked: str) -> OsisInstance needs { Ways, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
     let category = std.text.trim(asked).clone()
     need_slug("category", category)?
     let v = get(vid)?
-    if vid == 0 { return need_system_instance(category)? }
-    let o = offer(v.vid, v.repos, false)
-    note(v, o)
-    if o.all.conflicts.contains(category) { fail offers_more(v, category, of_category(o.all.conflicting, category), false) }
-    for i in o.all.osis { if i.category == category { return i.clone() } }
-    if !o.complete { fail unreadable(v, category, std.text.join(["${repo_label(s.repo)}: ${s.note}" for s in o.all.repos if !s.available], "; ")) }
-    if makes_instances(v, category, Ways.own_key()) { return make_instance(vid, category, "")? }
-    fail offers_none(v, category)
+    if router.kept(DATA, place_key(vid, category))? is .Some(t) { if offered(v, read_place(t)?, Ways.own_key()) is .Some(i) { return i } }
+    if vid != 0 && !makes_instances(v, Ways.own_key()) { fail offers_none(v, category) }
+    place(vid, category, "")?
 }
 
+/// Says where the data of a category is in a vault, also when it was elsewhere: for data that came with a repository.
 priv fn make_instance(vid: u16, asked: str, named: str) -> OsisInstance needs { Ways, sql.Db, std.sys.Clock } fails { rpcbin.Fault } {
     let category = std.text.trim(asked).clone()
     need_slug("category", category)?
@@ -379,57 +266,17 @@ priv fn make_instance(vid: u16, asked: str, named: str) -> OsisInstance needs { 
     let given = std.text.trim(named)
     let instance = if !given.is_empty() { given.clone() } else if vid == 0 { SYSTEM } else { v.name.clone() }
     need_slug("instance", instance)?
-    if vid == 0 {
-        if instance != SYSTEM { fail store.refused("vault 0 (This Hero) holds instance $SYSTEM of every category, not $instance") }
-        return need_system_instance(category)?
-    }
-    if keeps_apart(category) { fail refused("$category works in This Hero (vault 0) only: ${title(v)} gets no $category instance.") }
-    let c = offer(v.vid, v.repos, false).all
-    if c.conflicts.contains(category) { fail offers_more(v, category, of_category(c.conflicting, category), false) }
-    for i in c.osis {
-        if i.category != category { continue }
-        if i.instance == instance { return i.clone() }
-        fail rpcbin.declared(7, "${title(v)} already offers a $category instance (${list_instances([i.clone()])}); a second one would conflict.", .Some(details(v, category, [i.clone()])))
-    }
-    let more = false
-    let at = first_foundry(v) ?? v.repos.len()
-    if at == v.repos.len() {
-        let name = "${v.name}_data"
-        let _ = need_repo(name, "Data of ${title(v)}")?
-        v.repos.push(own_repo(name, Ways.own_key()))
-        more = true
-    }
-    let address = osis_address(category, instance)
-    let sel = selection(v.repos[at])?
-    if sel.kept_out_by(address) is .Some(p) { fail refused("${title(v)}: the exclude pattern $p of repository ${repo_label(v.repos[at])} hides $address; change the selection first.") }
-    if !sel.includes(address) { v.repos[at].include.push(address); more = true }
-    let entry = v.repos[at].clone()
-    if entry.foundry is .Some(f) { let _ = need_marker(f.name, f.branch, category, instance)? }
-    if more { let _ = put_next(v)? }
-    tell(v)
-    OsisInstance { vid, category: category.clone(), instance: instance.clone(), repo: entry, path: "_osis/$category/$instance" }
+    if vid == 0 && instance != SYSTEM { fail store.refused("vault 0 (This Hero) holds instance $SYSTEM of every category, not $instance") }
+    place(vid, category, instance)?
 }
 
-/// All repositories of this Hero and all vaults, for good. A repository that stays keeps its vault.
+/// All vaults of this router, for good. The repositories are Foundry's, and stay.
 priv fn reset(confirm: str) -> VaultReset needs { Ways, sql.Db } fails { rpcbin.Fault } {
-    if std.text.trim(confirm) != RESET_WORDS { fail store.refused("confirm must be ${std.json.encode(RESET_WORDS)}: a reset deletes every Foundry repository and every vault of this Hero, and cannot be undone") }
-    let gone: Vec<str> = []
-    for name in there_now()? {
-        delete_repository(name) catch { rpcbin.Fault { status, code, text, data } => {
-            let f = rpcbin.Fault { status, code, text, data }
-            if is_missing(f) { continue }
-            fail refused("Foundry repository $name could not be deleted (${told(f)}). Deleted before it: ${if gone.is_empty() { "none" } else { std.text.join(gone, ", ") }}. The vaults are still there.")
-        } }
-        gone.push(name.clone())
-    }
-    Ways.forget_scans()
-    let old = clear()?
-    let _ = need_repo(SHARED_REPO, SHARED_ABOUT)?
+    if std.text.trim(confirm) != RESET_WORDS { fail store.refused("confirm must be ${std.json.encode(RESET_WORDS)}: a reset takes away every vault of this Hero and what is known of where its data is, and cannot be undone. The repositories stay in Foundry.") }
     let n: u32 = 0
-    for v in old { if v.vid != 0 { tell(v); n += 1 } }
+    for v in clear()? { if v.vid != 0 { tell(v); n += 1 } }
     tell(system_vault())
-    gone.sort()
-    VaultReset { repos: gone, vaults: n }
+    VaultReset { vaults: n }
 }
 
 /// Only this Hero and its admins come here: `may_call` keeps all others out of the whole domain, as Rust does.
@@ -444,38 +291,20 @@ pub layer VaultApi.Live: VaultApi needs { Ways, store.Place, router.Node, router
         if vid == 0 { fail refused("vault 0 (This Hero) cannot be removed") }
         let v = get(vid)?
         router.drop_kept("vault", row_key(vid))?
+        // The number may be given again.
+        for p in places(vid)? { router.drop_kept(DATA, place_key(vid, p.category))? }
         tell(v)
         true
     }
-    fn vault_contents(vid: u16) -> VaultContents fails { rpcbin.Fault } { contents(get(vid)?) }
-    fn vault_preview(repos: std.Vec<VaultRepo>) -> VaultContents fails { rpcbin.Fault } { let own = Ways.own_key(); offer(0, [put_right(r, own)? for r in repos], false).all }
+    fn vault_contents(vid: u16) -> VaultContents fails { rpcbin.Fault } { contents(get(vid)?)? }
+    fn vault_preview(repos: std.Vec<VaultRepo>) -> VaultContents fails { rpcbin.Fault } { let own = Ways.own_key(); VaultContents { repos: repos_of([put_right(r, own)? for r in repos]) } }
     fn vault_osis(req: VaultOsisReq) -> OsisInstance fails { rpcbin.Fault } { osis(req.vid, req.category)? }
-    fn vault_collections(req: VaultCollectionsReq) -> std.Vec<Collection> fails { rpcbin.Fault } {
-        let kind = std.text.trim(req.kind)
-        [c.clone() for c in contents(get(req.vid)?).collections if kind.is_empty() || c.kind == kind]
-    }
+    fn vault_collections(req: VaultCollectionsReq) -> std.Vec<Collection> fails { rpcbin.Fault } { let _ = get(req.vid)?; fail refused(ASK_FOUNDRY) }
     fn vault_instance_create(req: VaultInstanceReq) -> OsisInstance fails { rpcbin.Fault } { make_instance(req.vid, req.category, req.instance)? }
-    fn vault_foundry_repos() -> std.Vec<str> fails { rpcbin.Fault } { let all = there_now()?; all.sort(); all }
-    fn vault_foundry_remote(key: str) -> std.Vec<str> fails { rpcbin.Fault } {
-        if router.router_key(key)? == Ways.own_key() { let all = there_now()?; all.sort(); return all }
-        let k = router.router_key(key)?
-        let (list, _) = router.remoting.ask_far(k, "hero_foundry", "server", "server_list_repositories", "{}") catch { router.remoting.Asked { why, .. } => fail refused(match why {
-            .Refused(text) => "That Hero answers, but does not let this Hero list its Foundry repositories ($text). Ask its admin for access to hero_foundry, or type the repository name.",
-            .TooOld => "That Hero's hero_foundry cannot list repositories: type the repository name.",
-            .Away(text) => "That Hero does not answer: $text",
-        }) }
-        let names: std.Vec<str> = []
-        for r in router.elements(list) { let n = router.raw_text(r, "name"); if !n.is_empty() { names.push(n) } }
-        names.sort()
-        names
-    }
-    fn vault_foundry_create(req: VaultFoundryCreateReq) -> str fails { rpcbin.Fault } {
-        let name = std.text.trim(req.name).clone()
-        need_slug("repository", name)?
-        if there_now()?.contains(name) { fail taken("This Hero has a Foundry repository $name already: pick it from the list, or choose another name.") }
-        make_repo(name, std.text.trim(req.about).clone())?
-        name
-    }
+    fn vault_foundry_repos() -> std.Vec<str> fails { rpcbin.Fault } { fail refused(ASK_FOUNDRY) }
+    fn vault_foundry_remote(key: str) -> std.Vec<str> fails { rpcbin.Fault } { let _ = router.router_key(key)?; fail refused(ASK_FOUNDRY) }
+    fn vault_foundry_create(req: VaultFoundryCreateReq) -> str fails { rpcbin.Fault } { need_slug("repository", std.text.trim(req.name).clone())?; fail refused(ASK_FOUNDRY) }
+    /// The entry only: the repository is made in Foundry by who writes in it first.
     fn vault_repo_add(req: VaultRepoAddReq) -> Vault fails { rpcbin.Fault } {
         let name = std.text.trim(req.name).clone()
         need_slug("repository", name)?
@@ -484,7 +313,6 @@ pub layer VaultApi.Live: VaultApi needs { Ways, store.Place, router.Node, router
         if v.state == .Archived { fail is_archived(v) }
         let own = Ways.own_key()
         for r in v.repos { if r.foundry is .Some(f) && f.name == name && f.introducer == own { fail taken("${title(v)} has the repository $name already") } }
-        let _ = need_repo(name, "Data of ${title(v)}")?
         let repos = v.repos.clone()
         repos.push(own_repo(name, own))
         update(VaultUpdateReq { vid: req.vid, repos: .Some(repos) })?
@@ -517,7 +345,10 @@ pub layer VaultApi.Live: VaultApi needs { Ways, store.Place, router.Node, router
         let id = std.text.trim(req.id)
         if !id.is_empty() { fail not_found("No incoming vault $id on this Hero.") }
         let from = get(req.vid)?
-        create(VaultCreateReq { name: req.name.clone(), label: req.label.clone(), about: from.about.clone(), repos: from.repos.clone() })?
+        let made = create(VaultCreateReq { name: req.name.clone(), label: req.label.clone(), about: from.about.clone(), repos: from.repos.clone() })?
+        // The same repositories, so the same data. What vault 0 has is in no repository of its list.
+        if from.vid != 0 { for p in places(from.vid)? { keep_place(made.vid, p)? } }
+        made
     }
     fn vault_decline(id: str) -> bool fails { rpcbin.Fault } { fail not_yet() }
 }
