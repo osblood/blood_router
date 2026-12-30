@@ -1,0 +1,201 @@
+/// Masters: a master is a person. Its key makes the certificate, and says which other keys act for that person; it signs
+/// nothing else, and is closed most of the time.
+namespace router.signing
+
+priv const OPEN_SECS: u64 = 300
+priv const OPEN_MOST: u64 = 900
+
+pub fn is_active(m: MasterRow) -> bool { m.status == "active" }
+pub fn is_open(id: str) -> bool needs { Ring, std.sys.Clock } { Ring.secret(id, clock_ms()) is .Some(_) }
+pub fn opened(id: str) -> Secret needs { Ring, std.sys.Clock } fails { rpcbin.Fault } {
+    let Some(s) = Ring.secret(id, clock_ms()) else { fail barred("master $id is locked; unlock it first") }
+    s
+}
+
+pub fn work_of(k: UnlockPolicy) -> Work {
+    let d = Work {}
+    Work {
+        memory_kib: if k.kdf_memory_kib == 0 { d.memory_kib } else { k.kdf_memory_kib.to_u64() },
+        iterations: if k.kdf_iterations == 0 { d.iterations } else { k.kdf_iterations.to_u64() },
+        parallelism: if k.kdf_parallelism == 0 { d.parallelism } else { k.kdf_parallelism.to_u64() },
+    }
+}
+
+/// The key of a master as a signer. Its birthday is in the fingerprint.
+pub fn signer_of(m: MasterRow, s: Secret) -> router.pgp.Signer needs { router.Sealer } fails { rpcbin.Fault } {
+    let Some(born) = read_time(m.created_at) else { fail broke("crypto", "master ${m.id} has an unreadable creation time ${std.json.encode(m.created_at)}") }
+    router.pgp.master(s.seed, born) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+}
+
+/// Writes a new master: the envelope, the certificate, and the paper that takes it back.
+priv fn put_master(m: MasterRow, e: Envelope, c: router.pgp.Cert, paper: router.pgp.Sig) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    keep_text(m.envelope_path, on_lines(std.json.encode(e)))?
+    keep_cert(m.id, router.pgp.armor_cert(c))?
+    let notes = ["Comment: hero_sign revocation certificate — import this to retire the identity"].to_vec()
+    keep_text("${master_folder(m.id)}/revocation.asc", router.pgp.armor("PUBLIC KEY BLOCK", notes, router.pgp.packet(2, paper.body)))?
+    // The row last: a master is there when all of it is.
+    keep_master(m)?
+}
+
+priv fn row_of(id: str, print: str, label: str, names: Vec<str>, created: str) -> MasterRow needs { router.Box } {
+    MasterRow { id: id.clone(), label: label.clone(), public_fingerprint: print.clone(), status: "active", user_ids: names.clone(), unlock_ttl_secs: OPEN_SECS, created_at: created.clone(),
+        envelope_path: "${master_folder(id)}/master.secret.hsk", public_cert_path: "${master_folder(id)}/master.public.asc" }
+}
+
+pub fn new_master(by: Asker, seed: Vec<u8>, born: u64, label: str, names: Vec<str>, passphrase: str, w: Work, op: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if passphrase.is_empty() { fail wrong("passphrase must not be empty") }
+    let (cert, paper) = router.pgp.new_cert(seed, born, names, clock()) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    let print = cert.key.id.clone()
+    let id = print.upper()
+    if there("${master_folder(id)}/metadata.json") { fail wrong("master $id already exists") }
+    let created = as_time(born)
+    let e = close_envelope(passphrase, id, print, created, Secret { seed: seed.clone(), names: names.clone() }, w)?
+    put_master(row_of(id, print, label, names, created), e, cert, paper)?
+    say(by, id, "", op, "", "allow", "ok")?
+    id
+}
+
+pub fn envelope_of(id: str) -> Envelope needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let found: Option<str> = if is_plain(id) { text_at("${master_folder(id)}/master.secret.hsk") } else { .None }
+    let Some(t) = found else { fail missing("envelope for master $id") }
+    read_envelope(t)?
+}
+
+pub fn unlock(by: Asker, req: MasterUnlockParams) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let m = master_of(req.id)?
+    if !is_active(m) { fail barred("master ${req.id} is not active") }
+    let s = open_envelope(req.passphrase, envelope_of(req.id)?)?
+    let secs = if req.ttl_secs == 0 { OPEN_SECS } else { std.num.min(req.ttl_secs.to_u64(), OPEN_MOST) }
+    Ring.open(req.id, clock_ms() + (secs * 1000).to_i64(), s)
+    m.unlock_ttl_secs = secs
+    keep_master(m)?
+    say(by, req.id, "", "master_unlock", "", "allow", "ttl=${secs}s reason=${req.reason}")?
+}
+
+/// Whether a working key is one of this master, here or as it is named on another device.
+pub fn belongs(w: WorkingRow, id: str, print: str) -> bool {
+    if w.master_id == id { return true }
+    w.master_id.len() > 7 && w.master_id.lower() == "remote:${print.lower()}"
+}
+
+pub fn drop_master(by: Asker, id: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let m = master_of(id)?
+    if m.status == "pending_purge" { fail wrong("already pending purge") }
+    m.status = "pending_purge"
+    keep_master(m)?
+    let n: u64 = 0
+    for w in all_working() {
+        if !belongs(w, id, m.public_fingerprint) || is_chain_seal(w) || w.status == "revoked" { continue }
+        let x = w.clone()
+        x.status = "revoked"; x.revoked_at = as_time(clock()); x.revocation_reason = "retired"; x.is_default = false
+        keep_working(x)?
+        n += 1
+    }
+    say(by, id, "", "master_delete", "", "allow", "pending_purge, $n working keys revoked")?
+}
+
+pub fn purge_master(by: Asker, id: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let m = master_of(id)?
+    if m.status != "pending_purge" && m.status != "retired" { fail barred("master must be retired or pending purge before purge") }
+    Ring.close(id)
+    for w in all_working() { if belongs(w, id, m.public_fingerprint) && !is_chain_seal(w) { drop_tree(working_folder(w.id))? } }
+    drop_tree(master_folder(id))?
+    drop_file("${root()}/certificates/$id.asc")?
+    say(by, id, "", "master_purge", "", "allow", "purged")?
+}
+
+/// A master to give away, under a secret of its own and with much more work to guess it.
+pub fn export_master(by: Asker, id: str, secret: str, passphrase: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if letters(secret) < EXPORT_LETTERS { fail wrong("the export secret must be at least $EXPORT_LETTERS characters") }
+    let e = envelope_of(id)?
+    let s = if Ring.secret(id, clock_ms()) is .Some(x) { x }
+        else if passphrase.is_empty() { fail barred("master $id is locked; give its passphrase to export it") }
+        else { open_envelope(passphrase, e) catch { rpcbin.Fault { status, code, text: why, .. } => { say(by, id, "", "master_export", "", "deny", "wrong passphrase")?; fail rpcbin.Fault { status, code, text: why } } } }
+    let out = close_envelope(secret, e.master_id, e.public_fingerprint, e.created_at, s, HARD)?
+    say(by, id, "", "master_export", "", "allow", "exported")?
+    on_lines(std.json.encode(out))
+}
+
+pub fn import_master(by: Asker, envelope: str, secret: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let e = read_envelope(envelope)?
+    let s = open_envelope(secret, e)?
+    let Some(born) = read_time(e.created_at) else { fail wrong("envelope creation time ${std.json.encode(e.created_at)} is not the RFC 3339 form this service writes") }
+    let (cert, paper) = router.pgp.new_cert(s.seed, born, s.names, clock()) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    if cert.key.id != e.public_fingerprint { fail broke("crypto", "the envelope names master ${e.public_fingerprint} but its secret rebuilds ${cert.key.id}") }
+    // The id is a folder: it is the fingerprint, whatever the envelope says.
+    if e.master_id != cert.key.id.upper() { fail broke("crypto", "the envelope names master ${e.master_id} but its secret rebuilds ${cert.key.id}") }
+    // A copy of a master that is here would take the keys out of its certificate.
+    if there("${master_folder(e.master_id)}/metadata.json") {
+        let old = cert_of(e.master_id)?
+        cert = router.pgp.merged(old, cert) catch { router.pgp.Bad { why } => fail bad_pgp("merge two certificates: $why") }
+    }
+    let again = close_envelope(secret, e.master_id, e.public_fingerprint, e.created_at, s, Work {})?
+    put_master(row_of(e.master_id, e.public_fingerprint, "imported ${e.public_fingerprint}", s.names, e.created_at), again, cert, paper)?
+    say(by, e.master_id, "", "master_import", "", "allow", "imported")?
+    e.master_id.clone()
+}
+
+// Files with a master in it.
+
+priv const EXPORT_END: str = ".hero-master"
+
+priv fn folder_at(x: str) -> str needs { router.Box } {
+    let d = std.text.trim(x)
+    let home = router.Box.facts().home
+    if d.is_empty() { "$home/Downloads" } else if d == "~" { home } else if d.starts_with("~/") { "$home/${d[2..d.len()]}" } else { d.clone() }
+}
+pub fn export_to(by: Asker, req: MasterExportFileParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let folder = folder_at(req.dir)
+    let text = export_master(by, req.id, req.secret, "")?
+    let path = "$folder/${safe_name(req.id)}$EXPORT_END"
+    keep_text(path, text)?
+    path
+}
+pub fn safe_name(x: str) -> str { let out = ""; for c in x.chars() { let good = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95; if good { out.push_char(c) } else { out.push("_") } }; out }
+/// The newest first.
+pub fn exports_in(dir: str) -> Vec<str> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let folder = folder_at(dir)
+    let all = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => fail broke("io", "$folder: $kind") }
+    let found: Vec<(i64, str)> = []
+    for e in all { if e.name.ends_with(EXPORT_END) { let s = std.sys.Fs.stat("$folder/${e.name}") catch { std.sys.IoError { .. } => continue }; found.push((s.modified.ns, e.name.clone())) } }
+    found.sort_by() { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    [f.1.clone() for f in found]
+}
+pub fn import_from(by: Asker, req: MasterImportFileParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if req.file.contains("/") || req.file.contains("\\") || req.file.contains("..") { fail wrong("file must be a bare file name") }
+    let path = "${folder_at(req.dir)}/${req.file}"
+    let Some(text) = text_at(path) else { fail broke("io", "$path: it is not there, or cannot be read") }
+    import_master(by, text, req.secret)?
+}
+
+// Other people.
+
+pub fn pin(by: Asker, label: str, certificate: str, router_key: str) -> str needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let key = std.text.trim(router_key).lower()
+    if !key.is_empty() && router.hex_key(key, 64) is .None { fail wrong("the router pubkey must be 64 hex characters") }
+    let c = router.pgp.parse_cert(certificate) catch { router.pgp.Bad { why } => fail wrong("not an OpenPGP certificate: crypto failure: openpgp: parse a certificate: $why") }
+    if c.secret { fail wrong("that is a secret key; paste the PUBLIC certificate only") }
+    let all = pinned()?
+    let known = false
+    for i in 0..all.len() { if all[i].fingerprint == c.key.id { known = true; all[i].label = std.text.trim(label).clone(); if !key.is_empty() { all[i].router_pubkey = key.clone() } } }
+    if !known { all.push(PinnedRow { fingerprint: c.key.id.clone(), label: std.text.trim(label).clone(), certificate: std.text.trim(certificate).clone(), added_at: as_time(clock()), router_pubkey: key }) }
+    keep_pinned(all)?
+    say(by, "", "", "remote_master_add", c.key.id, "allow", "ok")?
+    c.key.id.clone()
+}
+
+pub fn unpin(by: Asker, print: str) -> bool needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let all = pinned()?
+    let left = [m.clone() for m in all if m.fingerprint.lower() != print.lower()]
+    if left.len() == all.len() { return false }
+    keep_pinned(left)?
+    say(by, "", "", "remote_master_remove", print, "allow", "ok")?
+    true
+}
+
+/// The master of a person here: by fingerprint, or by its id.
+pub fn master_named(person: str) -> Option<MasterRow> needs { router.Box, std.sys.Fs } {
+    let p = std.text.trim(person)
+    for m in masters() { if m.public_fingerprint.lower() == p.lower() || m.id == p { return .Some(m.clone()) } }
+    .None
+}

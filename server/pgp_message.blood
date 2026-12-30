@@ -1,0 +1,221 @@
+/// Encrypted messages of OpenPGP: the text once, under a key for this message only, and that key once for each who may
+/// read it.
+namespace router.pgp
+
+priv const SENDER: str = "Anonymous Sender    "
+
+/// The key that wraps the key of a message, from what both sides share (RFC 6637).
+priv fn wrapping(key: Key, shared: Vec<u8>) -> Vec<u8> fails { Bad } {
+    // The last three bytes of the packet: the form, the hash and the cipher.
+    let n = key.body.len()
+    if key.algo != ECDH || n < 3 { fail Bad { why: "not a key for encryption" } }
+    let (hash, cipher) = (key.body[n - 2], key.body[n - 1])
+    let size: u64 = match cipher { 7 => 16u64, 8 => 24u64, 9 => 32u64, _ => fail Bad { why: "a cipher we do not know" } }
+    let of = number_of(1, 4)
+    of.append_move(shared.clone())
+    let oid = router.from_hex(key.oid) ?? []
+    of.push(oid.len().to_u8())
+    of.append_move(move oid)
+    of.append_move([ECDH, 3, 1, hash, cipher])
+    of.append_move(std.bytes.of_str(SENDER))
+    of.append_move(router.from_hex(key.id) ?? [])
+    let d = digest(hash, of)
+    if d.len() < size { fail Bad { why: "a hash we do not know" } }
+    d[0..size].to_vec()
+}
+
+priv fn sum_of(key: Vec<u8>) -> u64 { let out: u64 = 0; for b in key { out += b.to_u64() }; out & 65535 }
+
+priv fn drawn(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Bad } { std.sys.Random.bytes(n) catch { _ => fail Bad { why: "this machine gives no random numbers" } } }
+
+priv fn key_packet(to: Key, session: Vec<u8>) -> Vec<u8> needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let not = Bad { why: "the key of the message was not wrapped" }
+    let (point, shared) = if to.oid == OID_X25519 {
+        let once = drawn(32)?
+        let mine: Vec<u8> = [64]
+        mine.append_move(router.agree_public(once) catch { router.NotOpened {} => fail Bad { why: not.why.clone() } })
+        (mine, router.shared_with(once, to.point) catch { router.NotOpened {} => fail Bad { why: not.why.clone() } })
+    } else { router.once_p256(to.point) catch { router.NotOpened {} => fail Bad { why: not.why.clone() } } }
+    // AES-256, the key, a sum, and then a padding that says how long it is.
+    let plain: Vec<u8> = [9]
+    plain.append_move(session.clone())
+    plain.append_move(number_of(sum_of(session), 2))
+    let more = 40 - plain.len()
+    for _ in 0..more { plain.push(more.to_u8()) }
+    let over = wrapping(to, shared)?
+    let wrapped = router.aes_wrap(over, true, plain) catch { router.NotOpened {} => fail move not }
+    let body: Vec<u8> = [3]
+    let id = router.from_hex(to.id) ?? []
+    body.append_move(id[12..20].to_vec())
+    body.push(ECDH)
+    body.append_move(mpi_of(point))
+    body.push(wrapped.len().to_u8())
+    body.append_move(move wrapped)
+    packet(1, body)
+}
+
+pub fn encrypt_to(keys: Vec<Key>, text: Vec<u8>) -> str needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let session = drawn(32)?
+    let out: Vec<u8> = []
+    for k in keys { out.append_move(key_packet(k, session)?) }
+    let plain = drawn(16)?
+    plain.append_move([plain[14], plain[15]])
+    let words: Vec<u8> = [98, 0, 0, 0, 0, 0]
+    words.append_move(text.clone())
+    plain.append_move(packet(11, words))
+    plain.append_move([0xd3, 0x14])
+    let sum = std.crypto.sha1(plain)[..].to_vec()
+    plain.append_move(move sum)
+    let body: Vec<u8> = [1]
+    body.append_move(router.aes_cfb(session, true, plain) catch { router.NotOpened {} => fail Bad { why: "the message was not encrypted" } })
+    out.append_move(packet(18, body))
+    armor("MESSAGE", [], out)
+}
+
+/// Whom a message is for: the last 16 digits of their fingerprints. An empty one names nobody: whoever can may read it.
+pub fn readers(text: str) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    for p in packets(unarmor(text)?)? {
+        if p.tag != 1 { if out.is_empty() { continue } else { break } }
+        if p.body.len() < 10 || p.body[0] != 3 { continue }
+        let id = rpcbin.hex(p.body[1..9])
+        out.push(if id == "0000000000000000" { "" } else { id })
+    }
+    out
+}
+
+pub fn is_for(named: Vec<str>, id: str) -> bool { for n in named { if n.is_empty() || id.ends_with(n) { return true } }; false }
+
+/// The text in what was encrypted: as it is, or compressed.
+priv fn words_of(from: Vec<u8>, deep: u8) -> Vec<u8> fails { Bad } {
+    for p in packets(from)? {
+        if p.tag == 11 {
+            if p.body.len() < 2 { fail Bad { why: "unexpected EOF" } }
+            let at = 2 + p.body[1].to_u64() + 4
+            if at > p.body.len() { fail Bad { why: "unexpected EOF" } }
+            return p.body[at..p.body.len()].to_vec()
+        }
+        if p.tag == 8 && deep < 4 && p.body.len() > 2 {
+            // 0 as it is, 1 deflate, 2 the same with a header of two bytes.
+            let (how, rest) = (p.body[0], p.body[1..p.body.len()].to_vec())
+            if how == 0 { return words_of(rest, deep + 1)? }
+            if how > 2 { fail Bad { why: "the message is compressed in a way we do not read" } }
+            let packed = if how == 2 { rest[2..rest.len()].to_vec() } else { rest }
+            return words_of(inflated(packed)?, deep + 1)?
+        }
+    }
+    fail Bad { why: "the message holds no text" }
+}
+
+priv const MOST_BYTES: u64 = 268_435_456
+
+priv fn inflated(packed: Vec<u8>) -> Vec<u8> fails { Bad } {
+    let got = std.compress.deflate.inflate_consumed(packed, std.compress.deflate.Options { max_out: MOST_BYTES }, 32768) catch { e => fail Bad { why: "the message does not decompress: $e" } }
+    got.bytes
+}
+
+/// Opens a message with a key of ours and its seed.
+pub fn decrypt_with(text: str, key: Key, seed: Vec<u8>) -> Vec<u8> needs { router.Sealer } fails { Bad } {
+    let all = packets(unarmor(text)?)?
+    let session: Vec<u8> = []
+    for p in all {
+        if p.tag != 1 || !session.is_empty() { continue }
+        let r = Reader { from: p.body.clone(), at: 0 }
+        if r.byte()? != 3 { continue }
+        let id = rpcbin.hex(r.take(8)?)
+        if id != "0000000000000000" && !key.id.ends_with(id) { continue }
+        if r.byte()? != ECDH { continue }
+        let point = r.mpi()?
+        let n = r.byte()?.to_u64()
+        let wrapped = r.take(n)?
+        if key.oid != OID_X25519 || point.len() != 33 { continue }
+        let shared = router.shared_with(seed, point[1..33]) catch { router.NotOpened {} => continue }
+        let over = wrapping(key, shared)?
+        let plain = router.aes_wrap(over, false, wrapped) catch { router.NotOpened {} => continue }
+        let size: u64 = match plain[0] { 7 => 16, 8 => 24, 9 => 32, _ => continue }
+        if plain.len() < size + 3 { continue }
+        let got = plain[1..1 + size].to_vec()
+        if number_of(sum_of(got), 2) != plain[1 + size..3 + size].to_vec() { continue }
+        session = got
+    }
+    if session.is_empty() { fail Bad { why: "open the encrypted message: this message is not encrypted to any key held here" } }
+    for p in all {
+        if p.tag != 18 { continue }
+        if p.body.len() < 41 || p.body[0] != 1 { fail Bad { why: "open the encrypted message: it is encrypted in a way we do not read" } }
+        let plain = router.aes_cfb(session, false, p.body[1..p.body.len()]) catch { router.NotOpened {} => fail Bad { why: "open the encrypted message: it did not open" } }
+        let end = plain.len()
+        // The sum at its end: nobody changed it on the way.
+        let good = plain[end - 22] == 0xd3 && plain[end - 21] == 0x14 && std.crypto.ct_eq(std.crypto.sha1(plain[0..end - 20])[..], plain[end - 20..end])
+        if !good { fail Bad { why: "read the plaintext: Message has been manipulated" } }
+        return words_of(plain[18..end - 22].to_vec(), 0)?
+    }
+    fail Bad { why: "open the encrypted message: it holds nothing encrypted" }
+}
+
+priv fn seed_of(n: u8) -> Vec<u8> { Vec.filled(32, n) }
+
+priv fn why_not(c: Cert, id: str, at: u64) -> str needs { router.Sealer } { match signing_key(c, id, at) { .Ok(_) => "", .Err(e) => e } }
+
+test "a master binds keys, takes them back, and what they sign and encrypt holds for as long as it should" {
+    provide { router.Sealer, std.sys.Random.Live } {
+        let made: u64 = 1_704_067_200
+        let (alone, paper) = new_cert(seed_of(1), made, ["Test Person <test@example.com>"].to_vec(), made)?
+        let by = master(seed_of(1), made)?
+        assert parse_cert(armor_cert(alone))?.key.id == alone.key.id
+        assert paper.kind == 0x20 && paper.holds(alone.key, about_key(alone.key))
+        let now = made + 1000
+        assert alone.standing(now).valid && alone.standing(now).alive && !alone.standing(now).revoked
+        assert !alone.standing(made - 1).valid
+        // A key that signs.
+        let worker = Signer { key: key_of("ed25519", router.sign_public(seed_of(2))?, made + 10)?, seed: seed_of(2) }
+        let back = answer_of(worker, alone.key, now)?
+        assert answers(back, alone.key, worker.key) && !answers(back, worker.key, worker.key)
+        let (one, binding) = bind(alone, by, worker.key, SIGNS, .Some(5000), .Some(back.clone()), false, now)?
+        let one = parse_cert(armor_cert(one))?
+        assert parse_sig(armor_sig(binding))?.body == binding.body
+        assert signing_key(one, worker.key.id, now + 1) is .Ok(_)
+        assert signing_key(one, worker.key.id, now - 1) is .Err(_)
+        assert why_not(one, worker.key.id, made + 5010) == "key ${worker.key.id} has expired"
+        // Without its answer it is no key of this master.
+        let (stolen, _) = bind(alone, by, worker.key, SIGNS, .None, .None, false, now)?
+        assert stolen.branch(worker.key.id, now + 1) is .None
+        // What it signs.
+        let text = std.bytes.of_str("a text")
+        let sig = parse_sig(sign_text(worker, "document", text, now + 5)?)?
+        assert sig.note(PURPOSE_MARK) == .Some("document") && (sig.issuer() ?? "") == worker.key.id
+        let Some(good) = facts(sig, text, one, now + 6, false) else { assert false; return }
+        assert good.holds && good.identity && good.subkey && good.standing && good.in_time && good.short_enough && !good.guest && !good.by_master
+        let Some(bent) = facts(sig, std.bytes.of_str("a texT"), one, now + 6, false) else { assert false; return }
+        assert !bent.holds && bent.subkey
+        let Some(late) = facts(sig, text, one, now + 9000, false) else { assert false; return }
+        assert late.holds && !late.in_time
+        let Some(then) = facts(sig, text, one, now + 9000, true) else { assert false; return }
+        assert then.in_time && then.standing
+        assert facts(sig, text, alone, now + 6, false) is .None
+        // Taken back.
+        let lost = take_back(one, by, worker.key.id, 2, "lost", now + 20)?
+        assert why_not(lost, worker.key.id, now + 1) == "key ${worker.key.id} is revoked"
+        let replaced = take_back(one, by, worker.key.id, 1, "replaced", now + 20)?
+        assert signing_key(replaced, worker.key.id, now + 1) is .Ok(_) && signing_key(replaced, worker.key.id, now + 21) is .Err(_)
+        let (again, _) = bind(replaced, by, worker.key, SIGNS, .Some(9000), .Some(back.clone()), false, now + 30)?
+        assert signing_key(again, worker.key.id, now + 31) is .Ok(_)
+        let gone = one.clone(); gone.sigs.push(paper)
+        assert why_not(gone, worker.key.id, now + 1) == "the certificate is revoked"
+        // A guest: an hour at most, and with an end.
+        let (guest, g) = bind(alone, by, worker.key, SIGNS, .Some(990 + 3600), .Some(back.clone()), true, now)?
+        assert g.is_guest() && signing_key(guest, worker.key.id, now + 1) is .Ok(_)
+        let (long, _) = bind(alone, by, worker.key, SIGNS, .Some(990 + 3601), .Some(back.clone()), true, now)?
+        assert why_not(long, worker.key.id, now + 1) == "a guest key approved for longer than one hour does not hold"
+        let (open, _) = bind(alone, by, worker.key, SIGNS, .None, .Some(back), true, now)?
+        assert why_not(open, worker.key.id, now + 1) == "a guest key approved with no expiry does not hold"
+        // Messages, for two readers.
+        let (a, b) = (key_of("x25519", router.agree_public(seed_of(3))?, now)?, key_of("x25519", router.agree_public(seed_of(4))?, now)?)
+        let long_text: Vec<u8> = [(i & 255).to_u8() for i in 0..20000]
+        let sealed = encrypt_to([a.clone(), b.clone()].to_vec(), long_text)?
+        assert readers(sealed)?.len() == 2 && is_for(readers(sealed)?, a.id) && !is_for(readers(sealed)?, worker.key.id)
+        assert decrypt_with(sealed, a, seed_of(3))? == long_text && decrypt_with(sealed, b, seed_of(4))? == long_text
+        assert (try { let _ = decrypt_with(sealed, a, seed_of(4))?; false } catch { Bad { .. } => true })
+        let raw = unarmor(sealed)?; let at = raw.len() - 100; raw[at] ^= 1
+        assert (try { let _ = decrypt_with(armor("MESSAGE", [], raw), a, seed_of(3))?; "" } catch { Bad { why } => why }) == "read the plaintext: Message has been manipulated"
+    }
+}

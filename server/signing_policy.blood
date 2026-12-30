@@ -1,0 +1,169 @@
+/// What the signer may do, and with which key: rules of this Hero, over rules that a master signed and sent.
+namespace router.signing
+
+pub struct Oper { pub name: str, pub allow: bool = true, pub confirmation: str = "never" }
+pub struct RuleRow { pub when: Vec<(str, str)> = [], pub use_tag: str = "", pub most: u64 = 0 }
+pub struct Policy {
+    pub version: u64 = 1, pub profile: str = "default", pub sources: Vec<str> = [], pub operations: Vec<Oper> = [], pub rules: Vec<RuleRow> = [],
+    pub issued_at: str = "", pub signed_by: str = "", pub signature: str = "",
+}
+
+pub fn no_policy() -> Policy { Policy { operations: [Oper { name: "foundry_commit" }, Oper { name: "git_commit" }, Oper { name: "git_tag" }] } }
+
+priv fn put_oper(mut p: Policy, o: Oper) {
+    p.operations = [x.clone() for x in p.operations if x.name != o.name]
+    p.operations.push(o.clone())
+    p.operations.sort_by() { a, b => std.text.cmp(a.name, b.name) }
+}
+
+/// The JSON of a policy, always the same for the same policy: this is what a master signs.
+pub fn policy_json(p: Policy) -> str {
+    let ops = ["${router.json_text(o.name)}:{\"allow\":${o.allow},\"confirmation\":${router.json_text(o.confirmation)}}" for o in p.operations]
+    let rules = ["{\"when\":{${std.text.join(["${router.json_text(w.0)}:${router.json_text(w.1)}" for w in r.when], ",")}},\"use_tag\":${router.json_text(r.use_tag)},\"max_per_hour\":${r.most}}" for r in p.rules]
+    "{\"version\":${p.version},\"profile\":${router.json_text(p.profile)},\"allowed_sources\":[${std.text.join([router.json_text(x) for x in p.sources], ",")}],\"operations\":{${std.text.join(ops, ",")}},\"rules\":[${std.text.join(rules, ",")}],\"issued_at\":${router.json_text(p.issued_at)},\"signed_by_fingerprint\":${router.json_text(p.signed_by)},\"signature_hex\":${router.json_text(p.signature)}}"
+}
+
+pub fn read_policy(text: str) -> Policy fails { rpcbin.Fault } {
+    let v = std.json.Value.parse(text) catch { e => fail wrong("policy is not valid JSON: $e") }
+    if !(v is .Object { .. }) { fail wrong("policy is not valid JSON: invalid type: expected struct Policy") }
+    let p = no_policy()
+    if v.get_view("version") is .Some(x) { let Some(n) = x.as_i64() else { fail wrong("policy is not valid JSON: version is no number") }; if n < 0 || n > 4_294_967_295 { fail wrong("policy is not valid JSON: version is out of range") }; p.version = n.to_u64() }
+    if v.get_view("profile") is .Some(_) { p.profile = router.raw_text(v, "profile") }
+    p.sources = router.texts(router.sub(v, "allowed_sources"))
+    if v.get_view("operations") is .Some(_) {
+        p.operations = []
+        for m in router.members(router.sub(v, "operations")) {
+            // Without the word it is not known what was meant, and the answer would be yes.
+            let allow = if m.node.get_view("allow") is .Some(a) { a.as_bool() } else { fail wrong("policy is not valid JSON: missing field `allow`") }
+            let Some(yes) = allow else { fail wrong("policy is not valid JSON: `allow` is no boolean") }
+            put_oper(mut p, Oper { name: m.key.clone(), allow: yes, confirmation: if m.node.get_view("confirmation") is .Some(_) { router.raw_text(m.node, "confirmation") } else { "never" } })
+        }
+    }
+    for r in router.elements(router.sub(v, "rules")) {
+        if r.get_view("when") is .None || r.get_view("use_tag") is .None { fail wrong("policy is not valid JSON: a rule has `when` and `use_tag`") }
+        let when = [(m.key.clone(), m.node.as_str() ?? "") for m in router.members(router.sub(r, "when"))]
+        when.sort_by() { a, b => std.text.cmp(a.0, b.0) }
+        let most: u64 = if r.get_view("max_per_hour") is .Some(x) { let n = x.as_i64() ?? 0; if n > 0 { n.to_u64() } else { 0 } } else { 0 }
+        p.rules.push(RuleRow { when, use_tag: router.raw_text(r, "use_tag"), most })
+    }
+    p.issued_at = router.raw_text(v, "issued_at")
+    p.signed_by = router.raw_text(v, "signed_by_fingerprint")
+    p.signature = router.raw_text(v, "signature_hex")
+    p
+}
+
+priv fn file_of(profile: str) -> str { let p = std.text.trim(profile); if p.is_empty() { "default" } else { safe_name(p) } }
+pub fn near_policy(profile: str) -> str needs { router.Box } { "${root()}/policies/local/${file_of(profile)}.json" }
+pub fn far_policy(profile: str) -> str needs { router.Box } { "${root()}/policies/remote/${file_of(profile)}.json" }
+/// Where hero_router had it before there were two.
+pub fn old_policy(profile: str) -> str needs { router.Box } { "${root()}/policies/${file_of(profile)}.json" }
+
+priv fn layer_at(path: str) -> Option<Policy> needs { std.sys.Fs } fails { rpcbin.Fault } { if text_at(path) is .Some(t) { .Some(read_policy(t)?) } else if there(path) { fail broke("io", "$path cannot be read") } else { .None } }
+
+pub fn own_policy(profile: str) -> Option<Policy> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = near_policy(profile)
+    if !there(path) && there(old_policy(profile)) { layer_at(old_policy(profile))? } else { layer_at(path)? }
+}
+
+pub fn keep_policy(path: str, p: Policy) needs { std.sys.Fs } fails { rpcbin.Fault } { keep_text(path, on_lines(policy_json(p)))? }
+
+priv fn over(mut p: Policy, other: Policy) {
+    for o in other.operations { put_oper(mut p, o) }
+    if !other.sources.is_empty() { p.sources = other.sources.clone() }
+    if !other.rules.is_empty() { p.rules = other.rules.clone() }
+}
+
+/// The policy as it holds: ours over that of a master, over what is always so.
+pub fn policy_for(profile: str) -> Policy needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let p = no_policy()
+    if !profile.is_empty() { p.profile = profile.clone() }
+    if layer_at(far_policy(profile))? is .Some(far) { p.version = far.version; p.issued_at = far.issued_at.clone(); p.signed_by = far.signed_by.clone(); p.signature = far.signature.clone(); over(mut p, far) }
+    if own_policy(profile)? is .Some(near) { over(mut p, near) }
+    p
+}
+
+pub struct Verdict { pub allow: bool, pub use_tag: str = "", pub why: str }
+
+pub fn Policy.decide(p: Policy, op: str, profile: str, source: str, tags: str) -> Verdict {
+    for o in p.operations { if o.name == op && !o.allow { return Verdict { allow: false, why: "operation $op denied by policy" } } }
+    if !source.is_empty() && !p.sources.is_empty() && !(for s in p.sources { if s == source || s == "*" { break true } } else { false }) { return Verdict { allow: false, why: "source $source not allowed for profile $profile" } }
+    let tag = ""
+    for r in p.rules {
+        let fits = for w in r.when { if (w.0 == "purpose" && w.1 != op) || (w.0 == "profile" && w.1 != profile) || (w.0 == "tag" && w.1 != tags) { break false } } else { true }
+        if fits { tag = r.use_tag.clone(); break }
+    }
+    Verdict { allow: true, use_tag: tag, why: "allowed by policy" }
+}
+
+/// Every name of a policy here.
+pub fn profiles() -> Vec<str> needs { router.Box, std.sys.Fs } {
+    let out = ["default"].to_vec()
+    for d in ["local", "remote", "."] { for n in names_in("${root()}/policies/$d") { if n.ends_with(".json") { let x = n[0..n.len() - 5].clone(); if !(for o in out { if o == x { break true } } else { false }) { out.push(x) } } } }
+    out.sort()
+    out
+}
+
+priv fn signed_text(p: Policy) -> Vec<u8> { let bare = p.clone(); bare.signature = ""; framed("hero-signer-policy-v1", std.bytes.of_str(policy_json(bare))) }
+
+pub fn sign_policy(by: Asker, req: PolicySignParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let m = master_of(req.master_id)?
+    if !is_active(m) { fail barred("master is not active") }
+    let p = own_policy(req.profile)? ?? no_policy()
+    p.profile = if req.profile.is_empty() { "default" } else { req.profile.clone() }
+    p.version += 1
+    p.issued_at = as_time(clock())
+    p.signed_by = m.public_fingerprint.clone()
+    p.signature = ""
+    let s = opened(m.id)?
+    p.signature = rpcbin.hex(router.sign_with(s.seed, signed_text(p)) catch { router.NotOpened {} => fail broke("crypto", "the master did not sign") })
+    keep_policy(near_policy(req.profile), p)?
+    say(by, m.id, "", "policy_sign", "", "allow", "profile=${p.profile} version=${p.version}")?
+    on_lines(policy_json(p))
+}
+
+/// A policy that another Hero sends: taken when a master of here signed it, and it is newer.
+pub fn take_policy(by: Asker, text: str) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let p = read_policy(text)?
+    let master: Option<MasterRow> = for m in masters() { if m.public_fingerprint == p.signed_by { break Option<MasterRow>.Some(m.clone()) } } else { Option<MasterRow>.None }
+    let why = if by.peer.is_empty() { "policy_push is for remote peers; use policy_set_local" }
+        else if p.signature.is_empty() || p.signed_by.is_empty() { "policy is unsigned" }
+        else if master is .Some(m) {
+            let Some(sig) = router.from_hex(p.signature) else { fail wrong("bad policy signature hex") }
+            let now = if layer_at(far_policy(p.profile))? is .Some(x) { x.version } else { 0 }
+            if !router.signed_by(cert_of(m.id)?.key.point, signed_text(p), sig) { "policy signature does not verify" }
+            else if p.version <= now { "policy version ${p.version} is not newer than $now" } else { "" }
+        } else { "policy signed by an unknown master" }
+    if !why.is_empty() { say(by, "", "", "policy_push", "", "deny", why)?; fail barred("policy rejected: $why") }
+    keep_policy(far_policy(p.profile), p)?
+    say(by, if master is .Some(m) { m.id.clone() } else { "" }, "", "policy_push", "", "allow", "profile=${p.profile} version=${p.version}")?
+}
+
+// To whom a policy goes.
+
+@derive(std.Json) pub struct TargetRow { pub destination: str = "", pub label: str = "" }
+priv fn targets_path() -> str needs { router.Box } { "${root()}/distribution/targets.json" }
+pub fn targets() -> Vec<TargetRow> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let Some(t) = text_at(targets_path()) else { return [] }
+    std.json.decode<Vec<TargetRow>>(t) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } }
+}
+pub fn set_targets(by: Asker, all: Vec<DistributionTarget>) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let out: Vec<TargetRow> = []
+    for t in all {
+        let Some(key) = router.hex_key(std.text.trim(t.destination), 64) else { fail wrong("destination ${std.json.encode(t.destination)} is not a 64-hex hero_router node pubkey") }
+        for o in out { if o.destination == key { fail wrong("duplicate destination $key") } }
+        out.push(TargetRow { destination: key, label: std.text.trim(t.label).clone() })
+    }
+    keep_text(targets_path(), on_lines(std.json.encode(out)))?
+    say(by, "", "", "policy_targets_set", "", "allow", "targets=${out.len()}")?
+}
+
+test "a policy says no, chooses a key, and is written the way hero_router writes it" {
+    assert policy_json(no_policy()) == "{\"version\":1,\"profile\":\"default\",\"allowed_sources\":[],\"operations\":{\"foundry_commit\":{\"allow\":true,\"confirmation\":\"never\"},\"git_commit\":{\"allow\":true,\"confirmation\":\"never\"},\"git_tag\":{\"allow\":true,\"confirmation\":\"never\"}},\"rules\":[],\"issued_at\":\"\",\"signed_by_fingerprint\":\"\",\"signature_hex\":\"\"}"
+    let p = read_policy("{\"operations\":{\"order\":{\"allow\":false},\"document\":{\"allow\":true}},\"allowed_sources\":[\"ab\"],\"rules\":[{\"when\":{\"purpose\":\"document\"},\"use_tag\":\"papers\"},{\"when\":{},\"use_tag\":\"rest\"}]}")?
+    assert !p.decide("order", "", "", "").allow && p.decide("order", "", "", "").why == "operation order denied by policy"
+    assert p.decide("document", "", "", "").use_tag == "papers" && p.decide("git_tag", "", "", "").use_tag == "rest"
+    assert p.decide("document", "x", "cd", "").why == "source cd not allowed for profile x" && p.decide("document", "x", "ab", "").allow
+    assert policy_json(read_policy(policy_json(p))?) == policy_json(p)
+    assert (try { let _ = read_policy("{\"operations\":{\"order\":{}}}")?; false } catch { rpcbin.Fault { .. } => true })
+    assert (try { let _ = read_policy("nothing")?; false } catch { rpcbin.Fault { .. } => true })
+}

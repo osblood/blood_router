@@ -1,0 +1,387 @@
+/// Where the signing keys of a Hero are, and how they are kept: the same folders and files as hero_router has, so that one
+/// can take over from the other. A secret is never there as it is: that of a master is sealed under its passphrase, that
+/// of a working key under the secret of this machine.
+namespace router.signing
+
+pub fn missing(what: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32002, text: "not found: $what" } }
+pub fn wrong(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32602, text: "invalid input: $why" } }
+pub fn unproved(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: "authentication failed: $why" } }
+pub fn barred(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32001, text: "authorization denied: $why" } }
+pub fn broke(kind: str, why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "$kind failure: $why" } }
+pub fn bad_pgp(why: str) -> rpcbin.Fault { broke("crypto", "openpgp: $why") }
+
+// Files.
+
+priv const FORMAT: str = "3"
+priv const FOLDERS: [str; 9] = ["masters", "working", "certificates", "policies", "trust", "audit", "requests", "requests/signing", "chain"]
+
+/// The router with the name of hero_router has the place that hero_router has. Another one has its own: it never touches
+/// the keys of this Hero.
+pub fn root() -> str needs { router.Box } {
+    let f = router.Box.facts()
+    if f.name == router.CONTRACT { "${f.home}/hero/var/hero/var/signing_keys" } else { "${f.home}/hero/var/${f.name}/signing_keys" }
+}
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// A folder that only this account reads.
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if there(path) { return () }
+    let up = std.path.parent(path) ?? ""
+    if !up.is_empty() { make_folder(up)? }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { std.sys.IoError { kind, .. } => if !there(path) { fail broke("io", "$path: $kind") } }
+}
+
+/// Writes a file that only this account reads, whole or not at all.
+pub fn keep_private(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    make_folder(std.path.parent(path) ?? "")?
+    let part = "$path.new"
+    try {
+        if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+        let file = std.sys.Fs.open(part, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.rename(part, path)?
+    } catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") }
+}
+pub fn keep_text(path: str, text: str) needs { std.sys.Fs } fails { rpcbin.Fault } { keep_private(path, std.bytes.of_str(text))? }
+
+pub fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    got
+}
+
+/// The names in a folder, in order. None when it is not there.
+pub fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } { let out = [e.name.clone() for e in std.sys.Fs.list(folder) ?? []]; out.sort(); out }
+
+pub fn drop_tree(path: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if there(path) { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") } }
+}
+
+pub fn drop_file(path: str) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    if there(path) { std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") } }
+}
+
+/// An id that is one name in a folder, and no way out of it.
+pub fn is_plain(id: str) -> bool { !id.is_empty() && !id.contains("/") && !id.contains("\\") && id != "." && id != ".." && !id.contains("\0") }
+
+/// Makes the folders at the first start. A store of another format is not touched: it holds keys that we would not read.
+pub fn open_folders() needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let at = root()
+    let mark = "$at/format"
+    if text_at(mark) is .Some(t) {
+        if std.text.trim(t) != FORMAT { fail broke("store", "the store at $at is format ${std.text.trim(t)}, and this build reads format $FORMAT") }
+    } else if there("$at/masters") || there("$at/working") { fail broke("store", "the store at $at predates the OpenPGP format (phase 3), so its keys cannot be read by this build") }
+    for f in FOLDERS { make_folder("$at/$f")? }
+    if !there(mark) { keep_text(mark, "$FORMAT\n")? }
+}
+
+// Rows: what hero_router writes in its files, by the same names.
+
+@derive(std.Json) pub struct MasterRow {
+    pub id: str = "", pub label: str = "", pub profile_ids: Vec<str> = [], pub public_fingerprint: str = "", pub status: str = "", pub user_ids: Vec<str> = [],
+    pub unlock_ttl_secs: u64 = 0, pub created_at: str = "", pub envelope_path: str = "", pub public_cert_path: str = "",
+}
+@derive(std.Json) pub struct WorkingRow {
+    pub id: str = "", pub master_id: str = "", pub subkey_fingerprint: str = "", pub purpose: str = "", pub provider: str = "", pub public_key: str = "", pub scheme: str = "ed25519",
+    /// The fingerprint covers it.
+    pub created_at_unix: u64 = 0,
+    pub status: str = "", pub label: str = "", pub tags: Vec<str> = [], pub valid_from: str = "", pub expires_at: str = "", pub approved_at: str = "", pub revoked_at: str = "",
+    pub revocation_reason: str = "", pub source_device: str = "", pub subkey_binding_armored: str = "", pub is_default: bool = false,
+}
+@derive(std.Json) pub struct EnrollRow {
+    pub id: str = "", pub master_id: str = "", pub requested_working_key: str = "", pub requested_purpose: str = "", pub requested_validity_secs: u64 = 0, pub source_device: str = "",
+    pub proof_of_possession: str = "", pub enrollment_nonce: str = "", pub label: str = "", pub tags: Vec<str> = [], pub created_at: str = "", pub approved: bool = false, pub approved_at: str = "",
+}
+@derive(std.Json) pub struct RequestRow {
+    pub id: str = "", pub direction: str = "", pub status: str = "", pub purpose: str = "", pub profile: str = "", pub requested_fingerprint: str = "", pub payload_b64: str = "",
+    pub payload_traits: str = "", pub description: str = "", pub reason: str = "", pub created_at: str = "", pub signed_by: str = "", pub signature_armored: str = "", pub fulfilled_at: str = "",
+}
+/// Another person whose certificate we hold.
+@derive(std.Json) pub struct PinnedRow { pub fingerprint: str = "", pub label: str = "", pub certificate: str = "", pub added_at: str = "", pub router_pubkey: str = "" }
+/// Where the secret of a working key is. `detail` is the sealed key itself.
+@derive(std.Json) pub struct PlaceRow { pub provider: str = "", pub detail: str = "", pub scheme: str = "ed25519" }
+
+priv fn row<T: std.Json>(path: str, what: str) -> T needs { std.sys.Fs } fails { rpcbin.Fault } {
+    let Some(text) = text_at(path) else { fail missing(what) }
+    std.json.decode<T>(text) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $path is not readable" } }
+}
+priv fn rows<T: std.Json>(paths: Vec<str>) -> Vec<T> needs { std.sys.Fs } {
+    let out: Vec<T> = []
+    for p in paths { if text_at(p) is .Some(text) { let x: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }; if x is .Some(r) { out.push(r) } } }
+    out
+}
+
+pub fn master_folder(id: str) -> str needs { router.Box } { "${root()}/masters/$id" }
+pub fn master_of(id: str) -> MasterRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if !is_plain(id) { fail missing("master $id") }
+    row<MasterRow>("${master_folder(id)}/metadata.json", "master $id")?
+}
+pub fn masters() -> Vec<MasterRow> needs { router.Box, std.sys.Fs } {
+    let out = rows<MasterRow>(["${master_folder(n)}/metadata.json" for n in names_in("${root()}/masters")])
+    out.sort_by() { a, b => std.text.cmp(a.created_at, b.created_at) }
+    out
+}
+pub fn keep_master(m: MasterRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${master_folder(m.id)}/metadata.json", std.json.encode(m))? }
+
+/// The certificate of a master: beside it, and among what is to be given away. Both are the same.
+pub fn keep_cert(id: str, text: str) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    keep_text("${master_folder(id)}/master.public.asc", text)?
+    keep_text("${root()}/certificates/$id.asc", text)?
+}
+pub fn cert_text(id: str) -> str needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let found: Option<str> = if is_plain(id) { text_at("${root()}/certificates/$id.asc") } else { .None }
+    let Some(t) = found else { fail missing("certificate for master $id") }
+    t
+}
+pub fn cert_of(id: str) -> router.pgp.Cert needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { read_cert(cert_text(id)?)? }
+pub fn read_cert(text: str) -> router.pgp.Cert fails { rpcbin.Fault } { router.pgp.parse_cert(text) catch { router.pgp.Bad { why } => fail bad_pgp("parse a certificate: $why") } }
+pub fn read_signature(text: str) -> router.pgp.Sig fails { rpcbin.Fault } { router.pgp.parse_sig(text) catch { router.pgp.Bad { why } => fail bad_pgp("parse a detached signature: $why") } }
+
+pub fn working_folder(id: str) -> str needs { router.Box } { "${root()}/working/$id" }
+pub fn working_of(id: str) -> WorkingRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if !is_plain(id) { fail missing("working key $id") }
+    row<WorkingRow>("${working_folder(id)}/metadata.json", "working key $id")?
+}
+pub fn all_working() -> Vec<WorkingRow> needs { router.Box, std.sys.Fs } {
+    let out = rows<WorkingRow>(["${working_folder(n)}/metadata.json" for n in names_in("${root()}/working")])
+    out.sort_by() { a, b => std.text.cmp(a.valid_from, b.valid_from) }
+    out
+}
+pub fn keep_working(w: WorkingRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${working_folder(w.id)}/metadata.json", std.json.encode(w))? }
+
+/// An enrollment has the folder of its own id, beside those of the keys.
+pub fn enrollment_of(id: str) -> EnrollRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if !is_plain(id) { fail missing("enrollment $id") }
+    row<EnrollRow>("${working_folder(id)}/enrollment.json", "enrollment $id")?
+}
+pub fn enrollments() -> Vec<EnrollRow> needs { router.Box, std.sys.Fs } {
+    let out = rows<EnrollRow>(["${working_folder(n)}/enrollment.json" for n in names_in("${root()}/working")])
+    out.sort_by() { a, b => std.text.cmp(a.created_at, b.created_at) }
+    out
+}
+pub fn keep_enrollment(e: EnrollRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${working_folder(e.id)}/enrollment.json", std.json.encode(e))? }
+
+pub fn request_of(id: str) -> RequestRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if !is_plain(id) { fail missing("signing request $id") }
+    row<RequestRow>("${root()}/requests/signing/$id.json", "signing request $id")?
+}
+pub fn requests() -> Vec<RequestRow> needs { router.Box, std.sys.Fs } { rows<RequestRow>(["${root()}/requests/signing/$n" for n in names_in("${root()}/requests/signing") if n.ends_with(".json")]) }
+pub fn keep_request(q: RequestRow) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${root()}/requests/signing/${q.id}.json", std.json.encode(q))? }
+
+pub fn pinned() -> Vec<PinnedRow> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = "${root()}/trust/remote-masters.json"
+    if there(path) { row<Vec<PinnedRow>>(path, "remote masters")? } else { [] }
+}
+pub fn keep_pinned(all: Vec<PinnedRow>) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } { keep_text("${root()}/trust/remote-masters.json", std.json.encode(all))? }
+
+// Times.
+
+pub fn as_time(secs: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 }) }
+/// Only the form that we write: `2026-10-29T07:40:00Z`.
+pub fn read_time(x: str) -> Option<u64> {
+    if x.len() != 20 || !x.ends_with("Z") { return .None }
+    let t = std.time.parse_rfc3339(x) catch { std.Malformed { .. } => return .None }
+    if t.ns < 0 { .None } else { .Some((t.ns / 1_000_000_000).to_u64()) }
+}
+pub fn clock() -> u64 needs { std.sys.Clock } { router.now().to_u64() }
+
+// The secret of this machine, and the vault of the working keys.
+
+priv const VAULT: str = "hero_sign/software-vault/v1"
+
+priv fn machine_secret() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let path = "${root()}/box.key"
+    if text_at(path) is .Some(t) {
+        let s = std.text.trim(t)
+        if s.len() < 32 { fail broke("store", "$path is damaged: it holds no secret of at least 32 bytes. Put it back from a backup; a new one would not open the keys of this box") }
+        return std.bytes.of_str(s)
+    }
+    // A key that was sealed with it says that there was one.
+    if there(path) || (for w in all_working() { if w.provider == "software_vault" { break true } } else { false }) { fail broke("store", "$path is missing, and the keys of this Hero open only with it: put it back from a backup") }
+    let made = router.base64(router.random(48)?)
+    keep_text(path, made)?
+    std.bytes.of_str(made)
+}
+
+priv fn vault_key() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str(VAULT), machine_secret()?)
+    std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("seal"), 32) catch { _ => fail broke("crypto", "vault key derivation failed") }
+}
+
+priv fn bound_to(tag: str, point: Vec<u8>) -> Vec<u8> { std.bytes.of_str("$VAULT|$tag|${rpcbin.hex(point)}") }
+
+/// A new key in the vault: its public half, and where it is.
+pub struct NewKey { pub point: Vec<u8>, pub at: PlaceRow, pub made: u64 }
+
+pub fn new_key(encrypts: bool) -> NewKey needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
+    let seed = router.random(32)?
+    let tag = if encrypts { "enc" } else { "sign" }
+    let point = try { if encrypts { router.agree_public(seed)? } else { router.sign_public(seed)? } } catch { router.NotOpened {} => fail broke("crypto", "no key was made") }
+    let nonce = router.random(router.LONG_NONCE_BYTES)?
+    let key = vault_key()?
+    let sealed = router.seal_long(key, nonce, bound_to(tag, point), seed) catch { router.NotOpened {} => fail broke("crypto", "sealing a vault key failed") }
+    router.wipe(mut seed)
+    let blob = nonce
+    blob.append_move(move sealed)
+    let text = router.base64(blob)
+    while text.ends_with("=") { text = text[0..text.len() - 1].clone() }
+    NewKey { point, at: PlaceRow { provider: "software_vault", detail: "v1:$tag:$text", scheme: if encrypts { "x25519" } else { "ed25519" } }, made: clock() }
+}
+
+/// The seed of a working key.
+pub fn seed_in(place: PlaceRow, point: Vec<u8>, encrypts: bool) -> Vec<u8> needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    if place.provider != "software_vault" { fail broke("provider", no_provider(place.provider)) }
+    let parts = [p.clone() for p in place.detail.split(":")]
+    if parts.len() != 3 || parts[0] != "v1" { fail broke("provider", "not a software-vault key reference (wrong provider or version)") }
+    let want = if encrypts { "enc" } else { "sign" }
+    if parts[1] != want { fail broke("provider", "this vault key is a `${parts[1]}` key and cannot be used as `$want`") }
+    let text = parts[2].clone()
+    while text.len() % 4 != 0 { text.push("=") }
+    let Some(blob) = router.from_base64(text) else { fail broke("provider", "vault key reference is not valid base64") }
+    if blob.len() <= router.LONG_NONCE_BYTES { fail broke("provider", "vault key reference is truncated") }
+    let key = vault_key()?
+    router.unseal_long(key, blob[0..router.LONG_NONCE_BYTES], bound_to(want, point), blob[router.LONG_NONCE_BYTES..blob.len()]) catch {
+        router.NotOpened {} => fail broke("provider", "a vault key did not open: wrong vault secret, or the key reference was altered or belongs to another key")
+    }
+}
+
+pub fn no_provider(name: str) -> str {
+    match name {
+        "software_test_only" => "software_test_only is not compiled into this build (feature software-test-provider is off)",
+        "mac_secure_enclave" => "MacSecureEnclave provider is only available when running on macOS",
+        "linux_tpm2" => "LinuxTpm2 provider is not in this router: it has the software vault only",
+        "pkcs11" => "Pkcs11 provider adapter is not implemented (phase-2 follow-up)",
+        _ => "unknown provider $name",
+    }
+}
+
+// What a passphrase opens.
+
+@derive(std.Json, std.Copy) pub struct Work { pub memory_kib: u64 = 65536, pub iterations: u64 = 3, pub parallelism: u64 = 4 }
+/// For what leaves this machine and may lie somewhere for years.
+pub const HARD: Work = Work { memory_kib: 262144, iterations: 4, parallelism: 4 }
+priv const MOST: Work = Work { memory_kib: 1048576, iterations: 16, parallelism: 16 }
+
+/// The key that a passphrase gives. It costs memory and time, that is what it is for.
+pub fn from_words(words: str, salt: Vec<u8>, w: Work) -> Vec<u8> fails { rpcbin.Fault } {
+    if w.memory_kib > MOST.memory_kib || w.iterations > MOST.iterations || w.parallelism > MOST.parallelism { fail broke("crypto", "the payload asks for more KDF work than this service accepts") }
+    std.crypto.argon2id(std.bytes.of_str(words), salt, w.memory_kib.to_u32(), w.iterations.to_u32(), w.parallelism.to_u32(), 32) catch { e => fail broke("crypto", "bad KDF params: $e") }
+}
+
+/// A master as it lies on disk and as it is given away: only its passphrase opens it.
+@derive(std.Json) pub struct Envelope {
+    pub version: u64 = 1, pub master_id: str, pub public_fingerprint: str, pub created_at: str, pub salt_b64: str, pub nonce_b64: str, pub ciphertext_b64: str, pub kdf: Work,
+}
+
+/// The secret of a master: its seed, and the names it had.
+pub struct Secret { pub seed: Vec<u8>, pub names: Vec<str> }
+
+priv fn envelope_mark(e: Envelope) -> Vec<u8> { std.bytes.of_str("HSK01ENV|v${e.version}|${e.master_id}|${e.public_fingerprint}|${e.created_at}") }
+
+pub fn close_envelope(words: str, id: str, print: str, created: str, s: Secret, w: Work) -> Envelope needs { router.Sealer, std.sys.Random } fails { rpcbin.Fault } {
+    let (salt, nonce) = (router.random(16)?, router.random(router.LONG_NONCE_BYTES)?)
+    let out = Envelope { master_id: id.clone(), public_fingerprint: print.clone(), created_at: created.clone(), salt_b64: router.base64(salt), nonce_b64: router.base64(nonce), ciphertext_b64: "", kdf: w }
+    let plain = std.bytes.of_str("{\"secret_key_bytes\":[${std.text.join(["$b" for b in s.seed], ",")}],\"user_ids\":${std.json.encode(s.names)}}")
+    let key = from_words(words, salt, w)?
+    out.ciphertext_b64 = router.base64(router.seal_long(key, nonce, envelope_mark(out), plain) catch { router.NotOpened {} => fail broke("crypto", "envelope encryption failed") })
+    router.wipe(mut key)
+    router.wipe(mut plain)
+    out
+}
+
+pub fn open_envelope(words: str, e: Envelope) -> Secret needs { router.Sealer } fails { rpcbin.Fault } {
+    let (Some(salt), Some(nonce), Some(sealed)) = (router.from_base64(e.salt_b64), router.from_base64(e.nonce_b64), router.from_base64(e.ciphertext_b64)) else { fail wrong("base64: Invalid symbol in the envelope") }
+    if salt.len() != 16 || nonce.len() != router.LONG_NONCE_BYTES { fail broke("crypto", "malformed envelope") }
+    if e.kdf.memory_kib > MOST.memory_kib || e.kdf.iterations > MOST.iterations || e.kdf.parallelism > MOST.parallelism { fail broke("crypto", "envelope asks for more KDF work than this service accepts") }
+    let key = from_words(words, salt, e.kdf)?
+    let plain = router.unseal_long(key, nonce, envelope_mark(e), sealed) catch { router.NotOpened {} => fail broke("crypto", "decryption failed: wrong passphrase or tampered envelope") }
+    router.wipe(mut key)
+    let doc = std.json.Doc.parse(std.text.from_utf8(plain) ?? "") catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: the envelope holds no secret" } }
+    router.wipe(mut plain)
+    let v = doc.to_value()
+    let seed: Vec<u8> = []
+    for x in router.elements(router.sub(v, "secret_key_bytes")) { if x is .Number { value } { seed.push((std.text.parse_u64(value.text) ?? 0).to_u8()) } }
+    if seed.len() != 32 { fail broke("crypto", "an Ed25519 seed is 32 bytes, got ${seed.len()}") }
+    Secret { seed, names: router.texts(router.sub(v, "user_ids")) }
+}
+
+pub fn read_envelope(text: str) -> Envelope fails { rpcbin.Fault } { std.json.decode<Envelope>(text) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } } }
+
+// The log: each event holds the hash of the one before it.
+
+priv const FIRST: str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const CUT: str = "audit_truncate"
+pub const BROKEN: str = "audit_chain_break"
+
+pub fn log_path() -> str needs { router.Box } { "${root()}/audit/events.ndjson" }
+
+pub fn hash_of(e: AuditEvent) -> str {
+    let base = "${e.id}|${e.occurred_at}|${e.request_id}|${e.source_peer}|${e.master_id}|${e.working_fingerprint}|${e.operation}|${e.payload_digest}|${e.decision}|${e.reason_code}|${e.previous_hash}"
+    if !(e.chain.is_empty() && e.chain_key.is_empty() && e.chain_account.is_empty() && e.summary.is_empty()) { base.push("|chain|${e.chain}|${e.chain_key}|${e.chain_account}|${e.summary}") }
+    rpcbin.hex(std.crypto.sha256(std.bytes.of_str(base))[..])
+}
+
+/// The events of a log, and the hash of its last one. It fails when the chain is broken.
+pub fn walk(text: str) -> str fails { rpcbin.Fault } {
+    let last = FIRST
+    let first = true
+    let line: u64 = 0
+    for l in router.lines_of(text) {
+        line += 1
+        if std.text.trim(l).is_empty() { continue }
+        let e = std.json.decode<AuditEvent>(l) catch { e => fail broke("audit", "corrupt event at line $line: $e") }
+        if first && (e.operation == CUT || e.operation == BROKEN) { last = e.previous_hash.clone() }
+        first = false
+        if e.previous_hash != last { fail broke("audit", "chain break at line $line: event ${e.id} previous_hash ${e.previous_hash} != expected $last") }
+        last = hash_of(e)
+    }
+    last
+}
+
+pub fn events_at(path: str) -> Vec<AuditEvent> needs { std.sys.Fs } {
+    let out: Vec<AuditEvent> = []
+    if text_at(path) is .Some(t) { for l in router.lines_of(t) { if std.text.trim(l).is_empty() { continue }; let e: Option<AuditEvent> = try { .Some(std.json.decode<AuditEvent>(l)?) } catch { std.json.Bad { .. } => .None }; if e is .Some(x) { out.push(x) } } }
+    out
+}
+
+/// Adds a line and has it on the disk before anything goes on.
+pub fn add_line(path: str, e: AuditEvent) needs { std.sys.Fs } fails { rpcbin.Fault } {
+    make_folder(std.path.parent(path) ?? "")?
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, std.bytes.of_str("${std.json.encode(e)}\n"))?
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") }
+}
+
+test "an envelope opens with its passphrase only, and only as what it is" {
+    provide { router.Sealer, std.sys.Random.Live } {
+        let light = Work { memory_kib: 64, iterations: 1, parallelism: 1 }
+        let s = Secret { seed: Vec.filled(32, 7u8), names: ["Test <test@example.com>"].to_vec() }
+        let e = close_envelope("right words", "AB", "ab", "2026-01-01T00:00:00Z", s, light)?
+        let again = read_envelope(std.json.encode(e))?
+        let got = open_envelope("right words", again)?
+        assert got.seed == s.seed && got.names == s.names
+        assert (try { let _ = open_envelope("wrong words", e)?; "" } catch { rpcbin.Fault { text: t, .. } => t }) == "crypto failure: decryption failed: wrong passphrase or tampered envelope"
+        let other = e.clone(); other.master_id = "CD"
+        assert (try { let _ = open_envelope("right words", other)?; false } catch { rpcbin.Fault { .. } => true })
+        let greedy = e.clone(); greedy.kdf = Work { memory_kib: 99999999, iterations: 1, parallelism: 1 }
+        assert (try { let _ = open_envelope("right words", greedy)?; "" } catch { rpcbin.Fault { text: t, .. } => t }) == "crypto failure: envelope asks for more KDF work than this service accepts"
+    }
+}
+
+test "the log says when somebody changed it" {
+    let one = AuditEvent { id: "ev-1", occurred_at: "2026-01-01T00:00:00Z", operation: "sign", decision: "allow", previous_hash: FIRST }
+    let two = AuditEvent { id: "ev-2", occurred_at: "2026-01-01T00:00:01Z", operation: "sign", decision: "deny", previous_hash: hash_of(one), chain: "near", summary: "x" }
+    let good = "${std.json.encode(one)}\n${std.json.encode(two)}\n"
+    assert walk(good)? == hash_of(two) && walk("")? == FIRST
+    assert (try { let _ = walk(good.replace("\"allow\"", "\"deny\""))?; "" } catch { rpcbin.Fault { text: t, .. } => t }).starts_with("audit failure: chain break at line 2: event ev-2 ")
+    assert (try { let _ = walk("x\n")?; "" } catch { rpcbin.Fault { text: t, .. } => t }).starts_with("audit failure: corrupt event at line 1")
+    // The text of an event with nothing in it is ten bars. Its hash is that of the command sha256sum.
+    assert hash_of(AuditEvent { id: "" }) == "756514a3231dbf6ab3d5dbc1c15ae68bb074afd83ec41118ca7adfa02a8c57c9"
+}

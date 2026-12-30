@@ -1,0 +1,101 @@
+/// A master written as twelve words: BIP39, and from its seed the key at m/13'/0'/0' (SLIP-10). The same words give the
+/// same person, on any machine.
+namespace router.signing
+
+/// The birthday of every master of words. The fingerprint covers it, so it is the same for all.
+pub const WORDS_BORN: u64 = 1_704_067_200
+
+priv fn list() -> Vec<str> { [w.clone() for w in WORDS.split(" ")] }
+
+pub fn words_of(entropy: Vec<u8>) -> str {
+    let all = list()
+    let bits = entropy.clone()
+    bits.push(std.crypto.sha256(entropy)[0])
+    let out: Vec<str> = []
+    for w in 0..(entropy.len() * 8 + entropy.len() / 4) / 11 {
+        let n: u64 = 0
+        for b in w * 11..w * 11 + 11 { n = n * 2 + ((bits[b / 8] >> (7 - (b % 8)).to_u8()) & 1).to_u64() }
+        out.push(all[n].clone())
+    }
+    std.text.join(out, " ")
+}
+
+/// The words as they are meant: in lower case, one space between.
+pub fn plain_words(x: str) -> str { std.text.join([w.lower() for w in x.lower().split_whitespace()], " ") }
+
+/// Whether the words are of the list, and the last one holds the sum.
+pub fn are_words(x: str) -> bool {
+    let all = list()
+    let bits: Vec<bool> = []
+    let many: u64 = 0
+    for w in x.split(" ") {
+        let n: Option<u64> = for i in 0..all.len() { if all[i] == w { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        let Some(i) = n else { return false }
+        for b in 0..11 { bits.push((i >> (10 - b).to_u32()) & 1 == 1) }
+        many += 1
+    }
+    if many < 12 || many > 24 || many % 3 != 0 { return false }
+    let entropy: Vec<u8> = []
+    for i in 0..many * 4 / 3 { let n: u8 = 0; for b in 0..8 { n = (n << 1) | (if bits[i * 8 + b] { 1 } else { 0 }) }; entropy.push(n) }
+    words_of(entropy) == x
+}
+
+pub fn new_words(bytes: u64) -> str needs { std.sys.Random } fails { rpcbin.Fault } { words_of(router.random(bytes)?) }
+
+/// SLIP-10 for ed25519, where every step is a hard one.
+pub fn derived(seed: Vec<u8>, path: Vec<u32>) -> Vec<u8> {
+    let i = std.crypto.hmac_sha512(std.bytes.of_str("ed25519 seed"), seed)[..].to_vec()
+    for n in path {
+        let data: Vec<u8> = [0]
+        data.append_move(i[0..32].to_vec())
+        let hard = n | 0x8000_0000u32
+        for s in [24u32, 16, 8, 0] { data.push(((hard >> s) & 255).to_u8()) }
+        i = std.crypto.hmac_sha512(i[32..64], data)[..].to_vec()
+    }
+    i[0..32].to_vec()
+}
+
+pub fn seed_of_words(x: str, extra: str) -> Vec<u8> fails { rpcbin.Fault } {
+    std.crypto.pbkdf2_hmac_sha512(std.bytes.of_str(x), std.bytes.of_str("mnemonic$extra"), 2048, 64) catch { _ => fail broke("crypto", "SLIP-10 derivation failed") }
+}
+
+pub fn master_seed(phrase: str) -> Vec<u8> fails { rpcbin.Fault } {
+    let x = plain_words(phrase)
+    if !are_words(x) { fail wrong("not a valid BIP39 phrase (word list or checksum)") }
+    derived(seed_of_words(x, "")?, [13, 0, 0])
+}
+
+/// Six words, any of the list. It is no phrase of BIP39: nothing comes from it but the key of a copy.
+pub fn copy_secret() -> str needs { std.sys.Random } fails { rpcbin.Fault } {
+    let all = list()
+    let raw = router.random(12)?
+    std.text.join([all[((raw[2 * i].to_u64() << 8) | raw[2 * i + 1].to_u64()) & 2047].clone() for i in 0..6], " ")
+}
+
+/// What tells that somebody has the right secret for a copy of a key, and not the secret.
+pub fn copy_check(user_key: str, secret: str) -> str fails { rpcbin.Fault } {
+    let Some(key) = router.hex_key(std.text.trim(user_key), 40) else { fail wrong("user_key must be a 40-hex master fingerprint") }
+    if letters(secret) < EXPORT_LETTERS { fail wrong("the secret must be at least $EXPORT_LETTERS characters") }
+    let salt = std.crypto.sha256(std.bytes.of_str("hero-key-copy-check v1\n${key.lower()}"))[0..16].to_vec()
+    rpcbin.hex(from_words(secret, salt, HARD)?)
+}
+
+pub fn letters(x: str) -> u64 { let n: u64 = 0; for _ in x.chars() { n += 1 }; n }
+
+/// A secret for what leaves the machine has at least so many letters.
+pub const EXPORT_LETTERS: u64 = 12
+
+test "words and keys are those of the standards" {
+    assert words_of(Vec.filled(16, 0u8)) == "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    assert words_of(Vec.filled(16, 127u8)) == "legal winner thank year wave sausage worth useful legal winner thank yellow"
+    assert words_of(Vec.filled(32, 0u8)).ends_with(" abandon art") && are_words(words_of(Vec.filled(32, 0u8)))
+    let x = words_of(Vec.filled(16, 0u8))
+    assert are_words(x) && !are_words(x.replace("about", "above")) && !are_words("abandon about") && !are_words(x.replace("about", "nothere"))
+    assert plain_words("  Abandon\n about ") == "abandon about"
+    let seed = seed_of_words(x, "")?
+    assert rpcbin.hex(seed).starts_with("5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1")
+    assert rpcbin.hex(master_seed(x)?) == "bf88c8c72b4e741d085cfbbdebfd7a348f835c287973c445c73d906a86872f8c"
+    // The first test of SLIP-10.
+    let raw: Vec<u8> = [n.to_u8() for n in 0..16]
+    assert rpcbin.hex(derived(raw, [0])) == "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3"
+}

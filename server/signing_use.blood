@@ -1,0 +1,228 @@
+/// What the working keys are for: signing, checking, and messages for one reader.
+namespace router.signing
+
+pub fn sum_of(x: Vec<u8>) -> str { rpcbin.hex(std.crypto.sha256(x)[..]) }
+pub fn bytes_of(x: str) -> Vec<u8> fails { rpcbin.Fault } { let Some(b) = router.from_base64(x) else { fail wrong("base64: Invalid symbol in the payload") }; b }
+
+/// A key that was asked for by name and cannot be used: say why, and take no other.
+priv fn named_key(by: Asker, all: Vec<WorkingRow>, print: str, op: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if print.is_empty() { return () }
+    for w in all {
+        if w.subkey_fingerprint != print { continue }
+        if unusable(w, clock()) is .Some(why) {
+            say(by, w.master_id, print, op, "", "deny", "key_${why.replace(" ", "_")}")?
+            fail barred("working key $print is $why")
+        }
+        return ()
+    }
+}
+
+pub struct Made { pub text: str, pub by: WorkingRow }
+
+pub fn sign(by: Asker, profile: str, print: str, purpose: str, text: Vec<u8>, reason: str) -> Made needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let p = policy_for(profile)?
+    let sum = sum_of(text)
+    let v = p.decide(purpose, profile, by.peer, "")
+    if !v.allow { say(by, "", "", "sign", sum, "deny", "policy")?; fail broke_policy(v.why) }
+    let all = all_working()
+    named_key(by, all, print, "sign")?
+    let now = clock()
+    let chosen: Option<Made> = .None
+    let failed: Option<rpcbin.Fault> = .None
+    // The default first.
+    for first in [true, false] {
+        for w in all {
+            if chosen is .Some(_) || w.is_default != first || w.purpose != "sign" || unusable(w, now) is .Some(_) { continue }
+            if !print.is_empty() && w.subkey_fingerprint != print { continue }
+            if !v.use_tag.is_empty() && !(for t in w.tags { if t == v.use_tag { break true } } else { false }) { continue }
+            try { chosen = .Some(Made { text: router.pgp.sign_text(signer_key(w)?, purpose, text, now)?, by: w.clone() }) } catch {
+                router.pgp.Bad { why } => failed = .Some(bad_pgp(why)),
+                rpcbin.Fault { status, code, text: t, .. } => failed = .Some(rpcbin.Fault { status, code, text: t }),
+            }
+        }
+    }
+    let Some(made) = chosen else {
+        say(by, "", print, "sign", sum, "deny", "no_usable_key")?
+        if failed is .Some(f) { fail f.clone() }
+        fail missing("no active working key available for this request")
+    }
+    let again = p.decide(purpose, profile, by.peer, std.text.join(made.by.tags, ","))
+    if !again.allow { say(by, made.by.master_id, made.by.subkey_fingerprint, "sign", sum, "deny", "policy_tag")?; fail broke_policy(again.why) }
+    say(by, made.by.master_id, made.by.subkey_fingerprint, "sign", sum, "allow", reason)?
+    made
+}
+
+priv fn broke_policy(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "policy violation: $why" } }
+
+priv fn not_for_guests(f: router.pgp.Facts, purpose: str) -> str {
+    if !f.guest { return "" }
+    if !f.short_enough { return "guest key: approved for longer than one hour" }
+    for g in router.pgp.GUEST_FOR { if g == purpose { return "" } }
+    "guest key: purpose not allowed"
+}
+
+/// Checks a signature: against a certificate that is given, or against the keys here.
+pub fn check(req: SignVerifyParams) -> VerifyResult needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let (text, purpose) = (bytes_of(req.payload_b64)?, word(req.purpose))
+    let given = !req.certificate_armored.is_empty()
+    let g = read_signature(req.signature_armored)?
+    let Some(print) = g.issuer() else { fail wrong("signature names no issuer") }
+    let ours: Option<WorkingRow> = if given { .None } else { for w in all_working() { if w.subkey_fingerprint == print { break Option<WorkingRow>.Some(w.clone()) } } else { Option<WorkingRow>.None } }
+    let cert = if given { read_cert(req.certificate_armored)? } else if ours is .Some(w) { cert_of(w.master_id)? } else { fail unproved("signature was made by $print, which is not a key this signer holds") }
+    let Some(f) = router.pgp.facts(g, text, cert, clock(), false) else { fail missing("certificate ${cert.key.id} does not contain the signing key $print") }
+    let v = policy_for(req.profile)?.decide(purpose, req.profile, "", if ours is .Some(w) { std.text.join(w.tags, ",") } else { "" })
+    let status = if ours is .Some(w) { w.status.clone() } else { "active" }
+    let said = g.note(router.pgp.PURPOSE_MARK)
+    let (no, right) = (not_for_guests(f, purpose), (said ?? "") == purpose)
+    let detail = if !no.is_empty() { no.clone() } else if !right { "signature was made for purpose ${said ?? "(none)"}, not $purpose" } else if status == "active" { v.why.clone() } else { "working key is $status" }
+    VerifyResult {
+        cryptographically_valid: f.holds && right && no.is_empty(), identity_valid: f.identity, subkey_valid: f.subkey,
+        not_expired: f.in_time && status != "expired", not_revoked: f.standing && status != "revoked", policy_accepted: v.allow,
+        detail: if given { "verified against supplied certificate: $detail" } else { detail },
+    }
+}
+
+// For whom did a person sign? Anybody can ask it of anybody.
+
+const FUTURE_SECS: u64 = 300
+
+pub fn is_person(x: str) -> bool { router.hex_key(x, 40) is .Some(_) }
+
+pub fn person_verdict(person: str, certificate: str, purpose: str, text: Vec<u8>, signature: str, now: u64) -> VerifyForPerson needs { router.Sealer } {
+    let c = router.pgp.parse_cert(certificate) catch { router.pgp.Bad { .. } => return VerifyForPerson { reason: "unknown person $person" } }
+    if c.key.id != person.lower() { return VerifyForPerson { reason: "the certificate is not person $person's" } }
+    let g = router.pgp.parse_sig(signature) catch { router.pgp.Bad { why } => return VerifyForPerson { reason: "not a detached signature: crypto failure: openpgp: parse a detached signature: $why" } }
+    let Some(print) = g.issuer() else { return VerifyForPerson { reason: "the signature names no key" } }
+    let no = why_not_signed(c, g, purpose, text, now)
+    VerifyForPerson { ok: no.is_empty(), signer: print.upper(), reason: no }
+}
+
+priv fn why_not_signed(c: router.pgp.Cert, g: router.pgp.Sig, purpose: str, text: Vec<u8>, now: u64) -> str needs { router.Sealer } {
+    let Some(f) = router.pgp.facts(g, text, c, now, true) else { return "the signing key is not in the person's certificate" }
+    if f.by_master { return "signed by the master itself, not by a key it approved" }
+    if !f.holds { return "the signature does not verify over the payload" }
+    let said = g.note(router.pgp.PURPOSE_MARK)
+    if (said ?? "") != purpose || said is .None { return "signed for purpose ${said ?? "(none)"}, not $purpose" }
+    if !f.subkey || !f.in_time { return "the key was not approved for signing when the signature was made" }
+    let no = not_for_guests(f, purpose)
+    if !no.is_empty() { return no }
+    if !f.standing { return "the key or the person's certificate is revoked" }
+    let Some(at) = f.at else { return "the signature carries no creation time" }
+    if at > now + FUTURE_SECS { "the signature is dated in the future" } else { "" }
+}
+
+/// The certificate of a person: a master of here, one that was given to us, or what its devices showed.
+pub fn certificate_for(person: str) -> str needs { router.Box, sql.Db, store.Place, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let p = std.text.trim(person).lower()
+    if master_named(p) is .Some(m) { return cert_text(m.id)? }
+    for m in pinned()? { if m.fingerprint.lower() == p { return m.certificate.clone() } }
+    let out: Option<router.pgp.Cert> = .None
+    for t in router.users.certificates_of(p, router.now())? {
+        let c = router.pgp.parse_cert(t) catch { router.pgp.Bad { .. } => continue }
+        if c.secret || c.key.id != p { continue }
+        out = .Some(if out is .Some(o) { router.pgp.merged(o, c) catch { router.pgp.Bad { .. } => o.clone() } } else { c })
+    }
+    let Some(c) = out else { fail missing("person ${std.text.trim(person)}") }
+    router.pgp.armor_cert(c)
+}
+
+// Requests: something waits until a person says yes.
+
+pub fn ask_for(by: Asker, req: SigningRequestParams) -> str needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let purpose = word(req.purpose)
+    let q = RequestRow { id: mint("req")?, direction: "outgoing", status: "pending", purpose: purpose.clone(), profile: req.profile.clone(), requested_fingerprint: req.requested_fingerprint.clone(), payload_b64: req.payload_b64.clone(),
+        payload_traits: req.payload_traits.clone(), description: req.description.clone(), reason: req.reason.clone(), created_at: as_time(clock()) }
+    keep_request(q)?
+    say(by, "", "", "signing_request_create", sum_of(std.bytes.of_str(req.payload_b64)), "pending", "direction=outgoing purpose=$purpose")?
+    q.id.clone()
+}
+
+pub fn waiting(id: str) -> RequestRow needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let q = request_of(id)?
+    if q.status != "pending" { fail wrong("signing request $id is not pending (status ${q.status})") }
+    q
+}
+
+pub fn fulfil(by: Asker, id: str) -> Signature needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let q = waiting(id)?
+    let Some(text) = router.from_base64(q.payload_b64) else { fail wrong("bad base64 payload") }
+    let made = sign(by, q.profile, q.requested_fingerprint, q.purpose, text, "approve")?
+    q.status = "fulfilled"; q.signed_by = made.by.id.clone(); q.signature_armored = made.text.clone(); q.fulfilled_at = as_time(clock())
+    keep_request(q)?
+    say(by, made.by.master_id, made.by.subkey_fingerprint, "signing_request_approve", sum_of(std.bytes.of_str(q.payload_b64)), "allow", "fulfilled")?
+    Signature { signature_armored: made.text.clone(), working_key_id: made.by.id.clone(), subkey_fingerprint: made.by.subkey_fingerprint.clone(), purpose: choice<SignPurpose>(q.purpose, .GitCommit), request_id: id.clone() }
+}
+
+pub fn call_off(by: Asker, id: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let q = waiting(id)?
+    q.status = "cancelled"
+    keep_request(q)?
+    say(by, "", "", "signing_request_cancel", "", "allow", "cancelled")?
+}
+
+// Messages.
+
+priv fn allowed(by: Asker, op: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let v = policy_for("default")?.decide(op, "default", by.peer, "")
+    if !v.allow { say(by, "", "", op, "", "deny", "policy")?; fail broke_policy(v.why) }
+}
+
+pub fn encrypt(by: Asker, req: EncryptParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let text = bytes_of(req.payload_b64)?
+    allowed(by, "encrypt")?
+    if req.recipient_fingerprints.is_empty() { fail wrong("encryption requires at least one recipient") }
+    let (all, now) = (all_working(), clock())
+    let keys: Vec<router.pgp.Key> = []
+    let owners: Vec<str> = []
+    for print in req.recipient_fingerprints {
+        named_key(by, all, print, "encrypt")?
+        let found: Option<WorkingRow> = for w in all { if w.subkey_fingerprint == print && w.purpose == "encrypt" && !is_chain_seal(w) && unusable(w, now) is .None { break Option<WorkingRow>.Some(w.clone()) } } else { Option<WorkingRow>.None }
+        let Some(w) = found else { fail missing("active encryption key $print") }
+        // The certificate has the last word: it may say that the key was taken back.
+        let c = cert_of(w.master_id)?
+        let Some(b) = c.branch(print, now) else { fail missing("no valid encryption subkey $print in the certificates held here") }
+        if !b.encrypts { fail wrong("subkey $print is not an encryption key") }
+        if b.revoked || c.standing(now).revoked { fail barred("encryption subkey $print is not usable: it is revoked") }
+        if !b.alive { fail barred("encryption subkey $print is not usable: it is not in its time") }
+        keys.push(b.key.clone())
+        if !(for o in owners { if o == w.master_id { break true } } else { false }) { owners.push(w.master_id.clone()) }
+    }
+    let out = router.pgp.encrypt_to(keys, text) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    say(by, if owners.len() == 1 { owners[0] } else { "" }, if keys.len() == 1 { keys[0].id } else { "" }, "encrypt", sum_of(std.bytes.of_str(out)), "allow", "recipients=${keys.len()} description=${req.description}")?
+    out
+}
+
+pub fn decrypt(by: Asker, req: DecryptParams) -> Vec<u8> needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let raw = bytes_of(req.ciphertext_b64)?
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail wrong("utf8: invalid utf-8 sequence") }
+    allowed(by, "decrypt")?
+    let to = router.pgp.readers(text) catch { router.pgp.Bad { why } => fail bad_pgp("read the encrypted message: $why") }
+    let print = req.requested_fingerprint
+    if !print.is_empty() && !router.pgp.is_for(to, print) { fail unproved("ciphertext is not addressed to the requested key") }
+    let (all, now) = (all_working(), clock())
+    named_key(by, all, print, "decrypt")?
+    let found: Option<WorkingRow> = for w in all {
+        if w.purpose != "encrypt" || is_chain_seal(w) || unusable(w, now) is .Some(_) { continue }
+        if if print.is_empty() { router.pgp.is_for(to, w.subkey_fingerprint) } else { w.subkey_fingerprint == print } { break Option<WorkingRow>.Some(w.clone()) }
+    } else { Option<WorkingRow>.None }
+    let Some(w) = found else { fail missing("no usable encryption key this ciphertext is addressed to") }
+    let k = signer_key(w)?
+    let out = router.pgp.decrypt_with(text, k.key, k.seed) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    say(by, w.master_id, w.subkey_fingerprint, "decrypt", sum_of(std.bytes.of_str(text)), "allow", req.reason)?
+    out
+}
+
+/// Takes all keys away. For a Hero that begins again, and only while a master is open.
+pub fn begin_again(by: Asker, sure: bool) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let live = [m.clone() for m in masters() if m.status != "retired"]
+    let (code, why) = if !sure { ("not_confirmed", "reset_all requires explicit confirmation (confirm: true)") }
+        else if !names_in("${root()}/chain").is_empty() { ("chain_keys_present", "reset_all is refused while chain keys exist; retire and delete them first") }
+        else if !live.is_empty() && !(for m in live { if is_open(m.id) { break true } } else { false }) { ("no_unlock_window", "reset_all requires an unlocked master; unlock one first") } else { ("", "") }
+    if !code.is_empty() { say(by, "", "", "reset_all", "", "deny", code)?; fail barred(why) }
+    let many = masters().len()
+    Ring.close_all()
+    for f in ["masters", "working", "certificates", "policies", "trust", "requests"] { drop_tree("${root()}/$f")? }
+    open_folders()?
+    let old = Ring.restart(log_path(), AuditEvent { id: mint("ev")?, occurred_at: as_time(clock()), request_id: by.id.clone(), operation: CUT, decision: "allow", reason_code: "masters=$many clean_slate" })?
+    say(by, "", "", "reset_all", "", "allow", "clean_slate discarded_chain=$old")?
+}

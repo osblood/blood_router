@@ -1,0 +1,501 @@
+/// OpenPGP (RFC 4880), as far as the signing keys of a Hero need it: packets, armor, keys, certificates and signatures
+/// of version 4, with Ed25519, X25519 and P-256. hero_router has the library sequoia for it; what is made here is read
+/// there and by GnuPG, and the other way round. RSA and the keys of version 6 are not read: they are no key of a Hero.
+namespace router.pgp
+
+/// Why something is not what it says it is.
+pub struct Bad { pub why: str }
+
+pub const SHA256: u8 = 8
+pub const EDDSA: u8 = 22
+pub const ECDSA: u8 = 19
+pub const ECDH: u8 = 18
+
+priv const OID_ED25519: str = "2b06010401da470f01"
+priv const OID_X25519: str = "2b060104019755010501"
+priv const OID_P256: str = "2a8648ce3d030107"
+
+pub const GUEST_MARK: str = "guest@hero-sign.io"
+pub const PURPOSE_MARK: str = "purpose@hero-sign.io"
+
+pub const SIGNS: u8 = 2
+pub const CERTIFIES: u8 = 1
+pub const ENCRYPTS: u8 = 4
+
+/// A part of a signature: what it says next to the signing itself.
+pub struct Sub { pub kind: u8, pub critical: bool, pub data: Vec<u8> }
+
+pub struct Sig {
+    /// The packet as it is.
+    pub body: Vec<u8>,
+    pub kind: u8,
+    pub algo: u8,
+    pub hash: u8,
+    /// What of the packet is signed, up to the end of the signed parts.
+    pub front: Vec<u8>,
+    /// Only the signed parts.
+    pub subs: Vec<Sub>,
+    /// The two numbers of the signature.
+    pub r: Vec<u8>,
+    pub s: Vec<u8>,
+}
+
+pub struct Key {
+    /// The public packet.
+    pub body: Vec<u8>,
+    pub algo: u8,
+    pub created: u64,
+    pub oid: str,
+    /// The point: for Ed25519 and X25519 the 32 bytes, for P-256 the 65.
+    pub point: Vec<u8>,
+    /// The fingerprint, lowercase hex.
+    pub id: str,
+}
+
+pub struct Person { pub name: Vec<u8>, pub sigs: Vec<Sig> }
+pub struct Branch { pub key: Key, pub sigs: Vec<Sig> }
+pub struct Cert {
+    pub key: Key,
+    pub sigs: Vec<Sig>,
+    pub people: Vec<Person>,
+    pub branches: Vec<Branch>,
+    /// It came with a secret key. The secret itself is not kept.
+    pub secret: bool,
+}
+
+pub struct Packet { pub tag: u8, pub body: Vec<u8> }
+
+// Reading bytes.
+
+/// Reads from the front; nothing is there after the end.
+struct Reader { pub from: Vec<u8>, pub at: u64 }
+
+fn Reader.left(r: Reader) -> u64 { r.from.len() - r.at }
+fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Bad } {
+    if n > r.from.len() - r.at { fail Bad { why: "unexpected EOF" } }
+    r.at += n
+    r.from[r.at - n..r.at].to_vec()
+}
+fn Reader.byte(mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.from.len() { fail Bad { why: "unexpected EOF" } }
+    r.at += 1
+    r.from[r.at - 1]
+}
+/// A number of `n` bytes, the high one first.
+fn Reader.number(mut r: Reader, n: u64) -> u64 fails { Bad } {
+    let out: u64 = 0
+    for _ in 0..n { out = out * 256 + r.byte()?.to_u64() }
+    out
+}
+fn Reader.mpi(mut r: Reader) -> Vec<u8> fails { Bad } { let bits = r.number(2)?; r.take((bits + 7) / 8)? }
+
+pub fn number_of(n: u64, bytes: u64) -> Vec<u8> { [((n >> ((bytes - 1 - i) * 8)) & 255).to_u8() for i in 0..bytes] }
+
+priv fn mpi_of(x: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from < x.len && x[from] == 0 { from += 1 }
+    if from == x.len { return [0, 0] }
+    let top = x[from]
+    let bits: u64 = (x.len - from - 1) * 8
+    while top > 0 { bits += 1; top = top >> 1 }
+    let out = number_of(bits, 2)
+    out.append_move(x[from..x.len].to_vec())
+    out
+}
+
+/// `x` in exactly `n` bytes.
+priv fn padded(x: Vec<u8>, n: u64) -> Vec<u8> {
+    if x.len() >= n { return x[x.len() - n..x.len()].to_vec() }
+    let out: Vec<u8> = Vec.filled(n - x.len(), 0u8)
+    out.append_move(x.clone())
+    out
+}
+
+// Packets.
+
+/// The packets of a text of bytes, one after another.
+pub fn packets(from: Vec<u8>) -> Vec<Packet> fails { Bad } {
+    let r = Reader { from: from.clone(), at: 0 }
+    let out: Vec<Packet> = []
+    if r.left() == 0 { fail Bad { why: "unexpected EOF" } }
+    while r.left() > 0 {
+        let head = r.byte()?
+        if head & 128 == 0 { fail Bad { why: "Malformed packet: a packet has no header" } }
+        if head & 64 == 0 {
+            // The old form.
+            let kind = head & 3
+            let n = if kind == 3 { r.left() } else { r.number(1u64 << kind.to_u32())? }
+            out.push(Packet { tag: (head >> 2) & 15, body: r.take(n)? })
+            continue
+        }
+        let body: Vec<u8> = []
+        while true {
+            let a = r.byte()?.to_u64()
+            let (n, more) = if a < 192 { (a, false) } else if a < 224 { ((a - 192) * 256 + r.byte()?.to_u64() + 192, false) } else if a == 255 { (r.number(4)?, false) } else { (1u64 << (a & 31).to_u32(), true) }
+            body.append_move(r.take(n)?)
+            if !more { break }
+        }
+        out.push(Packet { tag: head & 63, body })
+    }
+    out
+}
+
+/// The length of a packet or of a part of a signature.
+priv fn length_of(n: u64) -> Vec<u8> {
+    if n < 192 { return [n.to_u8()] }
+    if n < 8384 { return [((n - 192) / 256 + 192).to_u8(), ((n - 192) & 255).to_u8()] }
+    let out: Vec<u8> = [255]
+    out.append_move(number_of(n, 4))
+    out
+}
+
+pub fn packet(tag: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [192 | tag]
+    out.append_move(length_of(body.len()))
+    out.append_move(body.clone())
+    out
+}
+
+// Armor.
+
+priv fn checksum(of: Vec<u8>) -> u32 {
+    let crc: u32 = 0xB704CE
+    for b in of {
+        crc = crc ^ (b.to_u32() << 16)
+        for _ in 0..8 { crc = crc << 1; if crc & 0x1000000 != 0 { crc = crc ^ 0x1864CFB } }
+    }
+    crc & 0xFFFFFF
+}
+
+pub fn armor(what: str, notes: Vec<str>, body: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN PGP $what-----\n")
+    for n in notes { out.push_str("Comment: $n\n") }
+    out.push_str("\n")
+    let text = router.base64(body)
+    let at: u64 = 0
+    while at < text.len() { out.push_str(text[at..std.num.min(at + 64, text.len())]); out.push_str("\n"); at += 64 }
+    let sum = checksum(body).to_u64()
+    out.push_str("=${router.base64(number_of(sum, 3))}\n-----END PGP $what-----\n")
+    std.text.from_utf8(out.view_of().to_vec()) ?? ""
+}
+
+/// What is in the first armored block of a text.
+pub fn unarmor(text: str) -> Vec<u8> fails { Bad } {
+    // 0 before the block, 1 in its headers, 2 in what it holds.
+    let place: u8 = 0
+    let out = ""
+    let sum = ""
+    let ended = for raw in router.lines_of(text) {
+        let l = std.text.trim(raw)
+        if place == 0 { if l.starts_with("-----BEGIN PGP ") { place = 1 }; continue }
+        if l.starts_with("-----END ") { break true }
+        if place == 1 { if l.is_empty() { place = 2; continue }; if l.contains(": ") { continue }; place = 2 }
+        if l.starts_with("=") && l.len() == 5 { sum = l[1..5].clone(); continue }
+        out.push(l)
+    } else { false }
+    if place == 0 { fail Bad { why: "unexpected EOF" } }
+    if !ended { fail Bad { why: "Malformed packet: Truncated packet" } }
+    let Some(body) = router.from_base64(out) else { fail Bad { why: "Malformed packet: the armor is not base64" } }
+    if !sum.is_empty() && router.base64(number_of(checksum(body).to_u64(), 3)) != sum { fail Bad { why: "Malformed packet: the checksum of the armor is wrong" } }
+    body
+}
+
+// Keys.
+
+priv fn read_key(body: Vec<u8>, secret: bool) -> Key fails { Bad } {
+    let r = Reader { from: body.clone(), at: 0 }
+    if r.byte()? != 4 { fail Bad { why: "Malformed packet: a key of another version than 4" } }
+    let created = r.number(4)?
+    let algo = r.byte()?
+    let known = algo == EDDSA || algo == ECDSA || algo == ECDH
+    let oid = ""
+    let point: Vec<u8> = []
+    if known {
+        let n = r.byte()?
+        oid = rpcbin.hex(r.take(n.to_u64())?)
+        point = r.mpi()?
+        if (oid == OID_ED25519 || oid == OID_X25519) && point.len() == 33 && point[0] == 64 { point = point[1..33].to_vec() }
+        if algo == ECDH { let more = r.byte()?; let _ = r.take(more.to_u64())? }
+    } else if secret { fail Bad { why: "Malformed packet: a secret key of an unknown kind" } }
+    let own = if secret { body[0..r.at].to_vec() } else { body.clone() }
+    let (id, kept) = (rpcbin.hex(std.crypto.sha1(in_hash(own))), own.clone())
+    Key { body: kept, algo, created, oid, point, id }
+}
+
+/// A key as signatures and fingerprints cover it.
+priv fn in_hash(body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x99]
+    out.append_move(number_of(body.len(), 2))
+    out.append_move(body.clone())
+    out
+}
+
+/// A key of the vault as OpenPGP has it. With the time it was made: the fingerprint covers that too.
+pub fn key_of(scheme: str, point: Vec<u8>, created: u64) -> Key fails { Bad } {
+    let (algo, oid, wants) = match scheme {
+        "ed25519" => (EDDSA, OID_ED25519, 32u64), "x25519" => (ECDH, OID_X25519, 32u64), "ecdsa-p256" => (ECDSA, OID_P256, 65u64), "ecdh-p256" => (ECDH, OID_P256, 65u64),
+        _ => fail Bad { why: "no OpenPGP algorithm for scheme $scheme" },
+    }
+    if point.len() != wants || (wants == 65 && point[0] != 4) { fail Bad { why: "a public key of $scheme is $wants bytes, got ${point.len()}" } }
+    let body: Vec<u8> = [4]
+    body.append_move(number_of(created, 4))
+    body.push(algo)
+    let curve = router.from_hex(oid) ?? []
+    body.push(curve.len().to_u8())
+    body.append_move(move curve)
+    let q: Vec<u8> = if wants == 32 { [64] } else { [] }
+    q.append_move(point.clone())
+    body.append_move(mpi_of(q))
+    // The hash and the cipher that wrap the key of a message: SHA-256 and AES-128.
+    if algo == ECDH { body.append_move([3, 1, 8, 7]) }
+    read_key(body, false)?
+}
+
+// Signatures.
+
+priv fn read_subs(area: Vec<u8>) -> Vec<Sub> fails { Bad } {
+    let r = Reader { from: area.clone(), at: 0 }
+    let out: Vec<Sub> = []
+    while r.left() > 0 {
+        let a = r.byte()?.to_u64()
+        let n = if a < 192 { a } else if a < 255 { (a - 192) * 256 + r.byte()?.to_u64() + 192 } else { r.number(4)? }
+        if n == 0 { fail Bad { why: "Malformed packet: an empty part of a signature" } }
+        let kind = r.byte()?
+        out.push(Sub { kind: kind & 127, critical: kind & 128 != 0, data: r.take(n - 1)? })
+    }
+    out
+}
+
+pub fn read_sig(body: Vec<u8>) -> Sig fails { Bad } {
+    let r = Reader { from: body.clone(), at: 0 }
+    if r.byte()? != 4 { fail Bad { why: "Malformed packet: a signature of another version than 4" } }
+    let kind = r.byte()?
+    let algo = r.byte()?
+    let hash = r.byte()?
+    let n = r.number(2)?
+    let subs = read_subs(r.take(n)?)?
+    let front = body[0..r.at].to_vec()
+    let free = r.number(2)?
+    let _ = r.take(free)?
+    let _ = r.take(2)?
+    let none: Vec<u8> = []
+    let known = algo == EDDSA || algo == ECDSA
+    let a = if known { r.mpi()? } else { none.clone() }
+    let b = if known { r.mpi()? } else { none }
+    Sig { body: body.clone(), kind, algo, hash, front, subs, r: a, s: b }
+}
+
+pub fn Sig.sub(g: Sig, kind: u8) -> Option<Vec<u8>> { for s in g.subs { if s.kind == kind { return .Some(s.data.clone()) } }; .None }
+pub fn Sig.count(g: Sig, kind: u8) -> Option<u64> {
+    let Some(d) = g.sub(kind) else { return .None }
+    let r = Reader { from: d.clone(), at: 0 }
+    let n = r.number(4) catch { Bad { .. } => return .None }
+    .Some(n)
+}
+pub fn Sig.created(g: Sig) -> Option<u64> { g.count(2) }
+/// How long the key lives that is bound with it, in seconds from when the key was made.
+pub fn Sig.lives(g: Sig) -> Option<u64> { let n = g.count(9); if n == .Some(0) { .None } else { n } }
+pub fn Sig.may(g: Sig, what: u8) -> bool { if g.sub(27) is .Some(d) { !d.is_empty() && d[0] & what != 0 } else { false } }
+/// The fingerprint of the key that says it made it.
+pub fn Sig.issuer(g: Sig) -> Option<str> { if g.sub(33) is .Some(d) { if d.len() == 21 { .Some(rpcbin.hex(d[1..21])) } else { .None } } else { .None } }
+
+/// A note: its name and its value.
+priv fn note_of(d: Vec<u8>) -> Option<(str, Vec<u8>)> {
+    let r = Reader { from: d.clone(), at: 0 }
+    let got: Option<(str, Vec<u8>)> = try {
+        let _ = r.number(4)?
+        let (a, b) = (r.number(2)?, r.number(2)?)
+        let name = r.take(a)?
+        .Some((std.text.from_utf8(name) ?? "", r.take(b)?))
+    } catch { Bad { .. } => .None }
+    got
+}
+pub fn Sig.note(g: Sig, name: str) -> Option<str> {
+    for s in g.subs { if s.kind == 20 { if note_of(s.data) is .Some(n) { let (k, v) = n; if k == name { return .Some(std.text.from_utf8(v) ?? "") } } } }
+    .None
+}
+pub fn Sig.is_guest(g: Sig) -> bool { g.note(GUEST_MARK) is .Some(_) }
+
+/// Nothing in it that we must know and do not.
+pub fn Sig.is_known(g: Sig) -> bool {
+    for s in g.subs {
+        if !s.critical { continue }
+        let known = match s.kind { 2 | 3 | 4 | 5 | 6 | 7 | 9 | 11 | 12 | 16 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 => true, _ => false }
+        if s.kind == 20 { if note_of(s.data) is .Some(n) { let (k, _) = n; if k == GUEST_MARK { continue } } }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn digest(hash: u8, data: Vec<u8>) -> Vec<u8> { match hash { 8 => std.crypto.sha256(data)[..].to_vec(), 9 => std.crypto.sha384(data)[..].to_vec(), 10 => std.crypto.sha512(data)[..].to_vec(), _ => [] } }
+
+/// What is hashed for a signature: what it is about, its own front, and how long that is.
+priv fn whole(about: Vec<u8>, front: Vec<u8>) -> Vec<u8> {
+    let out = about.clone()
+    out.append_move(front.clone())
+    out.append_move([4, 255])
+    out.append_move(number_of(front.len(), 4))
+    out
+}
+
+/// Did this key make the signature over `about`?
+pub fn Sig.holds(g: Sig, key: Key, about: Vec<u8>) -> bool needs { router.Sealer } {
+    let d = digest(g.hash, whole(about, g.front))
+    if d.is_empty() || g.algo != key.algo || g.r.len() > 32 || g.s.len() > 32 { return false }
+    if !((g.created() ?? 0) >= key.created) { return false }
+    let sig = padded(g.r, 32)
+    sig.append_move(padded(g.s, 32))
+    if key.algo == EDDSA && key.oid == OID_ED25519 { return router.signed_by(key.point, d, sig) }
+    if key.algo == ECDSA && key.oid == OID_P256 { return router.signed_by_p256(key.point, d[0..32], sig) }
+    false
+}
+
+/// A key that signs: its public half, and its seed.
+pub struct Signer { pub key: Key, pub seed: Vec<u8> }
+
+pub fn sub(kind: u8, critical: bool, data: Vec<u8>) -> Sub { Sub { kind, critical, data: data.clone() } }
+/// A note that people can read.
+pub fn note(name: str, value: Vec<u8>, critical: bool) -> Sub { noted(128, name, value, critical) }
+priv fn noted(flags: u8, name: str, value: Vec<u8>, critical: bool) -> Sub {
+    let d: Vec<u8> = [flags, 0, 0, 0]
+    d.append_move(number_of(name.len(), 2))
+    d.append_move(number_of(value.len(), 2))
+    d.append_move(std.bytes.of_str(name))
+    d.append_move(value.clone())
+    Sub { kind: 20, critical, data: d }
+}
+
+priv fn write_subs(subs: Vec<Sub>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let order = [i for i in 0..subs.len()]
+    order.sort_by() { a, b => if subs[a].kind != subs[b].kind { if subs[a].kind < subs[b].kind { .Less } else { .Greater } } else if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for i in order {
+        let s = subs.get(i) catch { std.NotFound { .. } => continue }
+        out.append_move(length_of(s.data.len() + 1))
+        out.push(s.kind | if s.critical { 128 } else { 0 })
+        out.append_move(s.data.clone())
+    }
+    out
+}
+
+/// Makes a signature over `about`. Everything it says is in the signed part, with a note drawn at random, so that nobody
+/// can foresee what is signed.
+pub fn make(kind: u8, by: Signer, about: Vec<u8>, says: Vec<Sub>, at: u64) -> Sig needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let issuer: Vec<u8> = [4]
+    let id = router.from_hex(by.key.id) ?? []
+    issuer.append_move(id.clone())
+    let salt = std.sys.Random.bytes(32) catch { _ => fail Bad { why: "this machine gives no random numbers" } }
+    let subs = [sub(2, true, number_of(at, 4)), sub(16, false, id[12..20].to_vec()), sub(33, false, issuer), noted(0, "salt@notations.sequoia-pgp.org", salt, false)].to_vec()
+    for s in says { subs.push(s.clone()) }
+    let area = write_subs(subs)
+    let front: Vec<u8> = [4, kind, by.key.algo, SHA256]
+    front.append_move(number_of(area.len(), 2))
+    front.append_move(move area)
+    let d = digest(SHA256, whole(about, front))
+    if by.key.algo != EDDSA { fail Bad { why: "a key of this kind cannot sign here" } }
+    let sig = router.sign_with(by.seed, d) catch { router.NotOpened {} => fail Bad { why: "the key did not sign" } }
+    let body = front.clone()
+    body.append_move([0, 0, d[0], d[1]])
+    body.append_move(mpi_of(sig[0..32]))
+    body.append_move(mpi_of(sig[32..64]))
+    read_sig(body)?
+}
+
+pub fn armor_sig(g: Sig) -> str { armor("SIGNATURE", [], packet(2, g.body)) }
+
+pub fn parse_sig(text: str) -> Sig fails { Bad } {
+    let all = packets(unarmor(text)?)?
+    if all[0].tag != 2 { fail Bad { why: "expected a signature, found packet ${all[0].tag}" } }
+    read_sig(all[0].body)?
+}
+
+// Certificates.
+
+pub fn about_key(a: Key) -> Vec<u8> { in_hash(a.body) }
+pub fn about_two(a: Key, b: Key) -> Vec<u8> { let out = in_hash(a.body); out.append_move(in_hash(b.body)); out }
+pub fn about_person(a: Key, name: Vec<u8>) -> Vec<u8> {
+    let out = in_hash(a.body)
+    out.push(0xb4)
+    out.append_move(number_of(name.len(), 4))
+    out.append_move(name.clone())
+    out
+}
+
+pub fn parse_cert(text: str) -> Cert fails { Bad } {
+    let all = packets(unarmor(text)?)?
+    if all[0].tag != 6 && all[0].tag != 5 { fail Bad { why: "Malformed Cert: it does not begin with a key" } }
+    let out = Cert { key: read_key(all[0].body, all[0].tag == 5)?, sigs: [], people: [], branches: [], secret: all[0].tag == 5 }
+    // What the signatures that follow are about: 0 the first key, 1 a person, 2 a branch, 3 something we do not know.
+    let place: u8 = 0
+    for i in 1..all.len() {
+        let (tag, body) = (all[i].tag, all[i].body.clone())
+        match tag {
+            2 => {
+                let g = read_sig(body) catch { Bad { .. } => continue }
+                match place {
+                    0 => out.sigs.push(g),
+                    1 => { let n = out.people.len() - 1; out.people[n].sigs.push(g) },
+                    2 => { let n = out.branches.len() - 1; out.branches[n].sigs.push(g) },
+                    _ => (),
+                }
+            },
+            13 => { out.people.push(Person { name: body, sigs: [] }); place = 1 },
+            14 | 7 => {
+                if tag == 7 { out.secret = true }
+                let k: Option<Key> = try { .Some(read_key(body, tag == 7)?) } catch { Bad { .. } => .None }
+                if k is .Some(key) { out.branches.push(Branch { key: key.clone(), sigs: [] }); place = 2 } else { place = 3 }
+            },
+            6 | 5 => fail Bad { why: "Malformed Cert: more than one certificate" },
+            _ => place = 3,
+        }
+    }
+    out
+}
+
+priv fn spaced(id: str) -> str {
+    let up = id.upper()
+    let out = ""
+    for i in 0..up.len() / 4 { if i > 0 { out.push(if i == 5 { "  " } else { " " }) }; out.push(up[i * 4..i * 4 + 4]) }
+    out
+}
+
+pub fn armor_cert(c: Cert) -> str {
+    let notes = [spaced(c.key.id)].to_vec()
+    let body = packet(6, c.key.body)
+    for g in c.sigs { body.append_move(packet(2, g.body)) }
+    for p in c.people {
+        let name = std.text.from_utf8(p.name) ?? ""
+        let short = ""
+        let plain = true
+        let many: u64 = 0
+        for ch in name.chars() { if many >= 55 { break }; many += 1; if ch < 32 || (ch >= 127 && ch < 160) { plain = false }; short.push_char(ch) }
+        if plain && !short.is_empty() { notes.push(short) }
+        body.append_move(packet(13, p.name))
+        for g in p.sigs { body.append_move(packet(2, g.body)) }
+    }
+    for b in c.branches {
+        body.append_move(packet(14, b.key.body))
+        for g in b.sigs { body.append_move(packet(2, g.body)) }
+    }
+    armor("PUBLIC KEY BLOCK", notes, body)
+}
+
+priv fn add_sigs(mut to: Vec<Sig>, from: Vec<Sig>) { for g in from { if !(for h in to { if h.body == g.body { break true } } else { false }) { to.push(g.clone()) } } }
+
+/// Both certificates in one: they must be of the same key.
+pub fn merged(a: Cert, b: Cert) -> Cert fails { Bad } {
+    if a.key.id != b.key.id { fail Bad { why: "merge two certificates: Primary key mismatch" } }
+    let out = a.clone()
+    out.secret = false
+    add_sigs(mut out.sigs, b.sigs)
+    for p in b.people {
+        let at = for i in 0..out.people.len() { if out.people[i].name == p.name { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        if at is .Some(i) { add_sigs(mut out.people[i].sigs, p.sigs) } else { out.people.push(p.clone()) }
+    }
+    for k in b.branches {
+        let at = for i in 0..out.branches.len() { if out.branches[i].key.id == k.key.id { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        if at is .Some(i) { add_sigs(mut out.branches[i].sigs, k.sigs) } else { out.branches.push(k.clone()) }
+    }
+    out
+}

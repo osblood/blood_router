@@ -10,7 +10,7 @@ PORT := 19988
 NR := $(shell date +%Y%m%d_%H%M%S)
 FILE := $(DATA)/$(NR)_integration.sqlite
 
-.PHONY: all build run start steps restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: all build run start steps signing restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -34,6 +34,9 @@ steps: ## every step, against the server that `start` started
 
 restart: ## its own restart: not together with other tests
 	@./restart.sh $(BIN) $(SERVICE)
+
+signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
+	@./signing.sh $(BIN) $(SERVICE)
 
 compare: ## the same questions to hero_router in Rust and to the server that `start` started
 	@$(MAKE) -s -j4 compare_answers compare_mcp compare_flows compare_pages

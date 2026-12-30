@@ -1,0 +1,216 @@
+/// What holds in a certificate at a moment: which keys its master bound, for what, until when, and what it took back.
+/// The rules are those of the library sequoia, which hero_router asks.
+namespace router.pgp
+
+pub const GUEST_SECS: u64 = 3600
+pub const WORKING_SECS: u64 = 31_536_000
+/// What the signature of a guest key holds for.
+pub const GUEST_FOR: [str; 3] = ["order", "release", "connect"]
+
+priv fn made_by(g: Sig, key: Key, about: Vec<u8>, at: u64) -> bool needs { router.Sealer } {
+    let Some(made) = g.created() else { return false }
+    if made > at || !g.is_known() { return false }
+    // A signature may end itself.
+    if g.count(3) is .Some(n) { if n > 0 && made + n <= at { return false } }
+    g.holds(key, about)
+}
+
+/// The newest signature by which the master says who it is, as it stood at `at`.
+priv fn self_said(c: Cert, at: u64) -> Option<Sig> needs { router.Sealer } {
+    let best: Option<Sig> = .None
+    let newest: u64 = 0
+    for p in c.people { for g in p.sigs {
+        if g.kind < 0x10 || g.kind > 0x13 || (g.created() ?? 0) < newest || !made_by(g, c.key, about_person(c.key, p.name), at) { continue }
+        newest = g.created() ?? 0
+        best = .Some(g.clone())
+    } }
+    for g in c.sigs {
+        if g.kind != 0x1f || (g.created() ?? 0) < newest || !made_by(g, c.key, about_key(c.key), at) { continue }
+        newest = g.created() ?? 0
+        best = .Some(g.clone())
+    }
+    best
+}
+
+/// The newest binding of a branch that holds at `at`. One that lets the key sign must carry the answer of that key: with-
+/// out it anybody could put the key of another under his own name.
+priv fn bound(c: Cert, b: Branch, at: u64) -> Option<Sig> needs { router.Sealer } {
+    let best: Option<Sig> = .None
+    let newest: u64 = 0
+    let about = about_two(c.key, b.key)
+    for g in b.sigs {
+        if g.kind != 0x18 || (g.created() ?? 0) < newest || !made_by(g, c.key, about, at) { continue }
+        if g.may(SIGNS) {
+            let Some(inner) = g.sub(32) else { continue }
+            let back = read_sig(inner) catch { Bad { .. } => continue }
+            if back.kind != 0x19 || !back.is_known() || !back.holds(b.key, about) { continue }
+        }
+        newest = g.created() ?? 0
+        best = .Some(g.clone())
+    }
+    best
+}
+
+/// Taken back? A key that was compromised, or of which nothing is said, never held. One that was replaced or retired held
+/// until then, and holds again when it is bound anew.
+priv fn taken_back(c: Cert, sigs: Vec<Sig>, kind: u8, about: Vec<u8>, bound_at: u64, at: u64) -> bool needs { router.Sealer } {
+    for g in sigs {
+        if g.kind != kind || !g.is_known() || !g.holds(c.key, about) { continue }
+        let why: u8 = if g.sub(29) is .Some(d) { if d.is_empty() { 0 } else { d[0] } } else { 0 }
+        if why != 1 && why != 3 { return true }
+        let made = g.created() ?? 0
+        if made <= at && made >= bound_at { return true }
+    }
+    false
+}
+
+/// What a certificate says about itself at a moment.
+@derive(Copy) pub struct Standing { pub valid: bool, pub revoked: bool, pub alive: bool, pub until: Option<u64> }
+
+pub fn Cert.standing(c: Cert, at: u64) -> Standing needs { router.Sealer } {
+    let said = self_said(c, at)
+    let since = if said is .Some(g) { g.created() ?? 0 } else { 0 }
+    let revoked = taken_back(c, c.sigs, 0x20, about_key(c.key), since, at)
+    let until: Option<u64> = if said is .Some(g) { if g.lives() is .Some(n) { .Some(c.key.created + n) } else { .None } } else { .None }
+    Standing { valid: said is .Some(_), revoked, alive: c.key.created <= at && (if until is .Some(u) { at < u } else { true }), until }
+}
+
+/// A branch at a moment.
+pub struct Bound {
+    pub key: Key,
+    pub binding: Sig,
+    pub signs: bool,
+    pub encrypts: bool,
+    pub revoked: bool,
+    /// It and the certificate are in their time.
+    pub alive: bool,
+    /// When it ends.
+    pub until: Option<u64>,
+    pub guest: bool,
+}
+
+pub fn Cert.branch(c: Cert, id: str, at: u64) -> Option<Bound> needs { router.Sealer } {
+    let whole = c.standing(at)
+    if !whole.valid { return .None }
+    for b in c.branches {
+        if b.key.id != id.lower() { continue }
+        let Some(g) = bound(c, b, at) else { return .None }
+        let until: Option<u64> = if g.lives() is .Some(n) { .Some(b.key.created + n) } else { .None }
+        let alive = whole.alive && b.key.created <= at && (if until is .Some(u) { at < u } else { true })
+        let gone = taken_back(c, b.sigs, 0x28, about_two(c.key, b.key), g.created() ?? 0, at)
+        return .Some(Bound { key: b.key.clone(), signs: g.may(SIGNS), encrypts: g.may(ENCRYPTS), revoked: gone, alive, until, guest: g.is_guest(), binding: g })
+    }
+    .None
+}
+
+pub fn Cert.has(c: Cert, id: str) -> bool { c.key.id == id.lower() || (for b in c.branches { if b.key.id == id.lower() { break true } } else { false }) }
+
+/// Every key of it, the first one first.
+pub fn Cert.ids(c: Cert) -> Vec<str> { let out = [c.key.id.clone()].to_vec(); for b in c.branches { out.push(b.key.id.clone()) }; out }
+
+/// Why the approval of a guest key does not hold: it is at most one hour, and has an end. Of another key it always holds.
+pub fn too_long(b: Bound) -> Option<str> {
+    if !b.guest { return .None }
+    let Some(end) = b.until else { return .Some("a guest key approved with no expiry does not hold") }
+    let made = b.binding.created() ?? 0
+    if end > made && end - made > GUEST_SECS { return .Some("a guest key approved for longer than one hour does not hold") }
+    .None
+}
+
+/// A key that signs for its master now: until when, and whether it is a guest. Or why it does not.
+pub fn signing_key(c: Cert, id: str, now: u64) -> std.Result<Bound, str> needs { router.Sealer } {
+    let whole = c.standing(now)
+    if whole.revoked { return .Err("the certificate is revoked") }
+    if !whole.valid { return .Err("the certificate is not valid: no binding signature") }
+    let Some(b) = c.branch(id, now) else { return .Err("key $id is not bound in the certificate") }
+    if !b.signs { return .Err("key $id is not a signing key") }
+    if b.revoked { return .Err("key $id is revoked") }
+    if !b.alive { return .Err("key $id has expired") }
+    if too_long(b) is .Some(why) { return .Err(why) }
+    .Ok(b)
+}
+
+// Making them.
+
+/// The certificate of a new master, and the paper that takes it back. That paper is made now, since now the secret is here
+/// and nobody else has it.
+pub fn new_cert(seed: Vec<u8>, created: u64, names: Vec<str>, now: u64) -> (Cert, Sig) needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let by = master(seed, created)?
+    let people: Vec<Person> = []
+    let all = if names.is_empty() { ["hero_sign master"].to_vec() } else { names.clone() }
+    for i in 0..all.len() {
+        let name = std.bytes.of_str(all[i])
+        let says = [sub(11, false, [9, 7]), sub(21, false, [8, 10]), sub(25, true, [if i == 0 { 1 } else { 0 }]), sub(27, true, [CERTIFIES]), sub(30, false, [1])]
+        people.push(Person { sigs: [make(0x13, by, about_person(by.key, name), says.to_vec(), created)?], name })
+    }
+    let why: Vec<u8> = [0]
+    why.append_move(std.bytes.of_str("generated with the key, for the day it is needed"))
+    let paper = make(0x20, by, about_key(by.key), [sub(29, false, why)], now)?
+    (Cert { key: by.key.clone(), sigs: [], people, branches: [], secret: false }, paper)
+}
+
+pub fn master(seed: Vec<u8>, created: u64) -> Signer needs { router.Sealer } fails { Bad } {
+    let point = router.sign_public(seed) catch { router.NotOpened {} => fail Bad { why: "an Ed25519 master seed is 32 bytes, got ${seed.len()}" } }
+    Signer { key: key_of("ed25519", point, created)?, seed: seed.clone() }
+}
+
+/// The answer of a key that is to sign for a master: that it agrees.
+pub fn answer_of(by: Signer, master_key: Key, now: u64) -> Sig needs { router.Sealer, std.sys.Random } fails { Bad } { make(0x19, by, about_two(master_key, by.key), [], now)? }
+
+pub fn answers(g: Sig, master_key: Key, key: Key) -> bool needs { router.Sealer } { g.kind == 0x19 && g.holds(key, about_two(master_key, key)) }
+
+/// The master binds a key: for what, for how many seconds from when the key was made, with its answer when it is to sign.
+pub fn bind(c: Cert, by: Signer, key: Key, what: u8, lives: Option<u64>, answer: Option<Sig>, guest: bool, now: u64) -> (Cert, Sig) needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let says = [sub(27, true, [what])].to_vec()
+    if lives is .Some(n) { says.push(sub(9, true, number_of(n, 4))) }
+    if guest { says.push(note(GUEST_MARK, std.bytes.of_str("1"), true)) }
+    if answer is .Some(a) { says.push(sub(32, true, a.body)) }
+    let g = make(0x18, by, about_two(c.key, key), says, now)?
+    let one = Cert { key: c.key.clone(), sigs: [], people: [], branches: [Branch { key: key.clone(), sigs: [g.clone()] }], secret: false }
+    (merged(c, one)?, g)
+}
+
+/// The master takes a key back, with a reason of OpenPGP: 0 none, 1 replaced, 2 compromised, 3 retired.
+pub fn take_back(c: Cert, by: Signer, id: str, reason: u8, said: str, now: u64) -> Cert needs { router.Sealer, std.sys.Random } fails { Bad } {
+    let out = c.clone()
+    for i in 0..out.branches.len() {
+        if out.branches[i].key.id != id { continue }
+        let why: Vec<u8> = [reason]
+        why.append_move(std.bytes.of_str(said))
+        let g = make(0x28, by, about_two(c.key, out.branches[i].key), [sub(29, false, why)], now)?
+        out.branches[i].sigs.push(g)
+        return out
+    }
+    fail Bad { why: "subkey $id is not in this certificate" }
+}
+
+/// A signature over a text on its own. What it is for stands in it, and not before the text: so that `gpg --verify` and
+/// a forge can check it.
+pub fn sign_text(by: Signer, purpose: str, text: Vec<u8>, now: u64) -> str needs { router.Sealer, std.sys.Random } fails { Bad } {
+    armor_sig(make(0, by, text, [note(PURPOSE_MARK, std.bytes.of_str(purpose), false)], now)?)
+}
+
+/// What can be said of a signature and the certificate it should belong to. Each on its own: that a key we know made it and
+/// was taken back later is what somebody must hear.
+@derive(Copy) pub struct Facts { pub holds: bool, pub identity: bool, pub subkey: bool, pub standing: bool, pub in_time: bool, pub guest: bool, pub short_enough: bool, pub by_master: bool, pub at: Option<u64> }
+
+/// `then`: as it was when the signature was made, and not now. `None`: the certificate does not have that key.
+pub fn facts(g: Sig, text: Vec<u8>, c: Cert, now: u64, then: bool) -> Option<Facts> needs { router.Sealer } {
+    let id = g.issuer() ?? ""
+    let own = id == c.key.id
+    let key: Option<Key> = if own { .Some(c.key.clone()) } else { let found: Option<Key> = .None; for b in c.branches { if b.key.id == id { found = .Some(b.key.clone()) } }; found }
+    let Some(k) = key else { return .None }
+    let when = if then { g.created() ?? 0 } else { now }
+    let whole = c.standing(when)
+    let today = c.standing(now)
+    let out = Facts { holds: g.kind == 0 && g.is_known() && g.holds(k, text), identity: whole.valid, subkey: false, standing: !today.revoked, in_time: false, guest: false, short_enough: false, by_master: own, at: g.created() }
+    if own { out.subkey = whole.valid; out.in_time = whole.valid && whole.alive; out.short_enough = whole.valid; return .Some(out) }
+    if c.branch(id, when) is .Some(b) { out.subkey = b.signs; out.in_time = b.alive; out.guest = b.guest; out.short_enough = too_long(b) is .None }
+    // Whether it is taken back does not ask whether the binding still holds.
+    for b in c.branches {
+        if b.key.id != id { continue }
+        let since = if bound(c, b, now) is .Some(x) { x.created() ?? 0 } else { 0 }
+        if taken_back(c, b.sigs, 0x28, about_two(c.key, b.key), since, now) { out.standing = false }
+    }
+    .Some(out)
+}

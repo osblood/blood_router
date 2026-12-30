@@ -1,0 +1,119 @@
+/// Keys and signatures, by the OpenSSL of the system through `keys.c`, for the same reason as in seal.blood: the
+/// cryptography of Blood itself says that nobody has audited it. Hashes, and Argon2 which this OpenSSL does not have,
+/// are of Blood: a mistake there would show as another result than hero_router's, and that is tested.
+namespace router
+
+pub const LONG_NONCE_BYTES: u64 = 24
+
+/// The public half of an Ed25519 seed, or of an X25519 one.
+pub fn sign_public(seed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(32, 0u8)
+    if Sealer.ed_public(seed, mut out) != 0 { fail NotOpened {} }
+    out
+}
+pub fn agree_public(seed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(32, 0u8)
+    if Sealer.x_public(seed, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn sign_with(seed: [u8], text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(64, 0u8)
+    if Sealer.ed_sign(seed, text, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn signed_by(key: [u8], text: [u8], sig: [u8]) -> bool needs { Sealer } { Sealer.ed_check(key, text, sig) == 0 }
+
+/// ECDSA with P-256; `sig` is r and then s, 32 bytes each.
+pub fn signed_by_p256(key: [u8], digest: [u8], sig: [u8]) -> bool needs { Sealer } { Sealer.p256_check(key, digest, sig) == 0 }
+
+/// What an X25519 seed and the public key of another share.
+pub fn shared_with(seed: [u8], key: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(32, 0u8)
+    if Sealer.x_shared(seed, key, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+/// A P-256 key made for one use: its public half, and what it shares with `key`.
+pub fn once_p256(key: [u8]) -> (Vec<u8>, Vec<u8>) needs { Sealer } fails { NotOpened } {
+    let mine: Vec<u8> = Vec.filled(65, 0u8)
+    let shared: Vec<u8> = Vec.filled(32, 0u8)
+    if Sealer.p256_once(key, mut mine, mut shared) != 0 { fail NotOpened {} }
+    (mine, shared)
+}
+
+/// XChaCha20-Poly1305: as `seal_with`, with a nonce long enough to be drawn at random.
+pub fn seal_long(key: [u8], nonce: [u8], about: [u8], text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(text.len + 16, 0u8)
+    if Sealer.long_close(key, nonce, about, text, mut out) != 0 { fail NotOpened {} }
+    out
+}
+pub fn unseal_long(key: [u8], nonce: [u8], about: [u8], sealed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    if sealed.len < 16 { fail NotOpened {} }
+    let out: Vec<u8> = Vec.filled(sealed.len - 16, 0u8)
+    if Sealer.long_open(key, nonce, about, sealed, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+/// AES in the CFB mode of OpenPGP, and its key wrap (RFC 3394). `close` false opens.
+pub fn aes_cfb(key: [u8], close: bool, text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(text.len, 0u8)
+    if Sealer.cfb(key, if close { 1 } else { 0 }, text, mut out) != 0 { fail NotOpened {} }
+    out
+}
+pub fn aes_wrap(key: [u8], close: bool, text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    if text.len < 16 { fail NotOpened {} }
+    let out: Vec<u8> = Vec.filled(if close { text.len + 8 } else { text.len - 8 }, 0u8)
+    if Sealer.wrap(key, if close { 1 } else { 0 }, text, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn wipe(mut secret: Vec<u8>) needs { Sealer } { Sealer.wipe(mut secret) }
+
+pub fn from_hex(text: str) -> Option<Vec<u8>> { let got: Option<Vec<u8>> = try { .Some(std.enc.hex_decode_vec(text)?) } catch { std.Malformed { .. } => .None }; got }
+pub fn from_base64(text: str) -> Option<Vec<u8>> {
+    let got: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec_with(std.bytes.of_str(text), .Standard, .Strict)?) } catch { std.Malformed { .. } => .None }
+    got
+}
+
+test "keys and signatures give the results of their standards" {
+    provide { Sealer } {
+        // RFC 8032, 7.1, test 2.
+        let seed = from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb") ?? []
+        let key = sign_public(seed)?
+        assert rpcbin.hex(key) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        let sig = sign_with(seed, [0x72])?
+        assert rpcbin.hex(sig) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        assert signed_by(key, [0x72], sig) && !signed_by(key, [0x73], sig) && !signed_by(seed, [0x72], sig)
+        // The key of Bob in RFC 7748, 6.1; the others were computed with Python and with the command `openssl`.
+        let a = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f92ebc0992ac177fba51db92c2a") ?? []
+        let b = from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb") ?? []
+        assert rpcbin.hex(agree_public(a)?) == "f8a9535a2d2ff605e8e144d54f4ef5c62313a2055dbb21fddd3fd9c299eb015d"
+        assert rpcbin.hex(agree_public(b)?) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        let shared_ab = shared_with(a, agree_public(b)?)?
+        assert rpcbin.hex(shared_ab) == "ec555394277877e3ef665c2af39d396d8572f112cc8ce2af0972cb6a3989406d"
+        assert shared_with(b, agree_public(a)?)? == shared_ab
+        // draft-irtf-cfrg-xchacha, A.3.1.
+        let about = from_hex("50515253c0c1c2c3c4c5c6c7") ?? []
+        let text = std.bytes.of_str("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+        let k: Vec<u8> = [(128 + i).to_u8() for i in 0..32]
+        let n: Vec<u8> = [(64 + i).to_u8() for i in 0..24]
+        let sealed = seal_long(k, n, about, text)?
+        assert rpcbin.hex(sealed[0..16]) == "bd6d179d3e83d43b9576579493c0e939"
+        assert rpcbin.hex(sealed[sealed.len() - 16..sealed.len()]) == "c0875924c1c7987947deafd8780acf49"
+        assert unseal_long(k, n, about, sealed)? == text
+        assert (try { let _ = unseal_long(k, n, [1], sealed)?; false } catch { NotOpened {} => true })
+        // RFC 3394, 4.1.
+        let kek: Vec<u8> = [i.to_u8() for i in 0..16]
+        let plain = from_hex("00112233445566778899aabbccddeeff") ?? []
+        let wrapped = aes_wrap(kek, true, plain)?
+        assert rpcbin.hex(wrapped) == "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"
+        assert aes_wrap(kek, false, wrapped)? == plain
+        assert (try { let _ = aes_wrap(plain, false, wrapped)?; false } catch { NotOpened {} => true })
+        assert aes_cfb(kek, false, aes_cfb(kek, true, text)?)? == text
+        let (mine, shared) = once_p256(from_hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5") ?? [])?
+        // With the base point the shared secret is the x of the other key.
+        assert mine[0] == 4 && mine[1..33] == shared[0..32]
+    }
+}

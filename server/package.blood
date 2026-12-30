@@ -4,7 +4,7 @@ Package {
     // `mallopt`: see memory.blood. `hero_carried_*`: services/hero_router in the program, from `oschema meta`.
     // `hero_seal_*`: see seal.blood; it needs the OpenSSL 3 of the system.
     // `hero_peer_*`: see guard.blood; it needs Linux.
-    ffi: Ffi { symbols: ["hero_carried_*", "hero_seal_*", "hero_peer_*", "mallopt"], common: Link { c_sources: ["gen/carried.c", "seal.c", "peer.c"], include_dirs: ["gen"], libs: ["crypto"] } }
+    ffi: Ffi { symbols: ["hero_carried_*", "hero_seal_*", "hero_keys_*", "hero_peer_*", "mallopt"], common: Link { c_sources: ["gen/carried.c", "seal.c", "keys.c", "peer.c"], include_dirs: ["gen"], libs: ["crypto"] } }
     deps: [
         Dep { name: "rpcbin" },
         Dep { name: "command_line" },

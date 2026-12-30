@@ -1,0 +1,5 @@
+/// Keys for chains.
+namespace router.signing
+
+/// One key of the vault belongs to no master: it seals the keys for chains.
+pub fn is_chain_seal(w: WorkingRow) -> bool { w.master_id.is_empty() && (for t in w.tags { if t == "chain_seal" { break true } } else { false }) }

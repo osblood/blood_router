@@ -1,0 +1,175 @@
+/// What the signer holds in memory: the masters that are open now, and the end of its log. It is gone with the program.
+namespace router.signing
+
+pub struct Opened { pub until_ms: i64, pub secret: Secret }
+pub struct Held { pub open: Map<str, Opened> = Map.new(), pub count: u64 = 1, pub last: str = "", pub rules: Rules = Rules {} }
+
+/// What this Hero allows, read when it starts.
+@derive(Copy) pub struct Rules { pub production: bool = true, pub vault: bool = true }
+
+pub shareable service Ring {
+    fn open(id: str, until_ms: i64, s: Secret)
+    fn close(id: str)
+    fn close_all()
+    /// The secret of a master, as long as it is open.
+    fn secret(id: str, now_ms: i64) -> Option<Secret>
+    fn next() -> u64
+    /// Where the log is: the hash of its last line.
+    fn begin(last: str)
+    fn rules() -> Rules
+    fn set_rules(r: Rules)
+    /// Adds an event behind the last one. Two at once cannot break the chain.
+    fn write(path: str, e: AuditEvent) -> AuditEvent fails { rpcbin.Fault }
+    /// Starts the log again with this event, which says how it ended. Gives the hash it ended with.
+    fn restart(path: str, e: AuditEvent) -> str fails { rpcbin.Fault }
+}
+
+priv fn shut(mut h: Held, id: str) { if h.open.remove(id) is .Some(o) { let seed = o.secret.seed.clone(); let _ = seed.len() } }
+
+pub layer Ring.Kept(all: std.sync.Mutex<Held>): Ring needs { std.sys.Fs } {
+    fn open(id: str, until_ms: i64, s: Secret) { all.with { mut h => let _ = h.open.insert(id.clone(), Opened { until_ms, secret: Secret { seed: s.seed.clone(), names: s.names.clone() } }) } }
+    fn close(id: str) { all.with { mut h => shut(mut h, id) } }
+    fn close_all() { all.with { mut h => h.open = Map.new() } }
+    fn secret(id: str, now_ms: i64) -> Option<Secret> {
+        all.with { mut h =>
+            let over = if h.open.get_view(id) is .Some(o) { o.until_ms <= now_ms } else { return .None }
+            if over { shut(mut h, id); return .None }
+            if h.open.get_view(id) is .Some(o) { .Some(Secret { seed: o.secret.seed.clone(), names: o.secret.names.clone() }) } else { .None }
+        }
+    }
+    fn next() -> u64 { all.with { mut h => h.count += 1; h.count - 1 } }
+    fn rules() -> Rules { all.with { mut h => h.rules } }
+    fn set_rules(r: Rules) { all.with { mut h => h.rules = r } }
+    fn begin(last: str) { all.with { mut h => h.last = last.clone() } }
+    fn write(path: str, e: AuditEvent) -> AuditEvent fails { rpcbin.Fault } {
+        all.with { mut h =>
+            let out = e.clone()
+            out.previous_hash = h.last.clone()
+            add_line(path, out)?
+            h.last = hash_of(out)
+            out
+        }
+    }
+    fn restart(path: str, e: AuditEvent) -> str fails { rpcbin.Fault } {
+        all.with { mut h =>
+            let before = h.last.clone()
+            let out = e.clone()
+            out.previous_hash = before.clone()
+            keep_text(path, "${std.json.encode(out)}\n")?
+            h.last = hash_of(out)
+            before
+        }
+    }
+}
+
+pub fn clock_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// `wk-19a3…-f00d-1`.
+pub fn mint(prefix: str) -> str needs { Ring, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    "$prefix-${std.text.fmt_hex_u64(clock_ms().to_u64(), 0)}-${rpcbin.hex(router.random(2)?)}-${std.text.fmt_hex_u64(Ring.next(), 0)}"
+}
+
+/// Who asks. A router key means: another Hero.
+pub struct Asker { pub id: str = "", pub peer: str = "" }
+
+pub fn asker() -> Asker needs { rpcbin.Caller, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let who = rpcbin.Caller.who()
+    let peer = if who.box { "" } else { who.router_key ?? "" }
+    Asker { id: "req-${std.text.fmt_hex_u64(clock_ms().to_u64(), 0)}-${rpcbin.hex(router.random(3)?)}", peer: peer.lower() }
+}
+
+/// One line in the log, and in that of the master it is about.
+pub fn say(by: Asker, master: str, working: str, operation: str, digest: str, decision: str, why: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let e = Ring.write(log_path(), AuditEvent {
+        id: mint("ev")?, occurred_at: as_time(clock()), request_id: by.id.clone(), source_peer: by.peer.clone(), master_id: master.clone(), working_fingerprint: working.clone(),
+        operation: operation.clone(), payload_digest: digest.clone(), decision: decision.clone(), reason_code: why.clone(),
+    })?
+    if is_plain(master) && there(master_folder(master)) { add_line("${master_folder(master)}/audit.log", e)? }
+}
+
+/// What another Hero may ask.
+priv const FROM_AFAR: [str; 6] = ["ping", "policy_push", "remote_hello", "remote_call", "person_certificate", "bond_wire"]
+
+pub fn from_afar(method: str) -> bool { for m in FROM_AFAR { if m == method { return true } }; false }
+
+/// Another Hero does not use the keys of this one, whatever it may do otherwise.
+pub fn near_only(method: str) needs { Ring, rpcbin.Caller, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let by = asker()?
+    if by.peer.is_empty() || from_afar(method) { return () }
+    say(by, "", "", method, "", "deny", "remote_not_allowed")?
+    fail rpcbin.Fault { status: 1, code: -32001, text: "$method is local-only; a remote caller may not invoke it" }
+}
+
+pub fn box_only(method: str) needs { rpcbin.Caller } fails { rpcbin.Fault } {
+    if !rpcbin.Caller.who().box { fail rpcbin.Fault { status: 1, code: -32001, text: "$method is for this box only" } }
+}
+
+/// Opens the log. One that somebody changed is set aside, and a new one begins by saying so. Gives what is to be told.
+pub fn open_log() -> Option<str> needs { Ring, router.Box, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+    let path = log_path()
+    let text = text_at(path) ?? ""
+    if text.is_empty() { if !there(path) { keep_text(path, "")? }; Ring.begin(walk("")?); return .None }
+    let why = try { Ring.begin(walk(text)?); return .None } catch { rpcbin.Fault { text: t, .. } => t }
+    let at = clock()
+    let aside = "$path.broken.$at"
+    for n in 1..1000 { if !there(aside) { break }; aside = "$path.broken.$at.$n" }
+    let sum = rpcbin.hex(std.crypto.sha256(std.bytes.of_str(text))[..])
+    std.sys.Fs.rename(path, aside) catch { std.sys.IoError { kind, .. } => fail broke("io", "$path: $kind") }
+    let e = AuditEvent {
+        id: "ev-${std.text.fmt_hex_u64(clock_ms().to_u64(), 0)}-chain-break", occurred_at: as_time(at), operation: BROKEN, payload_digest: sum.clone(), decision: "allow",
+        reason_code: "chain_break kept_as=${std.path.file_name(aside) ?? ""} error=${why.strip_prefix("audit failure: ") ?? why}", previous_hash: sum,
+    }
+    add_line(path, e)?
+    Ring.begin(hash_of(e))
+    .Some("the log of the signing keys was broken: ${why.strip_prefix("audit failure: ") ?? why}. It is kept as $aside, and a new one began")
+}
+
+pub fn open_signer() -> Option<str> needs { Ring, router.Box, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } { open_folders()?; open_log()? }
+
+/// Every minute: the keys whose time is over.
+pub fn watch(turns: std.sync.Mutex<u64>) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let until = std.tasks.scope_token()
+        while !until.wait_timeout(60_000_000_000) {
+            turns.with { mut n =>
+                n += 1
+                sweep_working(Asker {}) catch { rpcbin.Fault { text: why, .. } => std.sys.Stdio.eprintln("signing: $why") }
+            }
+        }
+    }
+}
+
+/// The word of a choice, as it is in the files and on the wire: `software_vault`.
+pub fn word<T: std.Json>(x: T) -> str { let t = std.json.encode(x); t[1..t.len() - 1].clone() }
+/// And back. Of a word that nobody knows, `other`.
+pub fn choice<T: std.Json + std.Clone>(x: str, other: T) -> T { std.json.decode<T>(std.json.encode(x)) ?? other.clone() }
+
+/// JSON with an item on each line, in the order it has.
+pub fn on_lines(json: str) -> str {
+    let out: Vec<u8> = []
+    let raw = std.bytes.of_str(json)
+    let (deep, quoted, i) = (0u64, false, 0u64)
+    while i < raw.len() {
+        let c = raw[i]
+        if quoted {
+            out.push(c)
+            if c == 92 { i += 1; out.push(raw[i]) } else if c == 34 { quoted = false }
+        } else if c == 34 { quoted = true; out.push(c) }
+        else if c == 123 || c == 91 {
+            out.push(c)
+            if raw[i + 1] == c + 2 { i += 1; out.push(c + 2) } else { deep += 1; new_line(mut out, deep) }
+        } else if c == 125 || c == 93 { deep -= 1; new_line(mut out, deep); out.push(c) }
+        else if c == 44 { out.push(c); new_line(mut out, deep) }
+        else if c == 58 { out.push(c); out.push(32) }
+        else { out.push(c) }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? json
+}
+priv fn new_line(mut out: Vec<u8>, deep: u64) { out.push(10); for _ in 0..deep { out.push(32); out.push(32) } }
+
+test "choices have the words of the files, and JSON keeps its order on lines" {
+    assert word(KeyProvider.SoftwareVault) == "software_vault" && word(WorkingStatus.PendingApproval) == "pending_approval" && word(SignPurpose.LedgerMainHero) == "ledger_main_hero" && word(MasterStatus.PendingPurge) == "pending_purge"
+    assert choice<KeyProvider>("linux_tpm2", .SoftwareTestOnly) == .LinuxTpm2 && choice<KeyProvider>("what", .SoftwareTestOnly) == .SoftwareTestOnly
+    assert on_lines("{\"b\":[],\"a\":{\"x\":\"1,{\\\"\",\"y\":[1,2]},\"c\":{}}") == "{\n  \"b\": [],\n  \"a\": {\n    \"x\": \"1,{\\\"\",\n    \"y\": [\n      1,\n      2\n    ]\n  },\n  \"c\": {}\n}"
+}

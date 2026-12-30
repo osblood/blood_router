@@ -1,61 +1,116 @@
 /// What the domain `signing` does. This file is yours: `oschema` made it once, and never writes it again.
 namespace router.signing
 
-pub layer SigningApi.Live: SigningApi {
-    fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { rpcbin.not_made("master_list")? }
-    fn master_get(id: str) -> MasterIdentity fails { rpcbin.Fault } { rpcbin.not_made("master_get")? }
-    fn master_create(req: MasterCreateParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_create")? }
-    fn master_create_mnemonic(req: MasterCreateParams) -> MasterCreated fails { rpcbin.Fault } { rpcbin.not_made("master_create_mnemonic")? }
-    fn master_import_mnemonic(req: MasterImportMnemonicParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_import_mnemonic")? }
-    fn master_delete(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("master_delete")? }
-    fn master_purge(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("master_purge")? }
-    fn master_retire(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("master_retire")? }
-    fn master_unlock(req: MasterUnlockParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("master_unlock")? }
-    fn master_lock(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("master_lock")? }
-    fn master_certificate(id: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_certificate")? }
-    fn remote_master_list() -> std.Vec<RemoteMaster> fails { rpcbin.Fault } { rpcbin.not_made("remote_master_list")? }
-    fn remote_master_add(req: RemoteMasterAddParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("remote_master_add")? }
-    fn remote_master_remove(fingerprint: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("remote_master_remove")? }
-    fn master_export(req: MasterExportParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_export")? }
-    fn master_import(req: MasterImportParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_import")? }
-    fn master_export_file(req: MasterExportFileParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_export_file")? }
-    fn master_import_list(req: MasterImportListParams) -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("master_import_list")? }
-    fn master_import_file(req: MasterImportFileParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("master_import_file")? }
-    fn working_create(req: WorkingCreateParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("working_create")? }
-    fn working_list(master_id: str) -> std.Vec<WorkingKey> fails { rpcbin.Fault } { rpcbin.not_made("working_list")? }
-    fn working_get(id: str) -> WorkingKey fails { rpcbin.Fault } { rpcbin.not_made("working_get")? }
-    fn working_tag(req: WorkingTagParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("working_tag")? }
-    fn working_set_default(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("working_set_default")? }
-    fn working_revoke(req: WorkingRevokeParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("working_revoke")? }
-    fn working_delete(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("working_delete")? }
-    fn working_enrollment_list(master_id: str) -> std.Vec<EnrollmentRequest> fails { rpcbin.Fault } { rpcbin.not_made("working_enrollment_list")? }
-    fn working_approve(req: WorkingApproveParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("working_approve")? }
-    fn working_approve_remote(req: WorkingApproveRemoteParams) -> WorkingApproveRemoteResult fails { rpcbin.Fault } { rpcbin.not_made("working_approve_remote")? }
-    fn working_enroll_remote(req: WorkingEnrollRemoteParams) -> WorkingEnrollRemoteResult fails { rpcbin.Fault } { rpcbin.not_made("working_enroll_remote")? }
-    fn working_activate_remote(certificate: str) -> WorkingActivateRemoteResult fails { rpcbin.Fault } { rpcbin.not_made("working_activate_remote")? }
-    fn working_activate_guest(certificate: str) -> WorkingActivateRemoteResult fails { rpcbin.Fault } { rpcbin.not_made("working_activate_guest")? }
-    fn key_copy_check(req: KeyCopyCheckParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("key_copy_check")? }
-    fn key_copy_secret_make() -> str fails { rpcbin.Fault } { rpcbin.not_made("key_copy_secret_make")? }
-    fn sign_request(req: SignRequestParams) -> Signature fails { rpcbin.Fault } { rpcbin.not_made("sign_request")? }
-    fn sign_verify(req: SignVerifyParams) -> VerifyResult fails { rpcbin.Fault } { rpcbin.not_made("sign_verify")? }
-    fn sign_profile_list() -> std.Vec<str> fails { rpcbin.Fault } { rpcbin.not_made("sign_profile_list")? }
-    fn verify_for_person(req: VerifyForPersonParams) -> VerifyForPerson fails { rpcbin.Fault } { rpcbin.not_made("verify_for_person")? }
-    fn person_certificate(person: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("person_certificate")? }
-    fn signing_request_create(req: SigningRequestParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("signing_request_create")? }
-    fn signing_request_approve(req: RequestApproveParams) -> Signature fails { rpcbin.Fault } { rpcbin.not_made("signing_request_approve")? }
-    fn signing_request_list(status: str) -> std.Vec<SigningRequest> fails { rpcbin.Fault } { rpcbin.not_made("signing_request_list")? }
-    fn signing_request_get(id: str) -> SigningRequest fails { rpcbin.Fault } { rpcbin.not_made("signing_request_get")? }
-    fn signing_request_cancel(id: str) -> bool fails { rpcbin.Fault } { rpcbin.not_made("signing_request_cancel")? }
-    fn encrypt(req: EncryptParams) -> EncryptedMessage fails { rpcbin.Fault } { rpcbin.not_made("encrypt")? }
-    fn decrypt(req: DecryptParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("decrypt")? }
-    fn policy_get(profile: str) -> str fails { rpcbin.Fault } { rpcbin.not_made("policy_get")? }
-    fn policy_status(profile: str) -> PolicySummary fails { rpcbin.Fault } { rpcbin.not_made("policy_status")? }
-    fn policy_set_local(req: PolicySetLocalParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("policy_set_local")? }
-    fn policy_sign(req: PolicySignParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("policy_sign")? }
-    fn policy_push(req: PolicyPushParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("policy_push")? }
-    fn policy_targets_list() -> std.Vec<DistributionTarget> fails { rpcbin.Fault } { rpcbin.not_made("policy_targets_list")? }
-    fn policy_targets_set(req: PolicyTargetsParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("policy_targets_set")? }
-    fn policy_distribute(req: PolicyDistributeParams) -> std.Vec<DistributeResult> fails { rpcbin.Fault } { rpcbin.not_made("policy_distribute")? }
+priv fn shown(w: WorkingRow) -> WorkingKey {
+    let guest = if w.subkey_binding_armored.is_empty() { false } else { try { router.pgp.parse_sig(w.subkey_binding_armored)?.is_guest() } catch { router.pgp.Bad { .. } => false } }
+    WorkingKey {
+        id: w.id.clone(), master_id: w.master_id.clone(), subkey_fingerprint: w.subkey_fingerprint.clone(), purpose: choice<KeyPurpose>(w.purpose, .Sign), provider: choice<KeyProvider>(w.provider, .SoftwareTestOnly), public_key: w.public_key.clone(),
+        status: choice<WorkingStatus>(w.status, .PendingApproval), label: w.label.clone(), tags: w.tags.clone(), is_default: w.is_default, valid_from: w.valid_from.clone(), expires_at: w.expires_at.clone(), approved_at: w.approved_at.clone(),
+        revoked_at: w.revoked_at.clone(), revocation_reason: w.revocation_reason.clone(), source_device: w.source_device.clone(), subkey_binding_armored: w.subkey_binding_armored.clone(), guest,
+    }
+}
+priv fn enrolled(e: EnrollRow) -> EnrollmentRequest {
+    EnrollmentRequest { id: e.id.clone(), master_id: e.master_id.clone(), requested_working_key: e.requested_working_key.clone(), requested_purpose: choice<KeyPurpose>(e.requested_purpose, .Sign), requested_validity_secs: e.requested_validity_secs.to_u32(),
+        source_device: e.source_device.clone(), proof_of_possession: e.proof_of_possession.clone(), enrollment_nonce: e.enrollment_nonce.clone(), label: e.label.clone(), tags: e.tags.clone(), created_at: e.created_at.clone() }
+}
+priv fn as_request(q: RequestRow) -> SigningRequest {
+    SigningRequest { id: q.id.clone(), direction: choice<RequestDirection>(q.direction, .Outgoing), status: choice<RequestStatus>(q.status, .Pending), purpose: choice<SignPurpose>(q.purpose, .GitCommit), profile: q.profile.clone(),
+        requested_fingerprint: q.requested_fingerprint.clone(), payload_b64: q.payload_b64.clone(), payload_traits: q.payload_traits.clone(), description: q.description.clone(), reason: q.reason.clone(), created_at: q.created_at.clone(),
+        signed_by: q.signed_by.clone(), signature_armored: q.signature_armored.clone(), fulfilled_at: q.fulfilled_at.clone() }
+}
+
+/// Whether a call waits for the one before it. Two that write the same key at once would lose one of the two.
+pub fn takes_turn(method: str, reads: bool) -> bool { !reads || method == "working_list" }
+
+pub layer SigningApi.Live: SigningApi needs { Ring, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { [MasterSummary { id: m.id.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), label: m.label.clone(), unlocked: is_open(m.id) } for m in masters()] }
+    fn master_get(id: str) -> MasterIdentity fails { rpcbin.Fault } {
+        let m = master_of(id)?
+        let open = is_open(id)
+        MasterIdentity { id: m.id.clone(), profile_ids: m.profile_ids.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), user_ids: m.user_ids.clone(), has_unlocked_secret: open,
+            unlock_ttl_secs: if open { m.unlock_ttl_secs.to_u32() } else { 0 }, created_at: m.created_at.clone() }
+    }
+    fn master_create(req: MasterCreateParams) -> str fails { rpcbin.Fault } { new_master(asker()?, router.random(32)?, clock(), req.label, req.user_ids, req.passphrase, work_of(req.kdf), "master_create")? }
+    fn master_create_mnemonic(req: MasterCreateParams) -> MasterCreated fails { rpcbin.Fault } {
+        let words = new_words(16)?
+        MasterCreated { id: new_master(asker()?, master_seed(words)?, WORDS_BORN, req.label, req.user_ids, req.passphrase, work_of(req.kdf), "master_create_mnemonic")?, mnemonic: words }
+    }
+    fn master_import_mnemonic(req: MasterImportMnemonicParams) -> str fails { rpcbin.Fault } { new_master(asker()?, master_seed(req.mnemonic)?, WORDS_BORN, req.label, req.user_ids, req.passphrase, work_of(req.kdf), "master_import_mnemonic")? }
+    fn master_delete(id: str) -> bool fails { rpcbin.Fault } { drop_master(asker()?, id)?; true }
+    fn master_purge(id: str) -> bool fails { rpcbin.Fault } { purge_master(asker()?, id)?; true }
+    fn master_retire(id: str) -> bool fails { rpcbin.Fault } { let m = master_of(id)?; m.status = "retired"; keep_master(m)?; say(asker()?, id, "", "master_retire", "", "allow", "retired")?; true }
+    fn master_unlock(req: MasterUnlockParams) -> bool fails { rpcbin.Fault } { unlock(asker()?, req)?; true }
+    fn master_lock(id: str) -> bool fails { rpcbin.Fault } { Ring.close(id); say(asker()?, id, "", "master_lock", "", "allow", "ok")?; true }
+    fn master_certificate(id: str) -> str fails { rpcbin.Fault } { cert_text(id)? }
+    fn remote_master_list() -> std.Vec<RemoteMaster> fails { rpcbin.Fault } { [RemoteMaster { fingerprint: m.fingerprint.clone(), label: m.label.clone(), certificate: m.certificate.clone(), added_at: m.added_at.clone(), router_pubkey: m.router_pubkey.clone() } for m in pinned()?] }
+    fn remote_master_add(req: RemoteMasterAddParams) -> str fails { rpcbin.Fault } { pin(asker()?, req.label, req.certificate, req.router_pubkey)? }
+    fn remote_master_remove(fingerprint: str) -> bool fails { rpcbin.Fault } { unpin(asker()?, fingerprint)? }
+    fn master_export(req: MasterExportParams) -> str fails { rpcbin.Fault } { export_master(asker()?, req.id, req.secret, req.passphrase)? }
+    fn master_import(req: MasterImportParams) -> str fails { rpcbin.Fault } { import_master(asker()?, req.envelope_b64, req.secret)? }
+    fn master_export_file(req: MasterExportFileParams) -> str fails { rpcbin.Fault } { export_to(asker()?, req)? }
+    fn master_import_list(req: MasterImportListParams) -> std.Vec<str> fails { rpcbin.Fault } { exports_in(req.dir)? }
+    fn master_import_file(req: MasterImportFileParams) -> str fails { rpcbin.Fault } { import_from(asker()?, req)? }
+    fn working_create(req: WorkingCreateParams) -> str fails { rpcbin.Fault } { create_working(asker()?, req)? }
+    fn working_list(master_id: str) -> std.Vec<WorkingKey> fails { rpcbin.Fault } { sweep_working(asker()?)?; [shown(w) for w in all_working() if master_id.is_empty() || w.master_id == master_id] }
+    fn working_get(id: str) -> WorkingKey fails { rpcbin.Fault } { shown(working_of(id)?) }
+    fn working_tag(req: WorkingTagParams) -> bool fails { rpcbin.Fault } { retag(asker()?, req)?; true }
+    fn working_set_default(id: str) -> bool fails { rpcbin.Fault } { make_default(asker()?, id)?; true }
+    fn working_revoke(req: WorkingRevokeParams) -> bool fails { rpcbin.Fault } { revoke_working(asker()?, req.id, word(req.reason))?; true }
+    fn working_delete(id: str) -> bool fails { rpcbin.Fault } { delete_working(asker()?, id)?; true }
+    fn working_enrollment_list(master_id: str) -> std.Vec<EnrollmentRequest> fails { rpcbin.Fault } { [enrolled(e) for e in enrollments() if master_id.is_empty() || e.master_id == master_id] }
+    fn working_approve(req: WorkingApproveParams) -> bool fails { rpcbin.Fault } { approve_working(asker()?, req)?; true }
+    fn working_approve_remote(req: WorkingApproveRemoteParams) -> WorkingApproveRemoteResult fails { rpcbin.Fault } { box_only("working_approve_remote")?; WorkingApproveRemoteResult { certificate: approve_elsewhere(asker()?, req)? } }
+    fn working_enroll_remote(req: WorkingEnrollRemoteParams) -> WorkingEnrollRemoteResult fails { rpcbin.Fault } { box_only("working_enroll_remote")?; enroll_here(asker()?, req, router.vault.Ways.own_key())? }
+    fn working_activate_remote(certificate: str) -> WorkingActivateRemoteResult fails { rpcbin.Fault } { box_only("working_activate_remote")?; activate(asker()?, certificate, false)? }
+    fn working_activate_guest(certificate: str) -> WorkingActivateRemoteResult fails { rpcbin.Fault } { box_only("working_activate_guest")?; activate(asker()?, certificate, true)? }
+    fn key_copy_check(req: KeyCopyCheckParams) -> str fails { rpcbin.Fault } { box_only("key_copy_check")?; copy_check(req.user_key, req.secret)? }
+    fn key_copy_secret_make() -> str fails { rpcbin.Fault } { box_only("key_copy_secret_make")?; copy_secret()? }
+    fn sign_request(req: SignRequestParams) -> Signature fails { rpcbin.Fault } {
+        let by = asker()?
+        let made = sign(by, req.profile, req.requested_fingerprint, word(req.purpose), bytes_of(req.payload_b64)?, req.reason)?
+        Signature { signature_armored: made.text.clone(), working_key_id: made.by.id.clone(), subkey_fingerprint: made.by.subkey_fingerprint.clone(), purpose: req.purpose, request_id: by.id.clone() }
+    }
+    fn sign_verify(req: SignVerifyParams) -> VerifyResult fails { rpcbin.Fault } { let _ = bytes_of(req.payload_b64)?; check(req) catch { rpcbin.Fault { text: why, .. } => VerifyResult { detail: why } } }
+    fn sign_profile_list() -> std.Vec<str> fails { rpcbin.Fault } { profiles() }
+    fn verify_for_person(req: VerifyForPersonParams) -> VerifyForPerson fails { rpcbin.Fault } {
+        let person = std.text.trim(req.person).clone()
+        if !is_person(person) { return VerifyForPerson { reason: "person must be a 40-hex master fingerprint" } }
+        // Asking the Heroes of that person for it needs the network between Heroes, which is not written.
+        let cert = if std.text.trim(req.certificate).is_empty() { certificate_for(person) catch { rpcbin.Fault { .. } => return VerifyForPerson { reason: "unknown person $person: no certificate found locally or passed" } } } else { req.certificate.clone() }
+        person_verdict(person, cert, std.text.trim(req.purpose), std.bytes.of_str(req.payload), req.signature, clock())
+    }
+    fn person_certificate(person: str) -> str fails { rpcbin.Fault } {
+        if !is_person(std.text.trim(person)) { fail store.refused("person must be a 40-hex master fingerprint") }
+        certificate_for(person)?
+    }
+    fn signing_request_create(req: SigningRequestParams) -> str fails { rpcbin.Fault } { ask_for(asker()?, req)? }
+    fn signing_request_approve(req: RequestApproveParams) -> Signature fails { rpcbin.Fault } { fulfil(asker()?, req.request_id)? }
+    fn signing_request_list(status: str) -> std.Vec<SigningRequest> fails { rpcbin.Fault } {
+        let all = [q.clone() for q in requests() if status.is_empty() || q.status == status]
+        all.sort_by() { a, b => std.text.cmp(b.created_at, a.created_at) }
+        [as_request(q) for q in all]
+    }
+    fn signing_request_get(id: str) -> SigningRequest fails { rpcbin.Fault } { as_request(request_of(id)?) }
+    fn signing_request_cancel(id: str) -> bool fails { rpcbin.Fault } { call_off(asker()?, id)?; true }
+    fn encrypt(req: EncryptParams) -> EncryptedMessage fails { rpcbin.Fault } { EncryptedMessage { ciphertext_b64: router.base64(std.bytes.of_str(encrypt(asker()?, req)?)), recipients: req.recipient_fingerprints.clone() } }
+    fn decrypt(req: DecryptParams) -> str fails { rpcbin.Fault } { router.base64(decrypt(asker()?, req)?) }
+    fn policy_get(profile: str) -> str fails { rpcbin.Fault } { on_lines(policy_json(policy_for(profile)?)) }
+    fn policy_status(profile: str) -> PolicySummary fails { rpcbin.Fault } {
+        let p = policy_for(profile)?
+        let far = there(far_policy(profile))
+        PolicySummary { profile: p.profile.clone(), version: if far { p.version.to_u32() } else { 0 }, issued_at: p.issued_at.clone(), signed_by_fingerprint: p.signed_by.clone(), has_remote_layer: far, has_local_layer: there(near_policy(profile)) || there(old_policy(profile)) }
+    }
+    fn policy_set_local(req: PolicySetLocalParams) -> bool fails { rpcbin.Fault } { keep_policy(near_policy(req.profile), read_policy(req.policy_json)?)?; true }
+    fn policy_sign(req: PolicySignParams) -> str fails { rpcbin.Fault } { sign_policy(asker()?, req)? }
+    fn policy_push(req: PolicyPushParams) -> bool fails { rpcbin.Fault } { take_policy(asker()?, req.policy_json)?; true }
+    fn policy_targets_list() -> std.Vec<DistributionTarget> fails { rpcbin.Fault } { [DistributionTarget { destination: t.destination.clone(), label: t.label.clone() } for t in targets()?] }
+    fn policy_targets_set(req: PolicyTargetsParams) -> bool fails { rpcbin.Fault } { set_targets(asker()?, req.targets)?; true }
+    fn policy_distribute(req: PolicyDistributeParams) -> std.Vec<DistributeResult> fails { rpcbin.Fault } {
+        let p = own_policy(req.profile)? ?? no_policy()
+        if p.signature.is_empty() || p.signed_by.is_empty() { fail barred("local policy is unsigned; run policy_sign first") }
+        if targets()?.is_empty() { fail wrong("no distribution targets; set them with policy_targets_set") }
+        rpcbin.not_made("policy_distribute")?
+    }
     fn remote_hello(req: RemoteHello) -> RemoteHelloReply fails { rpcbin.Fault } { rpcbin.not_made("remote_hello")? }
     fn remote_call(req: RemoteCallMsg) -> RemoteCallMsg fails { rpcbin.Fault } { rpcbin.not_made("remote_call")? }
     fn remote_device_create(req: RemoteDeviceCreateParams) -> str fails { rpcbin.Fault } { rpcbin.not_made("remote_device_create")? }
@@ -86,8 +141,14 @@ pub layer SigningApi.Live: SigningApi {
     fn chain_key_export(req: ChainKeyExportReq) -> str fails { rpcbin.Fault } { rpcbin.not_made("chain_key_export")? }
     fn chain_key_import_envelope(req: ChainKeyEnvelopeReq) -> ChainKey fails { rpcbin.Fault } { rpcbin.not_made("chain_key_import_envelope")? }
     fn chain_key_reveal(req: ChainKeyRevealReq) -> ChainKeySecret fails { rpcbin.Fault } { rpcbin.not_made("chain_key_reveal")? }
-    fn signing_status() -> SigningStatus fails { rpcbin.Fault } { rpcbin.not_made("signing_status")? }
-    fn signing_audit_list(limit: u64) -> std.Vec<AuditEvent> fails { rpcbin.Fault } { rpcbin.not_made("signing_audit_list")? }
-    fn signing_audit_verify() -> bool fails { rpcbin.Fault } { rpcbin.not_made("signing_audit_verify")? }
-    fn signing_reset_all(req: ResetAllParams) -> bool fails { rpcbin.Fault } { rpcbin.not_made("signing_reset_all")? }
+    fn signing_status() -> SigningStatus fails { rpcbin.Fault } {
+        let (all, keys) = (masters(), all_working())
+        SigningStatus { ok: true, production: Ring.rules().production, master_count: all.len().to_u32(), working_count: keys.len().to_u32(), active_count: [w.id.clone() for w in keys if w.status == "active"].len().to_u32(), store_root: root() }
+    }
+    fn signing_audit_list(limit: u64) -> std.Vec<AuditEvent> fails { rpcbin.Fault } {
+        let all = events_at(log_path())
+        [all[all.len() - 1 - i].clone() for i in 0..std.num.min(all.len(), limit)]
+    }
+    fn signing_audit_verify() -> bool fails { rpcbin.Fault } { let _ = walk(text_at(log_path()) ?? "")?; true }
+    fn signing_reset_all(req: ResetAllParams) -> bool fails { rpcbin.Fault } { begin_again(asker()?, req.confirm)?; true }
 }

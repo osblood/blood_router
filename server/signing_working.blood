@@ -1,0 +1,243 @@
+/// Working keys: the keys that sign and decrypt every day. A person approves each with the master, for a time.
+namespace router.signing
+
+/// What a key signs to show that it is there: a word for what it is, how long it is, and the text.
+pub fn framed(domain: str, body: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.of_str(domain)
+    out.append_move(router.pgp.number_of(body.len(), 8))
+    out.append_move(body.clone())
+    out
+}
+
+pub fn enroll_text(master: str, point: Vec<u8>, purpose: str, nonce: Vec<u8>, device: str) -> Vec<u8> {
+    let b = std.bytes.of_str(master)
+    b.push(0); b.append_move(point.clone()); b.push(0); b.append_move(std.bytes.of_str(purpose)); b.push(0); b.append_move(nonce.clone()); b.push(0); b.append_move(std.bytes.of_str(device))
+    framed("hero-signer-enrollment-v1", b)
+}
+
+/// A key for encryption signs nothing. It shows that it shares a secret with a key that was asked of it.
+priv fn share_mark(shared: Vec<u8>, master: str, point: Vec<u8>, device: str) -> str fails { rpcbin.Fault } {
+    let b = std.bytes.of_str(master)
+    b.push(0); b.append_move(point.clone()); b.push(0); b.append_move(std.bytes.of_str("encrypt")); b.push(0); b.append_move(std.bytes.of_str(device))
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("hero-signer-enrollment-pop-v1"), shared)
+    rpcbin.hex(std.crypto.hkdf_sha256_expand(prk, b, 32) catch { _ => fail broke("crypto", "no proof was made") })
+}
+
+/// The signature of a raw key, checked: ed25519 or, by its length, P-256.
+pub fn raw_holds(point: Vec<u8>, text: Vec<u8>, sig_hex: str, scheme: str) needs { router.Sealer } fails { rpcbin.Fault } {
+    let Some(sig) = router.from_hex(sig_hex) else { fail wrong("bad signature hex") }
+    let good = match scheme { "ed25519" => router.signed_by(point, text, sig), "ecdsa-p256" => router.signed_by_p256(point, text, sig), _ => fail broke("crypto", "unknown signature scheme $scheme") }
+    if !good { fail unproved("signature verification failed") }
+}
+pub fn scheme_of(point: Vec<u8>) -> str { if point.len() == 33 || point.len() == 65 { "ecdsa-p256" } else { "ed25519" } }
+
+pub fn point_of(text: str) -> Vec<u8> fails { rpcbin.Fault } { let Some(b) = router.from_base64(std.text.trim(text)) else { fail wrong("base64: Invalid symbol in the public key") }; b }
+
+pub fn is_over(w: WorkingRow, now: u64) -> bool { if read_time(w.expires_at) is .Some(t) { t <= now } else { false } }
+
+/// Why a key is not to be used now.
+pub fn unusable(w: WorkingRow, now: u64) -> Option<str> {
+    match w.status {
+        "active" => if is_over(w, now) { .Some("expired") } else { .None },
+        "revoked" => .Some("revoked"), "expired" => .Some("expired"), "retired" => .Some("retired"),
+        _ => .Some("not yet approved"),
+    }
+}
+
+pub fn not_the_seal(w: WorkingRow, what: str) fails { rpcbin.Fault } {
+    if is_chain_seal(w) { fail barred("working key ${w.id} is this machine's chain_seal key, which seals the box chain keys; it cannot be $what through work.*") }
+}
+
+/// The name of a key: among those for the same use, no two living ones have the same.
+pub fn free_name(label: str, purpose: str) -> str needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let name = std.text.trim(label).clone()
+    if name.is_empty() { fail wrong("a working key needs a name") }
+    if letters(name) > 64 { fail wrong("a working key name is at most 64 characters") }
+    for w in all_working() { if w.purpose == purpose && w.status != "revoked" && w.label.lower() == name.lower() { fail wrong("a $purpose working key named ${std.json.encode(name)} already exists") } }
+    name
+}
+
+pub fn may_be(kind: str) -> bool needs { Ring } { let r = Ring.rules(); !r.production || kind == "linux_tpm2" || kind == "mac_secure_enclave" || kind == "pkcs11" || (kind == "software_vault" && r.vault) }
+
+/// A new key that waits for its approval. `master` is an id here, or `remote:<fingerprint>` of a person elsewhere.
+pub struct Fresh { pub row: WorkingRow, pub enrollment: EnrollRow }
+
+pub fn make_key(master: str, purpose: str, kind: str, name: str, tags: Vec<str>, secs: u64, device: str) -> Fresh needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if kind != "software_vault" { fail broke("provider", no_provider(kind)) }
+    let encrypts = purpose == "encrypt"
+    let k = new_key(encrypts)?
+    let packet = router.pgp.key_of(k.at.scheme, k.point, k.made) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    let seed = seed_in(k.at, k.point, encrypts)?
+    let (proof, asked) = if encrypts {
+        let once = router.random(32)?
+        let other = router.agree_public(once) catch { router.NotOpened {} => fail broke("crypto", "no key was made") }
+        let shared = router.shared_with(seed, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret") }
+        (share_mark(shared, master, k.point, device)?, other)
+    } else {
+        let nonce = router.random(32)?
+        let sig = router.sign_with(seed, enroll_text(master, k.point, purpose, nonce, device)) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
+        (rpcbin.hex(sig), nonce)
+    }
+    router.wipe(mut seed)
+    let now = as_time(clock())
+    let row = WorkingRow { id: mint("wk")?, master_id: master.clone(), subkey_fingerprint: packet.id.clone(), purpose: purpose.clone(), provider: kind.clone(), public_key: router.base64(k.point), scheme: k.at.scheme.clone(),
+        created_at_unix: k.made, status: "pending_approval", label: name.clone(), tags: tags.clone(), valid_from: now.clone(), source_device: device.clone() }
+    keep_text("${working_folder(row.id)}/public.b64", row.public_key)?
+    keep_text("${working_folder(row.id)}/provider.json", on_lines(std.json.encode(k.at)))?
+    keep_working(row)?
+    let e = EnrollRow { id: mint("enr")?, master_id: master.clone(), requested_working_key: row.public_key.clone(), requested_purpose: purpose.clone(), requested_validity_secs: secs, source_device: device.clone(),
+        proof_of_possession: proof, enrollment_nonce: rpcbin.hex(asked), label: name.clone(), tags: tags.clone(), created_at: now }
+    keep_enrollment(e)?
+    Fresh { row, enrollment: e }
+}
+
+/// The seed of a key that is here.
+pub fn seed_of_key(w: WorkingRow) -> Vec<u8> needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let Some(t) = text_at("${working_folder(w.id)}/provider.json") else { fail missing("provider info for working key ${w.id}") }
+    let place = std.json.decode<PlaceRow>(t) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } }
+    seed_in(place, point_of(w.public_key)?, w.purpose == "encrypt")?
+}
+/// And as a signer of OpenPGP.
+pub fn signer_key(w: WorkingRow) -> router.pgp.Signer needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let point = point_of(w.public_key)?
+    let key = router.pgp.key_of(w.scheme, point, w.created_at_unix) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    router.pgp.Signer { key, seed: seed_of_key(w)? }
+}
+
+pub fn create_working(by: Asker, req: WorkingCreateParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let (purpose, kind) = (word(req.purpose), word(req.provider))
+    let name = free_name(req.label, purpose)?
+    if !is_active(master_of(req.master_id)?) { fail barred("master is not active") }
+    if !may_be(kind) {
+        say(by, req.master_id, "", "working_create", "", "deny", "provider_forbidden_in_production=$kind")?
+        fail barred("provider $kind is not permitted under production")
+    }
+    let k = make_key(req.master_id, purpose, kind, name, req.tags, req.validity_secs.to_u64(), by.peer)?
+    say(by, req.master_id, k.row.subkey_fingerprint, "working_create", "", "pending", "enrollment_created provider=software_vault assurance=software")?
+    k.row.id.clone()
+}
+
+/// Keys whose time is over get that status.
+pub fn sweep_working(by: Asker) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let now = clock()
+    for w in all_working() {
+        if w.status != "active" || !is_over(w, now) { continue }
+        let x = w.clone()
+        x.status = "expired"
+        keep_working(x)?
+        say(by, w.master_id, w.subkey_fingerprint, "working_expire", "", "allow", "expired_at=${w.expires_at}")?
+    }
+}
+
+pub fn has_default(w: WorkingRow) -> bool needs { router.Box, std.sys.Fs } { for o in all_working() { if o.id != w.id && o.is_default && o.purpose == w.purpose && o.status == "active" { return true } }; false }
+
+/// How long an approval may be.
+pub fn right_term(guest: bool, now: u64, end: u64) fails { rpcbin.Fault } {
+    if end <= now { fail wrong("expires_at is in the past") }
+    if guest && end - now > router.pgp.GUEST_SECS { fail wrong("a guest key is approved for one hour at most (${router.pgp.GUEST_SECS} seconds)") }
+    if end - now > router.pgp.WORKING_SECS { fail wrong("a working key is approved for 365 days at most") }
+}
+
+pub fn approve_working(by: Asker, req: WorkingApproveParams) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let e = enrollment_of(req.enrollment_id)?
+    let m = master_of(e.master_id)?
+    if !is_active(m) { fail barred("master is not active") }
+    if !req.confirm { fail barred("approval requires explicit user confirmation") }
+    if !is_open(m.id) { fail barred("master is locked; unlock it first") }
+    let point = point_of(e.requested_working_key)?
+    let found: Option<WorkingRow> = for w in all_working() { if w.master_id == e.master_id && w.public_key == e.requested_working_key { break Option<WorkingRow>.Some(w.clone()) } } else { Option<WorkingRow>.None }
+    let Some(w) = found else { fail missing("working key for enrollment") }
+    if w.status != "pending_approval" { fail wrong("working key is not pending approval") }
+    let encrypts = w.purpose == "encrypt"
+    // The key shows again that it is there.
+    if encrypts {
+        let Some(other) = router.from_hex(e.enrollment_nonce) else { fail wrong("bad challenge public key hex") }
+        if other.len() != 32 { fail wrong("challenge must be 32 (X25519) or 65 (P-256) bytes") }
+        let shared = router.shared_with(seed_of_key(w)?, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret"), _ => ? }
+        if share_mark(shared, e.master_id, point, e.source_device)? != e.proof_of_possession { fail unproved("encryption key proof of possession does not verify") }
+    } else {
+        let Some(nonce) = router.from_hex(e.enrollment_nonce) else { fail wrong("bad nonce hex") }
+        if nonce.len() != 32 { fail wrong("nonce must be 32 bytes") }
+        raw_holds(point, enroll_text(e.master_id, point, e.requested_purpose, nonce, e.source_device), e.proof_of_possession, w.scheme)?
+    }
+    if req.guest && encrypts { fail wrong("only a signing key can be approved as a guest key") }
+    let now = clock()
+    let end: Option<u64> = if encrypts { if e.requested_validity_secs == 0 { .None } else { .Some(now + e.requested_validity_secs) } }
+        else { .Some(now + (if e.requested_validity_secs > 0 { e.requested_validity_secs } else if req.guest { router.pgp.GUEST_SECS } else { router.pgp.WORKING_SECS })) }
+    if !encrypts && end is .Some(t) { right_term(req.guest, now, t)? }
+    let lives: Option<u64> = if end is .Some(t) { if t < w.created_at_unix { fail wrong("a key cannot expire before it was created") }; .Some(t - w.created_at_unix) } else { .None }
+    let master = signer_of(m, opened(m.id)?)?
+    let cert = cert_of(m.id)?
+    let (grown, binding) = try {
+        if encrypts { router.pgp.bind(cert, master, router.pgp.key_of(w.scheme, point, w.created_at_unix)?, router.pgp.ENCRYPTS, lives, .None, false, now)? } else {
+            let key = signer_key(w)?
+            router.pgp.bind(cert, master, key.key, router.pgp.SIGNS, lives, .Some(router.pgp.answer_of(key, cert.key, now)?), req.guest, now)?
+        }
+    } catch { router.pgp.Bad { why } => fail bad_pgp(why), rpcbin.Fault { status, code, text: t, .. } => fail rpcbin.Fault { status, code, text: t } }
+    w.status = "active"
+    w.approved_at = as_time(now)
+    w.expires_at = if end is .Some(t) { as_time(t) } else { "" }
+    w.subkey_binding_armored = router.pgp.armor_sig(binding)
+    w.is_default = !has_default(w)
+    keep_working(w)?
+    keep_cert(m.id, router.pgp.armor_cert(grown))?
+    e.approved = true
+    e.approved_at = as_time(clock())
+    keep_enrollment(e)?
+    say(by, m.id, w.subkey_fingerprint, "working_approve", "", "allow", "approved_local_only${if req.remember { "_and_remembered" } else { "" }}${if req.guest { " guest" } else { "" }}")?
+}
+
+pub fn make_default(by: Asker, id: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let w = working_of(id)?
+    not_the_seal(w, "made a default")?
+    if w.status != "active" { fail wrong("only an active working key can be the default") }
+    for o in all_working() { if o.id != w.id && o.is_default && o.purpose == w.purpose { let x = o.clone(); x.is_default = false; keep_working(x)? } }
+    w.is_default = true
+    keep_working(w)?
+    say(by, w.master_id, w.subkey_fingerprint, "working_set_default", "", "allow", w.label)?
+}
+
+pub fn retag(by: Asker, req: WorkingTagParams) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let w = working_of(req.id)?
+    let tags = w.tags.clone()
+    for t in req.add { if !(for h in tags { if h == t { break true } } else { false }) { tags.push(t.clone()) } }
+    w.tags = [t.clone() for t in tags if !(for r in req.remove { if r == t { break true } } else { false })]
+    keep_working(w)?
+    say(by, w.master_id, w.subkey_fingerprint, "working_tag", "", "allow", "tags_updated")?
+}
+
+/// Takes a key back: here at once, and in the certificate when its master is open.
+pub fn revoke_working(by: Asker, id: str, reason: str) needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let w = working_of(id)?
+    not_the_seal(w, "revoked")?
+    let ours = !w.master_id.starts_with("remote:")
+    // Of a master that is gone nobody can ask to open it.
+    if ours && there("${master_folder(w.master_id)}/metadata.json") && !is_open(w.master_id) { fail barred("master is locked; unlock it first") }
+    let again = w.status == "revoked"
+    if !again {
+        w.status = "revoked"; w.revoked_at = as_time(clock()); w.revocation_reason = reason.clone(); w.is_default = false
+        keep_working(w)?
+    }
+    let outcome = try { if in_certificate(w, reason)? { "revoked_in_certificate" } else { "revoked_locally_certificate_pending_unlock" } } catch { rpcbin.Fault { .. } => "revoked_locally_certificate_failed" }
+    if again && outcome != "revoked_in_certificate" { return () }
+    say(by, w.master_id, w.subkey_fingerprint, "working_revoke", "", "allow", "$reason $outcome")?
+}
+
+priv fn in_certificate(w: WorkingRow, reason: str) -> bool needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    if !is_open(w.master_id) { return false }
+    let m = master_of(w.master_id)?
+    let cert = cert_of(m.id)?
+    if !cert.has(w.subkey_fingerprint) { return false }
+    let code: u8 = match reason { "compromised" | "lost" => 2, "retired" => 3, "replaced" => 1, _ => 0 }
+    let less = router.pgp.take_back(cert, signer_of(m, opened(m.id)?)?, w.subkey_fingerprint, code, reason, clock()) catch { router.pgp.Bad { why } => fail bad_pgp(why), _ => ? }
+    keep_cert(m.id, router.pgp.armor_cert(less))?
+    true
+}
+
+pub fn delete_working(by: Asker, id: str) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let w = working_of(id)?
+    not_the_seal(w, "deleted")?
+    if w.status == "active" { fail barred("an active key must be revoked before it is deleted") }
+    drop_tree(working_folder(id))?
+    say(by, w.master_id, w.subkey_fingerprint, "working_delete", "", "allow", "deleted")?
+}

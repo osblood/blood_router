@@ -19,6 +19,13 @@ pub fn user_of_key(key: str, now: i64) -> Option<str> needs { sql.Db, store.Plac
     if !is_live(u, now) || (d.guest && u.admin) { .None } else { .Some(u.user_key.clone()) }
 }
 
+/// The certificates that the devices of a user showed.
+pub fn certificates_of(user_key: str, now: i64) -> Vec<str> needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    let out: Vec<str> = []
+    if live_user(user_key, now)? is .Some(u) { for d in u.devices { if d.certificate is .Some(c) { if !c.is_empty() { out.push(c.clone()) } } } }
+    out
+}
+
 priv fn is_ours(g: router.remoting.AccessGrant) -> bool { g.granted_by == std.Option.Some(GRANTED_BY) }
 
 /// Takes away the grant of a device, when this domain wrote it.

@@ -1,0 +1,101 @@
+/// Keys of one person on more than one device. The device makes a key and asks; the Hero with the master says yes; the
+/// certificate that comes back makes the key work. Three texts go to and fro, on whatever road.
+namespace router.signing
+
+priv const ENROLLMENT: str = "hero-identity-enrollment-v1"
+/// Two clocks are never the same.
+priv const SKEW_SECS: u64 = 300
+
+/// What a device asks: the key, that it is there, and that it agrees to be of this person.
+@derive(std.Json) pub struct Enrollment {
+    pub v: str, pub master_fingerprint: str, pub working_public_key: str, pub scheme: str, pub created_at_unix: u64, pub purpose: str, pub provider: str, pub proof_of_possession: str,
+    pub enrollment_nonce: str, pub source_device: str, pub label: str, pub backsig: str, pub subkey_fingerprint: str, pub guest: bool = false,
+}
+
+pub fn enroll_here(by: Asker, req: WorkingEnrollRemoteParams, own: str) -> WorkingEnrollRemoteResult needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let kind = if std.text.trim(req.provider).is_empty() { "software_vault" } else { std.text.trim(req.provider).clone() }
+    if word(choice<KeyProvider>(kind, .SoftwareTestOnly)) != kind { fail store.refused("unknown provider ${req.provider}") }
+    let cert = router.pgp.parse_cert(req.certificate) catch { router.pgp.Bad { why } => fail wrong("not an OpenPGP certificate: crypto failure: openpgp: parse a certificate: $why") }
+    let person = pin(by, "person", req.certificate, "")?
+    let name = free_name(if std.text.trim(req.label).is_empty() { "person-${person[0..8]}" } else { req.label.clone() }, "sign")?
+    if !may_be(kind) { fail barred("provider $kind is not permitted under production") }
+    let k = make_key("remote:$person", "sign", kind, name, [], 0, own.lower())?
+    let back = router.pgp.answer_of(signer_key(k.row)?, cert.key, clock()) catch { router.pgp.Bad { why } => fail bad_pgp(why), _ => ? }
+    let e = Enrollment { v: ENROLLMENT, master_fingerprint: person, working_public_key: k.row.public_key.clone(), scheme: k.row.scheme.clone(), created_at_unix: k.row.created_at_unix, purpose: "sign", provider: kind.clone(),
+        proof_of_possession: k.enrollment.proof_of_possession.clone(), enrollment_nonce: k.enrollment.enrollment_nonce.clone(), source_device: own.lower(), label: name, backsig: router.pgp.armor_sig(back),
+        subkey_fingerprint: k.row.subkey_fingerprint.clone(), guest: req.guest }
+    say(by, k.row.master_id, k.row.subkey_fingerprint, "working_enroll_remote", "", "pending", "provider=$kind guest=${req.guest}")?
+    WorkingEnrollRemoteResult { working_id: k.row.id.clone(), sign_fingerprint: k.row.subkey_fingerprint.clone(), enrollment: std.json.encode(e) }
+}
+
+/// The master of a person says yes to a key elsewhere. Gives the certificate with that key in it.
+pub fn approve_elsewhere(by: Asker, req: WorkingApproveRemoteParams) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let Some(m) = master_named(req.master) else { fail missing("person ${std.text.trim(req.master)}") }
+    if !is_active(m) { fail barred("master is not active") }
+    if !is_open(m.id) { fail barred("master is locked; unlock it first") }
+    let cert = cert_of(m.id)?
+    let e = std.json.decode<Enrollment>(req.enrollment) catch { e => fail wrong("not an enrollment: $e") }
+    if e.v != ENROLLMENT { fail wrong("unknown enrollment version ${std.json.encode(e.v)}") }
+    if e.master_fingerprint.lower() != m.public_fingerprint { fail barred("the enrollment asks for another person") }
+    if e.purpose != "sign" { fail wrong("only signing keys can be approved remotely") }
+    if word(choice<KeyProvider>(e.provider, .SoftwareTestOnly)) != e.provider { fail wrong("unknown provider") }
+    if Ring.rules().production && e.provider == "software_test_only" { fail barred("test-only keys are not accepted under production") }
+    let Some(end) = read_time(std.text.trim(req.expires_at)) else { fail wrong("expires_at must be an RFC 3339 time, e.g. 2026-10-29T07:40:00Z") }
+    let (guest, now) = (req.guest || e.guest, clock())
+    right_term(guest, now, end)?
+    let point = point_of(e.working_public_key)?
+    if e.scheme != scheme_of(point) { fail wrong("scheme does not match the key") }
+    let Some(nonce) = router.from_hex(e.enrollment_nonce) else { fail wrong("nonce must be 32 bytes of hex") }
+    if nonce.len() != 32 { fail wrong("nonce must be 32 bytes of hex") }
+    raw_holds(point, enroll_text("remote:${m.public_fingerprint}", point, "sign", nonce, e.source_device.lower()), e.proof_of_possession, e.scheme) catch { rpcbin.Fault { .. } => fail unproved("proof of possession does not verify") }
+    let key = router.pgp.key_of(e.scheme, point, e.created_at_unix) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
+    if !e.subkey_fingerprint.is_empty() && e.subkey_fingerprint.lower() != key.id { fail wrong("the subkey fingerprint does not match the key") }
+    let back = router.pgp.parse_sig(e.backsig) catch { router.pgp.Bad { why } => fail wrong("bad back-signature: crypto failure: openpgp: parse a detached signature: $why") }
+    if !router.pgp.answers(back, cert.key, key) { fail unproved("the back-signature does not verify") }
+    if end < e.created_at_unix { fail wrong("a key cannot expire before it was created") }
+    let (grown, _) = router.pgp.bind(cert, signer_of(m, opened(m.id)?)?, key, router.pgp.SIGNS, .Some(end - e.created_at_unix), .Some(back), guest, now) catch { router.pgp.Bad { why } => fail bad_pgp(why), _ => ? }
+    let text = router.pgp.armor_cert(grown)
+    keep_cert(m.id, text)?
+    say(by, m.id, key.id, "working_approve_remote", "", "allow", "device=${e.source_device} provider=${e.provider} expires_at=${as_time(end)} guest=$guest")?
+    text
+}
+
+/// The certificate came back: the keys here that it binds work from now.
+pub fn activate(by: Asker, certificate: str, guests: bool) -> WorkingActivateRemoteResult needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
+    let op = if guests { "working_activate_guest" } else { "working_activate_remote" }
+    let new = router.pgp.parse_cert(certificate) catch { router.pgp.Bad { why } => fail wrong("not an OpenPGP certificate: crypto failure: openpgp: parse a certificate: $why") }
+    if new.secret { fail wrong("that is a secret key; send the PUBLIC certificate only") }
+    let person = new.key.id.clone()
+    let all = pinned()?
+    let place: Option<u64> = for i in 0..all.len() { if all[i].fingerprint.lower() == person { break Option<u64>.Some(i) } } else { Option<u64>.None }
+    let Some(at) = place else { fail missing("person $person is not pinned here; enroll a key for it first") }
+    let cert = router.pgp.merged(read_cert(all[at].certificate)?, new) catch { router.pgp.Bad { why } => fail broke("crypto", "merge the person's certificate: $why"), _ => ? }
+    all[at].certificate = router.pgp.armor_cert(cert)
+    if !guests { keep_pinned(all)? }
+    let now = clock()
+    if !cert.standing(now + SKEW_SECS).valid { fail barred("the person's certificate is not valid: no binding signature") }
+    let out = WorkingActivateRemoteResult {}
+    let unmarked = false
+    for w in all_working() {
+        if w.master_id != "remote:$person" || (w.status != "pending_approval" && w.status != "active") { continue }
+        // A binding of the last minutes may be from a clock that is ahead of ours.
+        let Some(b) = cert.branch(w.subkey_fingerprint, now + SKEW_SECS) else { continue }
+        if !b.signs || router.pgp.too_long(b) is .Some(_) || (if b.until is .Some(t) { t <= now } else { false }) || cert.standing(now).revoked || b.revoked { continue }
+        if guests && !b.guest { unmarked = true; continue }
+        let x = w.clone()
+        if x.status == "pending_approval" { x.approved_at = as_time(now); x.valid_from = x.approved_at.clone(); x.status = "active"; x.is_default = !has_default(x) }
+        x.expires_at = if b.until is .Some(t) { as_time(t) } else { "" }
+        x.subkey_binding_armored = router.pgp.armor_sig(b.binding)
+        keep_working(x)?
+        for e in enrollments() { if e.master_id == w.master_id && e.requested_working_key == w.public_key && !e.approved { let y = e.clone(); y.approved = true; y.approved_at = x.approved_at.clone(); keep_enrollment(y)? } }
+        say(by, w.master_id, w.subkey_fingerprint, op, "", "allow", "expires_at=${x.expires_at}")?
+        if out.working_ids.is_empty() { out.sign_fingerprint = w.subkey_fingerprint.clone(); out.expires_at = x.expires_at.clone() }
+        out.working_ids.push(w.id.clone())
+    }
+    if out.working_ids.is_empty() {
+        if unmarked { fail barred("the approval carries no guest mark: a guest Hero installs only a guest key's approval; the key stays waiting") }
+        fail missing("the certificate binds no key of this device that is valid now")
+    }
+    if guests { keep_pinned(all)? }
+    out
+}
