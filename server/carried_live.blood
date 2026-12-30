@@ -79,7 +79,7 @@ pub fn own_text(path: str) -> str needs { router.Box, std.sys.Net, std.sys.Fs } 
 }
 
 /// Every service that runs, with what the catalog knows and what it carries.
-priv fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn listed(hero: str) -> Vec<ServiceMetadata> needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, std.tasks.Tasks, router.catalog.Shelf, router.Box, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { rpcbin.Fault } {
     if far(hero)? is .Some(row) {
         let all = std.json.decode<Vec<ServiceMetadata>>(router.frames.list_there(row.pubkey)?) catch { _ => fail store.refused("the list of `$hero` cannot be read") }
         return [s.clone() for s in all if (try router.frames.need_reach(row, s.r#service)) is .Ok(_)]

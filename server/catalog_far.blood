@@ -1,0 +1,167 @@
+/// The definitions of the services of other Heroes, in the same tables as ours: read when somebody asks for it, and after
+/// a look at a Hero that found something else there. What some Hero here runs already is not fetched again.
+namespace router.catalog
+
+/// The whole list of a Hero must be there within this, and a look whether it changed within that.
+priv const LIST_MS: i64 = 30000
+priv const CHECK_MS: i64 = 3000
+/// A Hero whose check failed is not asked again for so long.
+priv const AWAY_SECS: i64 = 60
+/// What a Hero runs is forgotten when it was silent for so long.
+priv const FORGET_SECS: i64 = 7200
+
+@derive(sql.Row, Copy) priv struct Held { priv hero: i64, priv version: i64 }
+@derive(sql.Row) priv struct Source { priv name: str, priv domain: i64, priv spec_hash: str }
+
+/// The mark of a list as another Hero gives it. A new commit or other files count too.
+priv fn mark_of_list(all: Vec<router.services.ServiceMetadata>) -> str {
+    location_hash([(s.r#service.clone(), "${with_commit(s.spec_hash, s.commit)} ${s.hash}") for s in all])
+}
+
+priv fn list_within(name: str, ms: i64) -> Vec<router.services.ServiceMetadata>
+    needs { router.frames.Lines, router.usage.Tally, router.Node, Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    with_timeout(std.time.millis(ms)) { router.services.listed(name)? } catch {
+        std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 9, code: -32603, text: "`$name` gave no list of its services in ${ms / 1000} s" },
+        rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data },
+    }
+}
+
+/// Whether the name is that of a Hero this router knows.
+priv fn is_known(name: str) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for r in store.all<router.remoting.RemoteRouter>()? { if r.name == name { return () } }
+    fail missing("this router knows no Hero `$name`")
+}
+
+/// Puts a service there that some Hero runs in just this version. `false`: nobody does.
+priv fn take_held(hero: i64, h: Head, listed_: str, domains_: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let name = h.name.clone()
+    let found = sql"SELECT hero, version FROM run WHERE service = $name AND spec_hash = $listed_ LIMIT 1".query_as<Held>()?
+    if listed_.is_empty() || found.is_empty() { return false }
+    let (from, version) = (found[0].hero, found[0].version)
+    let parts = sql"SELECT d.name AS name, d.id AS domain, s.spec_hash AS spec_hash FROM version_domain vd JOIN domain d ON d.id = vd.domain JOIN run_source s ON s.hero = $from AND s.domain = d.id WHERE vd.version = $version ORDER BY d.name".query_as<Source>()?
+    if parts.is_empty() || [p.name.clone() for p in parts] != domains_ { return false }
+    sql.tx_write() { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"DELETE FROM run_source WHERE hero = $hero AND domain IN (SELECT vd.domain FROM version_domain vd JOIN run r ON r.version = vd.version WHERE r.hero = $hero AND r.service = $name)".exec()?
+            for p in parts {
+                let (id, spec) = (p.domain, p.spec_hash.clone())
+                let _ = sql"INSERT OR REPLACE INTO run_source (hero, domain, spec_hash) VALUES ($hero, $id, $spec)".exec()?
+            }
+            let (commit, release, title, note) = (h.commit.clone(), h.version.clone(), h.title.clone(), h.note.clone())
+            let _ = sql"INSERT OR REPLACE INTO run (hero, service, version, commit_sha, release, title, note, live, spec_hash) VALUES ($hero, $name, $version, $commit, $release, $title, $note, 1, $listed_)".exec()?
+        }
+    }?
+    true
+}
+
+/// Reads what another Hero runs, and keeps it.
+pub fn read_far(name: str)
+    needs { router.frames.Lines, router.usage.Tally, router.Node, Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    is_known(name)?
+    let from = std.sys.Clock.now() / 1000000
+    let all = list_within(name, LIST_MS)?
+    let source = mark_of_list(all)
+    let bad: Vec<str> = []
+    let hero = provide { OnShelf } { hero_id(name) catch { e => fail store.broken(e) } }
+    for s in all {
+        let h = Head { name: s.r#service.clone(), title: s.title.clone(), version: s.version.clone(), commit: s.commit.clone(), note: s.line.clone() }
+        let names = s.domains.clone()
+        names.sort()
+        if provide { OnShelf } { take_held(hero, h, s.spec_hash, names) catch { e => fail store.broken(e) } } { continue }
+        let row = router.frames.row_there(name)?
+        let api = router.frames.carried_there(row.pubkey, s.r#service, rpcbin.META_API) catch { rpcbin.Fault { text, .. } => {
+            // What we have of it stays: it may only have been away for a moment.
+            bad.push("${s.r#service}: $text")
+            continue
+        } }
+        provide { OnShelf } { try { if api.is_empty() { drop_run(hero, s.r#service)? } else { write_service(hero, h, true, "", api)? } } catch { e => fail store.broken(e) } }
+    }
+    provide { OnShelf } { try {
+        let here = [s.r#service.clone() for s in all]
+        for r in sql"SELECT service, spec_hash, commit_sha FROM run WHERE hero = $hero".query_as<Marked>()? { if !here.contains(r.r#service) { drop_run(hero, r.r#service)? } }
+        drop_unused()?
+        let hash = location_hash([(r.r#service.clone(), r.spec_hash.clone()) for r in sql"SELECT service, spec_hash, commit_sha FROM run WHERE hero = $hero".query_as<Marked>()?])
+        let skipped = "[${std.text.join([router.json_text(w) for w in bad], ",")}]"
+        // When something could not be read, the next round reads again: this is the mark of no list.
+        if !bad.is_empty() { source = "" }
+        let (ms, at_, secs) = ((std.sys.Clock.now() / 1000000 - from).to_i64(), rfc_now(), router.now())
+        let _ = sql"UPDATE hero SET generation = generation + 1, scanned_at = $at_, heard_at = $secs, scan_ms = $ms, hash = $hash, source_hash = $source, skipped = $skipped WHERE id = $hero".exec()?
+        say("away $name", "")?
+    } catch { e => fail store.broken(e) } }
+}
+
+/// The mark of what another Hero runs now: one small question. One that did not answer is left alone for a while.
+pub fn far_hash(name: str) -> str
+    needs { router.frames.Lines, router.usage.Tally, router.Node, Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    is_known(name)?
+    let key = "away $name"
+    let was = provide { OnShelf } { said(key) catch { e => fail store.broken(e) } }
+    if !was.is_empty() {
+        let parts = std.text.split(was, "\n")
+        let left = AWAY_SECS - (router.now() - (std.text.parse_u64(parts[0]) ?? 0).to_i64())
+        if left > 0 && parts.len() > 1 { fail rpcbin.Fault { status: 9, code: -32603, text: "${parts[1]} (not asked again for $left s)" } }
+    }
+    let got: Result<Vec<router.services.ServiceMetadata>, rpcbin.Fault> = try list_within(name, CHECK_MS)
+    match got {
+        .Ok(all) => {
+            if !was.is_empty() { provide { OnShelf } { say(key, "") catch { e => fail store.broken(e) } } }
+            mark_of_list(all)
+        },
+        .Err(e) => {
+            let (status, code, text) = (e.status, e.code, e.text.clone())
+            provide { OnShelf } { say(key, "${router.now()}\n${text.replace("\n", " ")}") catch { x => fail store.broken(x) } }
+            fail rpcbin.Fault { status, code, text }
+        },
+    }
+}
+
+/// Reads another Hero again when it runs something else than what we have of it, or when we have nothing.
+pub fn follow_far(name: str)
+    needs { router.frames.Lines, router.usage.Tally, router.Node, Shelf, router.Box, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let held = provide { OnShelf } { hero(name) catch { e => fail store.broken(e) } }
+    if held is .Some(h) {
+        if far_hash(name)? == h.source_hash {
+            let secs = router.now()
+            provide { OnShelf } { let _ = sql"UPDATE hero SET heard_at = $secs WHERE name = $name".exec() catch { e => fail store.broken(e) } }
+            return ()
+        }
+    }
+    read_far(name)?
+}
+
+/// Forgets what Heroes run that were silent for long, or have no row here any more. `known` are the names of the others.
+pub fn forget_far(known: Vec<str>) needs { Shelf, std.sys.Clock } fails { rpcbin.Fault } {
+    let then = router.now() - FORGET_SECS
+    provide { OnShelf } { try {
+        for n in sql.column<str>(sql"SELECT name FROM hero WHERE name <> $LOCAL")? {
+            let old = sql"SELECT count(*) FROM hero WHERE name = $n AND heard_at < $then".scalar<i64>()? > 0
+            if old || !known.contains(n) { let _ = drop_hero(n)?; let key = "away $n"; let _ = sql"DELETE FROM said WHERE key = $key".exec()? }
+        }
+    } catch { e => fail store.broken(e) } }
+}
+
+test "a service that somebody runs already is not fetched for another Hero" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert is_ours()?
+        let doc = std.bytes.of_str("{\"jobs\":{\"openrpc\":\"1.3.2\",\"info\":{\"title\":\"jobs\",\"version\":\"1\"},\"methods\":[{\"name\":\"ping\",\"params\":[]}]}}")
+        let (us, far) = (hero_id(LOCAL)?, hero_id("far")?)
+        write_service(us, Head { name: "a", version: "1", commit: "ab" }, true, "1", doc)?
+        let .Some(h) = hero(LOCAL)? else { assert false; return () }
+        let mark = sql"SELECT spec_hash FROM run WHERE hero = $us".scalar<str>()?
+        assert !take_held(far, Head { name: "a", commit: "cd" }, "other", ["jobs"])? && !take_held(far, Head { name: "a", commit: "cd" }, mark, ["jobs", "more"])?
+        assert take_held(far, Head { name: "a", commit: "cd" }, mark, ["jobs"])?
+        let .Some(f) = hero("far")? else { assert false; return () }
+        assert (document(f, "a", "jobs")? ?? "") == (document(h, "a", "jobs")? ?? "none") && services(f, .None)?[0].live
+        // What is taken out there stays here, and the marks of our own services are not touched by theirs.
+        assert sql"SELECT count(*) FROM seen".scalar<i64>()? == 1
+        drop_run(far, "a")?
+        drop_unused()?
+        assert services(f, .None)?.is_empty() && document(h, "a", "jobs")? is .Some(_) && sql"SELECT count(*) FROM seen".scalar<i64>()? == 1
+        write_service(far, Head { name: "b" }, true, "", doc)?
+        assert sql"SELECT count(*) FROM seen".scalar<i64>()? == 1 && services(f, .None)?.len() == 1
+    }
+}

@@ -1,7 +1,7 @@
 /// What the domain `catalog` does. This file is yours: `oschema` made it once, and never writes it again.
 ///
-/// There is no network to other Heroes in this program yet, so the one place is `local`. Each question looks first at what
-/// runs here, at most once a second.
+/// Each question about this Hero looks first at what runs here, at most once a second. What others run is as it was read last:
+/// see catalog_far.blood.
 namespace router.catalog
 
 /// The name of another Hero, or why it can be none.
@@ -72,7 +72,7 @@ priv fn method_of(m: MethodRef) -> CatalogMethod needs { Shelf } fails { rpcbin.
 
 priv fn no_method(m: MethodRef) -> rpcbin.Fault { missing("${m.location}: no method ${m.r#service}/${m.domain}/${m.method}") }
 
-pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+pub layer CatalogApi.Live: CatalogApi needs { router.frames.Lines, router.usage.Tally, router.Node, sql.Db, store.Place, std.sys.Random, rpcbin.Caller, Shelf, router.Box, router.Interfaces, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     fn location_list() -> std.Vec<CatalogLocation> fails { rpcbin.Fault } {
         Shelf.look(false)?
         let names = provide { OnShelf } { sql.column<str>(sql"SELECT name FROM hero") catch { e => fail store.broken(e) } }
@@ -87,25 +87,29 @@ pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, 
     }
     fn location_rescan(loc: LocationRef) -> CatalogLocation fails { rpcbin.Fault } {
         rpcbin.Caller.who().require_admin()?
-        if loc.location != LOCAL { place(loc.location)?; fail missing("this router knows no Hero `${loc.location}`") }
+        if loc.location != LOCAL { place(loc.location)?; read_far(loc.location)?; return shown(loc.location)? }
         Shelf.look(true)?
         shown(LOCAL)?
     }
     fn location_check(req: LocationCheckArgs) -> std.Vec<CatalogCheck> fails { rpcbin.Fault } {
-        let names: Vec<str> = if req.locations.is_empty() { [LOCAL.clone()] } else { req.locations.clone() }
+        let names = req.locations.clone()
+        if names.is_empty() {
+            names.push(LOCAL.clone())
+            for n in provide { OnShelf } { sql.column<str>(sql"SELECT name FROM hero WHERE name <> $LOCAL ORDER BY name") catch { e => fail store.broken(e) } } { names.push(n.clone()) }
+        }
         let out: Vec<CatalogCheck> = []
         for n in names {
             let from = std.sys.Clock.now()
             let c = CatalogCheck { location: n.clone() }
             try {
                 place(n)?
-                if n != LOCAL { fail missing("this router knows no Hero `$n`") }
                 provide { OnShelf } {
                     try {
                         if hero(n)? is .Some(h) { c.hash = h.source_hash.clone() }
-                        c.live_hash = live_hash()?
+                        if n == LOCAL { c.live_hash = live_hash()? }
                     } catch { e => fail store.broken(e) }
                 }
+                if n != LOCAL { c.live_hash = far_hash(n)? }
                 c.stale = c.hash != c.live_hash
             } catch { rpcbin.Fault { text, .. } => { c.error = text } }
             c.check_ms = (std.sys.Clock.now() - from) / 1000000
@@ -214,6 +218,14 @@ pub layer CatalogApi.Live: CatalogApi needs { rpcbin.Caller, Shelf, router.Box, 
                     let all = provide { OnShelf } { services(h, .Some(req.r#service.clone())) catch { e => fail store.broken(e) } }
                     if !all.is_empty() && all[0].live { return all[0].clone() }
                 }
+            }
+            if req.location != LOCAL {
+                // A Hero that does not answer yet may do so later: until then this waits.
+                let read = try read_far(req.location)
+                if read is .Err(e) { if e.code == -32002 { fail missing(e.text) } }
+                let h = at(req.location) catch { rpcbin.Fault { .. } => { std.tasks.sleep(std.time.millis(1000)) catch { std.tasks.Cancelled { .. } => break }; if std.sys.Clock.now() / 1000000 > until { break }; continue } }
+                let all = provide { OnShelf } { services(h, .Some(req.r#service.clone())) catch { e => fail store.broken(e) } }
+                if !all.is_empty() && all[0].live { return all[0].clone() }
             }
             if std.sys.Clock.now() / 1000000 + 250 > until { break }
             std.tasks.sleep(std.time.millis(250)) catch { std.tasks.Cancelled { .. } => break }

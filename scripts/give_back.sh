@@ -3,7 +3,7 @@
 # stays in the store of this router. give_back.sh
 set -euo pipefail
 KEPT=$HOME/hero/var/hero_router_rust LIVE=$HOME/hero/bin/hero_router
-export PATH=$HOME/hero/bin:$PATH
+export PATH=$HOME/hero/bin:$HOME/.local/bin:$PATH
 [ -x "$KEPT/hero_router" ] || { echo "no $KEPT/hero_router: nothing was taken over here"; exit 1; }
 hero_proc -q service stop hero_router
 for _ in $(seq 150); do pgrep -u "$(id -u)" -f "^$LIVE --server" > /dev/null || break; sleep 0.1; done
@@ -14,3 +14,4 @@ hero_proc service list | grep " hero_router "
 # The files of the store of this router stay where they are: a next takeover wants them moved away first.
 D=$HOME/hero/var/blood_router N=$(date +%Y%m%d_%H%M%S)
 for e in "" .key -wal -shm; do [ ! -e "$D/hero_router.sqlite$e" ] || mv "$D/hero_router.sqlite$e" "$D/$N.given_back.sqlite$e"; done
+lab service lhumina_code/hero_router autoupdate on

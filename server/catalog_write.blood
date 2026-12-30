@@ -184,7 +184,8 @@ pub fn write_service(hero: i64, h: Head, live: bool, stamp: str, api: Vec<u8>) n
             let old = sql"SELECT version FROM run WHERE hero = $hero AND service = $name".scalar_opt<i64>()?
             if old is .Some(v) { let _ = sql"DELETE FROM run_source WHERE hero = $hero AND domain IN (SELECT domain FROM version_domain WHERE version = $v)".exec()? }
             let skipped = "[${std.text.join([router.json_text(w) for w in why], ",")}]"
-            let _ = sql"INSERT INTO seen (service, stamp, skipped) VALUES ($name, $stamp, $skipped) ON CONFLICT (service) DO UPDATE SET stamp = excluded.stamp, skipped = excluded.skipped".exec()?
+            // The stamps are of services here: one of another Hero has none.
+            if !stamp.is_empty() { let _ = sql"INSERT INTO seen (service, stamp, skipped) VALUES ($name, $stamp, $skipped) ON CONFLICT (service) DO UPDATE SET stamp = excluded.stamp, skipped = excluded.skipped".exec()? }
             if rows.is_empty() {
                 let _ = sql"DELETE FROM run WHERE hero = $hero AND service = $name".exec()?
             } else {
@@ -203,10 +204,15 @@ pub fn write_service(hero: i64, h: Head, live: bool, stamp: str, api: Vec<u8>) n
     }?
 }
 
-/// Takes a service out.
-priv fn drop_service(hero: i64, name: str) needs { sql.Db } fails { sql.Error } {
+/// Takes a service of a Hero out.
+priv fn drop_run(hero: i64, name: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM run_source WHERE hero = $hero AND domain IN (SELECT vd.domain FROM version_domain vd JOIN run r ON r.version = vd.version WHERE r.hero = $hero AND r.service = $name)".exec()?
     let _ = sql"DELETE FROM run WHERE hero = $hero AND service = $name".exec()?
+}
+
+/// Takes a service of this Hero out.
+priv fn drop_service(hero: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    drop_run(hero, name)?
     let _ = sql"DELETE FROM seen WHERE service = $name".exec()?
     let intent = "intent $name"
     let _ = sql"DELETE FROM said WHERE key = $intent".exec()?

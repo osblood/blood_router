@@ -6,7 +6,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd) NEW=${BIN:-$HERE/target/hrouter}
 V=$HOME/hero/var/blood_router KEPT=$HOME/hero/var/hero_router_rust LIVE=$HOME/hero/bin/hero_router STORE=$V/hero_router.sqlite
 SOCK=$HOME/hero/var/sockets/local/hero_router/rpc.sock N=$(date +%Y%m%d_%H%M%S)
-export PATH=$HOME/hero/bin:$PATH
+export PATH=$HOME/hero/bin:$HOME/.local/bin:$PATH
 mkdir -p -m 700 "$V" "$KEPT"
 is_blood() { "$1" --help 2>&1 | grep -q "written in Blood"; }
 well() { for _ in $(seq 150); do curl -s -m 1 --unix-socket "$SOCK" http://x/health > /dev/null 2>&1 && "$NEW" call hero_router router router_info > /dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
@@ -15,6 +15,8 @@ gone() { for _ in $(seq 150); do pgrep -u "$(id -u)" -f "^$LIVE --server" > /dev
 keys() { [ ! -e "$HOME/.ssh/authorized_keys" ] || awk 'NF && $1 !~ /^#/' "$HOME/.ssh/authorized_keys" | sort; }
 put() { cp -p "$1" "$LIVE.new"; chmod 755 "$LIVE.new"; mv -f "$LIVE.new" "$LIVE"; }
 
+# lab installs each new build of hero_router in Rust by itself: that would end this. give_back.sh allows it again.
+lab service lhumina_code/hero_router autoupdate off
 RAN=$(running)
 "$HERE/scripts/answers.py" "$NEW" save "$V/$N.answers"
 cp -p "$LIVE" "$V/before_$N"          # the program that runs now, whichever it is
@@ -37,6 +39,7 @@ back() {
   [ $FIRST = yes ] && [ -e "$STORE" ] && for e in "" .key -wal -shm; do [ -e "$STORE$e" ] && mv "$STORE$e" "$V/$N.failed.sqlite$e"; done
   [ "$(keys)" = "$KEYS" ] || { cp -p "$V/$N.authorized_keys" "$HOME/.ssh/authorized_keys.new"; mv -f "$HOME/.ssh/authorized_keys.new" "$HOME/.ssh/authorized_keys"; echo "authorized_keys is as it was"; }
   hero_proc -q service start hero_router; well && echo "it is back"
+  [ $FIRST = no ] || lab service lhumina_code/hero_router autoupdate on || true
   exit 1
 }
 trap back ERR INT TERM

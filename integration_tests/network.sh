@@ -104,6 +104,15 @@ AT=$SOCKETS/test-far-$MARK/hero_proc/rpc_bin.sock
 is "what its socket says" "$(packed "$AT" info)" "a['status'] == 0 and a['bytes'] > 9"
 is "a packed call goes and comes" "$(packed "$AT" call "$S1" "$PING")" "a['status'] == 0"
 is "a hundred, one after the other" "$(packed "$AT" call "$S1" "$PING" "" 100)" "a['status'] == 0 and a['times'] == 100"
+# What runs there, in our catalog.
+CAT="{\"loc\":{\"location\":\"test-far-$MARK\"}}"
+is "its definitions are read" "$(call catalog location_rescan "$CAT")" "a['kind'] == 'remote' and a['state'] == 'ready' and a['services'] >= 1 and a['methods'] > 50"
+is "a service of it" "$(call catalog catalog_service_get "{\"svc\":{\"location\":\"test-far-$MARK\",\"service\":\"hero_proc\"}}")" "a['location'] == 'test-far-$MARK' and a['live']"
+is "a document of it is the one we have" "$([ "$(call catalog catalog_domain_openrpc "{\"dom\":{\"location\":\"test-far-$MARK\",\"service\":\"hero_proc\",\"domain\":\"system\"}}" | sha256sum)" = "$(call catalog catalog_domain_openrpc '{"dom":{"location":"local","service":"hero_proc","domain":"system"}}' | sha256sum)" ] && echo '"same"')" "a == 'same'"
+is "nothing changed there" "$(call catalog location_check "{\"req\":{\"locations\":[\"test-far-$MARK\"]}}")" "len(a) == 1 and a[0]['error'] == '' and not a[0]['stale'] and a[0]['hash'] == a[0]['live_hash'] != ''"
+is "a service that runs there" "$(call catalog catalog_service_wait "{\"req\":{\"location\":\"test-far-$MARK\",\"service\":\"hero_proc\",\"timeout_ms\":20000}}")" "a['service'] == 'hero_proc' and a['live']"
+is "ours is not mixed with it" "$(call catalog location_list)" "[x['location'] for x in a].count('local') == 1 and 'test-far-$MARK' in [x['location'] for x in a]"
+is "a Hero without a name here" "$(call catalog location_rescan '{"loc":{"location":"test-nobody"}}')" "'this router knows no Hero' in str(a)"
 # A Hero that is not there, and many programs that ask about it and leave: that must not hold up the others.
 DEAD=$(call remoting remote_router_set "{\"data\":{\"pubkey\":\"$(printf '7d%.0s' $(seq 32))\",\"name\":\"test-dead-$MARK\",\"ui_source_local\":false}}" | tr -d '"')
 SD=$(sess "{\"service\":\"test\",\"hero\":\"test-dead-$MARK\",\"clients\":[{\"service\":\"hero_proc\",\"commit\":[]}]}")
