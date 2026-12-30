@@ -16,4 +16,4 @@ hero_proc service list | grep " hero_router "
 # The files of the store of this router stay where they are: a next takeover wants them moved away first.
 D=$HOME/hero/var/blood_router N=$(date +%Y%m%d_%H%M%S)
 for e in "" .key -wal -shm; do [ ! -e "$D/hero_router.sqlite$e" ] || mv "$D/hero_router.sqlite$e" "$D/$N.given_back.sqlite$e"; done
-lab service lhumina_code/hero_router autoupdate on
+if lab service --help 2>&1 | grep -qi autoupdate; then lab service lhumina_code/hero_router autoupdate on; fi

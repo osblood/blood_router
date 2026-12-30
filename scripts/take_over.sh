@@ -19,8 +19,10 @@ keys() { [ ! -e "$HOME/.ssh/authorized_keys" ] || awk 'NF && $1 !~ /^#/' "$HOME/
 # Of this account, whoever built it: who may write this file has all rights of the router.
 put() { rm -f "$LIVE.new"; install -m 755 "$1" "$LIVE.new"; mv -f "$LIVE.new" "$LIVE"; }
 
-# lab installs each new build of hero_router in Rust by itself: that would end this. give_back.sh allows it again.
-lab service lhumina_code/hero_router autoupdate off
+# The lab in Rust installs each new build of hero_router in Rust by itself: that would end this. give_back.sh allows it again.
+# The one in Blood does no such thing and does not know the word.
+updates() { if lab service --help 2>&1 | grep -qi autoupdate; then lab service lhumina_code/hero_router autoupdate "$1"; fi; }
+updates off
 RAN=$(running)
 "$HERE/scripts/answers.py" "$NEW" save "$V/$N.answers"
 cp -p "$LIVE" "$V/before_$N"          # the program that runs now, whichever it is
@@ -46,7 +48,7 @@ back() {
   # Better one that nobody watches than none.
   well || { echo "hero_proc does not start it: started without it, put it back with hero_proc service restart hero_router"; setsid nohup "$LIVE" --server > "$V/$N.back.log" 2>&1 < /dev/null & well; }
   well && echo "it is back" || echo "IT IS NOT BACK: start $LIVE --server"
-  [ $FIRST = no ] || lab service lhumina_code/hero_router autoupdate on || true
+  [ $FIRST = no ] || updates on || true
   exit 1
 }
 trap back ERR INT TERM
