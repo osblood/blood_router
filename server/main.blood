@@ -89,10 +89,19 @@ priv const AI_WAITS: [str; 14] = ["aimodels/ai_chat", "aimodels/ai_embed", "aimo
 priv const AI_WRITES: [str; 6] = ["aimodels/ai_connection_set", "aimodels/ai_connection_delete", "aimodels/ai_model_set", "aimodels/ai_model_delete", "aimodels/ai_alias_set", "aimodels/ai_alias_delete"]
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
+/// Methods that ask nobody else. Services ask them while they answer us, and so do we ourselves: they never wait for a worker.
+priv const PROMPT: [str; 6] = ["remoting/info_get", "remoting/remote_router_list_full", "remoting/remote_router_set", "remoting/remote_router_delete", "catalog/location_drop", "mycelium/node_status"]
+priv fn is_prompt(name: str, reads: bool) -> bool {
+    if name.starts_with("sessions/") || (reads && (name.starts_with("users/") || name.starts_with("secrets/secret_"))) { return true }
+    for x in PROMPT { if x == name { return true } }
+    false
+}
+
 /// Whether the sessions of this Hero are in our own table: in the place of hero_router. `HROUTER_OWN_SESSIONS=1` says it for a test.
 priv fn knows_sessions() -> bool needs { Box } { Box.facts().name == CONTRACT || Box.facts().own_sessions }
 
 priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>): rpcbin.Handler needs { router.frames.Lines, router.messages.Post, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table, router.remoting.Known } {
+    fn may_wait(index: u64) -> bool { !is_prompt(short(methods[index].full), methods[index].reads) }
     fn own_session(session: Vec<u8>) -> Option<rpcbin.SessionInfo> fails { rpcbin.Fault } {
         if knows_sessions() { .Some(router.sessions.own(session)?) } else { .None }
     }
@@ -218,7 +227,7 @@ priv fn hand(n: u64, line: std.sync.Channel<i32>, todo: std.sync.Channel<router.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>, turns: std.sync.Mutex<u64>, mail: std.sync.Mutex<router.messages.Mail>, line: std.sync.Channel<i32>, book: std.sync.Mutex<router.frames.Book>, todo: std.sync.Channel<router.frames.Talk>, done: std.sync.Channel<(u64, bool)>) -> u8
     needs { router.mesh.Wires, std.sys.Dns, Ports, Node, router.usage.Tally, Gates, Diary, router.intent.Index, router.aimodels.Windows, router.lazy.Bedroom, router.signing.Ring, router.drive.Drive, router.secrets.Circle, router.deployer.Yard, router.droppool.Depot, router.servicedir.Desk, router.catalog.Shelf, Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, router.remoting.Known, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
-    provide { rpcbin.Live.On(bus.state, bus.due), router.frames.Lines.Kept(book), router.messages.Post.Kept(mail, bus.state), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
+    provide { rpcbin.Live.On(bus.state, bus.due), router.frames.Lines.Kept(book), router.messages.Post.Kept(mail, bus.state), router.sessions.Near(knows_sessions(), rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), if knows_sessions() { Box.facts().name } else { CONTRACT }), session: rpcbin.no_session() }) } {
         scope {
             let links = fork { run_links() }
             let names = fork { router.mycelium.keep_node() }
@@ -526,7 +535,7 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
         host: std.sys.Env.hostname() ?? "", machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
         database: file.clone(), started: now(),
     }
-    let server = rpcbin.Server { workers: CALL_WORKERS, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
+    let server = rpcbin.Server { workers: CALL_WORKERS, reserve: CALL_WORKERS / 3, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
     try {
         let catalog = catalog_file(file)?
         provide { Node.Kept(wires, air, bells), router.usage.Tally.Kept(counts), Gates.Kept(keeper), Diary.Kept(book), Box.At(sockets_of(name), facts), Interfaces.Kept(known), sql.sqlite.Open(catalog, readers: 4), router.catalog.Shelf.Kept(shelf, catalog) } {

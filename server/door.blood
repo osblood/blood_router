@@ -354,7 +354,7 @@ pub layer Routes: http.Exchange needs { Taps, Box } {
         }
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(if req.match_status == 405 { empty_reply(405).with_header("allow", if req.head.method == .Post { "GET,HEAD" } else { "POST" }) } else { empty_reply(404) }) }
+        if meta.route_id == HEALTH { json_reply(200, health_text(Box.facts().name)) } else { http.Outcome.Reply(if req.match_status == 405 { empty_reply(405).with_header("allow", "GET,HEAD") } else { empty_reply(404) }) }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Taps.drink(flight.raw(), mut out) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { if meta.route_id == VISIT || meta.route_id == V1_CHAT || meta.route_id == V1_MESSAGES { Taps.leave(connection(meta)) } }

@@ -144,6 +144,23 @@ pub fn own(session: Vec<u8>) -> rpcbin.SessionInfo needs { Table, router.remotin
     as_said(info(id, s.of, s.ends_at)?)?
 }
 
+/// The sessions as this program itself uses them. `here`: they are in our own table, and one for this Hero itself, which
+/// every question to a service needs, is made there at once and not asked over our own socket. The others go to `other`.
+pub layer Near(here: bool, other: rpcbin.Peer): rpcbin.Sessions needs { Table, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    fn session_get(rpc_session: rpcbin.Bin) -> rpcbin.SessionInfo fails { rpcbin.Fault } { provide { rpcbin.Sessions.Remote(other) } { rpcbin.Sessions.session_get(rpc_session)? } }
+    fn session_in_group(req: rpcbin.GroupQuestion) -> bool fails { rpcbin.Fault } { provide { rpcbin.Sessions.Remote(other) } { rpcbin.Sessions.session_in_group(req)? } }
+    fn session_may(req: rpcbin.MayQuestion) -> bool fails { rpcbin.Fault } { provide { rpcbin.Sessions.Remote(other) } { rpcbin.Sessions.session_may(req)? } }
+    fn session_open_local(req: rpcbin.LocalSession) -> rpcbin.SessionInfo fails { rpcbin.Fault } {
+        if !here || req.hero is .Some(_) || req.anonymous || req.user_key is .Some(_) || req.router_key is .Some(_) { return provide { rpcbin.Sessions.Remote(other) } { rpcbin.Sessions.session_open_local(req)? } }
+        let of = rpcbin.unpack<LocalSession>(rpcbin.pack(req)) catch { rpcbin.Malformed { .. } => fail store.refused("this session cannot be read") }
+        let id = rpcbin.Bin { bytes: std.sys.Random.bytes(16) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "no random numbers" } } }
+        let ends_at = router.now() + LONGEST_SECS.to_i64()
+        Table.open(id.bytes, of, clock(), ends_at)
+        rpcbin.SessionInfo { rpc_session: id, box: true, admin: true, vid: req.vid, flow: req.flow.clone(), lang: req.lang.clone(), ends_at: rpcbin.Time { secs: ends_at } }
+    }
+    fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { if here { Table.close(rpc_session.bytes) } else { provide { rpcbin.Sessions.Remote(other) } { rpcbin.Sessions.session_close(rpc_session)? } } }
+}
+
 /// The same bytes: both types are made from one definition.
 priv fn as_said(s: SessionInfo) -> rpcbin.SessionInfo fails { rpcbin.Fault } { rpcbin.unpack<rpcbin.SessionInfo>(rpcbin.pack(s)) catch { rpcbin.Malformed { .. } => fail store.refused("this session cannot be read") } }
 
