@@ -5,6 +5,15 @@ namespace router
 pub shareable extern service Accounts {
     fn of(fd: i32) -> i64 = "hero_peer_account"
     fn own() -> i64 = "hero_peer_self"
+    priv fn program(mut out: [u8]) -> i32 = "hero_peer_program"
+}
+
+/// The file of this program: it starts itself for a question to the catalog.
+pub fn own_program() -> str needs { Accounts, std.sys.Env, std.sys.Fs } {
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Accounts.program(mut out)
+    if n > 0 { return std.text.from_utf8(out[0..n.to_u64()].to_vec()) ?? "" }
+    std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? "")
 }
 
 priv const ELSEWHERE: i64 = -2

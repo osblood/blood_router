@@ -22,3 +22,17 @@ take-over: release ## Put it in the place of hero_router on this account, with w
 	@scripts/take_over.sh
 give-back: ## Put the kept hero_router in Rust back
 	@scripts/give_back.sh
+
+# The library of Homebrew is made for the macOS of this machine, so the program is too.
+ifeq ($(shell uname -s),Darwin)
+export MACOSX_DEPLOYMENT_TARGET := $(shell sw_vers -productVersion | cut -d. -f1).0
+endif
+
+# macOS has no OpenSSL to build with. Only the static library is taken, so that the program also runs on a Mac without Homebrew.
+.PHONY: openssl
+openssl: ## macOS: put the OpenSSL 3 of Homebrew where the build finds it
+ifeq ($(shell uname -s),Darwin)
+	@from=$$(brew --prefix openssl@3 2>/dev/null); [ -e "$$from/lib/libcrypto.a" ] || { echo "OpenSSL 3 is not there: brew install openssl@3" >&2; exit 1; }; \
+	cmp -s "$$from/lib/libcrypto.a" server/openssl/lib/libcrypto.a || { rm -rf server/openssl && mkdir -p server/openssl/include server/openssl/lib && cp -RL "$$from/include/openssl" server/openssl/include/ && cp -L "$$from/lib/libcrypto.a" server/openssl/lib/; }
+endif
+gen: openssl

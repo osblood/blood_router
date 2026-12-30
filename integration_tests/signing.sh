@@ -2,6 +2,7 @@
 # The signing keys of the running service: a person is made, approves keys, and those sign and encrypt. What comes out is
 # checked by others too: hero_router in Rust, which is asked nothing that it would keep, and gpg.
 set -euo pipefail
+. "$(dirname "$0")/mac.sh"
 BIN=$1 SERVICE=$2
 good=0
 s() { "$BIN" call "$SERVICE" signing "$@" 2>&1 || true; }
@@ -190,7 +191,7 @@ is "a name without a space" "$(s chain_key_create "$(req label "a b" chain near 
 R=$(s chain_key_create "$(req label "$C" chain near protection box)")
 PUB=$(get "['key']['public_key']" <<< "$R")
 is "a key for a chain" "$R" "a['key']['status'] == 'active' and a['key']['origin'] == 'generated' and a['mnemonic'] == ''"
-is "that has its name for itself" "$(s chain_key_create "$(req label "${C^^}" chain near protection box)")" "'already exists (active)' in a"
+is "that has its name for itself" "$(s chain_key_create "$(req label "$(tr a-z A-Z <<< "$C")" chain near protection box)")" "'already exists (active)' in a"
 TX=$(near tx "$PUB" "" pay)
 R=$(s chain_sign "$(req key "$C" kind near_transaction payload_b64 "$TX" reason test)")
 is "it signs, and says what" "$R" "a['summary'].endswith('Transfer deposit=5') and 'receiver=token.near nonce=7' in a['summary']"

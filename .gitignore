@@ -61,3 +61,6 @@ Thumbs.db
 
 # `make` writes the commit in it
 /server/stamp.blood
+
+# macOS: `make openssl` copies it from Homebrew
+/server/openssl/

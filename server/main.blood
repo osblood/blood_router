@@ -275,21 +275,30 @@ priv fn Way.text(w: Way) -> str { match w { .Socket { path } => path.clone(), .P
 priv const PORTS: u16 = 20
 priv const USUAL_PORT: u16 = 9988
 
+/// Whether somebody answers there. macOS lets us listen at 127.0.0.1 while another program has the port at all addresses,
+/// and its callers would then come to us.
+priv fn is_taken(number: u16, new: bool) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.close_quiet(std.sys.Net.connect(address_of_door(number, new), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?); true } catch { std.sys.IoError { .. } => false }
+}
+
 /// The first port from `first` on that is free at both addresses of this machine, or `.None`.
 priv fn free_port(first: u16) -> Option<u16> needs { std.sys.Net } {
     for i in 0..PORTS {
-        let good = try { for new in [false, true] { std.sys.Net.close_quiet(listen_at(first + i, new)?) }; true } catch { std.sys.IoError { .. } => false }
+        let good = try { for new in [false, true] { std.sys.Net.close_quiet(listen_at(first + i, new)?) }; !is_taken(first + i, false) && !is_taken(first + i, true) } catch { std.sys.IoError { .. } => false }
         if good { return .Some(first + i) }
     }
     .None
 }
 
 /// Whether nobody listens at this port of the machine.
-pub fn is_free_port(number: u16) -> bool needs { std.sys.Net } { try { std.sys.Net.close_quiet(listen_at(number, false)?); true } catch { std.sys.IoError { .. } => false } }
+pub fn is_free_port(number: u16) -> bool needs { std.sys.Net } { try { std.sys.Net.close_quiet(listen_at(number, false)?); !is_taken(number, false) } catch { std.sys.IoError { .. } => false } }
+
+priv fn address_of_door(number: u16, new: bool) -> std.sys.SocketAddr {
+    if new { std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: number } } else { std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: number } }
+}
 
 priv fn listen_at(number: u16, new: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    let at = if new { std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: number } } else { std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: number } }
-    std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024, v6_only: if new { .Some(true) } else { .None } })?
+    std.sys.Net.listen(address_of_door(number, new), std.sys.ListenOptions { backlog: 1024, v6_only: if new { .Some(true) } else { .None } })?
 }
 
 priv fn give(to: std.sync.Channel<http.ServerHandle>, move h: http.ServerHandle) { if to.try_send(move h) is .Err(back) { match move back { .Full { item } => item.release(), .Closed { item } => item.release() } } }
@@ -312,7 +321,7 @@ priv fn listen(way: Way, pool: http.WorkerPool, stop: std.sync.Channel<http.Serv
     give(stop, move handle)
     provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } {
         try {
-            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
+            if way is .Socket { .. } { provide { std.sys.Unix.Live } { server.run_unix()? } } else if many { provide { std.sys.Unix.Live, AnyPort, AnyPortNet, Guarded(strangers) } { server.run_unix()? } } else { provide { std.sys.Unix.Live, Guarded(strangers) } { server.run_unix()? } }
         } catch {
             http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
                 | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail std.sys.IoError { kind: .Invalid, path: name.clone() },
@@ -506,8 +515,8 @@ priv fn serve_with(yard: std.sync.Channel<router.deployer.Memory>, bell: std.syn
     let facts = Facts {
         name: name.clone(), stands_in: std.sys.Env.var("HROUTER_STANDS_IN") is .Some("1"),
         home: std.sys.Env.var("HOME") ?? "",
-        user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: std.sys.Fs.read_link("/proc/self/exe") ?? (std.sys.Env.arg(0) ?? ""), pid: std.sys.Process.pid(),
-        machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
+        user: std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "unknown"), program: own_program(), pid: std.sys.Process.pid(),
+        host: std.sys.Env.hostname() ?? "", machine: if std.os.host_arch_raw() is .Some(.Aarch64) { "aarch64" } else { "x86_64" }, commit: rpcbin.hex(about.commit_bytes()),
         database: file.clone(), started: now(),
     }
     let server = rpcbin.Server { workers: CALL_WORKERS, path: rpcbin.socket_of(name), router: rpcbin.router(), service: name.clone(), version: VERSION, commit: about.commit_bytes(), methods: our_methods(name), carried: about.carried.clone() }
