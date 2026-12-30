@@ -70,7 +70,42 @@ is "vault 0 stays" "$(vault vault_remove '{"vid":0}')$(vault vault_archive '{"vi
 is "a reset needs the words" "$(vault vault_reset '{"confirm":"yes"}')" "a.startswith('error -32602')"
 is "our own key is reachable" "$(vault vault_router_check "{\"key\":\"$(vault vault_get '{"key":"1"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["repos"][0]["foundry"]["introducer"])')\"}")" "a['own'] and a['reachable']"
 
-is "a secret is not kept while it cannot be encrypted" "$(call secrets secret_list)" "'is not written yet' in a"
+# Secrets: only in the test database, under names with TEST_ in front.
+secret() { call secrets "$@"; }
+is "a new Hero has its settings" "$(secret secret_get_by_key '{"key":"MAIL_PORT"}')" "a['value'] == '465'"
+S=$(secret secret_set '{"data":{"key":"TEST_ONE","value":"plain-text-7e57","description":"d","tags":["test"]}}' | tr -d '"')
+is "a secret is kept" "$(secret secret_get "{\"sid\":\"$S\"}")" "a['key'] == 'TEST_ONE' and a['value'] == 'plain-text-7e57' and a['sid'] == '$S'"
+DB=$(call router router_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["db_path"])')
+is "and not in clear text" "$(cat "$DB"* | grep -c plain-text-7e57 || true)" "a == 0"
+is "its key file is ours only" "$(stat -c '%a %s' "$DB.key")" "a.strip() == '600 32'"
+is "names without values" "$(secret secret_key_list '{"filter":{"key":"TEST_*"}}')" "len(a) == 1 and a[0]['has_value'] and 'value' not in a[0] and a[0]['version'] == 1"
+is "by tag" "$(secret secret_query '{"filter":{"tags":["test"]}}')" "[x['key'] for x in a] == ['TEST_ONE']"
+is "a path is no secret" "$(secret secret_set '{"data":{"key":"PATH_TEST","value":"x"}}')" "a.startswith('error -32602: path keys')"
+is "a new value is a new version" "$(secret secret_rotate '{"request":{"key":"TEST_ONE","value":"second"}}')$(secret secret_key_list '{"filter":{"key":"TEST_ONE"}}')" "'\"version\":2' in a and '\"references\":[]' in a"
+is "details" "$(secret secret_details_set '{"req":{"key":"TEST_ONE","tags":["test","b"]}}')$(secret secret_details_set '{"req":{"key":"TEST_ONE"}}')" "a == 'truefalse'"
+is "shared, once" "$(secret secret_scope_set '{"req":{"key":"TEST_ONE","scope":"shared"}}')$(secret secret_scope_set '{"req":{"key":"TEST_ONE","scope":"shared"}}')$(secret secret_scope_set '{"req":{"key":"MAIL_PORT","scope":"shared"}}')" "a.startswith('truefalseerror -32602: MAIL_PORT stays')"
+is "a given one does not replace ours" "$(secret secret_give '{"req":{"key":"TEST_ONE","value":"x"}}')$(secret secret_give '{"req":{"key":"TEST_TWO","value":"y"}}')$(secret secret_take_back '{"key":"TEST_ONE"}')$(secret secret_take_back '{"key":"TEST_TWO"}')" "a == 'falsetruefalsetrue'"
+W='test words of ours'
+COPY=$(secret secret_export "{\"request\":{\"passphrase\":\"$W\",\"tags\":[\"test\"],\"destination\":\"here\"}}")
+is "an encrypted copy shows no name" "$COPY" "a['info']['key_count'] == 1 and 'TEST_ONE' not in a['bundle'] and 'second' not in a['bundle']"
+# With another library than ours: the format is that of hero_router.
+is "and another program opens it" "$(python3 -c "
+import base64, hashlib, json, sys
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as C
+e = json.loads(json.loads(sys.argv[1])['bundle']); h = json.loads(e['header']); b = base64.b64decode
+k = hashlib.pbkdf2_hmac('sha512', sys.argv[2].encode(), b(h['salt']), h['iterations'], 32)
+print(C(k).decrypt(b(h['nonce']), b(e['ciphertext']), e['header'].encode()).decode())" "$COPY" "$W")" "a[0]['key'] == 'TEST_ONE' and a[0]['value'] == 'second'"
+import_() { secret secret_import "$(python3 -c "import json,sys; print(json.dumps({'request': {'bundle': json.loads(sys.argv[1])['bundle'], 'passphrase': sys.argv[2], **json.loads(sys.argv[3])}}))" "$COPY" "$1" "$2")"; }
+is "other words do not open it" "$(import_ 'other words here' '{}')" "a.startswith('error -32602') and 'wrong passphrase' in a"
+is "nor another place" "$(import_ "$W" '{"expect_destination":"there"}')" "a.startswith('error -32602') and 'addressed' in a"
+is "it is taken away" "$(secret secret_revoke '{"request":{"key":"TEST_ONE","actor":"steps"}}')$(secret secret_get '{"sid":"TEST_ONE"}')" "'\"existed\":true' in a and a.endswith(\"error -32002: secret 'TEST_ONE' not found\")"
+is "a try writes nothing" "$(import_ "$W" '{"dry_run":true}')$(secret secret_exists '{"sid":"TEST_ONE"}')" "'\"created\":[\"TEST_ONE\"]' in a and a.endswith('false')"
+is "the copy brings it back, not shared, with a new number" "$(import_ "$W" '{}')$(secret secret_key_list '{"filter":{"key":"TEST_ONE"}}')" "'\"scope\":\"local\"' in a and '\"sid\":\"$S\"' not in a"
+is "what happened is written down" "$(secret secret_audit '{"filter":{"key":"TEST_ONE"}}')" "[x['action'] for x in a][:3] == ['import', 'import', 'revoke'] and a[2]['actor'] == 'local (says: steps)' and 'second' not in str(a)"
+is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"TEST_ONE"}')$(secret setting_get '{"key":"TEST_X_UPDATE"}')" "a.startswith('error -32001') and a.endswith('\"\"')"
+is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
+is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and 'not written yet' in a"
+is "a person gets no secret through the door" "$(curl -sS -m 10 --unix-socket "$HOME/hero/var/sockets/local/$SERVICE/rpc.sock" "http://x/local/$SERVICE/api/secrets/rpc" -H 'X-Hero-Person: root' -d '{"id":1,"method":"secret_list_full"}')" "a['error']['code'] == -32054"
 is "a method that is not written says so" "$(call catalog domain_list)$(call router pages_mine)" "'not written yet' in a"
 # The HTTP door, beside the other socket.
 DOOR=$HOME/hero/var/sockets/local/$SERVICE/rpc.sock

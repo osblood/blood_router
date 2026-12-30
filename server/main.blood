@@ -22,8 +22,8 @@ priv fn about(carried: rpcbin.Carried) -> command_line.About { command_line.Abou
 priv fn short(full: str) -> str { let parts = full.split("/"); if parts.len() == 3 { "${parts[1]}/${parts[2]}" } else { "" } }
 
 /// Domains whose rows are made by `oschema` but whose rules are not written. Their rows must not be used before that:
-/// a secret would be kept as plain text, a grant would be kept and never looked at.
-priv const UNWRITTEN: [str; 5] = ["aimodels", "deployer", "droppool", "remoting", "secrets"]
+/// a grant would be kept and never looked at.
+priv const UNWRITTEN: [str; 4] = ["aimodels", "deployer", "droppool", "remoting"]
 
 /// What anybody with a session may ask. All else is for this Hero itself and its admins, so a new method is closed.
 priv const OPEN: [str; 13] = [
@@ -50,7 +50,7 @@ priv fn may_call(full: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
 }
 
 /// What runs for each call. A call that writes is one transaction: all of it, or nothing.
-priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
+priv layer App(methods: Vec<rpcbin.Method>, vaults: std.sync.Mutex<router.vault.Memory>): rpcbin.Handler needs { Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } {
     fn run(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>) -> Vec<u8> fails { rpcbin.Fault, rpcbin.Malformed } {
         may_call(methods[index].full, who)?
         if methods[index].reads || !short(methods[index].full).starts_with("users/") { return answer(index, who, params, vaults)? }
@@ -75,11 +75,11 @@ priv fn our_methods(name: str) -> Vec<rpcbin.Method> {
 }
 
 /// Every domain with the layer that does its work: `Rows.Stored` is made by `oschema`, `Api.Live` is ours.
-priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
+priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std.sync.Mutex<router.vault.Memory>) -> Vec<u8> needs { Sealer, Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, store.Place, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Box, Interfaces, router.sessions.Table } fails { rpcbin.Fault, rpcbin.Malformed } {
     provide { rpcbin.Caller.Is(who), router.vault.Ways.Here(vaults) } {
         provide {
             router.aimodels.AimodelsRows.Stored, router.deployer.DeployerRows.Stored, router.droppool.DroppoolRows.Stored,
-            router.remoting.RemotingRows.Stored, router.secrets.SecretsRows.Stored, router.users.UsersRows.Stored,
+            router.remoting.RemotingRows.Stored, router.secrets.SecretsRows.Sealed, router.users.UsersRows.Stored,
             router.aimodels.AimodelsApi.Live, router.catalog.CatalogApi.Live, router.codegen.CodegenApi.Live, router.deployer.DeployerApi.Live,
             router.droppool.DroppoolApi.Live, router.intent.IntentApi.Live, router.lazy.LazyApi.Live, router.messages.MessagesApi.Live,
             router.mycelium.MyceliumApi.Live, router.remoting.RemotingApi.Live, router.router.RouterApi.Live, router.secrets.SecretsApi.Live,
@@ -90,18 +90,18 @@ priv fn answer(index: u64, who: rpcbin.SessionInfo, params: Vec<u8>, vaults: std
 }
 
 /// Opens what is stored. The index of a domain is made again when the schema has other `@index` fields.
-priv fn open_all() needs { sql.Db, store.Place, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+priv fn open_all() needs { sql.Db, store.Place, Box, Sealer, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
     router.aimodels.open_rows()?
     router.deployer.open_rows()?
     router.droppool.open_rows()?
     router.remoting.open_rows()?
-    router.secrets.open_rows()?
     router.users.open_rows()?
     open_kept()?
+    router.secrets.open_store()?
 }
 
 priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
-    needs { sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let bus = rpcbin.Bus.new()
     defer rpcbin.Bus.close(move bus)
@@ -113,7 +113,7 @@ priv fn serve(server: rpcbin.Server, watch: std.sys.SignalWatcher) -> u8
 
 /// `bus` and `vaults` as params: a layer may not hold a local.
 priv fn serve_with_bus(server: rpcbin.Server, bus: rpcbin.Bus, watch: std.sys.SignalWatcher, vaults: std.sync.Mutex<router.vault.Memory>) -> u8
-    needs { sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Sealer, sql.Db, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     provide { rpcbin.Live.On(bus.state, bus.due), rpcbin.Sessions.Remote(rpcbin.Peer { r#service: CONTRACT, path: socket_at(Box.sockets(), CONTRACT), session: rpcbin.no_session() }) } {
         scope {
@@ -188,7 +188,7 @@ priv fn keep_door(path: str, stop: std.sync.Channel<http.ServerHandle>)
 
 /// The server, with the door, and the task that brings its rows to the disk.
 priv fn run(server: rpcbin.Server) -> u8
-    needs { sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Sealer, sql.Db, sql.sqlite.Sqlite, store.Place, Box, Interfaces, Upstream, router.sessions.Table, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let watch = rpcbin.stop_signals()?
@@ -234,7 +234,7 @@ priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, m
 
 /// `--server`: opens the rows and serves until it is told to stop.
 priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
-    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let known: std.sync.Mutex<Map<str, Read>> = std.sync.Mutex.new(Map.new())
     let sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>> = std.sync.Mutex.new(Map.new())
@@ -250,7 +250,7 @@ priv fn serve_as(name: str, file: str, about: command_line.About) -> u8
 
 /// A layer can only lend what came in as a param.
 priv fn serve_with(known: std.sync.Mutex<Map<str, Read>>, sessions: std.sync.Mutex<Map<Vec<u8>, router.sessions.Open>>, lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>, name: str, file: str, about: command_line.About) -> u8
-    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { Sealer, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     let facts = Facts {
         name: name.clone(),
@@ -279,7 +279,7 @@ priv fn usual_file() -> str needs { std.sys.Env, std.sys.Fs } {
     "$folder/$NAME.sqlite"
 }
 
-pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator } {
+pub fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, Inside, Allocator, Sealer } {
     let args = std.os.args()
     // All of services/hero_router is in this program: see gen/carried.blood.
     let about = about(carried())

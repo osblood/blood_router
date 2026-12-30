@@ -1,0 +1,105 @@
+/// Encryption, by the OpenSSL of the system through `seal.c`. The cryptography of Blood itself says that nobody has
+/// audited it and that it is not for production, and secrets are.
+namespace router
+
+pub shareable extern service Sealer {
+    priv fn close(key: [u8], nonce: [u8], about: [u8], text: [u8], mut out: [u8]) -> i32 = "hero_seal_close"
+    priv fn open(key: [u8], nonce: [u8], about: [u8], sealed: [u8], mut out: [u8]) -> i32 = "hero_seal_open"
+    priv fn derive(words: [u8], salt: [u8], rounds: u32, mut out: [u8]) -> i32 = "hero_seal_derive"
+    fn wipe(mut out: [u8]) = "hero_seal_wipe"
+}
+
+pub const KEY_BYTES: u64 = 32
+pub const NONCE_BYTES: u64 = 12
+priv const TAG_BYTES: u64 = 16
+
+/// Not sealed, or not opened: another key, or somebody changed it. It does not say which.
+@derive(Copy) pub struct NotOpened {}
+
+/// `text` under `key`, bound to `about`: the text and then its tag. A nonce is used once with a key.
+pub fn seal_with(key: [u8], nonce: [u8], about: [u8], text: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(text.len + TAG_BYTES, 0u8)
+    if Sealer.close(key, nonce, about, text, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn unseal_with(key: [u8], nonce: [u8], about: [u8], sealed: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    if sealed.len < TAG_BYTES { fail NotOpened {} }
+    let out: Vec<u8> = Vec.filled(sealed.len - TAG_BYTES, 0u8)
+    if Sealer.open(key, nonce, about, sealed, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+/// A key from words that a person chose: PBKDF2 with HMAC-SHA-512.
+pub fn key_from(words: str, salt: [u8], rounds: u32) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(KEY_BYTES, 0u8)
+    if Sealer.derive(std.bytes.of_str(words), salt, rounds, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len, .Standard), 0u8)
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8(out[0..n].to_vec()) ?? ""
+}
+
+/// The file with the key of this Hero for its own database. It is made once, at the first start, and never again: with
+/// another key nothing opens. A copy of the database alone gives no secret.
+priv fn key_file() -> str needs { Box } { "${Box.facts().database}.key" }
+
+pub fn locked(why: str) -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "the secrets of this Hero are locked: $why" } }
+
+pub fn box_key() -> Vec<u8> needs { Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let path = key_file()
+    let key = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail locked("its key file $path: $kind") }
+    if key.len() != KEY_BYTES { fail locked("its key file $path does not hold a key") }
+    key
+}
+
+pub fn has_box_key() -> bool needs { Box, std.sys.Fs } fails { rpcbin.Fault } {
+    std.sys.Fs.exists(key_file()) catch { std.sys.IoError { kind, .. } => fail locked("its key file: $kind") }
+}
+
+/// Only before the first secret: see `router.secrets.open_store`.
+pub fn make_box_key() needs { Box, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let path = key_file()
+    let key = random(KEY_BYTES)?
+    try {
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Before anything is in it.
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, key)?
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail locked("its key file $path could not be made: $kind") }
+}
+
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { rpcbin.Fault } {
+    std.sys.Random.bytes(n) catch { _ => fail rpcbin.Fault { status: 1, code: -32603, text: "this machine gives no random numbers" } }
+}
+
+priv fn opens(key: Vec<u8>, nonce: Vec<u8>, about: Vec<u8>, sealed: Vec<u8>) -> bool needs { Sealer } { try { let _ = unseal_with(key, nonce, about, sealed)?; true } catch { NotOpened {} => false } }
+
+test "what is sealed opens with the same key, nonce and purpose only" {
+    provide { Sealer } {
+        // The example of RFC 8439, 2.8.2.
+        let key: Vec<u8> = [(128 + i).to_u8() for i in 0..32]
+        let nonce: Vec<u8> = [7, 0, 0, 0, 64, 65, 66, 67, 68, 69, 70, 71]
+        let about: Vec<u8> = [80, 81, 82, 83, 192, 193, 194, 195, 196, 197, 198, 199]
+        let text = std.bytes.of_str("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+        let sealed = seal_with(key, nonce, about, text)?
+        assert rpcbin.hex(sealed[0..16]) == "d31a8d34648e60db7b86afbc53ef7ec2"
+        assert rpcbin.hex(sealed[sealed.len() - 16..sealed.len()]) == "1ae10b594f09e26a7e902ecbd0600691"
+        assert unseal_with(key, nonce, about, sealed)? == text
+        let other = key.clone(); other[0] ^= 1
+        assert !opens(other, nonce, about, sealed)
+        assert !opens(key, nonce, nonce, sealed)
+        let bent = sealed.clone(); bent[5] ^= 1
+        assert !opens(key, nonce, about, bent)
+        assert !opens(key, nonce, about, [1, 2, 3])
+        assert opens(key, nonce, about, sealed)
+        // Python: hashlib.pbkdf2_hmac('sha512', b'password', b'salt', 2, 32)
+        assert rpcbin.hex(key_from("password", std.bytes.of_str("salt"), 2)?) == "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53c"
+        assert base64([1, 2, 3, 4]) == "AQIDBA=="
+    }
+}

@@ -48,5 +48,12 @@ for m, p in [('vault_list', None), ('vault_get', {'key': '0'}), ('vault_get', {'
              ('vault_repo_add', {'req': {'vid': 0, 'name': 'x'}}), ('vault_instance_create', {'req': {'vid': 0, 'category': 'x', 'instance': 'y'}}), ('vault_share', {'req': {'vid': 0, 'peer': {}}}), ('vault_shares', {'vid': 0}),
              ('vault_incoming', None), ('vault_decline', {'id': 'x'}), ('vault_copy', {'req': {'id': 'x', 'name': 'y'}})]:
     both(f'{m} {p}', 'vault', m, p)
+# Only what reads nothing and writes nothing on the real Hero: keys that are not there, and what is refused.
+for m, p in [('secret_get_by_key', {'key': 'TEST_NOPE'}), ('secret_get_by_key', {'key': ' '}), ('secret_get', {'sid': 'TEST_NOPE'}), ('secret_exists', {'sid': 'TEST_NOPE'}), ('secret_query', {'filter': {'key': 'TEST_NOPE*'}}),
+             ('secret_key_list', {'filter': {'key': 'TEST_NOPE*'}}), ('secret_rotate', {'request': {'key': 'TEST_NOPE', 'value': 'x'}}), ('secret_rotate', {'request': {'key': 'PATH_TEST', 'value': 'x'}}),
+             ('secret_details_set', {'req': {'key': 'TEST_NOPE', 'description': 'x'}}), ('secret_scope_set', {'req': {'key': 'TEST_NOPE', 'scope': 'shared'}}), ('setting_get', {'key': 'TEST_NOPE'}), ('setting_get', {'key': 'TEST_NOPE_UPDATE'}),
+             ('secret_export', {'request': {'passphrase': 'short'}}), ('secret_export', {'request': {'passphrase': 'long enough words', 'keys': ['TEST_NOPE']}}), ('secret_references', {'key': 'TEST_NOPE'}), ('secret_references', {'key': 'FORGE_TOKEN'}),
+             ('secret_find', {'params': {'key': {'op': 'eq', 'value': 'TEST_NOPE'}}}), ('secret_take_back', {'key': 'TEST_NOPE'}), ('secret_give', {'req': {'key': 'TEST_PORT', 'value': 'x'}}), ('secret_share_add', {'req': {'router_key': 'x'}})]:
+    both(f'{m} {p}', 'secrets', m, p)
 print(f'{same} the same, {bad} not'); sys.exit(1 if bad else 0)
 P

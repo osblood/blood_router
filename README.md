@@ -22,7 +22,8 @@ hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
 | `sessions` | open, get, may, close. Not: another Hero, groups, the rights of another machine (it has none until `remoting` is written) |
 | `users` | the rows with their rules, `user_view_*`, `user_mine`. Not: connecting devices, guest passes, callers |
 | `vault` | the registry, what a vault offers (read through `hero_foundry`), instances, `vault_watch`, and `?vid=` or `X-VID` at the door. Not: asking another Hero. Git repositories are kept and not read, and sharing is refused, both as in Rust |
-| `aimodels`, `deployer`, `droppool`, `remoting`, `secrets` | closed, also their generated row methods: without their rules a secret would be stored as plain text |
+| `secrets` | the encrypted store, the log of who did what, encrypted copies out and in (the format of hero_router), which services use a secret, giving one from another Hero. Not: sharing between Heroes, the code that opens a browser (there is no TCP door), notices to the owner, access keys, and taking over what hero_proc or `hero_router` had |
+| `aimodels`, `deployer`, `droppool`, `remoting` | closed, also their generated row methods: without their rules a grant would be stored and never looked at |
 | `catalog`, `codegen`, `intent`, `lazy`, `messages`, `mycelium`, `servicedir`, `signing`, `sshkeys`, `uicache`, `usage` | not written: every method says so |
 | The HTTP door on `rpc.sock`: `/local/<service>/api/<domain>/rpc`, its `openrpc.json`, `/health` | works; access keys are refused, other Heroes are not reached |
 | The TCP door, pages, MCP, live streams | not written |
@@ -40,6 +41,9 @@ name, `lib/rpcbin` needs a way to look in our own table: a router that asks its 
 
 ## Differences from Rust
 
+- Secrets are encrypted with ChaCha20-Poly1305 by the OpenSSL 3 of the system (`libcrypto.so.3` must be there), because the cryptography of Blood says itself that it is not audited. Rust uses XChaCha20-Poly1305.
+- The key is in a file beside the database, `<database>.key`, for this account only (mode 0600). Rust also seals its key with the TPM or the Secure Enclave when there is one; here a copy of both files gives the secrets. When the file is gone the secrets are locked, and no new key is made.
+- An encrypted copy that asks for more than 10 million rounds is refused, because opening it would keep the router busy. An import is one transaction: all of it or nothing.
 - The key of this Hero is asked at `hero_router` and then kept, because the network (`mycelium`) is not written.
 - The title and description of a service come from what the service carries, not from a checkout.
 - A service is one that has a socket now. Rust also lists those that were declared or seen before.
