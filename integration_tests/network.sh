@@ -239,6 +239,34 @@ W5=$(far signing remote_device_create "{\"req\":{\"master_fingerprint\":\"$PERSO
 is "without a right nobody asks for a key" "$(far signing remote_device_send "{\"working_id\":\"$W5\"}")" "a['status'] == 'pending_approval' and 'has no access to hero_router/signing/remote_hello' in a['message']"
 far signing working_delete "{\"id\":\"$W5\"}" >/dev/null
 
+# A group of Heroes that share secrets. The key goes between them; the files need a repository that no test makes.
+has_group() { call secrets secret_share_status; }
+is "nobody shares yet" "$(has_group)$(far secrets secret_share_status)" "a.count('\"on\":false') == 2"
+is "a yes is needed" "$(call secrets secret_share_add "{\"req\":{\"router_key\":\"$FAR\",\"name\":\"far\"}}")" "'confirm=true' in a"
+is "not with itself" "$(call secrets secret_share_add "{\"req\":{\"router_key\":\"$US\",\"name\":\"us\",\"confirm\":true}}")" "'that is this Hero itself' in a"
+share() { call secrets secret_share_add "{\"req\":{\"router_key\":\"$FAR\",\"name\":\"test far\",\"confirm\":true}}"; }
+is "one that gave no right is no member" "$(share)$(has_group)" "'has no access' in a and '\"on\":false' in a"
+S1=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"signing\",\"method\":\"*\"}]}}" | tr -d '"')
+is "only an admin brings a Hero in" "$(share)$(has_group)" "'only an admin of this Hero' in a and '\"on\":false' in a"
+far remoting access_grant_delete "{\"sid\":\"$S1\"}" >/dev/null
+S1=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"admin\":true,\"access\":[]}}" | tr -d '"')
+S2=$(call remoting access_grant_set "{\"data\":{\"subject\":\"$FAR\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"signing\",\"method\":\"*\"}]}}" | tr -d '"')
+share >/dev/null
+is "a group of two" "$(has_group)" "a['on'] and a['epoch'] == 1 and len(a['members']) == 2 and [m['given'] for m in a['members']] == [True, True] and [m['router_key'] for m in a['members'] if m['keeper'] and m['own']] == ['$US']"
+is "it says what is missing" "$(has_group)" "'is not there, and only hero_router makes one' in a['error']"
+is "the other one knows its keeper" "$(far secrets secret_share_status)" "a['on'] and [m['router_key'] for m in a['members'] if m['keeper']] == ['$US'] and [m['router_key'] for m in a['members'] if m['own']] == ['$FAR']"
+is "only the keeper changes it" "$(far secrets secret_share_add "{\"req\":{\"router_key\":\"$THEM\",\"name\":\"x\",\"confirm\":true}}")" "'started this group' in a"
+is "not twice" "$(share)" "'a member already' in a"
+is "no clash" "$(call secrets secret_share_conflicts)$(call secrets secret_share_resolve '{"req":{"key":"TEST_NONE","keep":"mine"}}')" "a.startswith('[]') and 'no conflict over' in a"
+is "it leaves" "$(far secrets secret_share_leave '{"confirm":true}')$(far secrets secret_share_status)" "a.startswith('true') and '\"on\":false' in a"
+is "and gets no next key" "$(has_group)" "a['on'] and a['epoch'] == 2 and len(a['members']) == 1"
+share >/dev/null
+is "in again" "$(far secrets secret_share_status)" "a['on'] and a['epoch'] == 2"
+is "taken out" "$(call secrets secret_share_remove "{\"req\":{\"router_key\":\"$FAR\",\"confirm\":true}}")$(far secrets secret_share_status)" "a.startswith('[') and '\"on\":false' in a"
+is "the keeper ends it" "$(call secrets secret_share_leave '{"confirm":true}')$(has_group)" "a.startswith('true') and '\"on\":false' in a"
+far remoting access_grant_delete "{\"sid\":\"$S1\"}" >/dev/null
+call remoting access_grant_delete "{\"sid\":\"$S2\"}" >/dev/null
+
 # A policy for other Heroes.
 is "a policy is signed" "$(call signing policy_sign "{\"req\":{\"profile\":\"test_$MARK\",\"master_id\":\"$M\"}}")" "len(str(a)) > 20"
 SIGNS=$(far remoting access_grant_set "{\"data\":{\"subject\":\"$US\",\"access\":[{\"service\":\"hero_router\",\"domain\":\"signing\",\"method\":\"policy_push\"}]}}" | tr -d '"')

@@ -175,11 +175,22 @@ priv const APPROVAL: str = "hero-sign-approval-v1"
 /// A line end in a word of somebody else would add a line to what the master signs.
 priv fn one_row(x: str) -> str { x.replace("\r", " ").replace("\n", " ") }
 
+/// What a sealed talk says of the group of Heroes that share secrets, if it does.
+pub fn of_group(text: str) -> Option<(str, std.json.Value)> {
+    let q = std.json.Value.parse(text) ?? std.json.Value.Null
+    let op = router.raw_text(q, "op")
+    if op.starts_with("secrets_group_") { .Some((op[14..op.len()].clone(), router.sub(q, "body"))) } else { .None }
+}
+pub fn is_late(text: str) -> bool needs { std.sys.Clock } {
+    let q = std.json.Value.parse(text) ?? std.json.Value.Null
+    let ts = if q.get_view("ts") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+    ts < 0 || apart(ts.to_u64(), clock())
+}
+
 /// Answers one question that came through a sealed talk.
 pub fn hear_question(peer: str, code: str, asked_text: str) -> str needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock } {
     let .Ok(q) = (try std.json.Value.parse(asked_text)) else { return "{\"ok\":false,\"error\":\"malformed request\"}" }
-    let ts = if q.get_view("ts") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
-    if ts < 0 || apart(ts.to_u64(), clock()) { return "{\"ok\":false,\"error\":\"stale or missing timestamp\"}" }
+    if is_late(asked_text) { return "{\"ok\":false,\"error\":\"stale or missing timestamp\"}" }
     let body = router.sub(q, "body")
     try {
         match router.raw_text(q, "op") {

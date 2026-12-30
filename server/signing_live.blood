@@ -27,12 +27,21 @@ priv fn shown_chain(r: ChainRow) -> ChainKey {
 /// Whether a call waits for the one before it. Two that write the same key at once would lose one of the two.
 /// One that waits for another Hero takes its turns itself, for the work here only.
 pub fn takes_turn(method: str, reads: bool) -> bool {
-    match method { "policy_distribute" | "bond_connect" | "bond_sync" | "bond_confirm" | "bond_cancel" | "remote_device_create" | "remote_device_send" | "remote_device_sync" => return false, "bond_list" => return true, _ => {} }
+    match method { "policy_distribute" | "remote_call" | "bond_connect" | "bond_sync" | "bond_confirm" | "bond_cancel" | "remote_device_create" | "remote_device_send" | "remote_device_sync" => return false, "bond_list" => return true, _ => {} }
     !reads || method == "working_list" || method == "chain_key_list"
 }
 
 /// The key of this Hero on the network between Heroes.
 priv fn here() -> str needs { router.Node, router.Box, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { let Some(f) = router.node_here() else { fail rpcbin.Fault { status: 1, code: -32603, text: "the local router reports no mycelium pubkey" } }; f.key.lower() }
+priv fn group_said(peer: str, op: str, body: std.json.Value) -> str needs { router.secrets.Circle, router.vault.Ways, router.Node, router.remoting.Known, store.Place, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let what = router.secrets.hear_group(peer, op, body) catch { rpcbin.Fault { text, .. } => {
+        // Not among the events: whoever may call could push the real ones out.
+        std.sys.Stdio.eprintln("the Hero $peer asked about shared secrets and was refused: $text")
+        return "{\"ok\":false,\"error\":${std.json.encode(text)}}"
+    } }
+    if what is .Some(w) { router.secrets.note("share", peer, [], "ok", w, "")? }
+    "{\"ok\":true,\"body\":{}}"
+}
 /// The Hero that asks, for what only another Hero asks.
 priv fn caller_far(method: str) -> str needs { rpcbin.Caller } fails { rpcbin.Fault } {
     let who = rpcbin.Caller.who()
@@ -41,7 +50,7 @@ priv fn caller_far(method: str) -> str needs { rpcbin.Caller } fails { rpcbin.Fa
     k.lower()
 }
 
-pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { Ring, router.Node, router.usage.Tally, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { Ring, router.secrets.Circle, router.remoting.Known, std.sys.Stdio, router.Node, router.usage.Tally, std.sys.Net, std.tasks.Tasks, rpcbin.Caller, router.vault.Ways, router.Box, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn master_list() -> std.Vec<MasterSummary> fails { rpcbin.Fault } { [MasterSummary { id: m.id.clone(), public_fingerprint: m.public_fingerprint.clone(), status: choice<MasterStatus>(m.status, .Active), label: m.label.clone(), unlocked: is_open(m.id) } for m in masters()] }
     fn master_get(id: str) -> MasterIdentity fails { rpcbin.Fault } {
         let m = master_of(id)?
@@ -140,7 +149,9 @@ pub layer SigningApi.Live(turns: std.sync.Mutex<u64>): SigningApi needs { Ring, 
         // One of another Hero is as unknown as one that never was; its owner keeps it. A message that does not open costs nothing either.
         if line.peer != peer { Ring.put_line(line, clock_ms()); fail refused }
         let text = line.open(req) catch { NoTalk {} => { Ring.put_line(line, clock_ms()); fail refused.clone() } }
-        let out = line.close(hear_question(peer, line.code, text)) catch { NoTalk {} => fail refused.clone(), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+        // The group of shared secrets has a turn of its own: it may wait for a Hero.
+        let said = if of_group(text) is .Some((op, body)) { if is_late(text) { "{\"ok\":false,\"error\":\"stale or missing timestamp\"}" } else { group_said(peer, op, body)? } } else { turns.with { mut n => n += 1; hear_question(peer, line.code, text) } }
+        let out = line.close(said) catch { NoTalk {} => fail refused.clone(), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
         Ring.put_line(line, clock_ms())
         out
     }
