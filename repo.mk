@@ -37,3 +37,11 @@ ifeq ($(shell uname -s),Darwin)
 	cmp -s "$$from/lib/libcrypto.a" $$to/lib/libcrypto.a || { rm -rf $$to && mkdir -p $$to/include $$to/lib && cp -RL "$$from/include/openssl" $$to/include/ && cp -L "$$from/lib/libcrypto.a" $$to/lib/; }; done
 endif
 gen: openssl
+
+##@ Docs
+HDOCS ?= $(BIN)/hdocs
+.PHONY: docs-check docs-build
+docs-check: ## Check the Blood Router manual ordering and structure
+	@$(HDOCS) check docs/blood_router_manual
+docs-build: ## Build the Blood Router manual (PDF and ebook)
+	@$(HDOCS) build docs/blood_router_manual --strict

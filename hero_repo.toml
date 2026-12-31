@@ -29,3 +29,23 @@ dependencies = []
 name = "hrouter"
 server_args = ["--server"]
 description = "The server (--server), the standard commands, and one JSON call to any service (call)."
+
+[[content]]
+name         = "blood_router_docs"
+path         = "docs"
+display      = "Blood Router Docs"
+description  = "Documentation collection for blood_router."
+version      = "0.1.0"
+status       = "ok"
+content_type = "hero_collection"
+dependencies = []
+
+[[content]]
+name         = "blood_router_manual"
+path         = "docs/blood_router_manual"
+display      = "Blood Router Manual"
+description  = "Illustrated end-user manual for Blood Router (hrouter), covering Navigator apps, AI models, secrets, peers, vaults, and OSchema diagrams."
+version      = "0.1.0"
+status       = "ok"
+content_type = "hero_doc"
+dependencies = []

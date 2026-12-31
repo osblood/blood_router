@@ -1,0 +1,9 @@
+title    = "Blood Router Manual"
+subtitle = "End-User Guide to Hero Router in Blood: Services, AI Models, Secrets, Peers, and Vaults"
+author   = "Hero Engineering"
+date     = "2026"
+template = "clean-eu"
+formats  = ["pdf", "ebook"]
+
+[toc]
+enabled = true
