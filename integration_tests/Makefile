@@ -13,6 +13,7 @@ PORT_signing := 19910
 PORT_network := 19920
 PORT_drops := 19930
 PORT_enclave := 19940
+PORT_changed := 19950
 # More of the environment, such as HROUTER_STANDS_IN=1: it answers what is asked of hero_router at its own door.
 EXTRA :=
 HNAV := $(abspath ../../blood_navigator/target)/hnav
@@ -20,7 +21,7 @@ NR := $(shell date +%Y%m%d_%H%M%S)
 # A folder for each start: the drops and pools of a router are beside its store, and those of a run before would come along.
 FILE := $(DATA)/$(NR)/integration.sqlite
 
-.PHONY: alone all_at_once doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: changed alone all_at_once doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -44,6 +45,7 @@ alone: ## one suite with servers of its own, so that several can run at the same
 
 all_at_once: ## these four beside each other. The others measure how fast something is, and want the machine for themselves
 	@$(MAKE) -s -k -j4 one_steps one_signing one_network one_drops
+	@$(MAKE) -s one_changed # its service has made-up ids, which `steps` would find
 one_%:
 	@$(MAKE) -s alone SUITE=$* > ../target/suite_$*.log 2>&1 && echo "$*: good" || { echo "$* IS NOT GOOD, see target/suite_$*.log"; exit 1; }
 
@@ -55,6 +57,9 @@ restart: ## its own restart: not together with other tests
 
 signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
 	@./signing.sh $(BIN) $(SERVICE)
+
+changed: ## a service becomes a newer build, whose methods have other shapes, while the router runs
+	@python3 changed.py $(SERVICE)
 
 enclave: ## the same with keys in the Secure Enclave, on a Mac
 	@KEYS=mac_secure_enclave ./signing.sh $(BIN) $(SERVICE)

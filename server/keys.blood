@@ -35,11 +35,15 @@ pub fn shared_with(seed: [u8], key: [u8]) -> Vec<u8> needs { Sealer } fails { No
     out
 }
 
+/// What is given to be signed: a text, or the SHA-256 of one.
+@derive(Copy)
+pub enum Given { Text, Digest }
+
 /// With a key of any kind that is here: `seed` is its seed, or its token when it is in the enclave. A key of P-256 signs the
-/// SHA-256 of what it is given, `signed` when that is made already.
-pub fn sign_any(p256: bool, seed: Vec<u8>, text: Vec<u8>, signed: bool) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+/// SHA-256 of what it is given.
+pub fn sign_any(p256: bool, seed: Vec<u8>, text: Vec<u8>, given: Given) -> Vec<u8> needs { Sealer } fails { NotOpened } {
     if !p256 { return sign_with(seed, text)? }
-    enclave_sign(seed, if signed { text.clone() } else { std.crypto.sha256(text)[..].to_vec() })?
+    enclave_sign(seed, match given { .Digest => text.clone(), .Text => std.crypto.sha256(text)[..].to_vec() })?
 }
 pub fn shared_any(p256: bool, seed: Vec<u8>, point: Vec<u8>) -> Vec<u8> needs { Sealer } fails { NotOpened } { if p256 { enclave_shared(seed, point)? } else { shared_with(seed, point)? } }
 

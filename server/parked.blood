@@ -12,6 +12,8 @@ priv const LOOK_AGAIN_NS: u64 = 10000000
 pub struct HereCall { pub path: str, pub name: str, pub domain: str, pub method: str, pub id: str, pub key: Vec<u8>, pub params: Vec<u8>, pub of: rpcbin.LocalSession, pub again: bool,
     /// Its answer goes on as it is, and not as JSON.
     pub packed: bool = false,
+    /// The request as it came, for a service that turns out to be a newer build; and whether it was packed once more for that.
+    pub body: Vec<u8> = [], pub anew: bool = false,
 }
 /// One that went to another Hero: to whom, for what, how large it was and when it went.
 pub struct FarCall { pub to: str, pub targets: Vec<str>, pub size: u64, pub from: u64 }
@@ -35,12 +37,12 @@ pub fn is_soon(raw: i32, ms: u64) -> bool needs { std.sys.Poll } {
     listen_to(mut p, raw, 1) && (std.sys.Poll.wait(mut p, mut seen, .Some(ms * 1000000)) ?? 0) > 0
 }
 
-/// Sends a call to a service of this Hero.
-pub fn begin_here(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession, id: str) -> Held
+/// Sends a call to a service of this Hero. `body` is the text of `doc`.
+pub fn begin_here(path: str, name: str, domain: str, doc: std.json.Doc, body: Vec<u8>, of: rpcbin.LocalSession, id: str) -> Held
     needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let (method, call) = packed_for(path, name, domain, doc)?
-    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: domain.clone(), method, id: id.clone(), key: call.id.clone(), params: call.params.clone(), of: of.clone(), again: false })?
+    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: domain.clone(), method, id: id.clone(), key: call.id.clone(), params: call.params.clone(), of: of.clone(), again: false, body: body.clone() })?
 }
 
 priv fn sent_here(move c: HereCall) -> Held needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
@@ -78,10 +80,20 @@ priv fn finish_here(raw: i32, c: HereCall, late: bool) -> Step needs { Interface
         // It says it does not know the session, so it did not run the method.
         if r.status == 3 && !c.again { return .Still(sent_here(HereCall { again: true, ..c.clone() })?) }
         if c.packed { return .Out(.Packed(r)) }
+        if r.status == 14 && !c.anew { if once_more(c)? is .Some(newer) { return .Still(sent_here(newer)?) } }
         .Out(.Http(json_response(200, "{\"id\":${c.id},\"jsonrpc\":\"2.0\",\"result\":${shown(c.name, c.domain, c.method, r)?}}")))
     } catch { rpcbin.Fault { status, code, text, data } => .Out(if c.packed {
         Done.Packed(rpcbin.Reply { status: if status == 8 { 8 } else { 9 }, result: rpcbin.pack(rpcbin.ErrorBody { code: -32000, text: "${c.name}: $text", data: .None }) })
     } else { Done.Http(json_response(200, error_body(c.id, rpcbin.Fault { status, code, text, data }))) }) }
+}
+
+/// The same call for the build of the service that runs now, when that is a newer one than we knew.
+priv fn once_more(c: HereCall) -> Option<HereCall> needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
+    let doc = std.json.Doc.parse_bytes(c.body) catch { std.json.Bad { .. } => return .None }
+    match packed_anew(c.path, c.name, c.domain, c.method, doc, c.key)? {
+        .Some(p) => .Some(HereCall { key: p.id.clone(), params: p.params.clone(), anew: true, ..c.clone() }),
+        .None => .None,
+    }
 }
 
 /// Waits a moment for the answer. `Still`: it takes longer, and is to be parked.

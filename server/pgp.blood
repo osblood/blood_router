@@ -394,7 +394,7 @@ pub fn make(kind: u8, by: Signer, about: Vec<u8>, says: Vec<Sub>, at: u64) -> Si
     front.append_move(move area)
     let d = digest(SHA256, whole(about, front))
     if by.key.algo != EDDSA && !(by.key.algo == ECDSA && by.key.oid == OID_P256) { fail Bad { why: "a key of this kind cannot sign here" } }
-    let sig = router.sign_any(by.key.algo == ECDSA, by.seed, d, true) catch { router.NotOpened {} => fail Bad { why: "the key did not sign" } }
+    let sig = router.sign_any(by.key.algo == ECDSA, by.seed, d, router.Given.Digest) catch { router.NotOpened {} => fail Bad { why: "the key did not sign" } }
     let body = front.clone()
     body.append_move([0, 0, d[0], d[1]])
     body.append_move(mpi_of(sig[0..32]))

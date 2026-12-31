@@ -223,7 +223,7 @@ priv fn bound_to(tag: str, point: Vec<u8>) -> Vec<u8> { std.bytes.of_str("$VAULT
 pub struct NewKey { pub point: Vec<u8>, pub at: PlaceRow, pub made: u64 }
 
 /// A new key in the enclave of this Mac. `always`: see [[router.enclave_key]].
-pub fn new_enclave_key(encrypts: bool, always: bool) -> NewKey needs { router.Sealer, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn new_enclave_key(encrypts: bool, always: bool) -> NewKey needs { router.Sealer, std.sys.Clock } fails { rpcbin.Fault } {
     let (point, token) = router.enclave_key(always) catch { router.NotOpened {} => fail broke("provider", "Secure Enclave key generation failed: this machine has none, or nobody has logged in since it started") }
     NewKey { point, at: PlaceRow { provider: router.ENCLAVE, detail: router.token_text(token), scheme: if encrypts { "ecdh-p256" } else { "ecdsa-p256" } }, made: clock() }
 }

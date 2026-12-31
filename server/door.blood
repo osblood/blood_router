@@ -131,12 +131,20 @@ priv fn packed_for(path: str, name: str, domain: str, doc: std.json.Doc) -> (str
     if method.is_empty() { fail rpcbin.Fault { status: 6, code: -32600, text: "missing JSON-RPC method" } }
     if Interfaces.about(name) is .None { let _ = learn(path, name)? }
     let call = Interfaces.pack_doc(name, domain, method, doc, true) catch { rpcbin.Fault { status, code, text, data } => {
-        // The service may be a newer build than the one we know.
-        if status != 14 || Interfaces.has(name, rpcbin.info(path)?.methods.bytes) { fail rpcbin.Fault { status, code, text, data } }
+        // The service may be a newer build than the one we know, with other methods or other params.
+        if status != 14 && status != 6 { fail rpcbin.Fault { status, code, text, data } }
         let _ = learn(path, name)?
         Interfaces.pack_doc(name, domain, method, doc, true)?
     } }
     (method, call)
+}
+
+/// The service says that it has no method with this id, so it ran nothing. When it is a newer build, in which the method
+/// has another shape and so another id, this is the call as that build takes it. `.None`: we knew it well, and it is so.
+pub fn packed_anew(path: str, name: str, domain: str, method: str, doc: std.json.Doc, old: Vec<u8>) -> Option<Packed> needs { Interfaces, std.sys.Net } fails { rpcbin.Fault } {
+    let _ = learn(path, name)?
+    let call = Interfaces.pack_doc(name, domain, method, doc, true)?
+    if call.id == old { .None } else { .Some(call) }
 }
 
 /// The JSON of a result, or the error it is.
@@ -151,12 +159,18 @@ pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.
     needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let (method, call) = packed_for(path, name, domain, doc)?
-    for again in [false, true] {
+    let again = false
+    let anew = false
+    while true {
         let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(of, again)?, call.id)
         m.append_copy(call.params)
         let r = send_up(path, m)?
         // It says it does not know the session, so it did not run the method.
-        if r.status == 3 && !again { continue }
+        if r.status == 3 && !again { again = true; continue }
+        if r.status == 14 && !anew {
+            anew = true
+            if packed_anew(path, name, domain, method, doc, call.id)? is .Some(newer) { call = newer; continue }
+        }
         return shown(name, domain, method, r)?
     }
     fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
@@ -311,7 +325,7 @@ pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut
         if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
         let of = who_sent(lines)?
         of.vid = vault_of(asked.query, lines, of.vid)?
-        let held = begin_here(path, name, domain, doc, of, id)?
+        let held = begin_here(path, name, domain, doc, req.body_bytes().to_vec(), of, id)?
         let mine = counted
         counted = false
         held_back(Held { lazy: if mine { .Some(name.clone()) } else { .None }, ..held }, mut later)

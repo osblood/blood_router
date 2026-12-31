@@ -75,7 +75,7 @@ pub fn make_key(master: str, purpose: str, kind: str, name: str, tags: Vec<str>,
         (share_mark(shared, master, k.point, device)?, other)
     } else {
         let nonce = router.random(32)?
-        let sig = router.sign_any(hard, seed, enroll_text(master, k.point, purpose, nonce, device), false) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
+        let sig = router.sign_any(hard, seed, enroll_text(master, k.point, purpose, nonce, device), router.Given.Text) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
         (rpcbin.hex(sig), nonce)
     }
     router.wipe(mut seed)

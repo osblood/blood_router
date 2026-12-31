@@ -131,8 +131,9 @@ priv fn serve_call(from: str, v: std.json.Value, mut later: Option<Held>) -> Sai
     if !body.is_array() {
         let id = if body.get_view("id") is .Some(x) { x.to_owned().encode() } else { "null" }
         try {
-            let doc = std.json.Doc.parse(body.encode()) catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" } }
-            let held = begin_here(to, m.name, domain, doc, of, id)?
+            let text = body.encode()
+            let doc = std.json.Doc.parse(text) catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "this is not JSON" } }
+            let held = begin_here(to, m.name, domain, doc, std.bytes.of_str(text), of, id)?
             let mine = counted
             counted = false
             later = .Some(Held { lazy: if mine { .Some(m.name.clone()) } else { .None }, ..held })
