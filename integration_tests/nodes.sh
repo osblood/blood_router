@@ -24,4 +24,4 @@ for s in $NEAR $FAR; do
   for _ in $(seq 100); do [ "$("$BIN" call $s mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_count"])')" -ge 1 ] && break; sleep 0.1; done
 done
 at=$("$BIN" call $FAR mycelium peer_list | python3 -c 'import json,sys; print(" ".join(p["endpoint"] for p in json.load(sys.stdin) if p["state"] == "alive"))')
-[[ ${at,,} == "${LINK:-tcp} "* ]] || { echo "the second router is linked by: $at"; exit 1; }
+[[ $(printf %s "$at" | tr A-Z a-z) == "${LINK:-tcp} "* ]] || { echo "the second router is linked by: $at"; exit 1; }

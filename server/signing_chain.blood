@@ -129,6 +129,7 @@ priv fn unpacked(b: Vec<u8>) -> Grain fails { rpcbin.Fault } {
 // Sealing: `HDCK`, a version, how it is sealed, and then what that needs.
 
 priv const BY_CHIP: u8 = 1
+priv const BY_ENCLAVE: u8 = 1
 priv const BY_VAULT: u8 = 2
 priv const BY_PASSWORD: u8 = 3
 
@@ -159,6 +160,17 @@ priv fn open_with(words: str, about: Vec<u8>, s: Shut, w: Work) -> Vec<u8> needs
     out
 }
 
+/// The key of the enclave that seals here, when hero_router in Rust decided so on this Mac; none: the vault does.
+priv fn enclave_seals() -> Option<WorkingRow> needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    let .Some(t) = text_at(chain_seal_path()) else { return .None }
+    let s = std.json.decode<SealRow>(t) catch { e => fail rpcbin.Fault { status: 1, code: -32603, text: "serde: $e" } }
+    if s.mode != "hardware" { return .None }
+    let w = working_of(s.working_id) catch { rpcbin.Fault { .. } => fail broke("provider", "the chain_seal working key ${s.working_id} is gone: chain keys on this machine do not open without it") }
+    if w.provider != router.ENCLAVE { fail broke("provider", no_provider(w.provider)) }
+    if w.status != "active" { fail broke("provider", "the chain_seal working key ${w.id} is ${w.status}") }
+    .Some(w)
+}
+
 /// How keys without a password are sealed here is decided with the first one, and stays so.
 priv fn vault_seals(by: Asker) needs { Ring, router.Box, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
     if text_at(chain_seal_path()) is .Some(t) {
@@ -185,6 +197,9 @@ priv fn seal_grain(by: Asker, r: ChainRow, g: Grain, password: str) needs { Ring
         blob = head_of(BY_PASSWORD)
         for n in [w.memory_kib, w.iterations, w.parallelism] { for i in 0..4 { blob.push(((n >> (8 * i).to_u32()) & 255).to_u8()) } }
         for part in [s.salt.clone(), s.nonce.clone(), s.text.clone()] { blob.append_move(part.clone()) }
+    } else if enclave_seals()? is .Some(w) {
+        blob = head_of(BY_ENCLAVE)
+        blob.append_move(router.close_for(point_of(w.public_key)?, tied_to(r), plain) catch { router.NotOpened {} => fail broke("crypto", "sealing a chain key failed"), _ => ? })
     } else {
         vault_seals(by)?
         let key = chain_vault_key()?
@@ -205,6 +220,9 @@ priv fn blob_of(r: ChainRow) -> Vec<u8> needs { router.Box, std.sys.Fs } fails {
 }
 
 priv fn open_vaulted(r: ChainRow, blob: Vec<u8>) -> Grain needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    if mode_of(blob)? == BY_ENCLAVE && enclave_seals()? is .Some(w) {
+        return unpacked(router.open_for(seed_of_key(w)?, tied_to(r), blob[6..blob.len()].to_vec()) catch { router.NotOpened {} => fail broke("crypto", "the sealed chain key does not open: it belongs to another key or another machine, or it was altered"), _ => ? })?
+    }
     match mode_of(blob)? { 2 => (), 1 => fail broke("provider", no_provider("linux_tpm2")), _ => fail broke("crypto", "not a box blob") }
     let at = 6 + router.LONG_NONCE_BYTES
     if blob.len() <= at { fail broke("crypto", "truncated chain-key blob") }

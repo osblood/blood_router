@@ -222,6 +222,12 @@ priv fn bound_to(tag: str, point: Vec<u8>) -> Vec<u8> { std.bytes.of_str("$VAULT
 /// A new key in the vault: its public half, and where it is.
 pub struct NewKey { pub point: Vec<u8>, pub at: PlaceRow, pub made: u64 }
 
+/// A new key in the enclave of this Mac. `always`: see [[router.enclave_key]].
+pub fn new_enclave_key(encrypts: bool, always: bool) -> NewKey needs { router.Sealer, std.sys.Clock } fails { rpcbin.Fault } {
+    let (point, token) = router.enclave_key(always) catch { router.NotOpened {} => fail broke("provider", "Secure Enclave key generation failed: this machine has none, or nobody has logged in since it started") }
+    NewKey { point, at: PlaceRow { provider: router.ENCLAVE, detail: router.token_text(token), scheme: if encrypts { "ecdh-p256" } else { "ecdsa-p256" } }, made: clock() }
+}
+
 pub fn new_key(encrypts: bool) -> NewKey needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { rpcbin.Fault } {
     let seed = router.random(32)?
     let tag = if encrypts { "enc" } else { "sign" }
@@ -237,8 +243,12 @@ pub fn new_key(encrypts: bool) -> NewKey needs { router.Box, router.Sealer, std.
     NewKey { point, at: PlaceRow { provider: "software_vault", detail: "v1:$tag:$text", scheme: if encrypts { "x25519" } else { "ed25519" } }, made: clock() }
 }
 
-/// The seed of a working key.
+/// The seed of a working key; of one in the enclave its token.
 pub fn seed_in(place: PlaceRow, point: Vec<u8>, encrypts: bool) -> Vec<u8> needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    if place.provider == router.ENCLAVE {
+        let Some(token) = router.token_in(place.detail) else { fail broke("provider", "unknown Secure Enclave key ref: a key made before keys were restorable is gone after a restart; create a new working key") }
+        return token
+    }
     if place.provider != "software_vault" { fail broke("provider", no_provider(place.provider)) }
     let parts = [p.clone() for p in place.detail.split(":")]
     if parts.len() != 3 || parts[0] != "v1" { fail broke("provider", "not a software-vault key reference (wrong provider or version)") }
@@ -257,7 +267,6 @@ pub fn seed_in(place: PlaceRow, point: Vec<u8>, encrypts: bool) -> Vec<u8> needs
 pub fn no_provider(name: str) -> str {
     match name {
         "software_test_only" => "software_test_only is not compiled into this build (feature software-test-provider is off)",
-        "mac_secure_enclave" => "MacSecureEnclave provider is only available when running on macOS",
         "linux_tpm2" => "LinuxTpm2 provider is not in this router: it has the software vault only",
         "pkcs11" => "Pkcs11 provider adapter is not implemented (phase-2 follow-up)",
         _ => "unknown provider $name",

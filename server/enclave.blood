@@ -1,0 +1,117 @@
+/// Keys in the Secure Enclave of a Mac, through enclave.c. The private half never leaves the enclave. A `token` is that half as
+/// this enclave wrapped it: where a key of the vault has its seed, one of these has its token, and nobody else can use it.
+namespace router
+
+/// The name of these keys, as in the files of hero_router.
+pub const ENCLAVE: str = "mac_secure_enclave"
+priv const TOKEN_MOST: u64 = 2048
+priv const POINT_BYTES: u64 = 65
+priv const SEAL_SALT: str = "hero-directory-chain-seal-v1"
+
+/// `always`: it also works while the screen is locked, from the first login after a start.
+pub fn enclave_key(always: bool) -> (Vec<u8>, Vec<u8>) needs { Sealer } fails { NotOpened } {
+    let point: Vec<u8> = Vec.filled(POINT_BYTES, 0u8)
+    let token: Vec<u8> = Vec.filled(TOKEN_MOST, 0u8)
+    let n = Sealer.enclave_make(if always { 1 } else { 0 }, mut point, mut token)
+    if n <= 0 { fail NotOpened {} }
+    token.truncate(n.to_u64())
+    (point, token)
+}
+
+/// ECDSA of a digest: r and then s.
+pub fn enclave_sign(token: [u8], digest: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(64, 0u8)
+    if Sealer.enclave_sign(token, digest, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+pub fn enclave_shared(token: [u8], point: [u8]) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let out: Vec<u8> = Vec.filled(KEY_BYTES, 0u8)
+    if Sealer.enclave_agree(token, point, mut out) != 0 { fail NotOpened {} }
+    out
+}
+
+/// `se:<hex>` in the files.
+pub fn token_text(token: Vec<u8>) -> str { "se:${rpcbin.hex(token)}" }
+pub fn token_in(text: str) -> Option<Vec<u8>> { if text.starts_with("se:") { from_hex(text[3..text.len()].clone()) } else { .None } }
+
+priv fn seal_key(shared: Vec<u8>, about: Vec<u8>) -> Vec<u8> fails { NotOpened } {
+    std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(std.bytes.of_str(SEAL_SALT), shared), about, KEY_BYTES) catch { _ => fail NotOpened {} }
+}
+
+/// Sealed for a key of the enclave: a point for this once, a nonce, and the text. Closing needs only the public half.
+pub fn close_for(point: Vec<u8>, about: Vec<u8>, text: Vec<u8>) -> Vec<u8> needs { Sealer, std.sys.Random } fails { NotOpened } {
+    let nonce = std.sys.Random.bytes(LONG_NONCE_BYTES) catch { _ => fail NotOpened {} }
+    let (out, shared) = once_p256(point)?
+    let key = seal_key(shared, about)?
+    defer Sealer.wipe(mut key)
+    Sealer.wipe(mut shared)
+    out.append_move(nonce.clone())
+    out.append_move(seal_long(key, nonce, about, text)?)
+    out
+}
+pub fn open_for(token: Vec<u8>, about: Vec<u8>, sealed: Vec<u8>) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    let at = POINT_BYTES + LONG_NONCE_BYTES
+    if sealed.len() <= at { fail NotOpened {} }
+    let shared = enclave_shared(token, sealed[0..POINT_BYTES])?
+    let key = seal_key(shared, about)?
+    defer Sealer.wipe(mut key)
+    Sealer.wipe(mut shared)
+    unseal_long(key, sealed[POINT_BYTES..at], about, sealed[at..sealed.len()])?
+}
+
+// The key file of a store on a Mac: this word, the length of the token, the token, and the key as it was sealed for it.
+priv const FILE_WORD: str = "HEK1"
+priv const FILE_ABOUT: str = "hero-router-store-key/v1"
+
+/// None: this machine has no enclave, and the key stands in the file as it is.
+priv fn shut_in_file(key: Vec<u8>) -> Option<Vec<u8>> needs { Sealer, std.sys.Random } {
+    let got: Option<Vec<u8>> = try {
+        let (point, token) = enclave_key(true)?
+        let out = std.bytes.of_str(FILE_WORD)
+        out.push((token.len() & 255).to_u8()); out.push((token.len() >> 8).to_u8())
+        out.append_move(token.clone())
+        out.append_move(close_for(point, std.bytes.of_str(FILE_ABOUT), key)?)
+        // It must open again before anything is sealed with it.
+        if key_in_file(out)? != key { fail NotOpened {} }
+        .Some(out)
+    } catch { NotOpened {} => .None }
+    got
+}
+priv fn key_in_file(b: Vec<u8>) -> Vec<u8> needs { Sealer } fails { NotOpened } {
+    if b.len() == KEY_BYTES { return b.clone() }
+    if b.len() < 6 || b[0..4].to_vec() != std.bytes.of_str(FILE_WORD) { fail NotOpened {} }
+    let end = 6 + (b[4].to_u64() | (b[5].to_u64() << 8))
+    if b.len() <= end { fail NotOpened {} }
+    open_for(b[6..end].to_vec(), std.bytes.of_str(FILE_ABOUT), b[end..b.len()].to_vec())?
+}
+
+test "a key of the enclave signs, shares and opens; where there is none, that is said" {
+    provide { Sealer, std.sys.Random.Live } {
+        let made: Option<(Vec<u8>, Vec<u8>)> = try { .Some(enclave_key(true)?) } catch { NotOpened {} => .None }
+        let Some((point, token)) = made else {
+            // Linux, or a Mac without one: the key file holds the key itself.
+            assert shut_in_file(Vec.filled(32, 9u8)) is .None
+            return ()
+        }
+        let digest: Vec<u8> = Vec.filled(32, 5u8)
+        let sig = enclave_sign(token, digest)?
+        assert signed_by_p256(point, digest, sig)
+        digest[3] ^= 1
+        assert !signed_by_p256(point, digest, sig)
+        assert token_in(token_text(token)) == .Some(token.clone())
+        let about = std.bytes.of_str("test")
+        let sealed = close_for(point, about, std.bytes.of_str("a secret"))?
+        assert open_for(token, about, sealed)? == std.bytes.of_str("a secret")
+        assert (try { let _ = open_for(token, std.bytes.of_str("other"), sealed)?; false } catch { NotOpened {} => true })
+        let (_, second) = enclave_key(true)?
+        assert (try { let _ = open_for(second, about, sealed)?; false } catch { NotOpened {} => true })
+        let key: Vec<u8> = Vec.filled(32, 9u8)
+        let file = shut_in_file(key) ?? []
+        assert !file.is_empty()
+        assert key_in_file(file)? == key && std.bytes.find(file, 0, file.len(), key) >= file.len()
+        assert key_in_file(key)? == key
+        file[file.len() - 1] ^= 1
+        assert (try { let _ = key_in_file(file)?; false } catch { NotOpened {} => true })
+    }
+}

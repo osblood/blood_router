@@ -128,8 +128,9 @@ pub fn decrypt_with(text: str, key: Key, seed: Vec<u8>) -> Vec<u8> needs { route
         let point = r.mpi()?
         let n = r.byte()?.to_u64()
         let wrapped = r.take(n)?
-        if key.oid != OID_X25519 || point.len() != 33 { continue }
-        let shared = router.shared_with(seed, point[1..33]) catch { router.NotOpened {} => continue }
+        let hard = key.oid == OID_P256
+        if if hard { point.len() != 65 } else { key.oid != OID_X25519 || point.len() != 33 } { continue }
+        let shared = router.shared_any(hard, seed, if hard { point.clone() } else { point[1..33].to_vec() }) catch { router.NotOpened {} => continue }
         let over = wrapping(key, shared)?
         let plain = router.aes_wrap(over, false, wrapped) catch { router.NotOpened {} => continue }
         let size: u64 = match plain[0] { 7 => 16, 8 => 24, 9 => 32, _ => continue }

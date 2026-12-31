@@ -15,7 +15,7 @@ priv const SAME: str = "droppool:"
 @derive(sql.Row) priv struct OldRow { priv name: str, priv value: Vec<u8> }
 @derive(sql.Row, Copy) priv struct Count { priv n: i64 }
 
-@derive(std.Json) priv struct BoxRecord { priv version: u32 = 0, priv provider: str = "", priv sealed: str = "" }
+@derive(std.Json) priv struct BoxRecord { priv version: u32 = 0, priv provider: str = "", priv provider_ref: str = "", priv sealed: str = "" }
 @derive(std.Json) priv struct SecretRow {
     priv id: u32, priv key: str, priv description: str = "", priv tags: Vec<str> = [], priv shared: bool = false, priv version: u32 = 0, priv created_at: u64 = 0, priv updated_at: u64 = 0, priv sealed: str = "",
 }
@@ -51,6 +51,14 @@ priv fn old_box_key() -> Vec<u8> needs { Box, Sealer, std.sys.Fs, std.sys.Random
     let text = std.text.from_utf8(std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail stop_at("$path: $kind") }) ?? ""
     let r = std.json.decode<BoxRecord>(text) catch { _ => fail stop_at("$path cannot be read") }
     if r.version != 1 { fail stop_at("$path has version ${r.version}; this reads 1") }
+    if r.provider == ENCLAVE {
+        let b = from_base64(r.sealed) ?? []
+        // HDCK, version 1, mode 1: for a key of the enclave.
+        if b.len() < 6 || b[0..6].to_vec() != [72, 68, 67, 75, 1, 1] { fail stop_at("$path holds no key that this reads") }
+        let Some(token) = token_in(r.provider_ref) else { fail stop_at("$path names no key of the Secure Enclave") }
+        let plain = open_for(token, std.bytes.of_str(BOX_ABOUT), b[6..b.len()].to_vec()) catch { NotOpened {} => fail stop_at("the box key does not open with the Secure Enclave of this machine; nobody logged in since it started, or it is of another machine") }
+        return first_key(mut plain)?
+    }
     if !r.provider.is_empty() { fail stop_at("the box key opens only with ${r.provider} of this machine, which this router does not use") }
     let machine = "${router.signing.root()}/box.key"
     if !(std.sys.Fs.exists(machine) ?? false) { fail stop_at("$machine is missing, and the box key opens only with it") }
@@ -60,7 +68,10 @@ priv fn old_box_key() -> Vec<u8> needs { Box, Sealer, std.sys.Fs, std.sys.Random
     let key = router.signing.chain_vault_key()?
     defer Sealer.wipe(mut key)
     let plain = unseal_long(key, b[6..6 + LONG_NONCE_BYTES], std.bytes.of_str(BOX_ABOUT), b[6 + LONG_NONCE_BYTES..b.len()]) catch { NotOpened {} => fail stop_at("the box key does not open with $machine") }
-    // The seed, and then the words of a key for a chain, which this is not.
+    first_key(mut plain)?
+}
+/// The seed, and then the words of a key for a chain, which this is not.
+priv fn first_key(mut plain: Vec<u8>) -> Vec<u8> needs { Sealer } fails { rpcbin.Fault } {
     if plain.len() < KEY_BYTES { fail stop_at("the box key is not whole") }
     let out = plain[0..KEY_BYTES].to_vec()
     Sealer.wipe(mut plain)

@@ -12,6 +12,7 @@ PORT_steps := 19900
 PORT_signing := 19910
 PORT_network := 19920
 PORT_drops := 19930
+PORT_enclave := 19940
 # More of the environment, such as HROUTER_STANDS_IN=1: it answers what is asked of hero_router at its own door.
 EXTRA :=
 HNAV := $(abspath ../../blood_navigator/target)/hnav
@@ -54,6 +55,9 @@ restart: ## its own restart: not together with other tests
 
 signing: ## the signing keys: made, approved, used, checked by hero_router and by gpg, and taken away
 	@./signing.sh $(BIN) $(SERVICE)
+
+enclave: ## the same with keys in the Secure Enclave, on a Mac
+	@KEYS=mac_secure_enclave ./signing.sh $(BIN) $(SERVICE)
 
 network: ## calls, pages and streams between this one, itself and hero_router. The second router is linked over QUIC
 	@LINK=quic ./nodes.sh start $(BIN) $(SERVICE)

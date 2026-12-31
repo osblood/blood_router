@@ -36,6 +36,8 @@ fi
 KEYS=$(keys)
 [ ! -e "$HOME/.ssh/authorized_keys" ] || cp -p "$HOME/.ssh/authorized_keys" "$V/$N.authorized_keys"
 T0=$(date +%s%N)
+# macOS has no setsid; nohup is enough there.
+APART=$(command -v setsid || true)
 back() {
   trap - ERR INT TERM; set +e
   echo "NOT RIGHT: what was there comes back"
@@ -46,7 +48,7 @@ back() {
   [ "$(keys)" = "$KEYS" ] || { cp -p "$V/$N.authorized_keys" "$HOME/.ssh/authorized_keys.new"; mv -f "$HOME/.ssh/authorized_keys.new" "$HOME/.ssh/authorized_keys"; echo "authorized_keys is as it was"; }
   hero_proc -q service start hero_router
   # Better one that nobody watches than none.
-  well || { echo "hero_proc does not start it: started without it, put it back with hero_proc service restart hero_router"; setsid nohup "$LIVE" --server > "$V/$N.back.log" 2>&1 < /dev/null & well; }
+  well || { echo "hero_proc does not start it: started without it, put it back with hero_proc service restart hero_router"; $APART nohup "$LIVE" --server > "$V/$N.back.log" 2>&1 < /dev/null & well; }
   well && echo "it is back" || echo "IT IS NOT BACK: start $LIVE --server"
   [ $FIRST = no ] || updates on || true
   exit 1

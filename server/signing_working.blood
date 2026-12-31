@@ -26,7 +26,7 @@ priv fn share_mark(shared: Vec<u8>, master: str, point: Vec<u8>, device: str) ->
 /// The signature of a raw key, checked: ed25519 or, by its length, P-256.
 pub fn raw_holds(point: Vec<u8>, text: Vec<u8>, sig_hex: str, scheme: str) needs { router.Sealer } fails { rpcbin.Fault } {
     let Some(sig) = router.from_hex(sig_hex) else { fail wrong("bad signature hex") }
-    let good = match scheme { "ed25519" => router.signed_by(point, text, sig), "ecdsa-p256" => router.signed_by_p256(point, text, sig), _ => fail broke("crypto", "unknown signature scheme $scheme") }
+    let good = match scheme { "ed25519" => router.signed_by(point, text, sig), "ecdsa-p256" => if router.both_halves(sig) is .Some(s) { router.signed_by_p256(point, std.crypto.sha256(text)[..].to_vec(), s) } else { false }, _ => fail broke("crypto", "unknown signature scheme $scheme") }
     if !good { fail unproved("signature verification failed") }
 }
 pub fn scheme_of(point: Vec<u8>) -> str { if point.len() == 33 || point.len() == 65 { "ecdsa-p256" } else { "ed25519" } }
@@ -63,19 +63,19 @@ pub fn may_be(kind: str) -> bool needs { Ring } { let r = Ring.rules(); !r.produ
 pub struct Fresh { pub row: WorkingRow, pub enrollment: EnrollRow }
 
 pub fn make_key(master: str, purpose: str, kind: str, name: str, tags: Vec<str>, secs: u64, device: str) -> Fresh needs { Ring, router.Box, router.Sealer, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rpcbin.Fault } {
-    if kind != "software_vault" { fail broke("provider", no_provider(kind)) }
+    let hard = kind == router.ENCLAVE
+    if kind != "software_vault" && !hard { fail broke("provider", no_provider(kind)) }
     let encrypts = purpose == "encrypt"
-    let k = new_key(encrypts)?
+    let k = if hard { new_enclave_key(encrypts, false)? } else { new_key(encrypts)? }
     let packet = router.pgp.key_of(k.at.scheme, k.point, k.made) catch { router.pgp.Bad { why } => fail bad_pgp(why) }
     let seed = seed_in(k.at, k.point, encrypts)?
     let (proof, asked) = if encrypts {
-        let once = router.random(32)?
-        let other = router.agree_public(once) catch { router.NotOpened {} => fail broke("crypto", "no key was made") }
-        let shared = router.shared_with(seed, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret") }
+        let other = try { if hard { router.once_p256(k.point)?.0 } else { router.agree_public(router.random(32)?)? } } catch { router.NotOpened {} => fail broke("crypto", "no key was made"), rpcbin.Fault { status, code, text, data } => fail rpcbin.Fault { status, code, text, data } }
+        let shared = router.shared_any(hard, seed, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret") }
         (share_mark(shared, master, k.point, device)?, other)
     } else {
         let nonce = router.random(32)?
-        let sig = router.sign_with(seed, enroll_text(master, k.point, purpose, nonce, device)) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
+        let sig = router.sign_any(hard, seed, enroll_text(master, k.point, purpose, nonce, device), false) catch { router.NotOpened {} => fail broke("crypto", "the key did not sign") }
         (rpcbin.hex(sig), nonce)
     }
     router.wipe(mut seed)
@@ -113,7 +113,7 @@ pub fn create_working(by: Asker, req: WorkingCreateParams) -> str needs { Ring, 
         fail barred("provider $kind is not permitted under production")
     }
     let k = make_key(req.master_id, purpose, kind, name, req.tags, req.validity_secs.to_u64(), by.peer)?
-    say(by, req.master_id, k.row.subkey_fingerprint, "working_create", "", "pending", "enrollment_created provider=software_vault assurance=software")?
+    say(by, req.master_id, k.row.subkey_fingerprint, "working_create", "", "pending", if kind == router.ENCLAVE { "enrollment_created provider=$kind assurance=hardware" } else { "enrollment_created provider=software_vault assurance=software" })?
     k.row.id.clone()
 }
 
@@ -152,8 +152,9 @@ pub fn approve_working(by: Asker, req: WorkingApproveParams) needs { Ring, route
     // The key shows again that it is there.
     if encrypts {
         let Some(other) = router.from_hex(e.enrollment_nonce) else { fail wrong("bad challenge public key hex") }
-        if other.len() != 32 { fail wrong("challenge must be 32 (X25519) or 65 (P-256) bytes") }
-        let shared = router.shared_with(seed_of_key(w)?, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret"), _ => ? }
+        let hard = w.provider == router.ENCLAVE
+        if other.len() != (if hard { 65u64 } else { 32u64 }) { fail wrong("challenge must be 32 (X25519) or 65 (P-256) bytes") }
+        let shared = router.shared_any(hard, seed_of_key(w)?, other) catch { router.NotOpened {} => fail broke("crypto", "no shared secret"), _ => ? }
         if share_mark(shared, e.master_id, point, e.source_device)? != e.proof_of_possession { fail unproved("encryption key proof of possession does not verify") }
     } else {
         let Some(nonce) = router.from_hex(e.enrollment_nonce) else { fail wrong("bad nonce hex") }

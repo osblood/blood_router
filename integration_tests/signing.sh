@@ -4,6 +4,8 @@
 set -euo pipefail
 . "$(dirname "$0")/mac.sh"
 BIN=$1 SERVICE=$2
+# Where the keys are: KEYS=mac_secure_enclave does it all again with keys in the chip of a Mac.
+KEYS=${KEYS:-software_vault}
 good=0
 s() { "$BIN" call "$SERVICE" signing "$@" 2>&1 || true; }
 rust() { "$BIN" call hero_router signing "$@" 2>&1 || true; }
@@ -31,9 +33,9 @@ M=$(s master_create "$(req label "test_$MARK" user_ids '@["Test Person <test@exa
 is "a person is made" "\"$M\"" "len(a) == 40 and a == a.upper()"
 is "and is closed" "$(s master_get "{\"id\":\"$M\"}")" "a['status'] == 'active' and not a['has_unlocked_secret'] and a['public_fingerprint'].upper() == a['id'] and a['user_ids'] == ['Test Person <test@example.com>']"
 is "a wrong passphrase" "$(s master_unlock "$(req id "$M" passphrase wrong)")" "a == 'error -32603: crypto failure: decryption failed: wrong passphrase or tampered envelope'"
-K=$(s working_create "$(req master_id "$M" purpose sign provider software_vault label "test_$MARK" tags '@["test_tag"]')" | txt)
-is "a key waits" "$(s working_get "{\"id\":\"$K\"}")" "a['status'] == 'pending_approval' and a['provider'] == 'software_vault' and a['subkey_binding_armored'] == ''"
-is "two keys have no one name" "$(s working_create "$(req master_id "$M" purpose sign provider software_vault label " TEST_$MARK ")")" "a.startswith('error -32602: invalid input: a sign working key named')"
+K=$(s working_create "$(req master_id "$M" purpose sign provider $KEYS label "test_$MARK" tags '@["test_tag"]')" | txt)
+is "a key waits" "$(s working_get "{\"id\":\"$K\"}")" "a['status'] == 'pending_approval' and a['provider'] == '$KEYS' and a['subkey_binding_armored'] == ''"
+is "two keys have no one name" "$(s working_create "$(req master_id "$M" purpose sign provider $KEYS label " TEST_$MARK ")")" "a.startswith('error -32602: invalid input: a sign working key named')"
 is "a key of a chip, on a machine without one" "$(s working_create "$(req master_id "$M" purpose sign provider pkcs11 label "test_p_$MARK")")$(s working_create "$(req master_id "$M" purpose sign provider software_test_only label "test_t_$MARK")")" "'provider failure: Pkcs11' in a and 'provider software_test_only is not permitted under production' in a"
 enr() { s working_enrollment_list "{\"master_id\":\"$1\"}" | python3 -c "import json,sys; print([e['id'] for e in json.load(sys.stdin) if e['label'] == '$2'][0])"; }
 E=$(enr "$M" "test_$MARK")
@@ -68,7 +70,8 @@ is "a person of here needs no certificate" "$(s verify_for_person "$(p "$M" docu
 is "somebody without rights of a key" "$(s sign_request "$(req requested_fingerprint "${FP:0:38}00" purpose document payload_b64 "$(b64 x)")")" "a == 'error -32002: not found: no active working key available for this request'"
 
 # gpg has a folder of its own here, and never sees that of this account.
-export GNUPGHOME=$PWD/../target/test_folders/gnupg
+# Short: the socket of its agent is in it, and macOS takes 103 letters for that.
+export GNUPGHOME=$(cd ../target && pwd)/gpg_${KEYS:0:3}
 mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
 # The salt in a signature is no text, and gpg prints it.
 g() { gpg --batch --quiet --no-tty --trust-model always "$@" 2>&1 | iconv -c -t utf-8; }
@@ -80,7 +83,7 @@ is "gpg finds the signature good" "$(g --status-fd 1 --verify "$D/text.asc" "$D/
 printf %s "$TEXT." > "$D/other"
 is "and bad for another text" "$(g --status-fd 1 --verify "$D/text.asc" "$D/other" || true)" "'BADSIG' in a"
 
-EK=$(s working_create "$(req master_id "$M" purpose encrypt provider software_vault label "test_e_$MARK")" | txt)
+EK=$(s working_create "$(req master_id "$M" purpose encrypt provider $KEYS label "test_e_$MARK")" | txt)
 is "a key for messages" "$(s working_approve "$(req enrollment_id "$(enr "$M" "test_e_$MARK")" confirm @true)")" "a is True"
 EFP=$(s working_get "{\"id\":\"$EK\"}" | get "['subkey_fingerprint']")
 LONG=$(python3 -c "print('$TEXT ' * 900)")

@@ -133,7 +133,7 @@ S=$(secret secret_set '{"data":{"key":"TEST_ONE","value":"plain-text-7e57","desc
 is "a secret is kept" "$(secret secret_get "{\"sid\":\"$S\"}")" "a['key'] == 'TEST_ONE' and a['value'] == 'plain-text-7e57' and a['sid'] == '$S'"
 DB=$(call router router_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["db_path"])')
 is "and not in clear text" "$(cat "$DB"* | grep -c plain-text-7e57 || true)" "a == 0"
-is "its key file is ours only" "$(stat -c '%a %s' "$DB.key")" "a.strip() == '600 32'"
+is "its key file is ours only" "$(stat -c '%a %s' "$DB.key") $(head -c 4 "$DB.key" | grep -c HEK1 || true)" "a.strip() == '600 32 0' or ('$(uname -s)' == 'Darwin' and a.split()[0] == '600' and a.split()[2] == '1')"
 is "names without values" "$(secret secret_key_list '{"filter":{"key":"TEST_*"}}')" "len(a) == 1 and a[0]['has_value'] and 'value' not in a[0] and a[0]['version'] == 1"
 is "by tag" "$(secret secret_query '{"filter":{"tags":["test"]}}')" "[x['key'] for x in a] == ['TEST_ONE']"
 is "a path is no secret" "$(secret secret_set '{"data":{"key":"PATH_TEST","value":"x"}}')" "a.startswith('error -32602: path keys')"
@@ -191,7 +191,7 @@ is "nobody called from elsewhere" "$(call usage caller_list)$(call uicache ui_ca
 is "the login keys belong to the router with the real name" "$(call sshkeys sshkey_list)" "a.startswith('error -32001')"
 # Who may sleep, from the manifests. This router has another name than hero_router, so it stops and starts nothing.
 is "who sleeps and who does not" "$(call lazy lazy_list)" "[(s['policy'], s['state']) for s in a['services'] if s['service'] == 'hero_router'] == [('never', 'running')] and len(a['never_sleep']) == 7"
-is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_communicator"}')" "[m['role'] for m in a['members']][-1] == 'target' and a['members'][0]['service'] == 'hero_foundry'"
+is "what a wake starts, in its order" "$(call lazy wake_plan '{"service":"hero_communicator"}')" "[m['role'] for m in a['members']][-1] == 'target' and a['members'][-1]['service'] == 'hero_communicator' and (len(a['members']) == 1 or a['members'][0]['service'] == 'hero_foundry')"
 is "no manifest, no plan" "$(call lazy wake_plan '{"service":"test_nope"}')" "a == \"error -32602: no manifest routes a service named 'test_nope'\""
 is "another router puts nothing to sleep" "$(call lazy lazy_sleep '{"service":"test_nope"}')$(call lazy lazy_wake '{"service":"test_nope"}')" "a.count('error -32001') == 2"
 is "nothing slept" "$(call lazy lazy_events '{"args":{}}')" "a == []"
