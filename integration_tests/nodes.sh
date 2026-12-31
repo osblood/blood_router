@@ -5,16 +5,16 @@
 set -euo pipefail
 BIN=${2:-} NEAR=${3:-test_hero_router_blood}
 FAR=${NEAR}_far
-if [ "$1" = stop ]; then hero_proc -q service stop $FAR || true; exit 0; fi
+if [ "$1" = stop ]; then hproc -q service stop $FAR || true; exit 0; fi
 port() { "$BIN" call "$1" mycelium node_status | python3 -c 'import json,sys; print(json.load(sys.stdin)["listen_port"])'; }
 join() { # SERVICE PORT [tcp|quic]
   "$BIN" call "$1" mycelium config_set "{\"config\":{\"mode\":\"embedded\",\"peers\":[\"${3:-tcp}://127.0.0.1:$2\"],\"extra_peers\":[],\"tcp_port\":0,\"reply_timeout_secs\":600,\"push_timeout_secs\":60,\"max_body_bytes\":2097152,\"discovery\":false}}" > /dev/null
 }
 D=$HOME/hero/var/$FAR/$(date +%Y%m%d_%H%M%S)
 mkdir -p "$D"
-hero_proc -q service add $FAR --description "second router for the test of blood_router"
-hero_proc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 $BIN --server $FAR $D/integration.sqlite" --restart on-failure --restart-delay 100
-hero_proc -q service restart $FAR 2>/dev/null || hero_proc -q service start $FAR
+hproc -q service add $FAR --description "second router for the test of blood_router"
+hproc -q service add-job $FAR server --exec "exec env HROUTER_PORT=19998 $BIN --server $FAR $D/integration.sqlite" --restart on-failure --restart-delay 100
+hproc -q service restart $FAR 2>/dev/null || hproc -q service start $FAR
 S=$HOME/hero/var/sockets/local/$FAR/rpc_bin.sock
 for _ in $(seq 100); do [ -S "$S" ] && break; sleep 0.1; done
 [ -S "$S" ] || { echo "no socket $S"; exit 1; }

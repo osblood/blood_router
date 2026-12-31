@@ -7,6 +7,8 @@ pub const VERSION: str = "0.1.0"
 priv const ABOUT: str = "The door of a Hero: its services, users and calls. hero_router, written in Blood"
 /// Whose schemas these are. The rows have this name in the database.
 pub const CONTRACT: str = "hero_router"
+/// The file name of the program.
+pub const PROGRAM: str = "hrouter"
 
 priv const OWN: str = "
   --server NAME FILE   run the server here under another name, with another database: for tests
@@ -17,8 +19,15 @@ priv const OWN: str = "
 "
 
 /// `COMMIT` is in `stamp.blood`, which `make` writes.
-/// In the place of hero_router its program has that name too, and it is that service.
-priv fn own_name() -> str needs { std.sys.Process } { if (std.sys.Process.self_path() ?? "").ends_with("/$CONTRACT") { CONTRACT } else { NAME } }
+/// Installed as `bin/hrouter` this is the router of the Hero: the service hero_router. So it is under the file name of before,
+/// `hero_router`. From another folder, such as `target`, it is a service of its own beside it: for tests.
+priv fn own_name() -> str needs { std.sys.Process } { if is_installed(std.sys.Process.self_path() ?? "") { CONTRACT } else { NAME } }
+priv fn is_installed(path: str) -> bool { path.ends_with("/bin/$PROGRAM") || path.ends_with("/$CONTRACT") }
+
+test "only the installed program is the router of the Hero" {
+    assert is_installed("/home/me/hero/bin/hrouter") && is_installed("/home/me/hero/bin/hero_router")
+    assert !is_installed("/home/me/code/blood_router/target/hrouter") && !is_installed("/x/bin/hrouter2") && !is_installed("")
+}
 
 priv fn about(carried: rpcbin.Carried) -> command_line.About needs { std.sys.Process } { command_line.About { name: own_name(), version: VERSION, line: ABOUT, commit: COMMIT, own: OWN, carried: carried.clone() } }
 

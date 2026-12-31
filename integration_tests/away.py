@@ -78,7 +78,7 @@ def look(secs):
 
 more()
 look(1)
-subprocess.run(["hero_proc", "-q", "service", "stop", far], timeout=30)
+subprocess.run(["hproc", "-q", "service", "stop", far], timeout=30)
 look(1)
 more()
 look(12)

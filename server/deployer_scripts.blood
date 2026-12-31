@@ -110,6 +110,7 @@ from_view() {
   [ \"$$5\" = 1 ] && [ -d \"$$VIEW\" ] && command -v jq >/dev/null 2>&1 || return 1
   local D f n b R S ARGS DONE=\"\" KEPT=\"\"
   MOVED=\"\"
+  HP=$$(command -v hproc || echo hero_proc)
   D=$$(view_dir \"$$1\" \"$$2\" \"$$3\")
   [ -n \"$$D\" ] || return 1
   if [ \"$$4\" != 1 ]; then echo \"$$1: in the builds view ($${D##*/}), nothing to fetch\"; return 0; fi
@@ -134,14 +135,14 @@ from_view() {
     n=$${f##*/}; [ -f \"$$f\" ] && [ \"$$n\" != lab ] || continue
     ARGS=$$(\"$$BIN/$$n\" --info 2>/dev/null | jq -r --arg n \"$$n\" '[.service.binaries[]? | select(.name == $$n) | .server_args[]?] | join(\" \")' 2>/dev/null || true)
     [ -n \"$$ARGS\" ] || continue
-    if [ -z \"$$MOVED\" ] && hero_proc service status \"$$n\" 2>/dev/null | grep -q running; then
+    if [ -z \"$$MOVED\" ] && \"$$HP\" service status \"$$n\" 2>/dev/null | grep -q running; then
       KEPT=\"$$KEPT $$n\"; continue
-    elif hero_proc service status \"$$n\" >/dev/null 2>&1; then
-      hero_proc service restart \"$$n\" >/dev/null || { echo \"$$1: restart $$n failed\"; exit 1; }
+    elif \"$$HP\" service status \"$$n\" >/dev/null 2>&1; then
+      \"$$HP\" service restart \"$$n\" >/dev/null || { echo \"$$1: restart $$n failed\"; exit 1; }
     else
-      { hero_proc service add \"$$n\" --description \"$$1, from the builds view\" \\
-        && hero_proc service add-job \"$$n\" \"$$n\" --exec \"$$BIN/$$n $$ARGS\" \\
-        && hero_proc service start \"$$n\"; } >/dev/null || { echo \"$$1: registering $$n failed\"; exit 1; }
+      { \"$$HP\" service add \"$$n\" --description \"$$1, from the builds view\" \\
+        && \"$$HP\" service add-job \"$$n\" \"$$n\" --exec \"$$BIN/$$n $$ARGS\" \\
+        && \"$$HP\" service start \"$$n\"; } >/dev/null || { echo \"$$1: registering $$n failed\"; exit 1; }
     fi
     DONE=\"$$DONE $$n\"
   done

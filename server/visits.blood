@@ -138,7 +138,7 @@ priv fn api_part(name: str, rest: Vec<str>, a: Asked, of: rpcbin.LocalSession, k
     }
     if !(std.sys.Fs.exists(path) ?? false) { return .Reply((if is_known(name) { Trouble.not_running(name, "api") } else { Trouble.no_service(name, "api") }).reply(a)) }
     let _ = learn(path, name) catch { rpcbin.Fault { text, .. } => {
-        return .Reply((Trouble { code: "definitions_unknown", http: 503, name: name.clone(), what: "api", again: true, reason: "the router cannot call '$name' yet: $text", hints: ["hero_proc service status $name"] }).reply(a))
+        return .Reply((Trouble { code: "definitions_unknown", http: 503, name: name.clone(), what: "api", again: true, reason: "the router cannot call '$name' yet: $text", hints: ["hproc service status $name"] }).reply(a))
     } }
     if rest.is_empty() { return .Reply(text_reply(200, "application/json", api_index("local", name, Interfaces.about(name) ?? About { title: "" }))) }
     if rest.len() == 1 && rest[0] == "health.json" { return .Reply(health_of(path, name)) }

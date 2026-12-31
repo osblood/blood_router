@@ -34,11 +34,11 @@ run: ## start, every step, stop
 
 start: ## put the server under hero_proc and wait until it answers
 	@mkdir -p $(dir $(FILE))
-	hero_proc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
-	hero_proc -q service add-job $(SERVICE) server --exec "exec env $(EXTRA) HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
-	hero_proc -q service start $(SERVICE)
+	hproc -q service add $(SERVICE) --description "test of blood_router: make -C integration_tests clean"
+	hproc -q service add-job $(SERVICE) server --exec "exec env $(EXTRA) HROUTER_PORT=$(PORT) $(BIN) --server $(SERVICE) $(FILE)" --restart on-failure --restart-delay 100
+	hproc -q service start $(SERVICE)
 	for i in $$(seq 100); do [ -S $(SOCKET) ] && break; sleep 0.05; done
-	[ -S $(SOCKET) ] || { hero_proc service logs $(SERVICE) -n 30; exit 1; }
+	[ -S $(SOCKET) ] || { hproc service logs $(SERVICE) -n 30; exit 1; }
 
 alone: ## one suite with servers of its own, so that several can run at the same time: make alone SUITE=network
 	@trap '$(MAKE) -s stop SERVICE=test_router_$(SUITE)' EXIT; $(MAKE) -s start SERVICE=test_router_$(SUITE) PORT=$(PORT_$(SUITE)) > ../target/start_$(SUITE).log; sleep 1; $(MAKE) -s $(SUITE) SERVICE=test_router_$(SUITE)
@@ -110,12 +110,12 @@ live: ## in the place of hero_router for some seconds: keys and other Heroes are
 	@./live.sh
 
 stop: ## stop it
-	@hero_proc -q service stop $(SERVICE)
+	@hproc -q service stop $(SERVICE)
 
 logs: ## what it printed
-	@hero_proc service logs $(SERVICE) -n 50
+	@hproc service logs $(SERVICE) -n 50
 
 clean: stop ## take it out of hero_proc, with its databases
-	hero_proc -q service remove $(SERVICE)
-	-for s in test_directory_nap test_router_mycelium test_router_mycelium_far $(SERVICE)_far; do hero_proc -q service remove $$s; done
+	hproc -q service remove $(SERVICE)
+	-for s in test_directory_nap test_router_mycelium test_router_mycelium_far $(SERVICE)_far; do hproc -q service remove $$s; done
 	rm -f $(HOME)/hero/var/test_hero_router_blood/*_integration*.sqlite*

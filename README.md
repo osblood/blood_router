@@ -8,8 +8,8 @@ take its place: since 30 December 2026 it is `hero_router` on the accounts build
 make run                 # build, install as ~/hero/bin/hrouter, start it through hero_proc
 hrouter --status
 hrouter services         # every service here, and whether its methods have the ids we give them
-hrouter call hero_proc system ping
-hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
+hrouter call hproc system ping
+hrouter call hrouter services service_probe '{"req":{"service":"hero_db"}}'
 ```
 
 In the place of `hero_router` on an account:

@@ -6,15 +6,15 @@ set -euo pipefail
 BIN=$1 SECS=${2:-5} S=test_hero_router_blood_pair
 HERE=$(cd "$(dirname "$0")" && pwd)
 as() { if [ "$1" = root ]; then shift; sudo -n env HOME=/root USER=root PATH=/root/hero/bin:/usr/bin:/bin "$@"; else shift; "$@"; fi; }
-stop() { for w in root me; do as $w hero_proc -q service stop $S || true; done; }
+stop() { for w in root me; do as $w hproc -q service stop $S || true; done; }
 trap stop EXIT
 cfg='{"config":{"mode":"embedded","peers":[],"extra_peers":[],"tcp_port":0,"reply_timeout_secs":600,"push_timeout_secs":60,"max_body_bytes":2097152,"discovery":true}}'
 for w in root me; do
   H=$HOME; [ $w = root ] && H=/root
   as $w mkdir -p "$H/hero/var/$S"
-  as $w hero_proc -q service add $S --description "test of blood_router: messages between two accounts"
-  as $w hero_proc -q service add-job $S server --exec "exec env HROUTER_PORT=19970 $BIN --server $S $H/hero/var/$S/pair.sqlite" --restart on-failure --restart-delay 1000
-  as $w hero_proc -q service restart $S 2>/dev/null || as $w hero_proc -q service start $S
+  as $w hproc -q service add $S --description "test of blood_router: messages between two accounts"
+  as $w hproc -q service add-job $S server --exec "exec env HROUTER_PORT=19970 $BIN --server $S $H/hero/var/$S/pair.sqlite" --restart on-failure --restart-delay 1000
+  as $w hproc -q service restart $S 2>/dev/null || as $w hproc -q service start $S
   for _ in $(seq 100); do as $w test -S "$H/hero/var/sockets/local/$S/rpc_bin.sock" && break; sleep 0.1; done
   as $w "$BIN" call $S mycelium config_set "$cfg" > /dev/null
 done

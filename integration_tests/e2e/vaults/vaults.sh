@@ -17,10 +17,10 @@ company() { ask blood_business crm company_set "{\"data\":{\"name\":\"$1\",\"typ
 companies() { ask blood_business crm company_list_full '{}' "$1"; }
 project() { ask blood_planner project project_set "{\"data\":{\"name\":\"$1\",\"purpose\":{},\"focus\":{},\"thresholds\":{},\"counters\":{}}}" "$2"; }
 projects() { ask blood_planner project project_list_full '{}' "$1"; }
-service() { hero_proc -q service add "$1"; hero_proc -q service add-job "$1" "$1" --exec "exec /opt/hero/bin/$2" --restart always; hero_proc -q service start "$1"; }
+service() { hproc -q service add "$1"; hproc -q service add-job "$1" "$1" --exec "exec /opt/hero/bin/$2" --restart always; hproc -q service start "$1"; }
 case $1 in
 start)
-  for _ in $(seq 100); do hero_proc system ping >/dev/null 2>&1 && break; sleep 0.1; done
+  for _ in $(seq 100); do hproc system ping >/dev/null 2>&1 && break; sleep 0.1; done
   mkdir -p "$HOME/hero/var/data"
   service router "hrouter --server hero_router $HOME/hero/var/data/router.sqlite"
   service foundry "hfoundry --server"
@@ -60,7 +60,7 @@ again)
   is "the vault with a place" "$(vault vault_create '{"req":{"name":"test_stays"}}')" '.result.vid > 0'
   V=$(vid_of test_stays)
   until_ 15 "a row in it" '.result | length > 0' company Stays "$V"
-  hero_proc -q service restart router
+  hproc -q service restart router
   until_ 30 "the same place" '.result.path == "_osis/business/test_stays"' vault vault_osis "{\"req\":{\"vid\":$V,\"category\":\"business\"}}"
   until_ 15 "and the row" '[.result[].name] == ["Stays"]' companies "$V" ;;
 remove)

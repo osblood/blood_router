@@ -15,9 +15,9 @@ net = hero_system_sal.container.network_create(req={name=network, internal=true,
     after old
     no retry
 
-common = ['hero_proc=' + bin + '/hero_proc', 'load=' + repo + '/target/load', 'measure.sh=' + repo + '/integration_tests/e2e/performance/measure.sh']
+common = ['hproc=' + bin + '/hproc', 'load=' + repo + '/target/load', 'measure.sh=' + repo + '/integration_tests/e2e/performance/measure.sh']
 
-r = blood_router_e2e_box(box=rust, image=image + ':' + tag, network=network, processors='4,12', programs=common + ['hero_router=' + bin + '/hero_router'])
+r = blood_router_e2e_box(box=rust, image=image + ':' + tag, network=network, processors='4,12', programs=common + ['hero_router=' + bin + '/../var/hero_router_rust/hero_router'])
     after net
 b = blood_router_e2e_box(box=blood, image=image + ':' + tag, network=network, processors='4,12', programs=common + ['hrouter=' + repo + '/target/hrouter'])
     after net

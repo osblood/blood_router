@@ -104,7 +104,7 @@ slow() { rm -f $TIMERS; }
 trap 'rm -f "$BIG"; slow' EXIT
 quick
 is "the other has not deleted it yet" "$(f drop_local "{\"hash\":\"$BACK\"}")" "'complete' in a.lower()"
-for s in "$OTHER" "$SERVICE"; do hero_proc -q service restart "$s" > /dev/null; done
+for s in "$OTHER" "$SERVICE"; do hproc -q service restart "$s" > /dev/null; done
 until_ "after a new start both are there" "f member_view_list '{\"pool\":\"$P\"}'" "len(a) == 2 and [m for m in a if m['quota_mbytes'] == 300]"
 until_ "a deleted drop is gone after its time" "f drop_local '{\"hash\":\"$BACK\"}'" "'absent' in str(a).lower()"
 until_ "here too" "d drop_local '{\"hash\":\"$BACK\"}'" "'absent' in str(a).lower()"

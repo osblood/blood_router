@@ -75,10 +75,10 @@ hrouter services
 hrouter services hero_db
 
 # Ping hero_proc over the binary RPC socket
-hrouter call hero_proc system ping
+hrouter call hproc system ping
 
 # Probe a service through hero_router
-hrouter call hero_router services service_probe '{"req":{"service":"hero_db"}}'
+hrouter call hrouter services service_probe '{"req":{"service":"hero_db"}}'
 ```
 
 Every `hrouter call` translates your JSON arguments into packed binary RPC frames using the target service's live OpenRPC contract and prints the decoded JSON response.

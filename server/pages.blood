@@ -71,18 +71,18 @@ priv fn hints_of(name: str, which: [str]) -> Vec<str> {
 }
 
 pub fn Trouble.no_service(name: str, what: str) -> Trouble {
-    Trouble { code: "unknown_service", http: 404, name: name.clone(), what: what.clone(), reason: "no service named '$name' is known here", hints: ["hero_proc service list", "lab install $name"] }
+    Trouble { code: "unknown_service", http: 404, name: name.clone(), what: what.clone(), reason: "no service named '$name' is known here", hints: ["hproc service list", "lab install $name"] }
 }
 pub fn Trouble.no_kind(name: str, what: str) -> Trouble {
-    Trouble { code: "surface_not_declared", http: 404, name: name.clone(), what: what.clone(), reason: "service '$name' declares no '$what' surface", hints: hints_of(name, ["hero_proc service status %"]) }
+    Trouble { code: "surface_not_declared", http: 404, name: name.clone(), what: what.clone(), reason: "service '$name' declares no '$what' surface", hints: hints_of(name, ["hproc service status %"]) }
 }
 pub fn Trouble.not_running(name: str, what: str) -> Trouble {
     Trouble { code: "socket_absent", http: 503, name: name.clone(), what: what.clone(), again: true, reason: "service is known but its '$what' socket is not present — not running",
-        hints: hints_of(name, ["hero_proc service start %", "hero_proc service status %", "lab install %"]) }
+        hints: hints_of(name, ["hproc service start %", "hproc service status %", "lab install %"]) }
 }
 pub fn Trouble.no_wake(name: str, what: str, why: str) -> Trouble {
     Trouble { code: "wake_failed", http: 503, name: name.clone(), what: what.clone(), again: true, reason: "service '$name' was asleep and did not wake: $why",
-        hints: ["the router starts it through hero_proc: see the Sleep view of the hero_router admin, or lazy.lazy_events for '$name'", "hero_proc service status $name"] }
+        hints: ["the router starts it through hero_proc: see the Sleep view of the hero_router admin, or lazy.lazy_events for '$name'", "hproc service status $name"] }
 }
 priv fn no_bundle(name: str) -> Trouble {
     Trouble { code: "no_bundle", http: 404, name: name.clone(), what: "ui", reason: "no UI bundle at var/www/$name",

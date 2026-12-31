@@ -13,11 +13,11 @@ mkdir -p -m 700 "$D"
 mkdir -p -m 700 "$D/drops"
 for p in "$HOME"/hero/var/drops/*.sqlite; do [ ! -e "$p" ] || "$HERE/scripts/snapshot.py" "$p" "$D/drops/$(basename "$p")"; done
 "$BIN" take_over "$D/$N.old.sqlite" "$D/$N.sqlite"
-hero_proc -q service add $S --description "a rehearsal of blood_router taking over: scripts/rehearse.sh"
-hero_proc -q service add-job $S server --exec "exec $BIN --server $S $D/$N.sqlite" --restart never
-trap 'hero_proc -q service stop $S' EXIT
-hero_proc -q service start $S
+hproc -q service add $S --description "a rehearsal of blood_router taking over: scripts/rehearse.sh"
+hproc -q service add-job $S server --exec "exec $BIN --server $S $D/$N.sqlite" --restart never
+trap 'hproc -q service stop $S' EXIT
+hproc -q service start $S
 for _ in $(seq 100); do "$BIN" call $S router router_info > /dev/null 2>&1 && ok=1 && break; sleep 0.1; done
-[ "${ok:-0}" = 1 ] || { hero_proc service logs $S -n 10; echo "it does not start with what is stored here"; exit 1; }
+[ "${ok:-0}" = 1 ] || { hproc service logs $S -n 10; echo "it does not start with what is stored here"; exit 1; }
 "$HERE/scripts/answers.py" "$BIN" compare "$D/$N.answers" $S || true
 "$BIN" call $S droppool pool_list "{}" | head -c 300; echo

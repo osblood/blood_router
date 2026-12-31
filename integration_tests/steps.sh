@@ -177,7 +177,7 @@ is "a folder must be there" "$(call remoting plan '{"dir":"/test_nope"}')" "a ==
 is "only a plain setting is read from elsewhere" "$(secret setting_get '{"key":"TEST_ONE"}')$(secret setting_get '{"key":"TEST_X_UPDATE"}')" "a.startswith('error -32001') and a.endswith('\"\"')"
 is "and it is gone" "$(secret secret_delete '{"sid":"TEST_ONE"}')$(secret secret_query '{"filter":{"key":"TEST_*"}}')" "a == 'true[]'"
 sleep 1
-is "the owner would hear of it, without the value" "$(timeout 15 hero_proc service logs "$SERVICE" | grep "not told" | tail -4)" "'The secret TEST_ONE was removed' in a and 'third' not in a"
+is "the owner would hear of it, without the value" "$(timeout 15 hproc service logs "$SERVICE" | grep "not told" | tail -4)" "'The secret TEST_ONE was removed' in a and 'third' not in a"
 is "nobody shares yet" "$(secret secret_share_status)$(secret secret_share_leave '{"confirm":true}')" "'\"on\":false' in a and a.endswith('true')"
 is "a person gets no secret through the door" "$(curl -sS -m 10 --unix-socket "$HOME/hero/var/sockets/local/$SERVICE/rpc.sock" "http://x/local/$SERVICE/api/secrets/rpc" -H 'X-Hero-Person: root' -d '{"id":1,"method":"secret_list_full"}')" "a['error']['code'] == -32054"
 # Which method fits a request, from what the services say themselves.
@@ -203,12 +203,12 @@ for f in hflow jsflow pyflow; do
 done
 # A service of this test alone, which only sleeps: the jobs of the service directory start and stop it.
 NAP=test_directory_nap
-hero_proc -q service add $NAP --description "test of blood_router: make -C integration_tests clean"
-hero_proc -q service add-job $NAP nap --exec "exec sleep 600"
+hproc -q service add $NAP --description "test of blood_router: make -C integration_tests clean"
+hproc -q service add-job $NAP nap --exec "exec sleep 600"
 dir() { call servicedir "$@"; }
 act() { local id; id=$(dir action_run "{\"request\":{\"names\":[\"$NAP\"],\"action\":\"$1\"}}"); dir job_wait "{\"req\":{\"job_id\":$id,\"timeout_ms\":20000}}"; }
 for a in start restart stop; do is "a job for $a" "$(act $a)" "(a['phase'], a['action'], a['exit_code'], a['error'], a['line_count']) == ('done', '$a', 0, '', 2)"; done
-is "it does not run" "\"$(hero_proc service status $NAP | grep -c running || true)\"" "a == '0'"
+is "it does not run" "\"$(hproc service status $NAP | grep -c running || true)\"" "a == '0'"
 is "a job that fails says why" "$(ID=$(dir action_run '{"request":{"names":["test_nope"],"action":"restart"}}'); dir job_wait "{\"req\":{\"job_id\":$ID,\"timeout_ms\":20000}}")" "a['phase'] == 'error' and a['error'] != ''"
 is "the jobs, the last one first" "$(dir job_list)" "[j['action'] for j in a[:4]] == ['restart', 'stop', 'restart', 'start']"
 is "what a job said" "$(dir job_lines "{\"cursor\":{\"job_id\":$(dir job_list | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[1]["job_id"]))'),\"since\":1}}")" "a == ['stop ok']"
@@ -328,8 +328,8 @@ is "a code opens them to one browser" "$(secret -H "Cookie: $COOKIE")" "str(a).e
 is "once" "$(tcp /api/secrets/unlock -d "{\"code\":\"$CODE\"}")$(secret)" "a.count(' 403') == 2"
 
 # A live stream: the lines of a job of hero_proc, over both doors.
-hero_proc -q job submit test_door_events --exec 'sleep 2; for i in 1 2 3; do echo "test line $i"; done' --timeout-ms 20000 >/dev/null
-JOB=$(hero_proc job list --format json | python3 -c 'import json,sys
+hproc -q job submit test_door_events --exec 'sleep 2; for i in 1 2 3; do echo "test line $i"; done' --timeout-ms 20000 >/dev/null
+JOB=$(hproc job list --format json | python3 -c 'import json,sys
 def all(x):
     if isinstance(x, dict): yield x; x = list(x.values())
     if isinstance(x, list):

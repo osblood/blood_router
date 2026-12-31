@@ -16,10 +16,10 @@ now() { date +%s%N; }
 until_ok() { local end=$(($(date +%s) + $1)); until [ "$(call hero_proc/api/system <<<"$PING" 2>/dev/null)" = '{"id":1,"jsonrpc":"2.0","result":true}' ]; do [ "$(date +%s)" -lt $end ] || { echo "the router does not forward" >&2; return 1; }; sleep 0.02; done; }
 case $1 in
 start)
-  for _ in $(seq 100); do hero_proc system ping >/dev/null 2>&1 && break; sleep 0.1; done
-  hero_proc -q service add router
-  hero_proc -q service add-job router router --exec "exec taskset -c 2,3,10,11 /opt/hero/bin/$2" --restart always
-  T=$(now); hero_proc -q service start router; until_ok 60; ms=$((($(now) - T) / 1000000))
+  for _ in $(seq 100); do hproc system ping >/dev/null 2>&1 && break; sleep 0.1; done
+  hproc -q service add router
+  hproc -q service add-job router router --exec "exec taskset -c 2,3,10,11 /opt/hero/bin/$2" --restart always
+  T=$(now); hproc -q service start router; until_ok 60; ms=$((($(now) - T) / 1000000))
   sleep 5; P=$(router); a=$(ticks "$P"); sleep 5
   echo "{\"start_ms\":$ms,\"idle_cpu_percent\":$(($(ticks "$P") - a)),\"idle_rss_mb\":$(mem "$P" VmRSS),\"idle_anon_mb\":$(mem "$P" RssAnon),\"threads\":$(awk '/^Threads/ {print $2}' "/proc/$P/status")}" | jq -c '.idle_cpu_percent /= 5' ;;
 run)

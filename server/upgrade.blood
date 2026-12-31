@@ -4,7 +4,7 @@ namespace router.router
 priv const FLOW: str = "upgrade_services"
 /// They come before all others, in this order.
 priv const BEFORE: [str; 2] = ["hero_lab", "hero_proc"]
-priv const OWN_NAMES: [str; 4] = ["hero_router", "hero_router_server", "hero_router_ui", "blood_router"]
+priv const OWN_NAMES: [str; 5] = ["hero_router", "hero_router_server", "hero_router_ui", "blood_router", "hrouter"]
 
 priv fn repo_of(name: str) -> str { let parts = name.split("/"); parts[parts.len() - 1].clone() }
 

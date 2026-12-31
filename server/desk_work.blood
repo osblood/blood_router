@@ -70,11 +70,11 @@ priv fn run_lab(id: str, name: str, tags: Vec<str>, command: str, about: str, se
     let spec = "{\"req\":{\"spec\":{\"name\":${std.json.encode(name)},\"interpreter\":\"bash\",\"script\":${std.json.encode("$PATHS$command\n")},\"timeout_ms\":${seconds * 1000},\"tags\":${std.json.encode(tags)},\"description\":${std.json.encode(about)}},\"inputs\":\"\",\"retry\":1}}"
     let sid = std.json.decode<str>(proc_ask("job_create", spec) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` could not be started: $text" } }) ?? ""
     if sid.is_empty() { fail Failed { why: "`$command` could not be started: hero_proc gave no number for the job" } }
-    say(id, "hero_proc job $sid: $command")
+    say(id, "hproc job $sid: $command")
     let shown: u64 = 0
     let until = router.now() + seconds + 10
     loop {
-        let info = std.json.decode<ProcInfo>(proc_of("job_info", sid) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` (hero_proc job $sid): $text" } }) ?? ProcInfo {}
+        let info = std.json.decode<ProcInfo>(proc_of("job_info", sid) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` (hproc job $sid): $text" } }) ?? ProcInfo {}
         let lines = [l.line.clone() for l in std.json.decode<Vec<ProcLine>>(proc_ask("job_logs", "{\"req\":{\"sid\":${std.json.encode(sid)},\"lines\":4000}}") catch { rpcbin.Fault { .. } => "[]" }) ?? []]
         while shown < lines.len() { say(id, lines[shown]); shown += 1 }
         let status = info.job.status
@@ -83,7 +83,7 @@ priv fn run_lab(id: str, name: str, tags: Vec<str>, command: str, about: str, se
         if ended == "did not finish" || (ended.is_empty() && Desk.told_to_stop(id)) { let _ = proc_of("job_stop", sid) ?? "false" }
         if !ended.is_empty() {
             let why = tail([no_colours(l) for l in lines], info.job.error)
-            fail Failed { why: "`$command` (hero_proc job $sid) $ended${if why.is_empty() { "" } else { ": $why" }}" }
+            fail Failed { why: "`$command` (hproc job $sid) $ended${if why.is_empty() { "" } else { ": $why" }}" }
         }
         pause(id)?
     }
