@@ -6,7 +6,7 @@ priv fn admin(what: str) needs { rpcbin.Caller } fails { rpcbin.Fault } {
     if !who.box && !who.admin { fail rpcbin.Fault { status: 1, code: -32001, text: "$what is for the machine itself or the router's admins" } }
 }
 
-pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub layer AimodelsApi.Live: AimodelsApi needs { Windows, rpcbin.Caller, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     fn ai_catalog_get(connection: str) -> AiCatalog fails { rpcbin.Fault } { catalog_of(connection)? }
     fn ai_catalog_refresh(connection: str) -> AiCatalog fails { rpcbin.Fault } { admin("ai_catalog_refresh")?; fetch_list(connection)? }
     fn ai_catalog_add(req: AiCatalogAddArgs) -> AiModel fails { rpcbin.Fault } { admin("ai_catalog_add")?; add_from_list(req)? }

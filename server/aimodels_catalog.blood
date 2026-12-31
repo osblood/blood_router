@@ -36,7 +36,7 @@ pub fn key_header(c: AiConnection) -> Option<(str, str, str)> needs { Windows, s
 }
 
 /// JSON from below the address of a connection. A list is often public, so no key is no failure.
-priv fn fetch_json(c: AiConnection, path: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn fetch_json(c: AiConnection, path: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let url = "${address_of(c)}/$path"
     let headers: Vec<(str, str)> = if c.protocol == AiConnectionType.Anthropic { [("anthropic-version", "2023-06-01")] } else { [] }
     let a = router.web(router.WebAsk { address: url.clone(), headers, key: key_header(c) catch { rpcbin.Fault { .. } => .None }, secs }) catch { router.NoWeb { why, late, .. } => fail broke(if late { "$url: timed out" } else { "$url: $why" }) }
@@ -153,7 +153,7 @@ pub fn must_reason(connection: str, model: str) -> bool needs { sql.Db } fails {
 }
 
 /// Fetches the list now. When that fails, the last good one stays and `error` says why.
-pub fn fetch_list(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn fetch_list(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(c) = named(store.all<AiConnection>()?, connection) else { fail missing("connection", connection) }
     let list = kept_list(connection)? ?? AiCatalog { connection: connection.clone() }
     if c.protocol == AiConnectionType.HeroVoice { fail store.refused("connection `${c.name}` speaks hero_voice, not a provider API") }
@@ -166,14 +166,14 @@ pub fn fetch_list(connection: str) -> AiCatalog needs { Windows, sql.Db, store.P
     marked(list)?
 }
 
-pub fn catalog_of(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn catalog_of(connection: str) -> AiCatalog needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if named(store.all<AiConnection>()?, connection) is .None { fail missing("connection", connection) }
     if kept_list(connection)? is .Some(c) && c.fetched_at is .Some(t) && t.secs > 0 { return marked(c)? }
     fetch_list(connection)?
 }
 
 /// A model of the list as a profile. When there is one already, that one.
-pub fn add_from_list(req: AiCatalogAddArgs) -> AiModel needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn add_from_list(req: AiCatalogAddArgs) -> AiModel needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let list = catalog_of(req.connection)?
     let found: Option<AiCatalogModel> = .None
     for m in list.models { if m.id == req.id { found = .Some(m.clone()) } }
@@ -216,7 +216,7 @@ pub fn sticky_of(route: str) -> str needs { sql.Db, std.sys.Clock } fails { rpcb
 }
 
 /// `upstream` answered on this route.
-pub fn learn(route: str, upstream: str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn learn(route: str, upstream: str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (model, pinned) = split_route(route)
     if upstream.is_empty() || !pinned.is_empty() { return () }
     let all = setup()?
@@ -236,7 +236,7 @@ pub fn learn(route: str, upstream: str) needs { Windows, sql.Db, store.Place, ro
 priv fn tag_in(all: Vec<AiEndpointTag>, upstream: str) -> str { for e in all { if e.name.lower() == upstream.lower() { return e.tag.clone() } }; "" }
 
 /// By what OpenRouter calls a provider. The list of a model is kept for a day, and a failed fetch is not tried again for an hour.
-priv fn tag_of(c: AiConnection, model: str, upstream: str) -> str needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn tag_of(c: AiConnection, model: str, upstream: str) -> str needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (key, now) = ("${c.name}/$model", router.now())
     let have: AiEndpoints = std.json.decode<AiEndpoints>(router.kept(ENDPOINTS, key)? ?? "") ?? AiEndpoints { fetched_at: 0, list: [] }
     let known = tag_in(have.list, upstream)

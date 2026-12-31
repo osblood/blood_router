@@ -179,7 +179,7 @@ pub fn planned(text: str) -> AiDefaultsPlan needs { sql.Db, store.Place } fails 
 }
 
 /// What stands at the address, as it is.
-priv fn published() -> str needs { std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn published() -> str needs { std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let a = router.web(router.WebAsk { address: DEFAULTS, follow: true }) catch { router.NoWeb { why, .. } => fail broke("$DEFAULTS: $why") }
     if a.status != 200 { fail broke("$DEFAULTS: HTTP ${a.status}") }
     a.text()
@@ -194,7 +194,7 @@ priv fn take_in_one(text: str, reset: bool) -> Changes needs { sql.Db, store.Pla
 }
 
 /// Fetches what is published and merges it. A secret that this Hero has already is never written over.
-pub fn sync_defaults(reset: bool) -> Changes needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { rpcbin.Fault } {
+pub fn sync_defaults(reset: bool) -> Changes needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let text = published()?
     let given = parse_given(text)?
     let out = take_in_one(text, reset)?
@@ -206,12 +206,12 @@ pub fn sync_defaults(reset: bool) -> Changes needs { sql.Db, store.Place, router
     out
 }
 
-pub fn planned_now() -> AiDefaultsPlan needs { sql.Db, store.Place, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } { planned(published()?)? }
+pub fn planned_now() -> AiDefaultsPlan needs { sql.Db, store.Place, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } { planned(published()?)? }
 
 priv const SYNC_EVERY: u64 = 3600000000000
 
 /// At the start and every hour.
-pub fn follow_defaults() needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn follow_defaults() needs { sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     scope {
         let until = std.tasks.scope_token()
         loop {

@@ -1,0 +1,70 @@
+/// A request of the web to a service of this Hero that speaks no HTTP: a call of its domain `http`, over `rpc_bin.sock`.
+namespace router
+
+/// The service and the path, of `unix://<sockets>/local/<service>/rpc_bin.sock/<path>`.
+pub fn binary_of(address: str) -> Option<(str, str)> {
+    let .Some(b) = behind(address) else { return .None }
+    if !b.0.ends_with("/rpc_bin.sock") { return .None }
+    let parts = b.0.split("/")
+    .Some((parts[parts.len() - 2].clone(), b.1.clone()))
+}
+
+priv fn asked(q: WebAsk, path: str) -> webrpc.http.Request {
+    let headers = [webrpc.header(h.0.lower(), h.1) for h in q.headers]
+    if q.key is .Some(k) { headers.push(webrpc.header(k.0.lower(), "${k.1}${k.2}")) }
+    if !q.body.is_empty() { headers.push(webrpc.header("content-type", q.body_kind)) }
+    let at = path.find("?") ?? path.len()
+    webrpc.http.Request {
+        method: if !q.verb.is_empty() { q.verb.clone() } else if q.body.is_empty() { "GET" } else { "POST" },
+        path: path[0..at].clone(), query: if at < path.len() { .Some(path[at + 1..path.len()].clone()) } else { .None },
+        headers, body: rpcbin.Bin { bytes: [] },
+    }
+}
+
+/// The whole answer. As this Hero itself, like everything that comes over a socket of a service.
+priv fn web_call_once(q: WebAsk, name: str, path: str, again: bool) -> WebAnswer needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock } fails { rpcbin.Fault } {
+    let socket = behind(q.address) ?? ("", "")
+    let peer = rpcbin.Peer { r#service: name.clone(), path: socket.0.clone(), session: session_of(rpcbin.LocalSession { r#service: name.clone() }, again)? }
+    provide { webrpc.http.HttpApi.Remote(peer) } {
+        let ask = asked(q, path)
+        let from: u64 = 0
+        if q.body.len() < webrpc.http.PART { ask.body.bytes = q.body.clone() } else {
+            while from < q.body.len() {
+                let to = std.num.min(from + webrpc.http.PART, q.body.len())
+                ask.upload = .Some(webrpc.http.HttpApi.http_upload(webrpc.http.UploadPart { upload: ask.upload.clone(), data: rpcbin.Bin { bytes: q.body[from..to].to_vec() } })?)
+                from = to
+            }
+        }
+        let r = webrpc.http.HttpApi.http_request(ask)?
+        let body = r.body.bytes.clone()
+        if r.more is .Some(more) {
+            while true {
+                let part = webrpc.http.HttpApi.http_read(webrpc.http.BodyRead { more: more.clone(), offset: body.len() })?
+                body.append_move(part.data.bytes.clone())
+                if part.last { break }
+                if part.data.bytes.is_empty() || body.len() > WEB_MOST { fail rpcbin.Fault { status: 1, code: -32603, text: "the answer did not come whole" } }
+            }
+        }
+        let lines = ["${h.name}: ${h.value}\r\n" for h in r.headers]
+        WebAnswer { status: r.status.to_u64(), head: "HTTP/1.1 ${r.status}\r\n${std.text.join(lines, "")}\r\n", body }
+    }
+}
+
+pub fn web_call(q: WebAsk) -> WebAnswer needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { NoWeb } {
+    let (name, path) = binary_of(q.address) ?? ("", "")
+    try { with_timeout(std.time.millis(q.secs.to_i64() * 1000)) {
+        // A session that is over is made again: nothing was done yet.
+        try { web_call_once(q, name, path, false)? } catch { rpcbin.Fault { status, code, text, data } => if code == -32053 { web_call_once(q, name, path, true)? } else { fail rpcbin.Fault { status, code, text, data } } }
+    } } catch {
+        std.tasks.Timeout => fail NoWeb { why: "timed out", connected: true, late: true },
+        rpcbin.Fault { text, status, .. } => fail NoWeb { why: text, connected: status != 8 },
+    }
+}
+
+test "a request as a call" {
+    assert binary_of("unix:///x/local/blood_embedder/rpc_bin.sock/v1/models") == .Some(("blood_embedder", "/v1/models"))
+    assert binary_of("unix:///x/local/a/rest.sock/v1") is .None && binary_of("https://a/rpc_bin.sock/v1") is .None
+    let r = asked(WebAsk { address: "", key: .Some(("Authorization", "Bearer ", "test-key")), body: [1u8] }, "/v1/x?a=1")
+    assert r.method == "POST" && r.path == "/v1/x" && r.query == .Some("a=1")
+    assert [h.name.clone() for h in r.headers] == ["authorization", "content-type"] && r.headers[0].value == "Bearer test-key"
+}

@@ -222,7 +222,7 @@ priv fn is_off(to: Listener) -> bool needs { Windows } { !to.race.is_empty() && 
 
 /// Sends it once. The pieces go to who follows the call.
 priv fn send_once(c: AiConnection, b: Pairs, key: Option<(str, str, str)>, to: Listener, until: i64, mut r: Reply) -> bool
-    needs { Windows, rpcbin.Live, router.Box, std.sys.Process, std.sys.Clock } fails { Trouble }
+    needs { Windows, rpcbin.Live, router.Box, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { Trouble }
 {
     let start = std.sys.Clock.wall().ns
     let anthropic = c.protocol == AiConnectionType.Anthropic
@@ -292,7 +292,7 @@ priv const LEFT_OUT: str = "ai_left_out"
 
 /// The whole of it: sends, heals, changes keys and tries again. `secs` is for all of it together.
 pub fn ask_model(c: AiConnection, model: str, asked: Pairs, max_tokens: u32, secs: u64, to: Listener) -> Reply
-    needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble }
+    needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { Trouble }
 {
     let start = std.sys.Clock.wall().ns
     let until = start + secs.to_i64() * 1000000000

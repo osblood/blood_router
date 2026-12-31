@@ -14,7 +14,7 @@ pub fn id_or_new(id: str, kind: AiModelType) -> str needs { Windows, std.sys.Clo
 
 /// `pin`: only a route on this very model may answer, since vectors of two models do not compare.
 priv fn begin(kind: AiModelType, name: str, id: str, caller: str, pin: str) -> Trip
-    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     if name.is_empty() { fail store.refused("name is empty: give a role or a model profile") }
     check_call_id(id)?
@@ -62,15 +62,20 @@ priv fn nobody(mut t: Trip) -> rpcbin.Fault needs { sql.Db } {
 }
 
 /// Asks a provider; anything but a good answer is why not.
-priv fn ask_kind(p: Path, verb: str, path: str, body: Vec<u8>, kind: str, secs: u64) -> router.WebAnswer needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn ask_kind(p: Path, verb: str, path: str, body: Vec<u8>, kind: str, secs: u64) -> router.WebAnswer needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let key = key_header(p.to) catch { rpcbin.Fault { .. } => fail NoGo { why: "not available on this Hero: connection `${p.to.name}` has no key (${p.to.key_name} is not set)" } }
     let address = "${address_of(p.to)}$path"
+    if router.binary_of(address) is .Some(_) {
+        let a = router.web_call(router.WebAsk { address: address.clone(), verb: verb.clone(), key, body: body.clone(), body_kind: kind.clone(), secs }) catch { router.NoWeb { why, .. } => fail NoGo { why: "$address: $why" } }
+        if a.status < 200 || a.status >= 300 { fail NoGo { why: trouble_of(p.to.name, a.status, a.head, a.text()).text } }
+        return a
+    }
     let a = router.web(router.WebAsk { address: address.clone(), verb: verb.clone(), key, body: body.clone(), body_kind: kind.clone(), secs }) catch { router.NoWeb { why, late, .. } => fail NoGo { why: "$address: ${if late { "timed out" } else { why }}" } }
     if a.status < 200 || a.status >= 300 { fail NoGo { why: trouble_of(p.to.name, a.status, a.head, a.text()).text } }
     a
 }
 
-priv fn ask_json(p: Path, path: str, body: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn ask_json(p: Path, path: str, body: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     json_of(p, ask_kind(p, "", path, std.bytes.of_str(body), "application/json", secs)?.text())?
 }
 
@@ -91,7 +96,7 @@ priv fn unpack(what: str, text: str) -> Vec<u8> fails { rpcbin.Fault } {
 
 // Vectors and order.
 
-pub fn embed(r: AiEmbedArgs, caller: str) -> AiEmbedResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn embed(r: AiEmbedArgs, caller: str) -> AiEmbedResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.texts.is_empty() { fail store.refused("texts is empty") }
     let t = begin(.Embedding, r.name, id_or_new(r.call_id, .Embedding), caller, r.model.trim())?
     for p in t.paths.clone() {
@@ -110,7 +115,7 @@ pub fn embed(r: AiEmbedArgs, caller: str) -> AiEmbedResult needs { Windows, sql.
 }
 
 /// The vectors in the order of the texts, and the tokens that were read.
-priv fn embed_once(p: Path, texts: Vec<str>, dims: u32) -> (Vec<AiVector>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn embed_once(p: Path, texts: Vec<str>, dims: u32) -> (Vec<AiVector>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let v = ask_json(p, "/embeddings", "{\"model\":${q(p.model.model)},\"input\":${std.json.encode(texts)}${if dims > 0 { ",\"dimensions\":$dims" } else { "" }}}", 120)?
     if !router.sub(v, "data").is_array() { fail NoGo { why: "unexpected response from ${p.to.name}: no `data` array in response" } }
     let all: Vec<(u64, AiVector)> = []
@@ -123,7 +128,7 @@ priv fn embed_once(p: Path, texts: Vec<str>, dims: u32) -> (Vec<AiVector>, u64) 
     ([x.1.clone() for x in all], count(router.sub(v, "usage"), "prompt_tokens") ?? 0)
 }
 
-pub fn rerank(r: AiRerankArgs, caller: str) -> AiRerankResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn rerank(r: AiRerankArgs, caller: str) -> AiRerankResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.query.trim().is_empty() { fail store.refused("query is empty") }
     if r.documents.is_empty() { fail store.refused("documents is empty") }
     let t = begin(.Rerank, r.name, id_or_new(r.call_id, .Rerank), caller, "")?
@@ -139,7 +144,7 @@ pub fn rerank(r: AiRerankArgs, caller: str) -> AiRerankResult needs { Windows, s
     fail nobody(mut t)
 }
 
-priv fn rerank_once(p: Path, body: str) -> (Vec<AiRerankItem>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn rerank_once(p: Path, body: str) -> (Vec<AiRerankItem>, u64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let v = ask_json(p, "/rerank", body, 120)?
     if !router.sub(v, "results").is_array() { fail NoGo { why: "unexpected response from ${p.to.name}: no `results` array in response" } }
     let out: Vec<AiRerankItem> = []
@@ -157,14 +162,14 @@ priv fn rerank_once(p: Path, body: str) -> (Vec<AiRerankItem>, u64) needs { Wind
 
 priv struct Said { priv text: str, priv language: str = "", priv secs: f64 = 0.0 }
 
-pub fn transcribe(r: AiTranscribeArgs, caller: str) -> AiTranscribeResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn transcribe(r: AiTranscribeArgs, caller: str) -> AiTranscribeResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let audio = unpack("audio", r.audio)?
     if audio.is_empty() { fail store.refused("audio is empty") }
     write_down(r.name, id_or_new(r.call_id, .Stt), caller, audio, r.filename.trim(), r.language.trim(), r.prompt.trim())?
 }
 
 priv fn write_down(name: str, id: str, caller: str, audio: Vec<u8>, file: str, language: str, prompt: str) -> AiTranscribeResult
-    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+    needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let t = begin(.Stt, name, id, caller, "")?
     let named_as = if file.is_empty() { "audio.wav" } else { file.clone() }
@@ -195,7 +200,7 @@ priv fn form(fields: Vec<(str, str)>, file: str, data: Vec<u8>, edge: str) -> Ve
     b.view_of().to_vec()
 }
 
-priv fn hear(p: Path, audio: Vec<u8>, file: str, language: str, prompt: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn hear(p: Path, audio: Vec<u8>, file: str, language: str, prompt: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let fields: Vec<(str, str)> = [("model", p.model.model.clone()), ("response_format", "json")]
     if !language.is_empty() { fields.push(("language", language.clone())) }
     if !prompt.is_empty() { fields.push(("prompt", prompt.clone())) }
@@ -206,7 +211,7 @@ priv fn hear(p: Path, audio: Vec<u8>, file: str, language: str, prompt: str) -> 
 }
 
 /// hero_voice on this Hero, or where the connection says.
-priv fn ask_voice(p: Path, method: str, args: str) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn ask_voice(p: Path, method: str, args: str) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let here = Path { to: AiConnection { endpoint: if p.to.endpoint.trim().is_empty() { "unix://${router.Box.sockets()}/local/hero_voice/rpc.sock" } else { p.to.endpoint.clone() }, ..p.to.clone() }, ..p.clone() }
     let a = ask_kind(here, "", "/api/voice/rpc", std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{\"args\":$args}}"), "application/json", 600) catch { NoGo { why } => fail NoGo { why: "hero_voice $method: $why" } }
     let v = std.json.Value.parse(a.text()) catch { _ => fail NoGo { why: "hero_voice $method: not JSON" } }
@@ -215,12 +220,12 @@ priv fn ask_voice(p: Path, method: str, args: str) -> std.json.Value needs { Win
     router.sub(v, "result")
 }
 
-priv fn hear_here(p: Path, audio: Vec<u8>, file: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn hear_here(p: Path, audio: Vec<u8>, file: str) -> Said needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let v = ask_voice(p, "transcribe_verbose", "{\"audio_base64\":\"${router.base64(audio)}\",\"filename\":${q(file)},\"session_id\":\"\"}")?
     Said { text: router.raw_text(v, "text"), language: router.raw_text(v, "language") }
 }
 
-priv fn voice_of(p: Path, r: AiSpeakArgs, format: str) -> Vec<u8> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn voice_of(p: Path, r: AiSpeakArgs, format: str) -> Vec<u8> needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let (voice, speed) = (r.voice.trim().clone(), if r.speed > 0.0 { r.speed } else { 1.0 })
     if p.to.protocol == AiConnectionType.HeroVoice {
         let model = if p.model.model.trim() == "default" { "" } else { p.model.model.trim().clone() }
@@ -234,7 +239,7 @@ priv fn voice_of(p: Path, r: AiSpeakArgs, format: str) -> Vec<u8> needs { Window
 }
 
 /// The call, the sound, its form and the model.
-priv fn sound(r: AiSpeakArgs, id: str, caller: str) -> (AiCallRecord, Vec<u8>, str, str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn sound(r: AiSpeakArgs, id: str, caller: str) -> (AiCallRecord, Vec<u8>, str, str) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.text.trim().is_empty() { fail store.refused("text is empty") }
     let format = if r.format.trim().is_empty() { "wav" } else { r.format.trim().lower() }
     if !one_of(format, ["wav", "mp3", "flac", "opus", "aac", "pcm"]) { fail store.refused("format `${r.format}` is not wav, mp3, flac, opus, aac or pcm") }
@@ -250,7 +255,7 @@ priv fn sound(r: AiSpeakArgs, id: str, caller: str) -> (AiCallRecord, Vec<u8>, s
     fail nobody(mut t)
 }
 
-pub fn speak(r: AiSpeakArgs, caller: str) -> AiSpeakResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn speak(r: AiSpeakArgs, caller: str) -> AiSpeakResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (call, audio, format, model_id) = sound(r, id_or_new(r.call_id, .Tts), caller)?
     AiSpeakResult { call, model_id, format, audio: router.base64(audio) }
 }
@@ -263,7 +268,7 @@ pub fn speak_later(r: AiSpeakArgs, caller: str) -> str needs { Windows, std.sys.
     id
 }
 
-priv fn speak_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn speak_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } {
     let (id, topic) = (q(e.call_id), call_topic(e.call_id))
     try {
         let (call, audio, format, model) = sound(std.json.decode<AiSpeakArgs>(e.asked) ?? AiSpeakArgs {}, e.call_id, e.caller)?
@@ -314,7 +319,7 @@ pub fn listen_push(r: AiListenPushArgs) needs { Windows, std.sys.Clock } fails {
 }
 
 /// What was said until now. When it fails, the next one may do better.
-priv fn partial_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn partial_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } {
     let .Some(t) = Windows.talk(e.call_id) else { return }
     let id = if e.call_id.len() + 8 <= 64 { "${e.call_id}-p${e.asked}" } else { new_call_id("stt") }
     try {
@@ -324,7 +329,7 @@ priv fn partial_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Pl
     Windows.free_talk(e.call_id)
 }
 
-pub fn listen_close(id: str) -> AiTranscribeResult needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn listen_close(id: str) -> AiTranscribeResult needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(t) = Windows.end_talk(id) else { fail missing("live transcription", id) }
     if t.pcm.is_empty() { fail store.refused("no audio was pushed") }
     let a = write_down(t.name, id, t.caller, wav(t.pcm[0..t.pcm.len()], t.rate), "live.wav", t.language, "") catch { rpcbin.Fault { status, code, text, data } => {
@@ -348,7 +353,7 @@ priv fn picture(url: str) -> AiMedia {
 }
 
 /// Ideogram has a form of its own, and gives addresses that are gone soon: the pictures are fetched.
-priv fn draw_ideogram(p: Path, prompt: str, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn draw_ideogram(p: Path, prompt: str, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let edge = "hero-${router.mark("${std.sys.Clock.wall().ns}")}"
     let v = json_of(p, ask_kind(p, "", "/generate", form([("text_prompt", prompt.clone()), ("rendering_speed", "DEFAULT")], "", [], edge), "multipart/form-data; boundary=$edge", secs)?.text())?
     let out: Vec<AiMedia> = []
@@ -363,7 +368,7 @@ priv fn draw_ideogram(p: Path, prompt: str, secs: u64) -> (Vec<AiMedia>, str) ne
     (out, "")
 }
 
-priv fn draw(p: Path, r: AiImageArgs, refs: Vec<str>, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn draw(p: Path, r: AiImageArgs, refs: Vec<str>, secs: u64) -> (Vec<AiMedia>, str) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     if address_of(p.to).contains("ideogram") { return draw_ideogram(p, r.prompt, secs)? }
     let content = if refs.is_empty() { q(r.prompt) } else { "[{\"type\":\"text\",\"text\":${q(r.prompt)}},${std.text.join(["{\"type\":\"image_url\",\"image_url\":{\"url\":${q(u)}}}" for u in refs], ",")}]" }
     let how: Vec<str> = []
@@ -382,7 +387,7 @@ priv fn draw(p: Path, r: AiImageArgs, refs: Vec<str>, secs: u64) -> (Vec<AiMedia
     (out, text)
 }
 
-pub fn image(r: AiImageArgs, id: str, caller: str) -> AiImageResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn image(r: AiImageArgs, id: str, caller: str) -> AiImageResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.prompt.trim().is_empty() { fail store.refused("prompt is empty") }
     let shape = r.aspect_ratio.trim()
     if !shape.is_empty() && !(for s in SHAPES { if s == shape { break true } } else { false }) { fail store.refused("aspect_ratio `$shape` is not one the router knows") }
@@ -418,7 +423,7 @@ pub fn image_later(r: AiImageArgs, caller: str) -> str needs { Windows, std.sys.
     id
 }
 
-priv fn image_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn image_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } {
     let said = try { "\"result\":${std.json.encode(image(std.json.decode<AiImageArgs>(e.asked) ?? AiImageArgs {}, e.call_id, e.caller)?)}" } catch { rpcbin.Fault { text, .. } => "\"error\":${q(text)}" }
     rpcbin.Live.finish(call_topic(e.call_id), "image.done", "{\"call_id\":${q(e.call_id)},$said}")
 }
@@ -431,7 +436,7 @@ priv const FILM_MOST: i64 = 10800
 priv fn film_state(word: str) -> AiVideoStatus { if word.is_empty() { .Queued } else { std.json.decode<AiVideoStatus>(q(word)) ?? .InProgress } }
 priv fn is_over(s: AiVideoStatus) -> bool { match s { .Completed | .Failed | .Cancelled | .Expired => true, _ => false } }
 
-pub fn video_start(r: AiVideoArgs, caller: str) -> str needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn video_start(r: AiVideoArgs, caller: str) -> str needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.prompt.trim().is_empty() { fail store.refused("prompt is empty") }
     let id = id_or_new(r.call_id, .Video)
     let t = begin(.Video, r.name, id, caller, "")?
@@ -463,7 +468,7 @@ pub fn video_start(r: AiVideoArgs, caller: str) -> str needs { Windows, sql.Db, 
 priv fn film_path(f: Film) -> Path { Path { key: "", model: AiModel { name: f.job.call.model.clone(), kind: .Video, model: f.job.model_id.clone(), connection: f.at.name.clone() }, pinned: "", to: f.at.clone() } }
 
 /// Asks for all that are not over, again and again.
-pub fn watch_films() needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn watch_films() needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     scope {
         let until = std.tasks.scope_token()
         while !until.wait_timeout(FILM_EVERY) {
@@ -472,7 +477,7 @@ pub fn watch_films() needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router
     }
 }
 
-priv fn look_at_film(id: str, film: Film) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn look_at_film(id: str, film: Film) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let f = film.clone()
     let p = film_path(f)
     let late = router.now() - f.started >= FILM_MOST
@@ -505,7 +510,7 @@ priv fn json_loose(text: str) -> std.json.Value fails { NoGo } { std.json.Value.
 
 pub fn video_job(id: str) -> AiVideoJob needs { Windows } fails { rpcbin.Fault } { let .Some(f) = Windows.film(id) else { fail missing("video job", id) }; f.job.clone() }
 
-pub fn video_file(id: str) -> AiMedia needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn video_file(id: str) -> AiMedia needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(f) = Windows.film(id) else { fail missing("video job", id) }
     if f.job.status != AiVideoStatus.Completed { fail store.refused("video `$id` is ${word_of(f.job.status)}, not completed") }
     let a = ask_kind(film_path(f), "GET", "/videos/${f.job.upstream_id}/content", [], "", 600) catch { NoGo { why } => fail broke(why) }
@@ -515,7 +520,7 @@ pub fn video_file(id: str) -> AiMedia needs { Windows, sql.Db, router.Sealer, ro
 
 // Realtime: the browser talks to the provider itself. We only get it a secret for one session, and open the line.
 
-pub fn realtime_start(r: AiRealtimeArgs, caller: str) -> AiRealtimeSession needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn realtime_start(r: AiRealtimeArgs, caller: str) -> AiRealtimeSession needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if !r.session.trim().is_empty() && !is_object(r.session) { fail store.refused("session must be a JSON object") }
     let id = id_or_new(r.call_id, .Realtime)
     let t = begin(.Realtime, r.name, id, caller, "")?
@@ -542,7 +547,7 @@ pub fn realtime_start(r: AiRealtimeArgs, caller: str) -> AiRealtimeSession needs
     fail nobody(mut t)
 }
 
-pub fn realtime_open(r: AiRealtimeConnectArgs) -> str needs { Windows, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn realtime_open(r: AiRealtimeConnectArgs) -> str needs { Windows, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     if r.sdp.trim().is_empty() { fail store.refused("sdp is empty") }
     let .Some(l) = Windows.take_line(r.call_id) else { fail missing("realtime session", r.call_id) }
     if l.ends > 0 && l.ends <= router.now() { fail store.refused("realtime session `${r.call_id}` expired; start a new one") }
@@ -557,7 +562,7 @@ pub fn realtime_open(r: AiRealtimeConnectArgs) -> str needs { Windows, std.sys.P
 
 pub const HANDS: u64 = 24
 
-pub fn work() needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn work() needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {

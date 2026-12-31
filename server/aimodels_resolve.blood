@@ -164,7 +164,7 @@ pub fn lives(model: str) -> Vec<AiModelLive> needs { Windows, sql.Db, store.Plac
 }
 
 /// What a caller measured itself, on a route that is in the setup.
-pub fn reported(r: AiCallReportArgs) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn reported(r: AiCallReportArgs) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (model, pinned) = split_route(r.route)
     let .Some(m) = named(store.all<AiModel>()?, model) else { fail missing("model", model) }
     if !providers_of(m).contains(pinned) { fail store.refused("model `$model` has no route `${r.route}`") }

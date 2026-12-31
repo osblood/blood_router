@@ -27,7 +27,7 @@ priv fn filler(tokens: u32) -> (str, u32) {
 }
 
 /// One call of the test, by the kind of the model.
-priv fn shoot(p: Path, headroom: bool, text: str, most: u32) -> Shot needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn shoot(p: Path, headroom: bool, text: str, most: u32) -> Shot needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let start = std.sys.Clock.wall().ns
     match p.model.kind {
         .Completion => {
@@ -67,7 +67,7 @@ priv fn wants_more(p: Path, why: str) -> (bool, bool) {
 
 priv fn note_shot(mut b: AiModelBenchmark, s: Shot) { b.cost_usd += s.cost; if b.upstream.is_empty() { b.upstream = s.upstream.clone() } }
 
-priv fn shoot_all(route: Path, mut b: AiModelBenchmark, prompt: u32, output: u32) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn shoot_all(route: Path, mut b: AiModelBenchmark, prompt: u32, output: u32) needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let (p, room) = (route.clone(), false)
     let chat = p.model.kind == AiModelType.Completion
     let warm: std.Result<Shot, str> = try { .Ok(shoot(p, room, ping(chat), 4)?) } catch { NoGo { why } => .Err(why) }
@@ -123,7 +123,7 @@ priv fn or_else(n: u32, other: u32, most: u32) -> u32 { std.num.min(if n > 0 { n
 
 /// Measures one route and keeps the result. That it failed is a result too.
 priv fn test_route(m: AiModel, pinned: str, req: AiModelTestArgs, all: AiConfig) -> AiModelBenchmark
-    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     if named(all.connections, m.connection) is .None { fail missing("connection", m.connection) }
     let start = std.sys.Clock.wall().ns
@@ -142,7 +142,7 @@ priv fn test_route(m: AiModel, pinned: str, req: AiModelTestArgs, all: AiConfig)
 }
 
 pub fn test_model(req: AiModelTestArgs) -> Vec<AiModelBenchmark>
-    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault }
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let all = setup()?
     let .Some(m) = named(all.models, req.model) else { fail missing("model", req.model) }
@@ -152,7 +152,7 @@ pub fn test_model(req: AiModelTestArgs) -> Vec<AiModelBenchmark>
 }
 
 /// Measures the routes of a name of which nothing fresh is known.
-pub fn test_unknown(req: AiResolveArgs) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn test_unknown(req: AiResolveArgs) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let all = setup()?
     let r = resolve(req)?
     for c in r.candidates {

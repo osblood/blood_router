@@ -29,7 +29,7 @@ priv fn answer_in(body: str, id: u64) -> std.json.Value fails { NoGo } {
 priv fn mcp_of(c: AiConnection) -> str { let e = c.endpoint.trim().clone(); while e.ends_with("/") { e = e[0..e.len() - 1].clone() }; "$e/mcp" }
 
 /// One message to an MCP server. Gives the answer and the session it opened. `id` 0: nothing is awaited.
-priv fn say_mcp(p: Path, key: Option<(str, str, str)>, session: str, id: u64, method: str, params: str, until: i64) -> (std.json.Value, str) needs { std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn say_mcp(p: Path, key: Option<(str, str, str)>, session: str, id: u64, method: str, params: str, until: i64) -> (std.json.Value, str) needs { std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let left = (until - std.sys.Clock.wall().ns) / 1000000000
     if left <= 0 { fail NoGo { why: "late" } }
     let headers: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
@@ -50,7 +50,7 @@ priv fn say_mcp(p: Path, key: Option<(str, str, str)>, session: str, id: u64, me
 }
 
 /// Calls one tool, with a session of its own. The key is never in an error.
-priv fn use_tool(p: Path, tool: str, args: str, secs: u64) -> Blocks needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NoGo } {
+priv fn use_tool(p: Path, tool: str, args: str, secs: u64) -> Blocks needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
     let key = key_header(p.to) catch { rpcbin.Fault { .. } => fail NoGo { why: "not available on this Hero: connection `${p.to.name}` has no key (${p.to.key_name} is not set)" } }
     if !p.to.endpoint.trim().starts_with("http://") && !p.to.endpoint.trim().starts_with("https://") { fail NoGo { why: "connection `${p.to.name}` has no http(s) endpoint to reach MCP on" } }
     let until = std.sys.Clock.wall().ns + secs.to_i64() * 1000000000
@@ -76,7 +76,7 @@ priv fn use_tool(p: Path, tool: str, args: str, secs: u64) -> Blocks needs { Win
 }
 
 /// Closes a session of MCP; nobody waits for it.
-priv fn bye_errand(e: Errand) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn bye_errand(e: Errand) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } {
     let to: Vec<AiConnection> = std.json.decode<Vec<AiConnection>>("[${e.asked}]") ?? []
     if to.is_empty() { return }
     let key = key_header(to[0]) catch { rpcbin.Fault { .. } => return }
@@ -117,7 +117,7 @@ priv fn page_in(blocks: Vec<str>, asked: str) -> Option<(str, str, str)> {
 
 priv fn role_or_web(name: str) -> str { if name.trim().is_empty() { "web" } else { name.trim().clone() } }
 
-pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let query = r.query.trim().clone()
     if query.is_empty() { fail store.refused("query is empty") }
     let most = if r.limit == 0 { 10 } else { std.num.min(r.limit.to_u64(), 50) }
@@ -138,7 +138,7 @@ pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { 
     fail nobody(mut t)
 }
 
-pub fn fetch_page(r: AiWebFetchArgs, caller: str) -> AiWebFetchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn fetch_page(r: AiWebFetchArgs, caller: str) -> AiWebFetchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let url = r.url.trim().clone()
     if !is_public(url) { fail store.refused("url must be an http(s) address of a public host") }
     let most = if r.max_chars == 0 { 100000 } else { std.num.min(r.max_chars.to_u64(), 1000000) }

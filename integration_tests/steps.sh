@@ -419,6 +419,20 @@ is "no vectors, sound or picture either" "$(ai ai_embed '{"req":{"name":"test_li
 is "a test measures and is kept" "$(ai ai_model_test '{"req":{"model":"test_live","samples":1,"prompt_tokens":200,"output_tokens":100}}')$(ai ai_benchmark_list '{"model":"test_live"}')" "json.loads(a.split('][')[0] + ']')[0]['ok'] and json.loads(a.split('][')[0] + ']')[0]['latency_ms'] > 0 and a.count('tested_at') == 2"
 is "they all go again" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(for m in $M1 $M2 $M3; do ai ai_model_delete "{\"sid\":\"$m\"}"; done) $(for c in $C $D; do ai ai_connection_delete "{\"sid\":\"$c\"}"; done)" "a.split() == ['true'] * 6"
 
+# A service without HTTP, called over its rpc_bin.sock. The first start of blood_embedder downloads models, so it is not started here.
+if [ -S "$HOME/hero/var/sockets/local/blood_embedder/rpc_bin.sock" ]; then
+    C=$(row ai_connection_set '{"name":"test_binary","endpoint":"service:blood_embedder/rpc_bin","protocol":"openai"}')
+    M1=$(row ai_model_set '{"name":"test_vectors","kind":"embedding","model":"bekko-a8m","connection":"test_binary"}')
+    M2=$(row ai_model_set '{"name":"test_order","kind":"rerank","model":"gte-multilingual-reranker-base","connection":"test_binary"}')
+    M3=$(row ai_model_set '{"name":"test_no_vectors","kind":"embedding","model":"no-such-model","connection":"test_binary"}')
+    is "vectors of a service without HTTP" "$(ai ai_embed '{"req":{"name":"test_vectors","texts":["a small boat","an invoice"]}}')" "[len(v['values']) for v in a['vectors']] == [384, 384]"
+    is "and the order of passages" "$(ai ai_rerank '{"req":{"name":"test_order","query":"How do I pay?","documents":["We open at nine.","By card or cash."]}}')" "a['results'][0]['index'] == 1"
+    is "an answer of more than one part" "$(ai ai_embed "$(python3 -c 'import json; print(json.dumps({"req": {"name": "test_vectors", "texts": ["blood"] * 256}}))')")" "len(a['vectors']) == 256"
+    is "a question of more than one part" "$(python3 -c 'import json; print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ai_embed", "params": {"req": {"name": "test_vectors", "texts": ["blood " * 70000] * 3}}}))' | curl -s -m 60 --unix-socket "$DOOR" -H 'content-type: application/json' --data-binary @- "http://localhost/api/aimodels/rpc")" "len(a['result']['vectors']) == 3"
+    is "its refusal is told" "$(ai ai_embed '{"req":{"name":"test_no_vectors","texts":["a"]}}')" "'is not served here' in a"
+    is "these go again" "$(for m in $M1 $M2 $M3; do ai ai_model_delete "{\"sid\":\"$m\"}"; done) $(ai ai_connection_delete "{\"sid\":\"$C\"}")" "a.split() == ['true'] * 4"
+fi
+
 # The network drive: a user of this test, no file of anybody.
 DRIVER=7e58$(printf "%036x" "$(date +%s%N)")
 web() { curl -s -m 20 -o /dev/null -w '%{http_code}' "$@" || true; }

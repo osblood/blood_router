@@ -110,7 +110,7 @@ priv fn has_video(r: AiChatArgs) -> bool { for m in r.messages { for p in m.part
 
 /// One route, asked so that the answer fits the limit of the caller. A model that thought all of it away is asked once more
 /// without thinking, when nobody said how much it should think. Both are paid.
-priv fn try_route(p: Path, r: AiChatArgs, to: Listener) -> Reply needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+priv fn try_route(p: Path, r: AiChatArgs, to: Listener) -> Reply needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { Trouble } {
     if p.to.protocol == AiConnectionType.Anthropic && has_video(r) { fail Trouble { kind: .Decode, text: "an anthropic connection takes no video" } }
     let secs = if r.timeout_s > 0 { r.timeout_s.to_u64() } else { CALL_SECS }
     ask_model(p.to, p.model.model, body_for(p, r), r.max_tokens, secs, to) catch { t => {
@@ -139,7 +139,7 @@ pub fn put_cost(mut c: AiCallRecord, usd: f64, estimated: bool) {
     c.cost_reported = usd > 0.0 && !estimated
 }
 
-priv fn won(mut run: Run, p: Path, a: Reply) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { rpcbin.Fault } {
+priv fn won(mut run: Run, p: Path, a: Reply) needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let s = Sample { at: router.now(), ok: true, input: a.usage.input ?? 0, output: a.usage.output ?? 0, ttft_ms: a.ttft_ms, total_ms: a.total_ms }
     Windows.note(p.key, s)
     Windows.is_up(p.key)
@@ -183,7 +183,7 @@ priv fn attempt_told(id: str, p: Path) needs { rpcbin.Live } { tell(id, "chat.at
 priv enum Tried { Good { a: Reply }, Bad { t: Trouble } }
 
 /// One of two that run at the same time. The first that answers calls the other off.
-priv fn racer(p: Path, r: AiChatArgs, mine: str, other: str) -> Tried needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn racer(p: Path, r: AiChatArgs, mine: str, other: str) -> Tried needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } {
     let out: Tried = try { .Good { a: try_route(p, r, Listener { call_id: r.call_id.clone(), race: mine.clone() })? } } catch { t => .Bad { t: move t } }
     if out is .Good { .. } && !Windows.is_down(mine, 0) { Windows.mark_down(other, 1) }
     out
@@ -191,7 +191,7 @@ priv fn racer(p: Path, r: AiChatArgs, mine: str, other: str) -> Tried needs { Wi
 
 /// Two routes at once, for a role that wants to be fast and has no route of which that is known. Gives the answer, and
 /// which of the two it was.
-priv fn race(a: Path, b: Path, r: AiChatArgs, mut run: Run) -> Option<(Reply, bool)> needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn race(a: Path, b: Path, r: AiChatArgs, mut run: Run) -> Option<(Reply, bool)> needs { Windows, rpcbin.Live, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     let (one, two) = ("race:${r.call_id}:1", "race:${r.call_id}:2")
     let (x, y) = scope {
         let f = fork { racer(a, r, one, two) }
@@ -218,7 +218,7 @@ priv fn told_done(out: AiChatResult) needs { rpcbin.Live } {
 
 /// Runs one call to its end. That no route answered is no failure here: the record says it.
 pub fn run_chat(asked: AiChatArgs, caller: str) -> AiChatResult
-    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } fails { rpcbin.Fault }
 {
     let r = asked.clone()
     if r.call_id.is_empty() { r.call_id = new_call_id("chat") }
@@ -286,7 +286,7 @@ priv fn fill(mut out: AiChatResult, a: Reply) {
 }
 
 pub fn chat(r: AiChatArgs, caller: str) -> AiChatResult
-    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+    needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } fails { rpcbin.Fault }
 {
     check_chat(r)?
     let out = run_chat(r, caller)?
@@ -304,7 +304,7 @@ pub fn chat_later(r: AiChatArgs, caller: str) -> str needs { Windows, sql.Db, st
     mine.call_id.clone()
 }
 
-priv fn chat_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn chat_errand(e: Errand) needs { Windows, rpcbin.Live, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, router.Upstream, rpcbin.Sessions, std.sys.Net } {
     let r = std.json.decode<AiChatArgs>(e.asked) ?? AiChatArgs {}
     try { let _ = run_chat(r, e.caller)? } catch { rpcbin.Fault { text, .. } => told_done(AiChatResult { call: AiCallRecord { status: .Failed, error: text, ..started(r, "") } }) }
 }
