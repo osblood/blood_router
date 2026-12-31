@@ -36,7 +36,7 @@ pub fn platforms(machine: str) -> Vec<str> {
     if machine == "aarch64" { ["linux-musl-arm64", "linux-arm64"] } else { ["linux-musl-x86_64", "linux-x86_64"] }
 }
 
-pub fn quality() -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+pub fn quality() -> str needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     let said = std.text.trim(router.told_here("HERO_QUALITY_LEVEL")).lower()
     if said.is_empty() { return "development" }
     if said == "development" || said == "integration" || said == "main" { return said }
@@ -49,12 +49,12 @@ pub fn profile_of(p: Option<str>) -> str fails { rpcbin.Fault } {
 }
 
 /// The first key of the farm this Hero knows.
-priv fn farm_key() -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+priv fn farm_key() -> str needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     for part in router.told_here("HERO_BUILD_FARM").split(",") { if router.hex_key(std.text.trim(part), 64) is .Some(k) { return k } }
     fail Failed { why: "this box knows no build farm: set HERO_BUILD_FARM (`lab builder farm status`)" }
 }
 
-pub fn farm_call(method: str, params: str) -> std.json.Value needs { router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+pub fn farm_call(method: str, params: str) -> std.json.Value needs { std.os.Libc, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     let key = farm_key()?
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${router.json_text(method)},\"params\":$params}"
     if router.node_here() is .Some(_) {
@@ -116,11 +116,11 @@ pub fn renamed(repo: str, error: str) -> Option<str> {
     if is_slug(name) && name != repo { .Some(name) } else { .None }
 }
 
-priv fn look_up(repo: str, tag: str) -> std.json.Value needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+priv fn look_up(repo: str, tag: str) -> std.json.Value needs { std.os.Libc, router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     farm_call("build_lookup", "{\"req\":{\"repo\":${router.json_text(repo)},\"tag\":${router.json_text(tag)}}}")?
 }
 
-pub fn latest(repo: str, channel: str, profile: str, wanted: Vec<str>) -> Latest needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+pub fn latest(repo: str, channel: str, profile: str, wanted: Vec<str>) -> Latest needs { std.os.Libc, router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     if repo.is_empty() { fail Failed { why: "no repo: the name is no declared service, binary or repo" } }
     let tries: Vec<str> = if repo.contains("/") { [repo.clone()] } else { [for_owner(o, repo) for o in OWNERS] }
     let last = Latest {}
@@ -177,7 +177,7 @@ priv fn commit_of(binary: str) -> str needs { router.Box, std.sys.Process, std.s
 }
 
 /// What is installed: its commit, and `farm` or `local`.
-priv fn installed_of(repo: str, e: Option<DirEntry>) -> (str, str) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn installed_of(repo: str, e: Option<DirEntry>) -> (str, str) needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let r = record_of(repo)
     if is_intact(r) { return (r.commit.clone(), "farm") }
     let sha = ""
@@ -233,7 +233,7 @@ pub fn verdict_of(f: ServiceFreshness) -> (FreshnessVerdict, str) {
 
 /// One name against the farm.
 pub fn compare(t: Target, channel: str, profile: str) -> ServiceFreshness
-    needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { std.os.Libc, router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 {
     let here = platforms(router.Box.facts().machine)
     let out = ServiceFreshness {
@@ -259,7 +259,7 @@ pub fn compare(t: Target, channel: str, profile: str) -> ServiceFreshness
 
 /// All names, eight at a time.
 pub fn compare_all(all: Vec<Target>, channel: str, profile: str) -> Vec<ServiceFreshness>
-    needs { router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { std.os.Libc, router.usage.Tally, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 {
     let out: Vec<ServiceFreshness> = []
     let from: u64 = 0

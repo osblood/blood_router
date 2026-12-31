@@ -41,14 +41,14 @@ pub const MOST_PORTS: u16 = 900
 priv const AGAIN: i32 = -11
 
 /// The listener for a door that also takes these ports.
-pub fn with_ports(move listener: std.os.Fd) -> std.os.Fd needs { Ports } {
+pub fn with_ports(move listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc, Ports } {
     let raw = std.os.into_raw(move listener)
     let all = Ports.begin(raw)
     std.os.from_raw(if all >= 0 { all } else { raw })
 }
 
 /// The sockets of a server whose listener is all of them.
-pub layer AnyPort: std.sys.Unix needs { std.sys.Unix, Ports } {
+pub layer AnyPort: std.sys.Unix needs { std.os.Libc, std.sys.Unix, Ports } {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fd = Ports.accept_any()
         if fd >= 0 { std.os.from_raw(fd) } else { fail std.sys.IoError { kind: if fd == AGAIN { .WouldBlock } else { .Other { code: 0 - fd } }, path: "" } }
@@ -76,7 +76,7 @@ pub fn open_port(port: u16) -> str needs { Ports } {
 pub fn close_port(port: u16) needs { Ports } { Ports.close(port.to_i32()) }
 
 /// The Hero at whose port a request came in. `.None`: it came in at the port of this router.
-pub fn at_its_port(a: Asked) -> Option<(FarHero, bool)> needs { Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn at_its_port(a: Asked) -> Option<(FarHero, bool)> needs { std.os.Libc, Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let host = std.text.trim(a.first("host"))
     let parts = host.split(":")
     let n = std.text.parse_u64(parts[parts.len() - 1]) ?? 0

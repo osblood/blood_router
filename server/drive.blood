@@ -171,7 +171,7 @@ priv fn take_all(l: Live, line: std.sync.Channel<i32>) needs { Drive, std.sys.Ne
 }
 
 /// Answers one connection after the other.
-pub fn work(line: std.sync.Channel<i32>) needs { Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn work(line: std.sync.Channel<i32>) needs { std.os.Libc, Drive, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, router.remoting.Known, router.catalog.Shelf, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let raw = line.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let fd = std.os.from_raw(raw)

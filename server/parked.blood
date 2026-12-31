@@ -12,6 +12,8 @@ priv const LOOK_AGAIN_NS: u64 = 10000000
 pub struct HereCall { pub path: str, pub name: str, pub domain: str, pub method: str, pub id: str, pub key: Vec<u8>, pub params: Vec<u8>, pub of: rpcbin.LocalSession, pub again: bool,
     /// Its answer goes on as it is, and not as JSON.
     pub packed: bool = false,
+    /// The program that asks, when its session is for it alone.
+    pub by: Caller = Caller {},
     /// The request as it came, for a service that turns out to be a newer build; and whether it was packed once more for that.
     pub body: Vec<u8> = [], pub anew: bool = false,
 }
@@ -38,27 +40,27 @@ pub fn is_soon(raw: i32, ms: u64) -> bool needs { std.sys.Poll } {
 }
 
 /// Sends a call to a service of this Hero. `body` is the text of `doc`.
-pub fn begin_here(path: str, name: str, domain: str, doc: std.json.Doc, body: Vec<u8>, of: rpcbin.LocalSession, id: str) -> Held
-    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+pub fn begin_here(path: str, name: str, domain: str, doc: std.json.Doc, body: Vec<u8>, of: rpcbin.LocalSession, id: str, by: Caller = Caller {}) -> Held
+    needs { std.os.Libc, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let (method, call) = packed_for(path, name, domain, doc)?
-    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: domain.clone(), method, id: id.clone(), key: call.id.clone(), params: call.params.clone(), of: of.clone(), again: false, body: body.clone() })?
+    sent_here(HereCall { path: path.clone(), name: name.clone(), domain: domain.clone(), method, id: id.clone(), key: call.id.clone(), params: call.params.clone(), of: of.clone(), again: false, body: body.clone(), by: by.clone() })?
 }
 
-priv fn sent_here(move c: HereCall) -> Held needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(c.of, c.again)?, c.key)
+priv fn sent_here(move c: HereCall) -> Held needs { std.os.Libc, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(c.of, c.again, c.by)?, c.key)
     m.append_copy(c.params)
     Held { raw: send_out(c.path, m)?, until: std.sys.Clock.now() + CALL_MS.to_u64() * 1000000, sent: .Here(c) }
 }
 
 /// The same for a call that is packed already.
-pub fn begin_packed(path: str, name: str, of: rpcbin.LocalSession, key: Vec<u8>, params: Vec<u8>) -> Held needs { Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn begin_packed(path: str, name: str, of: rpcbin.LocalSession, key: Vec<u8>, params: Vec<u8>) -> Held needs { std.os.Libc, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     sent_here(HereCall { path: path.clone(), name: name.clone(), domain: "", method: "", id: "", key: key.clone(), params: params.clone(), of: of.clone(), again: false, packed: true })?
 }
 
 /// Reads the answer, or says that there is none, when its time is over.
 pub fn finish(h: Held) -> Step
-    needs { Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let late = std.sys.Clock.now() >= h.until
     let out = match h.sent {
@@ -73,7 +75,7 @@ pub fn finish(h: Held) -> Step
     .Out(out)
 }
 
-priv fn finish_here(raw: i32, c: HereCall, late: bool) -> Step needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn finish_here(raw: i32, c: HereCall, late: bool) -> Step needs { std.os.Libc, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     try {
         if late { drop_line(raw); fail rpcbin.Fault { status: 9, code: -32059, text: "the service did not answer in time" } }
         let r = hear(c.path, raw, REST_MS)?
@@ -98,7 +100,7 @@ priv fn once_more(c: HereCall) -> Option<HereCall> needs { Interfaces, std.sys.N
 
 /// Waits a moment for the answer. `Still`: it takes longer, and is to be parked.
 pub fn in_a_moment(move h: Held) -> Step
-    needs { std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     if is_soon(h.raw, MOMENT_MS) { finish(h) } else { .Still(h) }
 }
@@ -113,7 +115,7 @@ pub shareable service Lot {
 }
 
 /// Listens for the answers of all that are parked, until its task is cancelled or the lot is closed.
-pub fn keep_parked() needs { Lot, std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn keep_parked() needs { std.os.Libc, Lot, std.sys.Poll, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return () }
     let all: Map<u64, (u64, Held)> = Map.new()
     let last: u64 = 0

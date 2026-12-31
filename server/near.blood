@@ -103,7 +103,7 @@ priv fn refused(http: u16, text: str, targets: Vec<str>) -> Said { Said { text: 
 
 /// A call, or more in one list.
 priv fn serve_call(from: str, v: std.json.Value, mut later: Option<Held>) -> Said
-    needs { Readers, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Readers, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let path = raw_text(v, "path")
     let .Some((name, domain)) = call_path(path) else { return refused(404, "not a machine RPC path: $path", ["?/?/?"]) }
@@ -153,7 +153,7 @@ priv fn serve_call(from: str, v: std.json.Value, mut later: Option<Held>) -> Sai
 
 /// A page, or the start of a stream: what the door says for the same address here.
 priv fn look_at(from: str, v: std.json.Value, s: Surface, key: u64) -> http.Outcome
-    needs { Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { Lost }
 {
     let m = meant(s.name)
@@ -194,7 +194,7 @@ priv fn cut(r: http.Response, method: str, range: Option<str>, still: Option<str
 }
 
 priv fn serve_page(from: str, v: std.json.Value) -> Said
-    needs { Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let method = raw_text(v, "method")
     let targets: Vec<str> = ["?/?/$method"]
@@ -223,7 +223,7 @@ priv fn new_key() -> u64 needs { std.sys.Random } fails { Lost } {
 
 /// A step of a stream. `.None`: its answer comes later.
 priv fn serve_stream(from: str, v: std.json.Value, l: Letter) -> Option<Said>
-    needs { Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let op = raw_text(v, "op")
     let none: Vec<str> = []
@@ -296,7 +296,7 @@ priv fn send_letter_back(id: str, ip: str, from: str, targets: Vec<str>, start: 
 
 /// Does what one message asks, and answers it, or has its answer come later.
 priv fn take(l: Letter)
-    needs { router.deployer.Yard, std.sys.Poll, Lot, Dues, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.os.Libc, router.deployer.Yard, std.sys.Poll, Lot, Dues, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let start = std.sys.Clock.now()
     let due = LetterDue { id: l.id.clone(), ip: l.ip.clone(), from: l.from.clone(), targets: [], start, size: l.payload.len(), frame: .None }
@@ -316,14 +316,14 @@ priv fn take(l: Letter)
     send_letter_back(l.id, l.ip, l.from, s.targets, start, l.payload.len(), std.bytes.of_str(s.text), s.status, s.why, s.counts)
 }
 priv fn expect(move due: LetterDue, move h: Held)
-    needs { Lot, Dues, std.sys.Poll, std.sys.Stdio, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Lot, Dues, std.sys.Poll, std.sys.Stdio, Node, router.usage.Tally, router.deployer.Yard, router.lazy.Bedroom, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     match in_a_moment(h) { .Out(d) => send_done(due, d), .Still(x) => { let ticket = Dues.keep(due); Lot.park(ticket, x) } }
 }
 
 /// Takes messages, one after the other, until its task is cancelled.
 priv fn letter_hand()
-    needs { Lot, Dues, router.deployer.Yard, std.sys.Poll, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.os.Libc, Lot, Dues, router.deployer.Yard, std.sys.Poll, router.frames.Lines, Readers, Node, router.usage.Tally, Gates, Taps, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     scope {
         let until = std.tasks.scope_token()
@@ -337,7 +337,7 @@ priv fn letter_hand()
 
 /// All that answers other Heroes, until its task is cancelled.
 pub fn answer_heroes()
-    needs { router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.os.Libc, router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     let water: std.sync.Mutex<Water> = std.sync.Mutex.new(Water {})
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
@@ -354,7 +354,7 @@ pub fn answer_heroes()
 
 /// A layer can only lend what came in as a param.
 priv fn answer_with(water: std.sync.Mutex<Water>, bell: std.sync.Channel<bool>, reads: std.sync.Mutex<Reads>, waits: std.sync.Mutex<Waits>, held: std.sync.Channel<(u64, Held)>)
-    needs { router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.os.Libc, router.deployer.Yard, router.frames.Lines, Node, router.usage.Tally, Gates, router.remoting.Known, router.catalog.Shelf, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     provide { Taps.Kept(water, bell), Dues.Kept(waits) } {
         provide { Readers.Kept(reads), Lot.OfLetters(held) } {

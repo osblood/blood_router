@@ -1,0 +1,82 @@
+/// Which program of this machine a call came from. A service that is called through the router sees only the router; the one that
+/// starts and stops services wants to know who asked for that. So a call of a program without a user goes on with a session for that
+/// program alone, and `sessions.session_caller` says whose it is.
+namespace router
+
+/// `pid` of a program at our socket, `inode` of the connection of one at our port: which program has that is only looked up when
+/// somebody asks. `person` and `hero`: for whom it was, when the router does later what they asked.
+pub struct Caller { pub pid: i32 = 0, pub inode: u64 = 0, pub account: i64 = -1, pub person: Option<str> = .None, pub hero: Option<str> = .None }
+
+pub fn Caller.is_known(c: Caller) -> bool { c.pid > 0 || c.inode > 0 || c.person is .Some(_) || c.hero is .Some(_) }
+/// What makes its session another than that of the next one. Empty when nobody is known.
+pub fn Caller.mark(c: Caller) -> str { if c.is_known() { "|${c.pid}|${c.inode}|${c.person ?? ""}|${c.hero ?? ""}" } else { "" } }
+
+/// The connections of one door, by the number that its server listens to them under: `ConnId.raw`, and not `connection` of door.blood.
+pub shareable service Faces {
+    fn seen(conn: u64, c: Caller)
+    fn of(conn: u64) -> Caller
+}
+
+/// The low half of the number is a place that is used again, the high half says for the how manieth time. So there are never more
+/// than were open at once.
+pub layer Faces.Kept(all: std.sync.Mutex<Map<u64, (u64, Caller)>>): Faces {
+    fn seen(conn: u64, c: Caller) { all.with { mut m => let _ = m.insert(conn & 4294967295, (conn, c.clone())) } }
+    fn of(conn: u64) -> Caller { all.with { mut m => match m.get_view(conn & 4294967295) { .Some(x) => if x.0 == conn { x.1.clone() } else { Caller {} }, .None => Caller {} } } }
+}
+
+/// The server of a door listens to each connection under the number that its requests carry: here both are known.
+pub layer Watched: std.sys.Poll needs { std.sys.Poll, Faces, Accounts } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        Faces.seen(token.raw, caller_at(fd))
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+priv fn caller_at(fd: i32) -> Caller needs { Accounts } {
+    let said: Vec<i64> = [0, 0, -1]
+    Accounts.caller(fd, mut said)
+    Caller { pid: std.num.max(said[0], 0).to_i32(), inode: std.num.max(said[1], 0).to_u64(), account: said[2] }
+}
+
+/// The services that write down who asks, under the names they have.
+priv const ASK_WHO: [str; 2] = ["hero_proc", "blood_proc"]
+
+/// The caller to name in a call: only one without a user, and only for who wants to know. Every other call shares one session.
+pub fn caller_for(conn: u64, name: str, domain: str, of: rpcbin.LocalSession) -> Caller needs { Faces, Box } {
+    if of.anonymous || of.user_key is .Some(_) || of.router_key is .Some(_) { return Caller {} }
+    if name == ASK_WHO[0] || name == ASK_WHO[1] || (domain == "servicedir" && name == Box.facts().name) { Faces.of(conn) } else { Caller {} }
+}
+
+/// Who asks for what the router will do later in its own name: the program, and the user or the other Hero.
+pub fn asks_now() -> Caller needs { rpcbin.Caller, Upstream } {
+    let who = rpcbin.Caller.who()
+    let c = Upstream.caller_of(who.rpc_session.bytes) ?? Caller {}
+    c.person = who.user_key.clone()
+    c.hero = who.router_key.clone()
+    c
+}
+
+/// The process of a caller, 0 when it cannot be seen.
+pub fn pid_of(c: Caller) -> i32 needs { Accounts } { if c.pid > 0 || c.inode == 0 { c.pid } else { Accounts.holder(c.inode) } }
+
+test "a connection is known by its whole number" {
+    let all: std.sync.Mutex<Map<u64, (u64, Caller)>> = std.sync.Mutex.new(Map.new())
+    known_by_number(all)
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+priv fn known_by_number(all: std.sync.Mutex<Map<u64, (u64, Caller)>>) {
+    let again: u64 = 4294967296
+    provide { Faces.Kept(all) } {
+        Faces.seen(again + 3, Caller { pid: 7 })
+        assert Faces.of(again + 3).pid == 7 && !Faces.of(again * 2 + 3).is_known() && !Faces.of(3).is_known() && !Faces.of(again + 4).is_known()
+        Faces.seen(again * 2 + 3, Caller { pid: 8 })
+        assert Faces.of(again * 2 + 3).pid == 8 && !Faces.of(again + 3).is_known()
+    }
+}
+
+test "each program has a session of its own, and nobody the one of all" {
+    assert Caller {}.mark() == "" && Caller { account: 5 }.mark() == ""
+    let marks = [Caller { pid: 1 }.mark(), Caller { pid: 2 }.mark(), Caller { inode: 1 }.mark(), Caller { pid: 1, person: .Some("a") }.mark(), Caller { pid: 1, hero: .Some("a") }.mark()]
+    for i in 0..marks.len() { for j in 0..i { assert marks[i] != marks[j] } }
+}

@@ -12,7 +12,7 @@ priv const CALL_MS: i64 = 120000
 
 @derive(Copy)
 pub struct Line { pub raw: i32, pub since: u64 }
-pub struct Pass { pub id: Vec<u8>, pub until: u64 }
+pub struct Pass { pub id: Vec<u8>, pub until: u64, pub by: Caller = Caller {} }
 
 pub shareable service Upstream {
     /// A connection to this socket that is free, or nothing.
@@ -20,11 +20,13 @@ pub shareable service Upstream {
     /// Gives it back. When there are enough already it is closed: then this is false.
     fn give(path: str, raw: i32, now: u64) -> bool
     fn pass(who: str, now: u64) -> Option<Vec<u8>>
-    fn keep_pass(who: str, id: Vec<u8>, now: u64)
+    fn keep_pass(who: str, id: Vec<u8>, now: u64, by: Caller)
+    /// The program that a session is for, when it is for one alone.
+    fn caller_of(id: Vec<u8>) -> Option<Caller>
     fn drop_pass(who: str)
 }
 
-pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>): Upstream needs { std.sys.Net } {
+pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.sync.Mutex<Map<str, Pass>>): Upstream needs { std.os.Libc, std.sys.Net } {
     fn take(path: str, now: u64) -> Option<i32> {
         lines.with { mut m =>
             let left = m.remove(path) ?? []
@@ -49,10 +51,11 @@ pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.
     fn pass(who: str, now: u64) -> Option<Vec<u8>> {
         passes.with { mut m => match m.get_view(who) { .Some(p) => if p.until > now { Option.Some(p.id.clone()) } else { Option.None }, .None => Option.None } }
     }
-    fn keep_pass(who: str, id: Vec<u8>, now: u64) {
+    fn caller_of(id: Vec<u8>) -> Option<Caller> { passes.with { mut m => for (_, p) in m.entries() { if p.id == id && p.by.is_known() { return .Some(p.by.clone()) } }; .None } }
+    fn keep_pass(who: str, id: Vec<u8>, now: u64, by: Caller) {
         passes.with { mut m =>
             if m.len() >= MOST_SESSIONS { m.clear() }
-            let _ = m.insert(who.clone(), Pass { id: id.clone(), until: now + SESSION_SECS })
+            let _ = m.insert(who.clone(), Pass { id: id.clone(), until: now + SESSION_SECS, by: by.clone() })
         }
     }
     fn drop_pass(who: str) { passes.with { mut m => let _ = m.remove(who) } }
@@ -60,11 +63,11 @@ pub layer Upstream.Kept(lines: std.sync.Mutex<Map<str, Vec<Line>>>, passes: std.
 
 priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000000 }
 
-priv fn drop_line(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+priv fn drop_line(raw: i32) needs { std.os.Libc, std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
 /// Sends one message to a service, on a connection that is open already when there is one, and gives that connection: the
 /// answer comes there. It goes a second time only when it surely did not reach the service.
-pub fn send_out(path: str, body: Vec<u8>) -> i32 needs { Upstream, std.sys.Net, std.sys.Clock } fails { rpcbin.Fault } {
+pub fn send_out(path: str, body: Vec<u8>) -> i32 needs { std.os.Libc, Upstream, std.sys.Net, std.sys.Clock } fails { rpcbin.Fault } {
     while Upstream.take(path, seconds()) is .Some(raw) { if went(raw, body) { return raw }; drop_line(raw) }
     let raw = try { std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }) } catch { std.sys.IoError { .. } => fail no_answer() }
     if !went(raw, body) { drop_line(raw); fail no_answer() }
@@ -72,7 +75,7 @@ pub fn send_out(path: str, body: Vec<u8>) -> i32 needs { Upstream, std.sys.Net, 
 }
 priv fn no_answer() -> rpcbin.Fault { rpcbin.Fault { status: 8, code: -32058, text: "the service does not answer" } }
 
-priv fn went(raw: i32, body: Vec<u8>) -> bool needs { std.sys.Net } {
+priv fn went(raw: i32, body: Vec<u8>) -> bool needs { std.os.Libc, std.sys.Net } {
     // Only lent: who called us closes it.
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
@@ -80,13 +83,13 @@ priv fn went(raw: i32, body: Vec<u8>) -> bool needs { std.sys.Net } {
 }
 
 /// The answer to what went out on this connection, which is free for the next one after it.
-pub fn hear(path: str, raw: i32, ms: i64) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn hear(path: str, raw: i32, ms: i64) -> rpcbin.Reply needs { std.os.Libc, Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let r = read_reply(raw, ms) catch { rpcbin.Fault { status, code, text, data } => { drop_line(raw); fail rpcbin.Fault { status, code, text, data } } }
     if !Upstream.give(path, raw, seconds()) { drop_line(raw) }
     r
 }
 
-priv fn read_reply(raw: i32, ms: i64) -> rpcbin.Reply needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn read_reply(raw: i32, ms: i64) -> rpcbin.Reply needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     let said = try { with_timeout(std.time.millis(ms)) { rpcbin.read_message(fd, rpcbin.MAX_ANSWER + 2)? } } catch {
@@ -99,4 +102,4 @@ priv fn read_reply(raw: i32, ms: i64) -> rpcbin.Reply needs { std.sys.Net, std.t
 }
 
 /// One message to a service and its answer. A call that may have run is never repeated.
-pub fn send_up(path: str, body: Vec<u8>) -> rpcbin.Reply needs { Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { hear(path, send_out(path, body)?, CALL_MS)? }
+pub fn send_up(path: str, body: Vec<u8>) -> rpcbin.Reply needs { std.os.Libc, Upstream, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } { hear(path, send_out(path, body)?, CALL_MS)? }

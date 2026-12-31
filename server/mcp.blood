@@ -67,7 +67,7 @@ priv fn fault_text(f: rpcbin.Fault) -> str {
 priv fn new_guest() -> str needs { Diary, std.sys.Random } fails { rpcbin.Fault } { let id = router.servicedir.new_id()?; Diary.welcome(id); id }
 
 /// What a service says it is for, with its domains.
-priv fn instructions(name: str, only: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn instructions(name: str, only: str) -> str needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let m = std.json.Value.parse(ask_here(Box.facts().name, "catalog", "catalog_module", "{\"module\":${json_text(name)}}") ?? "null") ?? std.json.Value.Null
     let parts: Vec<str> = []
     if !raw_text(m, "summary").is_empty() { parts.push(raw_text(m, "summary")) }
@@ -89,8 +89,8 @@ priv fn open_domains(path: str, only: str) -> Vec<Named> needs { std.sys.Net } f
 }
 
 /// Calls the method behind a tool.
-priv fn use_tool(path: str, name: str, only: str, id: str, params: std.json.Value, of: rpcbin.LocalSession, mut out: McpAnswer) -> str
-    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+priv fn use_tool(path: str, name: str, only: str, id: str, params: std.json.Value, of: rpcbin.LocalSession, conn: u64, mut out: McpAnswer) -> str
+    needs { std.os.Libc, Faces, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let tool = raw_text(params, "name")
     out.tool = .Some(tool.clone())
@@ -106,7 +106,7 @@ priv fn use_tool(path: str, name: str, only: str, id: str, params: std.json.Valu
             let call = "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":${json_text(method)},\"params\":${if given is .Null { "{}" } else { canonical(given) }}}"
             out.sent = .Some(pretty(std.json.Value.parse(call) ?? std.json.Value.Null, ""))
             let doc = std.json.Doc.parse(call) catch { std.json.Bad { .. } => return mcp_bad(id, -32602, "the arguments are not JSON") }
-            let said = forward(path, name, d.key, doc, of) catch { e => return mcp_ok(id, said_as_text(fault_text(e), true)) }
+            let said = forward(path, name, d.key, doc, of, caller_for(conn, name, d.key, of)) catch { e => return mcp_ok(id, said_as_text(fault_text(e), true)) }
             return mcp_ok(id, said_as_text(pretty(std.json.Value.parse(said) ?? std.json.Value.Null, ""), false))
         }
     }
@@ -116,7 +116,7 @@ priv fn use_tool(path: str, name: str, only: str, id: str, params: std.json.Valu
 priv fn level(hit: std.json.Value) -> u64 { match raw_text(hit, "scope") { "module" => 0, "domain" => 1, _ => 2 } }
 
 /// The one tool of the router itself. It asks its own domain `intent`.
-priv fn find_tool(id: str, params: std.json.Value, mut out: McpAnswer) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn find_tool(id: str, params: std.json.Value, mut out: McpAnswer) -> str needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let tool = raw_text(params, "name")
     out.tool = .Some(tool.clone())
     if tool != FIND_TOOL { return mcp_bad(id, -32601, "Unknown tool: $tool") }
@@ -141,8 +141,8 @@ priv fn find_tool(id: str, params: std.json.Value, mut out: McpAnswer) -> str ne
 }
 
 /// One request over MCP. `name` is empty for the router itself.
-priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str) -> McpAnswer
-    needs { Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault }
+priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str, conn: u64) -> McpAnswer
+    needs { std.os.Libc, Faces, Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let out = McpAnswer {}
     let ask = std.json.Value.parse(std.text.from_utf8(body.to_vec()) ?? "") catch { std.json.Bad { .. } => { out.body = mcp_bad("null", -32700, "Parse error: this is not JSON"); return out } }
@@ -177,7 +177,7 @@ priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str) -> 
             let of = who_sent(lines)?
             of.r#service = "hero_router_mcp"
             of.vid = vault_of(query, lines, of.vid)?
-            use_tool(path, name, only, id, params, of, mut out)
+            use_tool(path, name, only, id, params, of, conn, mut out)
         },
         _ => mcp_bad(id, -32601, "Method not found: $method"),
     }
@@ -185,14 +185,14 @@ priv fn mcp_answer(body: [u8], name: str, only: str, query: str, lines: str) -> 
 }
 
 /// The same, with a line in the diary and as an answer over HTTP.
-priv fn mcp_reply(mut req: http.Request, lines: str, name: str, only: str) -> http.Outcome
-    needs { Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+priv fn mcp_reply(mut req: http.Request, lines: str, name: str, only: str, conn: u64) -> http.Outcome
+    needs { std.os.Libc, Faces, Diary, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let from = std.sys.Clock.now()
     let body = req.body_bytes()
     // As at the other door: no key is a key we can trust.
     if key_refused(lines) is .Some(why) { return json_reply(401, mcp_bad("null", -32054, why)) }
-    let r = mcp_answer(body, name, only, std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines) catch { rpcbin.Fault { code, text, .. } => McpAnswer { http: 400, body: mcp_bad("null", code, text) } }
+    let r = mcp_answer(body, name, only, std.text.from_utf8(req.query().to_vec()) ?? "vid=", lines, conn) catch { rpcbin.Fault { code, text, .. } => McpAnswer { http: 400, body: mcp_bad("null", code, text) } }
     if r.http != 404 {
         let told = std.json.Value.parse(r.body) ?? std.json.Value.Null
         let bad = told.get_view("error") is .Some(_) || is_yes(sub(told, "result"), "isError")

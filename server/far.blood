@@ -13,7 +13,7 @@ priv fn is_own_word(x: str) -> bool { match x { "" | "local" | "api" | "auth" | 
 priv const NAMES_SECS: i64 = 3
 
 /// The Hero an address begins with: a name that is known here, or its key.
-pub fn far_hero(node: str) -> Option<FarHero> needs { Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn far_hero(node: str) -> Option<FarHero> needs { std.os.Libc, Node, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if is_own_word(node) || !is_name(node) { return .None }
     let all: Vec<FarHero> = if Node.heroes(now() - NAMES_SECS) is .Some(x) { x } else {
         let said = ask_here(Box.facts().name, "remoting", "remote_router_list_full", "{}") catch { rpcbin.Fault { .. } => return .None }
@@ -215,7 +215,7 @@ priv fn stream_far(h: FarHero, s: Surface, a: Asked, key: u64) -> http.Outcome n
 /// The answer to a GET or HEAD of an address of another Hero. `rest` is what comes after its name. At the port of that Hero
 /// its pages are always its own.
 pub fn visit_far(h: FarHero, rest: str, method: str, a: Asked, key: u64, own_port: bool) -> http.Outcome
-    needs { std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     if rest.is_empty() || rest == "/" {
         return .Reply(text_reply(200, "application/json", "{\"description\":${std.json.encode(h.description)},\"destination\":\"${h.pubkey}\",\"note\":\"the machine RPC surface and a service's UI bundle cross the mycelium bus; this router cannot list the remote's services, ask the remote itself\",\"remote\":${json_text(h.name)},\"rpc\":\"/${h.name}/<service>/api/<domain>/rpc\",\"services\":${std.json.encode(h.services ?? [])},\"ui\":\"/${h.name}/<service>/ui/\"}"))

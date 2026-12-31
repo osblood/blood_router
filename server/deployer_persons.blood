@@ -58,7 +58,7 @@ priv fn Memory.persons_news(mut m: Memory) -> (Vec<(str, i64)>, Vec<str>) {
 }
 
 /// The flow that removes a person's Hero, given to hero_reflex once with the two that make one.
-priv fn stop_flow() -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn stop_flow() -> str needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let known = yard() { mut y => y.stop_flow.clone() }
     if !known.is_empty() { return known }
     let sid = flow_import(flow_text("person_hero_stop")?, "person_hero_stop flow")?
@@ -67,7 +67,7 @@ priv fn stop_flow() -> str needs { Yard, router.droppool.Depot, router.Node, rou
     yard() { mut y => y.stop_flow = sid.clone() }
     sid
 }
-priv fn sweep_persons(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn sweep_persons(all: Vec<DeployNode>) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let _ = stop_flow() ?? ""
     let live = [n.name.clone() for n in all if is_person_node(n.name) && n.kind == .Container && n.state != .Bootstrapping && !is_handed(n)]
     let idle = idle_said(router.told_here("PERSON_HERO_IDLE"))
@@ -88,7 +88,7 @@ priv fn Memory.persons_due(mut m: Memory, live: Vec<str>, idle: Option<i64>, now
     let .Some(secs) = idle else { return [] }
     [n.clone() for n in live if (m.persons.lookup(n) ?? Person {}).is_due(now, secs)]
 }
-pub fn watch_stop(node: str, run: str, until: i64) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn watch_stop(node: str, run: str, until: i64) -> Then needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let end: Result<Option<bool>, NoAnswer> = try { flow_end(run)? }
     let why = match end { .Ok(.Some(_)) => "", .Ok(.None) => if clock() < until { return .After(2000) } else { "still running after the budget" }, .Err(e) => { if !e.why.starts_with("run ") && clock() < until { return .After(2000) }; e.why.clone() } }
     if why.is_empty() { yard() { mut y => let _ = y.persons.remove(node) }; note("$node removed"); return .Over }
@@ -100,7 +100,7 @@ pub fn watch_stop(node: str, run: str, until: i64) -> Then needs { Yard, router.
 
 @derive(std.Json) priv struct ProcRow { priv name: str = "", priv state: str = "" }
 /// Tells the owner which services came, went or stopped since the last look. The first look tells nothing.
-priv fn look_at_services() needs { router.lazy.Bedroom, Yard, rpcbin.Sessions, sql.Db, std.sys.Clock, router.Box, router.Interfaces, router.Upstream, std.sys.Net, std.tasks.Tasks } {
+priv fn look_at_services() needs { std.os.Libc, router.lazy.Bedroom, Yard, rpcbin.Sessions, sql.Db, std.sys.Clock, router.Box, router.Interfaces, router.Upstream, std.sys.Net, std.tasks.Tasks } {
     let said = router.servicedir.proc_ask("services_status_all", "{}") catch { rpcbin.Fault { .. } => return () }
     let asleep = router.lazy.Bedroom.asleep()
     let now: Map<str, router.notices.Seen> = Map.new()
@@ -110,7 +110,7 @@ priv fn look_at_services() needs { router.lazy.Bedroom, Yard, rpcbin.Sessions, s
     if was is .Some(w) { for n in router.notices.service_news(w, now) { router.notices.tell(n) } }
 }
 
-pub fn sweep() needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn sweep() needs { std.os.Libc, router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let all = all_nodes() catch { rpcbin.Fault { .. } => return () }
     if router.Box.facts().name == router.CONTRACT { sweep_persons(all); look_at_services() }
     revive(all)
@@ -119,7 +119,7 @@ pub fn sweep() needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.
 }
 
 /// One step of what is to be done.
-pub fn step(w: Work) -> Then needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn step(w: Work) -> Then needs { std.os.Libc, router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     match w {
         .Sweep => { sweep(); .After(TICK_MS) },
         .Resume => { resume(); .Over },

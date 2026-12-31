@@ -132,6 +132,8 @@ pub fn Table.known_as(t: Table, running: Map<str, bool>, name: str) -> Option<st
     let binaries: Vec<str> = if t.member(name) is .Some(m) { m.binaries } else { [] }
     for b in binaries { if running.contains(b) { return .Some(b.clone()) } }
     if running.contains(name) { return .Some(name.clone()) }
+    // Our own program has another name than our service.
+    if name == router.CONTRACT && running.contains(router.PROGRAM) { return .Some(router.PROGRAM.clone()) }
     let server = "${name}_server"
     let others = false
     if !binaries.is_empty() && !binaries.contains(server) { for m in t.members { if m.binaries.contains(server) { others = true } } }

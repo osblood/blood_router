@@ -22,15 +22,15 @@ priv const PATHS: str = "set -eu\nexport PATH=\"$$HOME/.local/bin:$${PATH_ROOT:-
 @derive(std.Json) priv struct ProcInfo { priv job: ProcState = ProcState {} }
 @derive(std.Json) priv struct ProcLine { priv line: str = "" }
 
-pub fn proc_ask(method: str, params: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    router.ask_here("hero_proc", "jobs", method, params)?
+pub fn proc_ask(method: str, params: str, by: router.Caller = router.Caller {}) -> str needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    router.ask_here("hero_proc", "jobs", method, params, by)?
 }
-pub fn proc_of(method: str, name: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
-    proc_ask(method, "{\"sid\":${std.json.encode(name)}}")?
+pub fn proc_of(method: str, name: str, by: router.Caller = router.Caller {}) -> str needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+    proc_ask(method, "{\"sid\":${std.json.encode(name)}}", by)?
 }
 
 /// What hero_proc runs. Empty when it does not answer.
-pub fn supervised() -> Map<str, Supervised> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn supervised() -> Map<str, Supervised> needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let out: Map<str, Supervised> = Map.new()
     let said = proc_ask("services_status_all", "{}") catch { rpcbin.Fault { .. } => "[]" }
     for r in std.json.decode<Vec<ProcRow>>(said) ?? [] {
@@ -66,7 +66,7 @@ priv fn tail(lines: Vec<str>, error: str) -> str {
 }
 
 /// Runs a command as a job of hero_proc and shows what it says, until it ends.
-priv fn run_lab(id: str, name: str, tags: Vec<str>, command: str, about: str, seconds: i64) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn run_lab(id: str, name: str, tags: Vec<str>, command: str, about: str, seconds: i64) needs { std.os.Libc, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     let spec = "{\"req\":{\"spec\":{\"name\":${std.json.encode(name)},\"interpreter\":\"bash\",\"script\":${std.json.encode("$PATHS$command\n")},\"timeout_ms\":${seconds * 1000},\"tags\":${std.json.encode(tags)},\"description\":${std.json.encode(about)}},\"inputs\":\"\",\"retry\":1}}"
     let sid = std.json.decode<str>(proc_ask("job_create", spec) catch { rpcbin.Fault { text, .. } => fail Failed { why: "`$command` could not be started: $text" } }) ?? ""
     if sid.is_empty() { fail Failed { why: "`$command` could not be started: hero_proc gave no number for the job" } }
@@ -99,9 +99,9 @@ priv fn programs(name: str) -> Programs needs { router.Box, std.sys.Fs } {
     out
 }
 
-priv fn proc_name(name: str) -> Option<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { let p = programs(name); known_as(supervised(), name, p.own, p.declared) }
+priv fn proc_name(name: str) -> Option<str> needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { let p = programs(name); known_as(supervised(), name, p.own, p.declared) }
 
-priv fn one(id: str, action: ActionKind, name: str) -> bool needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn one(id: str, action: ActionKind, name: str) -> bool needs { std.os.Libc, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     let known = proc_name(name)
     if known is .None && action == .Start {
         if !router.is_name(name) { fail Failed { why: "not a service name: `$name`" } }
@@ -112,9 +112,10 @@ priv fn one(id: str, action: ActionKind, name: str) -> bool needs { Desk, rpcbin
     let sid = known ?? name.clone()
     if sid != name { say(id, "$name is supervised as $sid") }
     let method = match action { .Start => "service_start", .Stop => "service_stop", .Restart => "service_restart", _ => "service_delete" }
+    let by = if Desk.get(id) is .Some(s) { s.by.clone() } else { router.Caller {} }
     // One that does not run cannot be stopped, and is deleted all the same.
-    if action == .Delete { let _ = proc_of("service_stop", sid) ?? "false" }
-    let said = proc_of(method, sid) catch { rpcbin.Fault { text, .. } => fail Failed { why: text.clone() } }
+    if action == .Delete { let _ = proc_of("service_stop", sid, by) ?? "false" }
+    let said = proc_of(method, sid, by) catch { rpcbin.Fault { text, .. } => fail Failed { why: text.clone() } }
     said == "true"
 }
 
@@ -141,7 +142,7 @@ priv fn verb(a: ActionKind) -> str { match a { .Start => "start", .Stop => "stop
 priv fn is_slug(x: str) -> bool { let parts = x.split("/"); if parts.len() != 2 { return false }; for p in parts { if !router.is_name(p) { return false } }; true }
 
 /// `drops`: the build a repository is installed from, where it is not just the newest.
-priv fn install(id: str, repos: Vec<str>, channel: str, drops: Map<str, str>) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn install(id: str, repos: Vec<str>, channel: str, drops: Map<str, str>) needs { std.os.Libc, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     let what = std.text.join(repos, ",")
     for r in repos { if !is_slug(r) { fail Failed { why: "not an owner/repo: `$r`" } } }
     let pinned: Vec<str> = []
@@ -170,7 +171,7 @@ priv fn install(id: str, repos: Vec<str>, channel: str, drops: Map<str, str>) ne
 }
 
 /// Does the job, and gives the code of the last step.
-priv fn do_all(id: str, s: Sheet) -> i32 needs { router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn do_all(id: str, s: Sheet) -> i32 needs { std.os.Libc, router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     if s.action == .Refresh {
         Desk.now_at(id, "registry")
         say(id, "-- registry: refreshing the service registry from the build farm")
@@ -208,7 +209,7 @@ priv fn tell_phase(id: str) needs { Desk, rpcbin.Live } {
 }
 
 /// One pair of hands: job after job, until the router stops.
-pub fn work() needs { router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn work() needs { std.os.Libc, router.deployer.Yard, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while Desk.next() is .Some(id) {
         let .Some(s) = Desk.get(id) else { continue }
         Desk.begin(id, router.now())
@@ -222,7 +223,7 @@ pub fn work() needs { router.deployer.Yard, router.usage.Tally, router.Node, std
 }
 
 /// Every few seconds: what each running service uses. hero_proc knows only the present.
-pub fn sample() needs { Desk, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn sample() needs { std.os.Libc, Desk, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.wait_timeout(SAMPLE_EVERY * 1000000000) {

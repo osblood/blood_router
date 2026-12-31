@@ -7,8 +7,8 @@ INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_tests
 ##@ blood_router
 .PHONY: contract
 contract: ## Copy the contract again from ../hero_router. Commit it by itself
-	@# The domain mycelium and its screen say more here (traffic_get): compare these by hand.
-	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
+	@# The domain mycelium and its screen say more here (traffic_get), and so does sessions (session_caller): compare these by hand.
+	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /oschemas/sessions/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
 	@git status --short services
 
 .PHONY: deployments

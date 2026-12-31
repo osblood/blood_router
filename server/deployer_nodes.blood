@@ -32,7 +32,7 @@ priv fn hero_named(name: str) -> Option<router.remoting.RemoteRouter> needs { sq
 priv fn names_moved() needs { router.Node } { router.Node.know([], 0) }
 
 /// Puts the key of a node in the list of Heroes, under its name.
-priv fn join(name: str, key: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn join(name: str, key: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let told = try {
         if hero_named(name)? is .Some(r) {
             if r.pubkey == key.lower() { return () }
@@ -53,7 +53,7 @@ pub fn rename_hero(from: str, to: str) needs { router.frames.Lines, router.Box, 
     router.frames.settle()?
     names_moved()
 }
-priv fn forget_hero(name: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn forget_hero(name: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let me = router.Box.facts().name
     let told = try {
         if hero_named(name)? is .Some(r) { let _ = router.ask_here(me, "remoting", "remote_router_delete", "{\"sid\":${std.json.encode(r.sid ?? "")}}")?; names_moved() }
@@ -65,12 +65,12 @@ priv fn forget_hero(name: str) needs { Yard, router.droppool.Depot, router.Node,
 
 // The engine of a parent, through its hero_system_sal.
 
-pub fn sal(parent: str, method: str, params: str, secs: u64) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "container", method, params, secs)? }
-priv fn guest(parent: str, method: str, name: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "guest", method, "{\"req\":{\"name\":${std.json.encode(name)}}}", 30)? }
+pub fn sal(parent: str, method: str, params: str, secs: u64) -> std.json.Value needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "container", method, params, secs)? }
+priv fn guest(parent: str, method: str, name: str) -> std.json.Value needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { node_call(parent, "hero_system_sal", "guest", method, "{\"req\":{\"name\":${std.json.encode(name)}}}", 30)? }
 priv fn guest_key(info: std.json.Value) -> Option<str> { router.hex_key(std.text.trim(router.raw_text(info, "ready_key")), 64) }
 
 /// The token on a container: nothing when it has none, or when there is no such container (then `false`).
-priv fn token_on(parent: str, container: str) -> (bool, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn token_on(parent: str, container: str) -> (bool, str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let info = sal(parent, "container_inspect", "{\"req\":{\"id\":${std.json.encode(container)}}}", 30) catch { NoAnswer { why } => { if why.ends_with(" [not_found]") { return (false, "") }; fail NoAnswer { why } } }
     let raw = std.json.Value.parse(router.raw_text(info, "raw_json")) ?? std.json.Value.Null
     for v in [router.sub(router.sub(info, "summary"), "labels"), router.sub(info, "labels"), router.sub(router.sub(raw, "Config"), "Labels")] { if v.get_view(TOKEN) is .Some(x) { if x.as_str() is .Some(t) { return (true, t.clone()) } } }
@@ -84,14 +84,14 @@ priv fn made_here(label: str, token: str) -> bool {
     for i in 0..a.len() { d = d | (a[i] ^ b[i]) }
     d == 0
 }
-priv fn ensure_made_here(parent: str, container: str, token: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn ensure_made_here(parent: str, container: str, token: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     if !made_here(token_on(parent, container)?.1, token) { fail NoAnswer { why: "`$container` was not created by this router: nothing was run in it" } }
 }
 
 priv fn over(op: std.json.Value) -> bool { router.is_yes(op, "done") || is_over(router.raw_text(op, "state")) }
 
 /// Runs a script in a container and gives what it printed.
-priv fn exec_in(parent: str, container: str, script: str) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn exec_in(parent: str, container: str, script: str) -> str needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let op = sal(parent, "container_exec", "{\"req\":{\"id\":${std.json.encode(container)},\"cmd\":[\"sh\",\"-c\",${std.json.encode(script)}],\"user\":\"hero\",\"timeout_ms\":60000}}", 30)?
     let id = router.raw_text(op, "op_id")
     let until = router.now() + 75
@@ -144,7 +144,7 @@ priv fn overlay_address(out: str) -> Option<str> {
     }
     .None
 }
-priv fn platform_of(name: str) -> Option<str> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { line_value(capture(.Node(name.clone()), "$NODE_PRELUDE$PLATFORM", 60) ?? "", "platform") }
+priv fn platform_of(name: str) -> Option<str> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { line_value(capture(.Node(name.clone()), "$NODE_PRELUDE$PLATFORM", 60) ?? "", "platform") }
 
 /// The key a Hero prints on its log when its router is up.
 pub fn key_in_log(log: str) -> Option<str> {
@@ -155,7 +155,7 @@ pub fn key_in_log(log: str) -> Option<str> {
     }
     found
 }
-priv fn key_from_log(n: DeployNode) -> Option<str> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn key_from_log(n: DeployNode) -> Option<str> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let (.Some(parent), .Some(c)) = (n.parent.clone(), n.container.clone()) else { fail NoAnswer { why: "not a container node" } }
     if is_guest(n) { return guest_key(guest(parent, "guest_inspect", c.name)?) }
     let logs = sal(parent, "container_logs", "{\"req\":{\"id\":${std.json.encode(c.name)},\"tail\":2000}}", 10)?
@@ -164,7 +164,7 @@ priv fn key_from_log(n: DeployNode) -> Option<str> needs { Yard, router.droppool
 }
 
 /// The key of a node that did not join yet, and its platform when that came with it. `seen`: the key on its log.
-priv fn read_key(n: DeployNode, seen: Option<str>) -> (str, Option<str>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn read_key(n: DeployNode, seen: Option<str>) -> (str, Option<str>) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let token = if n.container is .Some(c) { (c.token ?? "").clone() } else { "" }
     if n.parent is .Some(parent) && n.container is .Some(c) {
         if seen is .Some(k) { if !is_guest(n) { ensure_made_here(parent, c.name, token)? }; return (k.clone(), .None) }
@@ -192,7 +192,7 @@ priv fn name_call(key: str, name: str) -> str { "{\"data\":{\"pubkey\":\"$key\",
 priv fn grant_in(rows: std.json.Value, key: str) -> Option<std.json.Value> { for g in router.elements(rows) { if router.raw_text(g, "subject").lower() == key { return .Some(g.clone()) } }; .None }
 
 /// Asks the router in a container, from inside it.
-priv fn inside(parent: str, container: str, method: str, params: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn inside(parent: str, container: str, method: str, params: str) -> std.json.Value needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
     let out = std.text.trim(exec_in(parent, container, "${NODE_PRELUDE}curl -sS --max-time 20 --unix-socket \"$$SOCKS/hero_router/rpc.sock\" -H 'content-type: application/json' http://localhost/api/remoting/rpc -d ${sq(call)}\n")?).clone()
     let v = std.json.Value.parse(out) catch { _ => fail NoAnswer { why: "no JSON-RPC answer: $out" } }
@@ -201,7 +201,7 @@ priv fn inside(parent: str, container: str, method: str, params: str) -> std.jso
     fail NoAnswer { why: if why.is_empty() { "no result" } else { why } }
 }
 /// Makes this router an admin in a container it made.
-priv fn trust_inside(parent: str, container: str, token: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn trust_inside(parent: str, container: str, token: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let (key, me) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
     ensure_made_here(parent, container, token)?
     if (try { inside(parent, container, "access_grant_set", grant_call(.None, key))? }) is .Err(first) {
@@ -212,7 +212,7 @@ priv fn trust_inside(parent: str, container: str, token: str) needs { Yard, rout
     note("admin in $container, but no remoting row there names this router")
 }
 /// The same through the network, for a node that knows us.
-priv fn trust_over(node: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn trust_over(node: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let (key, me) = this_router() catch { rpcbin.Fault { text, .. } => fail NoAnswer { why: text } }
     let rows = router.elements(node_call(node, router.CONTRACT, "remoting", "remote_router_list_full", "{}", 30)?)
     let known = false
@@ -225,7 +225,7 @@ priv fn trust_over(node: str) needs { Yard, router.droppool.Depot, router.Node, 
 }
 
 /// Looks at a node: joins it when it can, and says how it is. `seen`: the key on its log.
-pub fn probe(given: DeployNode, seen: Option<str>) -> DeployNode needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn probe(given: DeployNode, seen: Option<str>) -> DeployNode needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let n = given.clone()
     let known = try { if find_node(n.name)? is .Some(now) { keep_handed(mut n, now) }; hero_named(n.name)? } catch { rpcbin.Fault { text, .. } => { n.state_reason = .Some(text); return n } }
     if is_handed(n) { n.state_reason = .Some(HANDED_REASON.clone()); return save(n) }
@@ -269,9 +269,9 @@ pub fn probe(given: DeployNode, seen: Option<str>) -> DeployNode needs { Yard, r
 
 priv fn no_word(x: Option<str>) -> Option<str> { let t = std.text.trim(x ?? "").clone(); if t.is_empty() { .None } else { .Some(t) } }
 priv fn ssh_params(s: NodeSsh) -> str { "\"host\":${std.json.encode(s.host)},\"port\":${std.json.encode(s.port)},\"user\":${std.json.encode(s.user)},\"ssh_key\":${std.json.encode(s.ssh_key)}" }
-pub fn ssh_call(method: str, params: str) -> std.json.Value needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { node_call(LOCAL, "hero_proc", "ssh", method, params, 60) catch { NoAnswer { why } => fail internal(why) } }
+pub fn ssh_call(method: str, params: str) -> std.json.Value needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } { node_call(LOCAL, "hero_proc", "ssh", method, params, 60) catch { NoAnswer { why } => fail internal(why) } }
 
-pub fn add(req: NodeAdd, guest: bool) -> NodeAddResult needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn add(req: NodeAdd, guest: bool) -> NodeAddResult needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let name = check_name(req.name)?
     if find_node(name)? is .Some(_) { fail conflict("a node named `$name` exists") }
     let given: u64 = 0
@@ -326,7 +326,7 @@ pub fn update(req: NodeUpdate) -> DeployNode needs { sql.Db, store.Place, std.sy
 }
 
 /// Makes Heroes of the nodes. Each container has a flow of its own; the others go in one run.
-pub fn bootstrap(nodes: Vec<DeployNode>, action: str) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn bootstrap(nodes: Vec<DeployNode>, action: str) -> DeployRun needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     refuse_handed(nodes, action)?
     let last: Option<DeployRun> = .None
     let rest: Vec<DeployNode> = []
@@ -341,7 +341,7 @@ pub fn bootstrap(nodes: Vec<DeployNode>, action: str) -> DeployRun needs { Yard,
 }
 
 /// The token of the container that a run makes, and whether it is a new one.
-priv fn token_for(n: DeployNode, parent: str, c: NodeContainer) -> (str, bool) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn token_for(n: DeployNode, parent: str, c: NodeContainer) -> (str, bool) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let token = (c.token ?? "").clone()
     let there = if is_guest(n) {
         let info = guest(parent, "guest_inspect", c.name) catch { NoAnswer { why } => fail NoAnswer { why: "cannot tell whether the guest `${c.name}` exists, so the bootstrap stops: $why" } }
@@ -368,7 +368,7 @@ priv fn builds_here(parent: str) -> str needs { router.Box, std.sys.Fs } {
     if parent == LOCAL && (std.sys.Fs.exists(view) ?? false) { view } else { "" }
 }
 
-priv fn make_container(n: DeployNode) -> DeployRun needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn make_container(n: DeployNode) -> DeployRun needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let parent = (n.parent ?? LOCAL).clone()
     let c = n.container ?? NodeContainer {}
     if handed_now(parent) { fail handed_error(parent, "make containers on") }
@@ -389,7 +389,7 @@ priv fn make_container(n: DeployNode) -> DeployRun needs { Yard, router.droppool
     DeployRun { url: .Some(url), run_name: node_run_name(n.name, "bootstrap"), flow_runs: [FlowRun { node: n.name.clone(), on: parent, run }] }
 }
 
-pub fn check_parent(given: str) -> ParentEngineInfo needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn check_parent(given: str) -> ParentEngineInfo needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let parent = if std.text.trim(given).is_empty() { LOCAL.clone() } else { std.text.trim(given).clone() }
     let v = sal(parent, "engine_info", "{\"target\":{}}", 10) catch {
         NoAnswer { why } => {
@@ -405,7 +405,7 @@ priv fn count_in(v: std.json.Value, key: str) -> Option<u32> { if v.get_view(key
 
 // Stopping and removing.
 
-pub fn stop_node(name: str) -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn stop_node(name: str) -> bool needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let n = node_named(name)?
     if !is_handed(n) { fail store.refused("$name was not handed to its owner: stop its services with deploy_stop, or remove it") }
     if is_guest(n) { fail store.refused("$name is a guest container: its parent has no stop for it, remove it instead") }
@@ -419,7 +419,7 @@ pub fn stop_node(name: str) -> bool needs { Yard, router.droppool.Depot, router.
 }
 
 /// The node goes from the list. With `purge` its container, or the Hero on its machine, goes too.
-pub fn remove(req: NodeRemove) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn remove(req: NodeRemove) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let n = node_named(req.name)?
     let is_box = n.parent is .Some(_) && n.container is .Some(_)
     if req.purge ?? false {
@@ -447,13 +447,13 @@ pub fn remove(req: NodeRemove) needs { Yard, router.droppool.Depot, router.Node,
 // The steps of the work behind the calls.
 
 /// One look at the run that bootstraps nodes.
-pub fn watch_run(run: str, nodes: Vec<str>) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn watch_run(run: str, nodes: Vec<str>) -> Then needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(s) = run_state(run) else { return .Over }
     if !is_over(s.state) { return .Again }
     for name in nodes { if (find_node(name) ?? Option<DeployNode>.None) is .Some(n) { if n.state == .Bootstrapping { if s.state == "succeeded" { let _ = probe(n, .None) } else { set_state(name, .Failed) } } } }
     .Over
 }
-pub fn watch_flow(run: str, node: str, until: i64) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn watch_flow(run: str, node: str, until: i64) -> Then needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let end: Result<Option<bool>, NoAnswer> = try { flow_end(run)? }
     let why = match end {
         .Ok(.Some(_)) => return .Next { work: .UntilReady { node: node.clone(), since: clock(), made: true }, after: 0 },
@@ -466,7 +466,7 @@ pub fn watch_flow(run: str, node: str, until: i64) -> Then needs { Yard, router.
     .Over
 }
 /// `made`: a node that does not join in time is unreachable; one that was only started again keeps what is said of it.
-pub fn until_ready(name: str, since: i64, made: bool) -> Then needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn until_ready(name: str, since: i64, made: bool) -> Then needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(n) = (find_node(name) ?? Option<DeployNode>.None) else { return .Over }
     let read: Result<Option<str>, NoAnswer> = try { key_from_log(n)? }
     let quiet = read is .Ok(k) && k is .None && clock() - since < SILENT_MS
@@ -476,7 +476,7 @@ pub fn until_ready(name: str, since: i64, made: bool) -> Then needs { Yard, rout
     if made { note("$name: the container runs but its Hero did not join in time"); set_state(name, .Unreachable) }
     .Over
 }
-pub fn resume() needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn resume() needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     for n in all_nodes() catch { rpcbin.Fault { .. } => [] } {
         if n.state != .Bootstrapping { continue }
         let run = node_run_name(n.name, "bootstrap")
@@ -486,7 +486,7 @@ pub fn resume() needs { Yard, router.droppool.Depot, router.Node, router.usage.T
 
 /// Containers of ours that no node names any more. One without the key of its router is only known by its name, so
 /// only the router of the Hero itself takes those away.
-pub fn reap(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn reap(all: Vec<DeployNode>) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let (own, _) = this_router() catch { rpcbin.Fault { .. } => return () }
     let listed = sal(LOCAL, "container_list", "{\"req\":{\"all\":true}}", 30) catch { NoAnswer { .. } => return () }
     for c in router.elements(listed) {
@@ -513,7 +513,7 @@ priv fn made_at(c: std.json.Value) -> i64 needs { std.sys.Clock } {
 }
 
 /// Starts containers again that stopped by themselves, as after a restart of the machine.
-pub fn revive(all: Vec<DeployNode>) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn revive(all: Vec<DeployNode>) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let listed: Map<str, Map<str, str>> = Map.new()
     for n in all {
         if !may_revive(n) { continue }

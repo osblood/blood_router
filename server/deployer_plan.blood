@@ -17,7 +17,7 @@ pub fn autoupdate_of(n: DeployNode) -> str { if label(n, "autoupdate") == "off" 
 priv fn here_script(body: str) -> str { "set -u\nskip() { echo \"skip: $$*\"; exit 0; }\n$body" }
 
 /// Makes a Hero of a machine that is reached with ssh.
-pub fn bootstrap_jobs(n: DeployNode, s: NodeSsh, channel: str, repair: bool) -> Vec<Job> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn bootstrap_jobs(n: DeployNode, s: NodeSsh, channel: str, repair: bool) -> Vec<Job> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     let (key, _) = this_router()?
     let name = n.name.clone()
     [
@@ -30,7 +30,7 @@ pub fn bootstrap_jobs(n: DeployNode, s: NodeSsh, channel: str, repair: bool) -> 
 }
 
 /// The steps that bring a node to where it answers. A container is made by a flow, not by these.
-pub fn chain_for(n: DeployNode, channel: str, repair: bool) -> Vec<Job> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn chain_for(n: DeployNode, channel: str, repair: bool) -> Vec<Job> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rpcbin.Fault } {
     if n.ssh is .Some(s) { return bootstrap_jobs(n, s, channel, repair)? }
     if repair { fail store.refused("${n.name} has no SSH access to repair over; add it with deploy_node_update") }
     if n.parent is .Some(_) && n.container is .Some(_) { fail store.refused("${n.name} is a container node: deploy_node_bootstrap makes it (a flow on its parent)") }
@@ -128,18 +128,18 @@ priv fn report_word(list: str, none: bool) -> str { if none { "" } else { " $${$
 
 priv fn is_active(status: str) -> bool { match status { "pending" | "waiting_deps" | "blocked" | "starting" | "running" | "retrying" | "stopping" => true, _ => false } }
 
-priv fn installs(node: str, tags: Vec<str>, secs: u64) -> Vec<std.json.Value> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn installs(node: str, tags: Vec<str>, secs: u64) -> Vec<std.json.Value> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let all = [INSTALL.clone()].to_vec()
     all.append_cloned(tags)
     router.elements(node_call(node, "hero_proc", "jobs", "job_query", "{\"filter\":{\"tags\":${std.json.encode(all)},\"created_after\":${router.now() - 10800},\"limit\":200,\"offset\":0,\"include_archived\":false,\"archived_only\":false}}", secs)?)
 }
-priv fn active_install(node: str, secs: u64) -> Option<std.json.Value> needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { for j in installs(node, [], secs)? { if is_active(router.raw_text(j, "status")) { return .Some(j.clone()) } }; .None }
+priv fn active_install(node: str, secs: u64) -> Option<std.json.Value> needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } { for j in installs(node, [], secs)? { if is_active(router.raw_text(j, "status")) { return .Some(j.clone()) } }; .None }
 
 /// Whether the node installs something now.
-pub fn installing(node: str) -> bool needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let r: Result<Option<std.json.Value>, NoAnswer> = try { active_install(node, 2)? }; if r is .Ok(j) { j is .Some(_) } else { false } }
+pub fn installing(node: str) -> bool needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let r: Result<Option<std.json.Value>, NoAnswer> = try { active_install(node, 2)? }; if r is .Ok(j) { j is .Some(_) } else { false } }
 
 /// Gives the install to hero_proc of the node, or finds the same one that goes there. A node that just came up may need a minute.
-pub fn install(node: str, a: InstallAsk) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+pub fn install(node: str, a: InstallAsk) -> str needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let script = install_script(a)?
     refuse_handed_now(node, "install on")?
     let request = "request:${rpcbin.hex(std.hash.blake3(std.bytes.of_str(script)).to_vec())[0..16]}"
@@ -162,7 +162,7 @@ pub fn install(node: str, a: InstallAsk) -> str needs { Yard, router.droppool.De
         pause = std.num.min(pause * 2, 2000)
     }
 }
-priv fn make_install(node: str, script: str, more: Vec<str>) -> str needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
+priv fn make_install(node: str, script: str, more: Vec<str>) -> str needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NoAnswer } {
     let tags = ["deployer", INSTALL.clone()].to_vec()
     tags.append_cloned(more)
     let spec = "{\"name\":\"$INSTALL\",\"interpreter\":\"bash\",\"script\":${std.json.encode(script)},\"timeout_ms\":${INSTALL_SECS * 1000},\"tags\":${std.json.encode(tags)},\"description\":\"a deploy asked by hero_router: lab installs the stack\"}"
@@ -173,7 +173,7 @@ priv fn make_install(node: str, script: str, more: Vec<str>) -> str needs { Yard
 }
 
 /// How an install stands, and what is to be said of it.
-pub fn install_state(node: str, sid: str) -> (ChainState, str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn install_state(node: str, sid: str) -> (ChainState, str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let job = node_call(node, "hero_proc", "jobs", "job_get", "{\"sid\":${std.json.encode(sid)}}", 10) catch {
         NoAnswer { why } => return if why.starts_with("job_get on ") && (why.lower().contains("not found") || why.contains("[not_found]")) { (.Failed, "$node has no job $sid any more") } else { (.Running, "$node does not answer: $why") },
     }
@@ -191,7 +191,7 @@ pub fn install_state(node: str, sid: str) -> (ChainState, str) needs { Yard, rou
         _ => (.Running, INSTALL.clone()),
     }
 }
-pub fn install_stop(node: str, sid: str) needs { Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let _ = node_call(node, "hero_proc", "jobs", "job_stop", "{\"sid\":${std.json.encode(sid)}}", 10) catch { NoAnswer { why } => { note(why); std.json.Value.Null } } }
+pub fn install_stop(node: str, sid: str) needs { std.os.Libc, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { let _ = node_call(node, "hero_proc", "jobs", "job_stop", "{\"sid\":${std.json.encode(sid)}}", 10) catch { NoAnswer { why } => { note(why); std.json.Value.Null } } }
 
 test "names of runs" {
     assert deploy_run_name("a, b", ["n1"]) == "deployer:deploy:a+b:n1" && stop_run_name("core", ["n1"]) == "deployer:stop:core:n1"

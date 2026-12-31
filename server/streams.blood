@@ -178,7 +178,7 @@ pub fn event_text(id: str, name: str, data: str) -> str {
 }
 
 /// The events in the next message of a stream, and whether it was the last.
-priv fn heard(raw: i32) -> (Vec<(str, str, str)>, bool) needs { std.sys.Net, std.tasks.Tasks } {
+priv fn heard(raw: i32) -> (Vec<(str, str, str)>, bool) needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     let got: Option<Vec<u8>> = try { rpcbin.read_message_within(fd, rpcbin.MAX_ANSWER, START_MS)? } catch { std.sys.IoError { .. } | std.tasks.Timeout { .. } => .None }
@@ -201,7 +201,7 @@ priv fn heard(raw: i32) -> (Vec<(str, str, str)>, bool) needs { std.sys.Net, std
     } catch { rpcbin.Malformed { .. } => ([], true) }
 }
 
-pub fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+pub fn hang_up(raw: i32) needs { std.os.Libc, std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
 priv fn listen_to(mut poll: std.sys.Poller, raw: i32, id: u64) -> bool needs { std.sys.Poll } {
     try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
@@ -212,12 +212,12 @@ pub service Bell { fn ring() }
 pub layer Bell.Server(server: http.ServerHandle): Bell { fn ring() { server.wake() } }
 
 /// Listens to all streams of one door until the door closes. `bells` gives what wakes its server.
-pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn listen_to_all(bells: std.sync.Channel<http.ServerHandle>) needs { std.os.Libc, router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let server = bells.recv() catch { std.sync.ChannelClosed { .. } => return () }
     listen_for(server)
     http.ServerHandle.release(move server)
 }
-priv fn listen_for(server: http.ServerHandle) needs { router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } { provide { Bell.Server(server) } { listen_on() } }
+priv fn listen_for(server: http.ServerHandle) needs { std.os.Libc, router.deployer.Yard, Node, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } { provide { Bell.Server(server) } { listen_on() } }
 
 /// What another Hero said of a stream, and whether it goes on. The socket that told of it is closed.
 priv fn far_heard(raw: i32) -> (Vec<u8>, bool) needs { Node } {
@@ -228,7 +228,7 @@ priv fn far_heard(raw: i32) -> (Vec<u8>, bool) needs { Node } {
 }
 
 /// Until its task is cancelled, or nothing can come any more.
-pub fn listen_on() needs { router.deployer.Yard, Node, Bell, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn listen_on() needs { std.os.Libc, router.deployer.Yard, Node, Bell, Taps, Box, router.lazy.Bedroom, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return () }
     let lines: Map<u64, i32> = Map.new()
     let fars: Map<u64, Far> = Map.new()
@@ -298,7 +298,7 @@ pub fn pairs_of(query: str) -> Vec<(str, str)> {
 }
 
 /// One try to open the stream `method`. The number is its connection.
-pub fn start(path: str, session: Vec<u8>, method: Vec<u8>, after: str, query: str) -> i32 needs { std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn start(path: str, session: Vec<u8>, method: Vec<u8>, after: str, query: str) -> i32 needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
     let m = rpcbin.call_head(rpcbin.KIND_STREAM_OPEN, session, method)
     rpcbin.put_text(mut m, after)
     let pairs = [p.clone() for p in pairs_of(query) if p.0 != "vid"]
@@ -312,7 +312,7 @@ pub fn start(path: str, session: Vec<u8>, method: Vec<u8>, after: str, query: st
     fail rpcbin.Fault { status: said.status, code: e.code, text: e.text }
 }
 
-priv fn first_answer(raw: i32, m: Vec<u8>) -> rpcbin.Reply needs { std.sys.Net, std.tasks.Tasks } {
+priv fn first_answer(raw: i32, m: Vec<u8>) -> rpcbin.Reply needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     let said: Option<Vec<u8>> = try { rpcbin.send_message(fd, m)?; rpcbin.read_message_within(fd, rpcbin.MAX_ANSWER + 2, START_MS)? } catch { std.sys.IoError { .. } | std.tasks.Timeout { .. } => .None }
@@ -330,7 +330,7 @@ pub fn flowing(key: u64) -> http.Outcome {
 /// The stream of a service at `address`, or `.None` when it has none there. An address can have more than one; then it is
 /// the first that takes what was asked.
 pub fn stream_at(path: str, name: str, address: str, a: Asked, of: rpcbin.LocalSession, key: u64) -> Option<http.Outcome>
-    needs { Taps, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Taps, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let refused: Option<http.Outcome> = .None
     for id in Interfaces.streams_at(name, address) {

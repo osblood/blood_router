@@ -86,6 +86,8 @@ pub fn one_each(all: Vec<DirEntry>) -> Vec<DirEntry> {
 pub fn known_as<T>(table: Map<str, T>, name: str, binaries: Vec<str>, declared: Vec<str>) -> Option<str> {
     for b in binaries { if table.contains(b) { return .Some(b.clone()) } }
     if table.contains(name) { return .Some(name.clone()) }
+    // Our own program has another name than our service.
+    if name == router.CONTRACT && table.contains(router.PROGRAM) { return .Some(router.PROGRAM.clone()) }
     let server = "${name}_server"
     if !binaries.is_empty() && !binaries.contains(server) && declared.contains(server) { return .None }
     if table.contains(server) { .Some(server) } else { .None }
@@ -324,4 +326,11 @@ test "where a checkout is, in words" {
     let s = KeptStatus { branch: "d", fetched: true, behind: 1, dirty: true }
     assert note_of(s) == "1 commit behind origin/d; uncommitted changes" && pull_of(s) == .Behind && push_of(s) == .Dirty
     assert note_of(KeptStatus {}) == "position unknown (remote not fetched)" && note_of(KeptStatus { branch: "d", fetched: true }) == "up to date with origin/d; nothing to push"
+}
+
+test "our own service is found under the name of our program" {
+    let table: Map<str, bool> = Map.new()
+    let _ = table.insert(router.PROGRAM.clone(), true)
+    assert known_as(table, router.CONTRACT, [router.CONTRACT.clone()], []) == Option.Some(router.PROGRAM.clone())
+    assert known_as(table, "hero_other", [], []) is .None
 }

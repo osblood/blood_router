@@ -87,7 +87,7 @@ pub fn vid_asked(query: str) -> Option<str> {
 @derive(std.Json, Copy) priv struct Numbered { priv vid: u64 }
 
 /// The number of a vault. The workers of the door have no database, so the router asks itself.
-priv fn vault_here(key: str) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn vault_here(key: str) -> u64 needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let said = ask_here(Box.facts().name, "vault", "vault_get", "{\"key\":${std.json.encode(key)}}")?
     let v = std.json.decode<Numbered>(said) catch { _ => fail rpcbin.Fault { status: 9, code: -32603, text: "vault_get: an answer that cannot be read" } }
     v.vid
@@ -95,7 +95,7 @@ priv fn vault_here(key: str) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Se
 
 /// The vault a request works in: `?vid=<number or name>` or the header `X-VID`, which must not say two things. Only a
 /// vault that is here is one: a wrong number must not end in the main one, nor in a new one.
-pub fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+pub fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let .Some(asked) = vid_asked(query) else {
         if sent > 65535 { fail rpcbin.declared(5, "X-VID: No vault with id $sent on this Hero (a vid is 0 to 65535).", .None) }
         if sent != 0 {
@@ -115,12 +115,13 @@ pub fn vault_of(query: str, lines: str, sent: u64) -> u64 needs { Box, Interface
 /// All that makes one session another than the next.
 priv fn mark_of(of: rpcbin.LocalSession) -> str { "${of.anonymous}|${of.user_key ?? ""}|${of.router_key ?? ""}|${of.vid}|${std.json.encode(of.flow)}|${of.lang ?? ""}" }
 
-pub fn session_of(of: rpcbin.LocalSession, again: bool) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
-    let mark = mark_of(of)
+/// `by`: the program it is for, when it is for one alone.
+pub fn session_of(of: rpcbin.LocalSession, again: bool, by: Caller = Caller {}) -> Vec<u8> needs { Upstream, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
+    let mark = "${mark_of(of)}${by.mark()}"
     let now = seconds()
     if again { Upstream.drop_pass(mark) } else if Upstream.pass(mark, now) is .Some(id) { return id }
     let opened = rpcbin.Sessions.session_open_local(of)?
-    Upstream.keep_pass(mark, opened.rpc_session.bytes, now)
+    Upstream.keep_pass(mark, opened.rpc_session.bytes, now, by)
     opened.rpc_session.bytes
 }
 
@@ -155,14 +156,14 @@ priv fn shown(name: str, domain: str, method: str, r: rpcbin.Reply) -> str needs
 }
 
 /// The body of one JSON-RPC request, forwarded. Gives the JSON of its result, and waits for that.
-pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession) -> str
-    needs { Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.LocalSession, by: Caller = Caller {}) -> str
+    needs { std.os.Libc, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let (method, call) = packed_for(path, name, domain, doc)?
     let again = false
     let anew = false
     while true {
-        let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(of, again)?, call.id)
+        let m = rpcbin.call_head(rpcbin.KIND_CALL, session_of(of, again, by)?, call.id)
         m.append_copy(call.params)
         let r = send_up(path, m)?
         // It says it does not know the session, so it did not run the method.
@@ -176,12 +177,12 @@ pub fn forward(path: str, name: str, domain: str, doc: std.json.Doc, of: rpcbin.
     fail rpcbin.Fault { status: 3, code: -32053, text: "no session" }
 }
 
-/// One call to a service of this Hero, as this Hero, for the router itself. The params and the answer are JSON.
-pub fn ask_here(name: str, domain: str, method: str, params: str) -> str
-    needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+/// One call to a service of this Hero, as this Hero, for the router itself. The params and the answer are JSON. `by`: who asked us for it.
+pub fn ask_here(name: str, domain: str, method: str, params: str, by: Caller = Caller {}) -> str
+    needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let doc = std.json.Doc.parse("{\"method\":${std.json.encode(method)},\"params\":$params}") catch { _ => fail rpcbin.Fault { status: 6, code: -32700, text: "the params are not JSON" } }
-    forward(socket_at(Box.sockets(), name), name, domain, doc, rpcbin.LocalSession { r#service: NAME })?
+    forward(socket_at(Box.sockets(), name), name, domain, doc, rpcbin.LocalSession { r#service: NAME }, by)?
 }
 
 pub fn json_response(status: u16, text: str) -> http.Response { http.Response.bytes(status, std.bytes.of_str(text)).with_content_type("application/json") }
@@ -198,7 +199,7 @@ pub fn error_body(id: str, f: rpcbin.Fault) -> str {
 pub struct NoWay { pub http: u16, pub text: str }
 
 /// Wakes a service that sleeps, when this router does that. Gives why it does not wake.
-pub fn awake(name: str) -> Option<str> needs { router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn awake(name: str) -> Option<str> needs { std.os.Libc, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if !router.lazy.manages() || router.lazy.Bedroom.rest(name).phase == .Awake { return .None }
     try { let _ = router.lazy.wake(name, .Request)?; .None } catch { rpcbin.Fault { text, .. } => .Some(text), std.tasks.Cancelled { .. } => .Some("the router stops") }
 }
@@ -221,7 +222,7 @@ priv fn header_lines(req: http.Request) -> str {
 /// What a request is told that comes over TCP and may not go on. A browser is a program of this account too, and any page
 /// in it can send requests here.
 priv fn stopped(meta: http.RequestMeta, method: http.Method, a: Asked, body: [u8]) -> Option<http.Response>
-    needs { Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let host = a.first("host")
     if !host.is_empty() && !host_is_ours(host, "") && !host_is_ours(host, look_here().1) { return .Some(plain_reply(403, NO_SUCH_HOST)) }
@@ -245,7 +246,7 @@ priv fn counted_lines(tcp: bool, own: bool, a: Asked) -> str {
 /// One request, answered by a worker. `tcp`: it came through the port. A call whose answer is still to come goes in `later`,
 /// and then nothing that is said here counts.
 pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut later: Option<Held>) -> http.Outcome
-    needs { std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Faces, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let own_call = meta.route_id == OWN_RPC
     let node = if own_call { "local" } else { req.param(0) ?? "" }
@@ -287,7 +288,7 @@ pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut
         return match meta.route_id { V1_MODELS => v1_models(""), V1_MODEL => v1_models(req.param(0) ?? "?"), n => v1_chat(req.body_bytes(), n == V1_MESSAGES, connection(meta)) }
     }
     if meta.route_id >= MCP_LEAVE { for s in values_of(lines, SESSION_HEADER) { Diary.goodbye(s) }; return http.Outcome.Reply(http.Response.bytes(204, [])) }
-    if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "") }
+    if meta.route_id == MCP { return mcp_reply(mut req, lines, "", "", meta.conn_id.raw()) }
     if node != "local" { if far_hero(node) is .Some(h) {
         let used = router.deployer.enter(h.name)
         defer if used { router.deployer.leave(h.name) }
@@ -314,7 +315,7 @@ pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut
         if meta.route_id == RPC { Diary.lose(LostWay { at: now(), method: "POST", path: "/$node/$name/api/$domain/rpc", service_name: name.clone(), what: "api", reason: "no rpc.sock for api" }) }
         return json_reply(http, error_body("null", rpcbin.Fault { status: 9, code: if http == 503 { -32058 } else { -32601 }, text }))
     } }
-    if meta.route_id > MCP { return mcp_reply(mut req, lines, name, domain) }
+    if meta.route_id > MCP { return mcp_reply(mut req, lines, name, domain, meta.conn_id.raw()) }
     if meta.route_id == DEFINITIONS {
         return try { json_reply(200, definitions(path, domain)?) } catch { rpcbin.Fault { status, code, text, data } => json_reply(404, error_body("null", rpcbin.Fault { status, code, text, data })) }
     }
@@ -325,7 +326,7 @@ pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut
         if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
         let of = who_sent(lines)?
         of.vid = vault_of(asked.query, lines, of.vid)?
-        let held = begin_here(path, name, domain, doc, req.body_bytes().to_vec(), of, id)?
+        let held = begin_here(path, name, domain, doc, req.body_bytes().to_vec(), of, id, caller_for(meta.conn_id.raw(), name, domain, of))?
         let mine = counted
         counted = false
         held_back(Held { lazy: if mine { .Some(name.clone()) } else { .None }, ..held }, mut later)
@@ -351,7 +352,7 @@ test "whose key a request carries" {
 
 /// A request at the port of another Hero, whose address says its name by now.
 priv fn at_other(meta: http.RequestMeta, mut req: http.Request, h: FarHero, a: Asked, mount: str, mut later: Option<Held>) -> http.Outcome
-    needs { std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, std.sys.Stdio, router.deployer.Yard, Node, router.usage.Tally, Gates, Taps, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let used = router.deployer.enter(h.name)
     defer if used { router.deployer.leave(h.name) }

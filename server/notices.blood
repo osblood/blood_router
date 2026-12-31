@@ -171,7 +171,7 @@ pub fn service_news(before: Map<str, Seen>, now: Map<str, Seen>) -> Vec<Notice> 
 pub fn tell(n: Notice) needs { router.deployer.Yard, std.sys.Clock } { router.deployer.hand_out_work(.Tell { notice: n.clone() }, 0) }
 pub fn tell_about(key: str, news: News) needs { router.deployer.Yard, std.sys.Clock } { router.deployer.hand_out_work(.TellAbout { key: key.clone(), news: news.clone() }, 0) }
 
-priv fn readers() -> Vec<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn readers() -> Vec<str> needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let out = router.users.admins() ?? []
     let owner = std.text.trim(router.told_here("HERO_OWNER")).clone()
     if !owner.is_empty() { let k = router.user_key(owner) catch { rpcbin.Fault { .. } => return out }; if !out.contains(k) { out.push(k) } }
@@ -186,7 +186,7 @@ priv fn request(n: Notice, user: str) -> str {
     ]
     "{\"req\":{${std.text.join(["\"$k\":${std.json.encode(v)}" for (k, v) in pairs], ",")}$at}}"
 }
-pub fn raise(n: Notice) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn raise(n: Notice) needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let me = router.Box.facts().name
     if me != router.CONTRACT { std.sys.Stdio.eprintln("not told, since this is $me: ${n.kind}: ${n.title}. ${n.text}"); return () }
     let all = readers()
@@ -194,11 +194,11 @@ pub fn raise(n: Notice) needs { router.Box, router.Interfaces, router.Upstream, 
     for user in all { let _ = router.ask_here("hero_communicator", "notify", "notify_raise", request(n, user)) catch { rpcbin.Fault { text, .. } => { std.sys.Stdio.eprintln("${n.kind} was not told to ${router.remoting.short_key(user)}: $text"); "" } } }
 }
 /// The name of who has this key, from the ledger. The contacts of a person are theirs: they are not asked here.
-priv fn person_of(key: str) -> str needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn person_of(key: str) -> str needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if router.hex_key(key, 64) is .None || router.Box.facts().name != router.CONTRACT { return "" }
     std.json.decode<str>(router.ask_here("hero_ledger", "identity", "identity_resolve_key", "{\"public_key\":\"$key\"}") ?? "\"\"") ?? ""
 }
-pub fn raise_about(key: str, news: News) needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { raise(said_of(key, news, person_of(key))) }
+pub fn raise_about(key: str, news: News) needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } { raise(said_of(key, news, person_of(key))) }
 
 test "names that say something" {
     assert plain("[Ada](http://x.y) \"Lovelace\"") == "Ada Lovelace" && plain("see http://a.b now www.c.d") == "see now"

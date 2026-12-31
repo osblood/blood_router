@@ -5,6 +5,10 @@ namespace router
 pub shareable extern service Accounts {
     fn of(fd: i32) -> i64 = "hero_peer_account"
     fn own() -> i64 = "hero_peer_self"
+    /// The process, the number of its connection and its account; what is not known stays as it is.
+    fn caller(fd: i32, mut out: [i64]) = "hero_peer_caller"
+    /// The process of this account that has this connection open. 0: none is seen.
+    fn holder(inode: u64) -> i32 = "hero_peer_holder"
     priv fn program(mut out: [u8]) -> i32 = "hero_peer_program"
 }
 
@@ -26,7 +30,7 @@ pub const OTHER_SITE: str = "this router does not serve requests a web page of a
 @derive(Copy) pub struct Stranger { pub raw: i32, pub away: bool }
 
 /// The sockets of the server, where a stranger never gets to the server: `strangers` takes them.
-pub layer Guarded(strangers: std.sync.Channel<Stranger>): std.sys.Unix needs { std.sys.Unix, std.sys.Net, Accounts } {
+pub layer Guarded(strangers: std.sync.Channel<Stranger>): std.sys.Unix needs { std.os.Libc, std.sys.Unix, std.sys.Net, Accounts } {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         loop {
             let fd = std.sys.Unix.accept(listener)?
@@ -40,7 +44,7 @@ pub layer Guarded(strangers: std.sync.Channel<Stranger>): std.sys.Unix needs { s
 }
 
 /// Tells strangers no, one after the other. Only `/health` is for all.
-pub fn turn_away(strangers: std.sync.Channel<Stranger>, own: str) needs { std.sys.Net, std.tasks.Tasks } {
+pub fn turn_away(strangers: std.sync.Channel<Stranger>, own: str) needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } {
     loop {
         let s = strangers.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let fd = std.os.from_raw(s.raw)

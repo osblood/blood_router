@@ -17,6 +17,8 @@ pub struct Sheet {
     pub stop: bool = false,
     /// Then it is told to stop.
     pub until: Option<i64> = .None,
+    /// Who asked for it.
+    pub by: router.Caller = router.Caller {},
 }
 
 /// What an ensure job was asked, and how far each name is.
@@ -35,7 +37,7 @@ priv const ORDERS: u64 = 20
 priv const SAMPLES: u64 = 720
 
 pub shareable service Desk {
-    fn add(id: str, action: ActionKind, targets: Vec<str>)
+    fn add(id: str, action: ActionKind, targets: Vec<str>, by: router.Caller = router.Caller {})
     /// The next job to do; waits for one. Nothing: the router stops.
     fn next() -> Option<str>
     fn begin(id: str, at: i64)
@@ -78,9 +80,9 @@ priv fn code_in(x: str) -> Option<i32> {
 priv fn change(mut d: Drawer, id: str, f: |mut Sheet|) { for i in 0..d.jobs.len() { if d.jobs[i].id == id { f(mut d.jobs[i]) } } }
 
 pub layer Desk.Kept(all: std.sync.Mutex<Drawer>, due: std.sync.Channel<str>): Desk {
-    fn add(id: str, action: ActionKind, targets: Vec<str>) {
+    fn add(id: str, action: ActionKind, targets: Vec<str>, by: router.Caller) {
         all.with { mut d =>
-            d.jobs.push(Sheet { id: id.clone(), action, targets: targets.clone() })
+            d.jobs.push(Sheet { id: id.clone(), action, targets: targets.clone(), by: by.clone() })
             // A job that still runs is never thrown away.
             while d.jobs.len() > JOBS {
                 let at: Option<u64> = .None

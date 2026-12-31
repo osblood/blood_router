@@ -6,7 +6,10 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/proc_info.h>
+#include <sys/un.h>
 #else
+#include <dirent.h>
+#include <stdlib.h>
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
@@ -15,6 +18,7 @@
 #include <netinet/tcp.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -138,7 +142,7 @@ int64_t hero_peer_account(int32_t fd) {
 #else
 /* The account of the other end of `fd`, or ELSEWHERE for another machine, or UNKNOWN. The kernel is asked for the one
  * socket that has our two ends the other way round. */
-int64_t hero_peer_account(int32_t fd) {
+static int64_t look(int32_t fd, uint32_t *inode) {
     struct sockaddr_storage us, them;
     socklen_t n = sizeof us, m = sizeof them;
     if (getsockname(fd, (struct sockaddr *)&us, &n) != 0 || getpeername(fd, (struct sockaddr *)&them, &m) != 0) return UNKNOWN;
@@ -172,13 +176,76 @@ int64_t hero_peer_account(int32_t fd) {
             const struct inet_diag_msg *d = NLMSG_DATA(&got.h);
             /* A connection that is closing has no account any more, and the kernel then says 0, which is root. */
             int open = d->idiag_state == TCP_ESTABLISHED || d->idiag_state == TCP_CLOSE_WAIT || d->idiag_state == TCP_FIN_WAIT1 || d->idiag_state == TCP_FIN_WAIT2;
-            if (open && d->idiag_inode != 0 && d->id.idiag_sport == ask.r.id.idiag_sport && d->id.idiag_dport == ask.r.id.idiag_dport) who = d->idiag_uid;
+            if (open && d->idiag_inode != 0 && d->id.idiag_sport == ask.r.id.idiag_sport && d->id.idiag_dport == ask.r.id.idiag_dport) {
+                who = d->idiag_uid;
+                *inode = d->idiag_inode;
+            }
         }
     }
     close(nl);
     return who;
 }
+
+int64_t hero_peer_account(int32_t fd) {
+    uint32_t inode;
+    return look(fd, &inode);
+}
 #endif
+
+/* Who is at the other end: out[0] is the process, of a socket of this machine; out[1] the number of its connection and out[2]
+ * its account. What is not known stays as it was. */
+void hero_peer_caller(int32_t fd, int64_t *out, size_t len) {
+    struct sockaddr_storage us;
+    socklen_t n = sizeof us;
+    if (len < 3 || getsockname(fd, (struct sockaddr *)&us, &n) != 0) return;
+    if (us.ss_family == AF_UNIX) {
+#ifdef __APPLE__
+        pid_t pid = 0;
+        socklen_t size = sizeof pid;
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 && pid > 0) { out[0] = pid; out[2] = geteuid(); }
+#else
+        struct { int32_t pid; uint32_t uid, gid; } who = {0};
+        socklen_t size = sizeof who;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size) == 0 && size == sizeof who) { out[0] = who.pid; out[2] = who.uid; }
+#endif
+        return;
+    }
+#ifndef __APPLE__
+    uint32_t inode = 0;
+    int64_t account = look(fd, &inode);
+    if (account >= 0) { out[1] = inode; out[2] = account; }
+#endif
+}
+
+/* The process that has the connection with this number open. Of another account nothing can be seen, unless we are root. */
+int32_t hero_peer_holder(uint64_t inode) {
+#ifdef __APPLE__
+    (void)inode;
+    return 0;
+#else
+    char want[64], path[300], there[64];
+    snprintf(want, sizeof want, "socket:[%llu]", (unsigned long long)inode);
+    DIR *all = opendir("/proc");
+    if (!all) return 0;
+    int32_t found = 0;
+    for (struct dirent *p; !found && (p = readdir(all));) {
+        int pid = atoi(p->d_name);
+        if (pid <= 0) continue;
+        snprintf(path, sizeof path, "/proc/%d/fd", pid);
+        DIR *open = opendir(path);
+        if (!open) continue;
+        for (struct dirent *f; !found && (f = readdir(open));) {
+            ssize_t n = readlinkat(dirfd(open), f->d_name, there, sizeof there - 1);
+            if (n <= 0) continue;
+            there[n] = 0;
+            if (strcmp(there, want) == 0) found = pid;
+        }
+        closedir(open);
+    }
+    closedir(all);
+    return found;
+#endif
+}
 
 int64_t hero_peer_self(void) { return geteuid(); }
 

@@ -286,7 +286,7 @@ priv fn may_any(g: Guest, h: Hosted) -> bool needs { router.remoting.Known, rout
 
 /// The answer to a call in a session of another Hero, and what it was for.
 priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str, parks: bool, mut later: Option<router.Held>) -> rpcbin.Reply
-    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     // The rights are those of the call it is a piece of.
     let method = c.id.method.clone()
@@ -339,7 +339,7 @@ priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str, parks: boo
     }
 }
 
-priv fn pass_on(path: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn pass_on(path: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec<u8>) -> rpcbin.Reply needs { std.os.Libc, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let m = rpcbin.call_head(rpcbin.KIND_CALL, router.session_of(of, false)?, method)
     m.append_copy(params)
     let r = router.send_up(path, m)?
@@ -358,7 +358,7 @@ priv fn in_http(status: u8) -> u16 { match status { 0 => 200, 1 | 6 => 400, 4 =>
 
 /// One CALL, in the session it names.
 priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut status: u8, parks: bool, mut later: Option<Later>) -> Vec<u8>
-    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Damaged }
+    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Damaged }
 {
     let id = id_of_call(b)?
     // It ended, or this router started again: nothing was done, and the caller opens another.
@@ -377,7 +377,7 @@ pub fn is_frame(b: [u8]) -> bool { b.len() > 0 && b[0] >= 0x20 && b[0] <= 0x2f }
 /// The answer to one message, what it was for, and what became of it in the words of HTTP. `.None`: nothing can be said, or
 /// it comes `later`.
 pub fn answer_frame(peer: str, b: Vec<u8>, mut later: Option<Later>) -> (Option<Vec<u8>>, str, u16)
-    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
 {
     let stranger = try { !router.remoting.is_admin(peer)? && router.remoting.grant_of(peer, router.now())? is .None } catch { rpcbin.Fault { .. } => true }
     let target = "?/?/?"
@@ -426,7 +426,7 @@ priv fn no_session(why: str) -> Opened { Opened { session_id: rpcbin.Bin { bytes
 
 /// An opening, with the calls that came in it. Those are done only when the caller already knew what it may call.
 priv fn open_all(peer: str, stranger: bool, o: Opening) -> Opened
-    needs { Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let nonce: Option<Vec<u8>> = if o.nonce is .Some(n) && !stranger { .Some(n.bytes.clone()) } else { .None }
     if nonce is .Some(n) {

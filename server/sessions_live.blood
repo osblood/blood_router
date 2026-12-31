@@ -110,7 +110,7 @@ pub fn may(of: LocalSession, name: str, domain: str, method: str) -> bool needs 
     false
 }
 
-pub layer SessionsApi.Live: SessionsApi needs { Table, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
+pub layer SessionsApi.Live: SessionsApi needs { Table, router.Upstream, router.Accounts, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Clock, std.sys.Random } {
     fn session_get(rpc_session: rpcbin.Bin) -> SessionInfo fails { rpcbin.Fault } {
         let s = found(rpc_session)?
         info(rpc_session, s.of, s.ends_at)?
@@ -134,6 +134,11 @@ pub layer SessionsApi.Live: SessionsApi needs { Table, router.frames.Lines, rout
         opened
     }
     fn session_close(rpc_session: rpcbin.Bin) -> bool fails { rpcbin.Fault } { need_id(rpc_session)?; Table.close(rpc_session.bytes) }
+    fn session_caller(rpc_session: rpcbin.Bin) -> SessionCaller fails { rpcbin.Fault } {
+        need_id(rpc_session)?
+        let .Some(c) = router.Upstream.caller_of(rpc_session.bytes) else { return SessionCaller {} }
+        SessionCaller { known: true, pid: router.pid_of(c).to_u64(), account: if c.account >= 0 { .Some(c.account.to_u64()) } else { .None }, user_key: c.person.clone(), router_key: c.hero.clone() }
+    }
 }
 
 /// Who is behind a session, for this program in the place of hero_router: from our own table, and not over our own socket.

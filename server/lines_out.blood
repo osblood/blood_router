@@ -267,7 +267,7 @@ priv fn is_gone(raw: i32) -> bool needs { std.sys.Poll } {
 }
 
 /// Answers one message, or goes on with a call whose answer came (`back`).
-priv fn answer_one(t: Talk) -> After needs { std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+priv fn answer_one(t: Talk) -> After needs { std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let fd = std.os.from_raw(t.raw)
     // Only lent: who listens closes it.
     defer { let _ = std.os.into_raw(move fd) }
@@ -302,7 +302,7 @@ priv fn reply_to(t: Talk, m: Vec<u8>) -> Turn needs { std.sys.Poll, Lines, route
 }
 
 /// Does what the connections ask, one message after the other.
-pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let t = todo.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let more = answer_one(t)
@@ -314,7 +314,7 @@ pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, Aft
 priv struct Link { priv raw: i32, priv hero: str, priv name: str, priv since: i64, priv busy: bool, priv door: i32, priv over: bool }
 
 /// Waits at all sockets of other Heroes, and hands on each connection that says something.
-pub fn stand_by(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { Lines, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn stand_by(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { std.os.Libc, Lines, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {
@@ -324,7 +324,7 @@ pub fn stand_by(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After
     for m in Lines.mounts() { std.sys.Net.close_quiet(std.os.from_raw(m.raw)); std.sys.Fs.remove(m.path) ?? () }
 }
 
-priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { Lines, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn wait_here(until: std.tasks.CancelToken, todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { std.os.Libc, Lines, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut p) ?? () }
     // A listener has its own number, and a connection the ones above.

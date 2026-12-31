@@ -24,7 +24,7 @@ pub fn upgrade_repos(names: Vec<str>) -> Vec<str> fails { rpcbin.Fault } {
     out
 }
 
-priv fn reflex(domain: str, method: str, params: str) -> std.json.Value needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn reflex(domain: str, method: str, params: str) -> std.json.Value needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let said = with_timeout(std.time.millis(60000)) { router.ask_here("hero_reflex", domain, method, params)? } catch {
         std.tasks.Timeout { .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "hero_reflex $domain.$method: no answer in 60000 ms" },
         rpcbin.Fault { text, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "hero_reflex $domain.$method: $text" },
@@ -33,7 +33,7 @@ priv fn reflex(domain: str, method: str, params: str) -> std.json.Value needs { 
 }
 
 /// Who builds: the one that is named, else the first Hero of the farm.
-priv fn builder(asked: str) -> str needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn builder(asked: str) -> str needs { std.os.Libc, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     if !asked.is_empty() { return asked.clone() }
     let own = if router.node_here() is .Some(f) { f.key.lower() } else { "" }
     for part in router.told_here("HERO_BUILD_FARM").split(",") {
@@ -44,7 +44,7 @@ priv fn builder(asked: str) -> str needs { router.Node, router.Box, router.Inter
     fail store.refused("No build farm orchestrator configured (set HERO_BUILD_FARM or pass builder_node)")
 }
 
-priv fn upgrade(req: UpgradeRequest) -> UpgradeRun needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn upgrade(req: UpgradeRequest) -> UpgradeRun needs { std.os.Libc, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, sql.Db, store.Place, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let repos = upgrade_repos(if req.services.is_empty() { [router.CONTRACT.clone()].to_vec() } else { req.services.clone() })?
     // The build farm has the one in Rust under this name.
     if router.Box.facts().name == router.CONTRACT && repos.contains("lhumina_code/${router.CONTRACT}") { fail store.refused("the router of this Hero is written in Blood, and the build farm would put the one in Rust in its place: `make take-over` in blood_router brings a new version") }

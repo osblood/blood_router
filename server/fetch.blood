@@ -15,7 +15,7 @@ priv fn post_text(address: str, body: str) -> str {
 }
 
 /// Asks, and does not wait: the number is the connection where the answer will come, for `take_answer`.
-pub fn ask_only(socket: str, address: str, body: str) -> Option<i32> needs { std.sys.Net } {
+pub fn ask_only(socket: str, address: str, body: str) -> Option<i32> needs { std.os.Libc, std.sys.Net } {
     try {
         let raw = std.os.into_raw(provide { std.sys.Unix.Live } { std.sys.Unix.connect(socket)? })
         let good = try { let fd = std.os.from_raw(raw); defer { let _ = std.os.into_raw(move fd) }; std.sys.Net.send(fd, std.bytes.of_str(post_text(address, body)))?; true } catch { std.sys.IoError { .. } => false }
@@ -24,7 +24,7 @@ pub fn ask_only(socket: str, address: str, body: str) -> Option<i32> needs { std
 }
 
 /// The body that came on such a connection. Closing it is for who has it.
-pub fn take_answer(raw: i32) -> Option<Vec<u8>> needs { std.sys.Net } {
+pub fn take_answer(raw: i32) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     let rx = std.bytes.Bytes.new()

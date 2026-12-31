@@ -29,7 +29,7 @@ priv fn part_of(range: str, size: u64) -> Option<(u64, u64)> {
 
 /// Asks this router itself, as the one who asks: so the rights are looked at where they always are.
 priv fn pull_first(a: router.Asked, pool: str, hash: str, of: rpcbin.LocalSession) -> Option<http.Response>
-    needs { Depot, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Depot, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let own = router.Box.facts().name
     let secs = held() { mut s => std.num.max(s.conf.fetch_timeout_secs, 1) }
@@ -48,7 +48,7 @@ priv fn pull_first(a: router.Asked, pool: str, hash: str, of: rpcbin.LocalSessio
 }
 
 pub fn drop_page(a: router.Asked, of: rpcbin.LocalSession, head: bool, key: u64) -> http.Outcome
-    needs { Depot, router.Taps, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Depot, router.Taps, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     if a.path == "/drops" || a.path == "/drops/" { return .Reply(router.empty_reply(404)) }
     let hash = router.percent_decoded(a.path["/drops/".len()..a.path.len()])

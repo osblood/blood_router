@@ -27,6 +27,15 @@ MayQuestion = {
   method:      str
 }
 
+# The program on this Hero whose call the router passed on
+SessionCaller = {
+  known:       bool   # false=the session is not for one program
+  pid:         u64    # 0=the router cannot see which process it is
+  account?:    u64    # the number of its user on this machine; ?=not known
+  user_key?:   str    # 40 hex: the person who asked the router for it; ?=nobody
+  router_key?: str    # 64 hex: the other Hero that asked for it; ?=this Hero
+}
+
 # A service a program calls, and the version of its client
 ClientVersion = {
   service: str

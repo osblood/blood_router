@@ -19,7 +19,7 @@ pub service Ways {
 
 @derive(std.Json) priv struct Node { priv node_pubkey: str = "" }
 
-pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub layer Ways.Here(memory: std.sync.Mutex<Memory>): Ways needs { std.os.Libc, router.Node, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, rpcbin.Live, sql.Db, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn ask(name: str, domain: str, method: str, params: str) -> str fails { rpcbin.Fault } { router.ask_here(name, domain, method, params)? }
     fn own_key() -> str {
         if router.node_here() is .Some(f) { return f.key.lower() }

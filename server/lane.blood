@@ -120,7 +120,7 @@ priv fn for_http(move d: Done) -> http.Response { match d { .Http(r) => r, .Pack
 
 /// One worker of a door, until the door closes.
 priv fn serve_door(tcp: bool)
-    needs { Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Faces, Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     while Hall.wait() {
         // One that ends a slow request looks again: another may have waited for that.
@@ -141,7 +141,7 @@ priv fn serve_door(tcp: bool)
 
 /// All workers of a door; the task that calls this is one of them.
 pub fn serve_with_all(tcp: bool, workers: u64)
-    needs { Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Faces, Hall, Lot, std.sys.Poll, std.sys.Stdio, router.deployer.Yard, router.droppool.Depot, Node, router.usage.Tally, Gates, Taps, Diary, std.sys.Random, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     scope {
         let others = [fork { serve_door(tcp) } for _ in 1..workers]

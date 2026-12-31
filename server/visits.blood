@@ -10,13 +10,13 @@ priv const FILES: [(str, str, str); 12] = [
 priv const FORMER: [(str, str); 3] = [("hdag", "hflow"), ("jsdag", "jsflow"), ("pydag", "pyflow")]
 
 /// A value of the secrets of this Hero, for the router itself. Empty when it is not there.
-pub fn told_here(key: str) -> str needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+pub fn told_here(key: str) -> str needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let said = ask_here(Box.facts().name, "secrets", "secret_get_by_key", "{\"key\":${json_text(key)}}") catch { rpcbin.Fault { .. } => return "" }
     raw_text(std.json.Value.parse(said) ?? std.json.Value.Null, "value")
 }
 
 /// How pages look here, and which host names are allowed. Asked at most once in half a minute.
-pub fn look_here() -> (str, str) needs { Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn look_here() -> (str, str) needs { std.os.Libc, Gates, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if Gates.look(now()) is .Some(known) { return known }
     let look = Look { family: told_here("THEME_FAMILY"), mode: told_here("THEME") }
     if std.sys.Fs.exists(socket_at(Box.sockets(), "hero_desktop")) ?? false {
@@ -41,7 +41,7 @@ pub fn look_here() -> (str, str) needs { Gates, Box, Interfaces, Upstream, rpcbi
 }
 
 /// A file that the domain `codegen` makes. Nothing is kept: it is made from what the service says now.
-priv fn made_file(method: str, name: str, domain: str, kind: str, file: str) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn made_file(method: str, name: str, domain: str, kind: str, file: str) -> http.Response needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let of = if domain.is_empty() { "" } else { ",\"domain\":${json_text(domain)}" }
     let said = ask_here(Box.facts().name, "codegen", method, "{\"req\":{\"service\":${json_text(name)}$of}}") catch { rpcbin.Fault { text, .. } => return plain_reply(404, text) }
     text_reply(200, kind, std.json.decode<str>(said) ?? "").with_header("content-disposition", "inline; filename=\"$file\"")
@@ -52,7 +52,7 @@ priv fn file_in(rest: Vec<str>) -> Option<(str, str)> {
     if rest.len() == 1 { .Some(("", rest[0].clone())) } else if rest.len() == 2 { .Some((rest[0].clone(), rest[1].clone())) } else { .None }
 }
 
-priv fn client_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn client_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let end = if kind == "js" { "js" } else { "py" }
     if file_in(rest) is .Some((domain, file)) {
         for what in ["client", "interface"] {
@@ -62,7 +62,7 @@ priv fn client_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs
     plain_reply(404, "Available: /$kind/client.$end, /$kind/interface.$end, /$kind/<domain>/client.$end, /$kind/<domain>/interface.$end")
 }
 
-priv fn flow_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn flow_file(kind: str, name: str, rest: Vec<str>) -> http.Response needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if file_in(rest) is .Some((domain, file)) {
         for (k, f, method) in FILES { if k == kind && f == file { return made_file(method, name, domain, if f.ends_with(".md") { "text/markdown; charset=utf-8" } else { "text/plain; charset=utf-8" }, file) } }
     }
@@ -81,7 +81,7 @@ priv fn document(name: str, rest: Vec<str>) -> http.Response needs { Box, Interf
 @derive(std.Json) priv struct Named_ { priv name: Option<str> = .None, priv admin: bool = false }
 
 /// Who a browser is, by what the relay before this door says. No page here signs anybody in.
-priv fn who_is(a: Asked) -> http.Response needs { Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn who_is(a: Asked) -> http.Response needs { std.os.Libc, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let persons = values_of(a.lines, "x-hero-person")
     let key: Option<str> = if persons.len() == 1 { hex_key(persons[0], 40) } else { .None }
     let r = match key {
@@ -125,7 +125,7 @@ priv fn health_of(path: str, name: str) -> http.Response needs { std.sys.Net } {
 
 /// What is under `/<hero>/<service>/api/`. The calls themselves are not here: they are no GET.
 priv fn api_part(name: str, rest: Vec<str>, a: Asked, of: rpcbin.LocalSession, key: u64) -> http.Outcome
-    needs { Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let path = socket_at(Box.sockets(), name)
     // Only what brings events is worth waking a service for: the rest is known, or asked again.
@@ -162,7 +162,7 @@ priv fn front_of(name: str, query: str) -> Option<str> needs { Box, std.sys.Fs }
 
 /// The answer to one GET. `key` is the number of its connection.
 pub fn visit(a: Asked, of: rpcbin.LocalSession, key: u64) -> http.Outcome
-    needs { Gates, Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, Gates, Taps, router.lazy.Bedroom, Box, Interfaces, Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     let own = Box.facts().name
     if a.path == "/" { return .Reply(go_to(303, "/local/$own/ui")) }

@@ -140,7 +140,7 @@ pub const HANDS: u64 = 6
 pub fn is_young() -> bool needs { Yard, std.sys.Clock } { let now = clock(); yard() { mut y => now - y.started < 600000 } }
 /// The first work after a start: by then the other services are up as well.
 pub fn begin() needs { Yard, std.sys.Clock } { let now = clock(); yard() { mut y => y.started = now }; hand_out_work(.Resume, 10000); hand_out_work(.Sweep, 10000) }
-pub fn work_yard() needs { router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn work_yard() needs { std.os.Libc, router.lazy.Bedroom, Yard, router.droppool.Depot, router.Node, router.usage.Tally, router.Box, router.Interfaces, router.Upstream, router.Sealer, rpcbin.Sessions, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     scope {
         let until = std.tasks.scope_token()
         while !until.is_cancelled() {

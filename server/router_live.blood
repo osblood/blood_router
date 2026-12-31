@@ -35,7 +35,7 @@ priv fn end(code: u8) -> bool needs { router.Diary, router.Box, std.sys.Process 
     true
 }
 
-pub layer RouterApi.Live: RouterApi needs { router.Node, router.drive.Drive, router.Sealer, router.Upstream, rpcbin.Sessions, std.sys.Random, router.Gates, router.remoting.Known, sql.Db, store.Place, router.Diary, router.catalog.Shelf, std.sys.Process, router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+pub layer RouterApi.Live: RouterApi needs { std.os.Libc, router.Node, router.drive.Drive, router.Sealer, router.Upstream, rpcbin.Sessions, std.sys.Random, router.Gates, router.remoting.Known, sql.Db, store.Place, router.Diary, router.catalog.Shelf, std.sys.Process, router.Box, router.Interfaces, rpcbin.Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     fn router_status() -> RouterStatus fails { rpcbin.Fault } {
         let seen = router.scan(router.Box.sockets())
         let well: u32 = 0

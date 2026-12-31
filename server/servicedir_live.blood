@@ -44,7 +44,7 @@ priv fn with_state(e: DirEntry, table: Map<str, Supervised>, declared: Vec<str>,
 
 pub struct Catalog { pub rows: Vec<DirEntry> = [], pub warnings: Vec<str> = [], pub all: Vec<router.Manifest> = [] }
 
-pub fn catalog() -> Catalog needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn catalog() -> Catalog needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let read = manifests()
     let home = router.Box.facts().home
     let rows: Vec<DirEntry> = []
@@ -113,7 +113,7 @@ priv fn rank(s: RunState) -> u32 { match s { .Running => 0, .Failed => 1, .Stopp
 @derive(std.Json) priv struct Child { priv pid: i64 = 0, priv name: str = "" }
 @derive(std.Json) priv struct Blocked { priv blocked: bool = false, priv waiting_on: Vec<str> = [] }
 
-priv fn detail(name: str) -> ServiceDetail needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn detail(name: str) -> ServiceDetail needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     let all = manifests().all
     let none = store.refused("no service named '$name'")
     let .Some(m) = find_repo(name, all) else { fail none }
@@ -173,7 +173,7 @@ pub fn new_id() -> str needs { std.sys.Random } fails { rpcbin.Fault } {
 }
 
 /// Two requests for the same thing are one job.
-priv fn begin(action: ActionKind, names: Vec<str>) -> str needs { Desk, rpcbin.Live, std.sys.Random } fails { rpcbin.Fault } {
+priv fn begin(action: ActionKind, names: Vec<str>) -> str needs { rpcbin.Caller, router.Upstream, Desk, rpcbin.Live, std.sys.Random } fails { rpcbin.Fault } {
     for s in Desk.all() {
         if s.ended() { continue }
         if action == .Refresh {
@@ -187,7 +187,7 @@ priv fn begin(action: ActionKind, names: Vec<str>) -> str needs { Desk, rpcbin.L
         fail rpcbin.Fault { status: 1, code: -32000, text: "${std.text.join(both, ", ")} busy: job ${s.id} is running '${std.json.decode<str>(std.json.encode(s.action)) ?? ""}' on it; wait for it (job_wait) or cancel it (job_cancel), then retry" }
     }
     let id = new_id()?
-    Desk.add(id, action, names)
+    Desk.add(id, action, names, router.asks_now())
     id
 }
 
@@ -218,7 +218,7 @@ priv fn core_need(name: str, c: Catalog, now: Vec<ServiceCurrency>) -> CoreDepSt
 
 priv fn find_set(name: str, all: Vec<router.Manifest>) -> DeploymentEntry fails { rpcbin.Fault } { if find_deployment(name) is .Some(d) { entry_of(d, all) } else { fail store.refused("no deployment named '$name'") } }
 
-pub layer ServicedirApi.Live: ServicedirApi needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub layer ServicedirApi.Live: ServicedirApi needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Caller, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn catalog_get() -> CatalogResult fails { rpcbin.Fault } { let c = catalog(); CatalogResult { entries: c.rows, warnings: c.warnings, forge_url: .Some(FORGE) } }
     fn catalog_page(args: CatalogPageArgs) -> CatalogPage fails { rpcbin.Fault } {
         let c = catalog()
@@ -320,7 +320,7 @@ pub layer ServicedirApi.Live: ServicedirApi needs { router.usage.Tally, router.N
             parallel: if hands == 0 { 4 } else { std.num.min(hands, 16) }, total: names.len().to_u32(), items: [EnsureItem { name: n.clone(), step: .Queued } for n in names],
         }
         Desk.order(Order { profile, build: req.build_missing ?? true, start: req.start ?? true, replace: req.replace_local ?? false, seconds: if seconds == 0 { 3600 } else { std.num.min(seconds, 14400).to_i64() }, report })
-        Desk.add(id, .Ensure, names)
+        Desk.add(id, .Ensure, names, router.asks_now())
         id
     }
     fn ensure_get(job_id: str) -> EnsureReport fails { rpcbin.Fault } { rpcbin.Caller.who().require_admin()?; report_of(job_id)? }

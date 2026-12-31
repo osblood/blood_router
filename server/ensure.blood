@@ -45,7 +45,7 @@ priv fn give_up(id: str, group: Vec<u64>, why: str) needs { Desk, rpcbin.Live, s
 /// The service that stands for its repository.
 priv fn lead(j: Job, group: Vec<u64>) -> Target { for i in group { if j.targets[i].runs() { return j.targets[i].clone() } }; j.targets[group[0]].clone() }
 
-priv fn runs_now(name: str) -> bool needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn runs_now(name: str) -> bool needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let known = proc_name(name) ?? name.clone()
     if supervised().get_view(known) is .Some(s) { s.state == .Running } else { false }
 }
@@ -62,7 +62,7 @@ priv fn head_of(repo: str, branch: str) -> str needs { std.sys.Process, std.task
 
 /// Has the farm build for this machine and follows that. Gives the report to install from.
 priv fn build(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> str
-    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     step(j.id, group, .Building, "asking the farm to build")
     // The farm gives out only what the branch points at. An older commit is asked for only when the head cannot be read.
@@ -106,7 +106,7 @@ priv fn wait(id: str, seconds: i64) needs { Desk, std.sys.Clock, std.tasks.Tasks
 priv enum Todo { Nothing, Newest, This { drop: str }, Ended }
 
 priv fn todo_of(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> Todo
-    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     if f.verdict == .Unknown { fail Failed { why: f.note.clone() } }
     if f.verdict == .Current { return .Nothing }
@@ -124,7 +124,7 @@ priv fn todo_of(j: Job, group: Vec<u64>, repo: str, f: ServiceFreshness) -> Todo
     if !j.order.profile.is_empty() && !f.latest_report.is_empty() { .This { drop: f.latest_report.clone() } } else { .Newest }
 }
 
-priv fn install_one(j: Job, repo: str, todo: Todo) needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn install_one(j: Job, repo: str, todo: Todo) needs { std.os.Libc, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     let drops: Map<str, str> = Map.new()
     if todo is .This { drop } { let _ = drops.insert(repo.clone(), drop.lower()) }
     let until = if drops.is_empty() { 0 } else { router.now() + POOL_WAIT }
@@ -140,7 +140,7 @@ priv fn install_one(j: Job, repo: str, todo: Todo) needs { Desk, rpcbin.Live, ro
 
 /// Starts what has programs, and looks again. `false`: it did not start, and may be tried later.
 priv fn finish(j: Job, group: Vec<u64>, last: bool) -> bool
-    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
+    needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled }
 {
     let repo = label(j.id, group)
     if j.order.start {
@@ -172,7 +172,7 @@ priv fn finish(j: Job, group: Vec<u64>, last: bool) -> bool
 }
 
 /// Has a service run. Nothing, or why it does not.
-priv fn up(id: str, name: str) -> str needs { Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
+priv fn up(id: str, name: str) -> str needs { std.os.Libc, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed, std.tasks.Cancelled } {
     if runs_now(name) { return "" }
     let good = one(id, .Start, name) catch { Failed { why } => return "start $name: $why", std.tasks.Cancelled { .. } => fail std.tasks.Cancelled {} }
     if !good { return "start $name: refused by hero_proc" }
@@ -183,7 +183,7 @@ priv fn up(id: str, name: str) -> str needs { Desk, rpcbin.Live, router.Box, rou
 
 /// One repository from the first look to the last. `false`: its start is tried once more at the end.
 priv fn one_repo(j: Job, group: Vec<u64>) -> bool
-    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     try {
         must_go_on(j.id)?
@@ -211,7 +211,7 @@ priv fn one_repo(j: Job, group: Vec<u64>) -> bool
     }
 }
 
-priv fn some(j: Job, first: u64) -> Vec<u64> needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn some(j: Job, first: u64) -> Vec<u64> needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let late: Vec<u64> = []
     let i = first
     while i < j.groups.len() { if !one_repo(j, j.groups[i]) { late.push(i) }; i += j.order.report.parallel.to_u64() }
@@ -220,7 +220,7 @@ priv fn some(j: Job, first: u64) -> Vec<u64> needs { router.usage.Tally, router.
 
 /// The whole job.
 pub fn ensure_all(id: str)
-    needs { router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed }
+    needs { std.os.Libc, router.usage.Tally, router.Node, std.sys.Process, Desk, rpcbin.Live, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed }
 {
     let .Some(o) = Desk.order_of(id) else { fail Failed { why: "the report is gone" } }
     let until = router.now() + o.seconds

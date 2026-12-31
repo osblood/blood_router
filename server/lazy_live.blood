@@ -14,7 +14,7 @@ priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 100000000
 @derive(std.Json) priv struct ProcRow { priv name: str = "", priv state: str = "" }
 
 /// Every service hero_proc knows, and whether it runs. Empty when hero_proc does not answer: then nothing is done.
-priv fn supervised() -> Map<str, bool> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn supervised() -> Map<str, bool> needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let out: Map<str, bool> = Map.new()
     let said = router.ask_here("hero_proc", "jobs", "services_status_all", "{}") catch { rpcbin.Fault { .. } => "[]" }
     for r in std.json.decode<Vec<ProcRow>>(said) ?? [] { let _ = out.insert(r.name.clone(), r.state == "running" || r.state == "starting" || r.state == "retrying" || r.state == "unsupervised") }
@@ -43,13 +43,13 @@ priv fn answers(path: str) -> bool needs { std.sys.Net } {
     try { std.sys.Net.close_quiet(provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }); true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn told(method: str, name: str) -> bool needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
+priv fn told(method: str, name: str) -> bool needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault } {
     router.ask_here("hero_proc", "jobs", method, "{\"sid\":${std.json.encode(name)}}")? == "true"
 }
 
 /// Starts what is not up yet, one after another. Gives what it started, or fails with why it could not.
 priv struct NotUp { priv why: str }
-priv fn start_all(plan: Vec<WakeMember>, until: u64) -> Vec<str> needs { router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { NotUp, std.tasks.Cancelled } {
+priv fn start_all(plan: Vec<WakeMember>, until: u64) -> Vec<str> needs { std.os.Libc, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { NotUp, std.tasks.Cancelled } {
     let out: Vec<str> = []
     for m in plan {
         let runs = told("service_is_running", m.r#service) catch { rpcbin.Fault { text, .. } => fail NotUp { why: "cannot ask hero_proc whether ${m.r#service} runs: $text" } }
@@ -76,7 +76,7 @@ priv fn all_up(t: Table, name: str) -> bool needs { std.sys.Net } {
 
 /// Starts a service that sleeps, and waits until it answers. Who comes while that happens waits for the same start.
 pub fn wake(name: str, by: LazyTrigger) -> LazyEvent
-    needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault, std.tasks.Cancelled }
+    needs { std.os.Libc, Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault, std.tasks.Cancelled }
 {
     let from = std.sys.Clock.now()
     let r = Bedroom.rest(name)
@@ -113,7 +113,7 @@ priv fn asleep(name: str, why: str) -> rpcbin.Fault { rpcbin.Fault { status: 8, 
 
 /// Stops a service, unless something needs it. Gives why not.
 priv fn put_to_sleep(t: Table, name: str, by: LazyTrigger) -> LazyEvent
-    needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+    needs { std.os.Libc, Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let .Some(r) = t.at(name) else { fail store.refused("no manifest routes a service named '$name'") }
     if r.rule.policy == .Never { fail store.refused("'$name' never sleeps: ${r.rule.reason}") }
@@ -146,7 +146,7 @@ priv fn put_to_sleep(t: Table, name: str, by: LazyTrigger) -> LazyEvent
 }
 
 /// One look: who runs, who was started by hand, and who may sleep now.
-priv fn sweep() needs { Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn sweep() needs { std.os.Libc, Bedroom, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let t = fresh_table()
     let running = supervised()
     if running.is_empty() { return () }
@@ -174,7 +174,7 @@ pub fn restore() needs { Bedroom, sql.Db, std.sys.Clock } fails { rpcbin.Fault }
 }
 
 /// Until the router stops.
-pub fn watch() needs { Bedroom, sql.Db, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn watch() needs { std.os.Libc, Bedroom, sql.Db, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if !manages() { return () }
     scope {
         let until = std.tasks.scope_token()
@@ -198,7 +198,7 @@ priv fn row(t: Table, running: Map<str, bool>, r: Routed) -> LazyService needs {
     }
 }
 
-pub layer LazyApi.Live: LazyApi needs { Bedroom, rpcbin.Caller, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer LazyApi.Live: LazyApi needs { std.os.Libc, Bedroom, rpcbin.Caller, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn lazy_list() -> LazyOverview fails { rpcbin.Fault } {
         let t = fresh_table()
         let running = supervised()

@@ -9,4 +9,5 @@ service Sessions {
   session_may(req: MayQuestion)            -> bool
   session_open_local(req: LocalSession)    -> SessionInfo  # ends after 10 min without a call, and after 24 h
   session_close(rpc_session: obin)         -> bool         # false=it was not open
+  session_caller(rpc_session: obin)        -> SessionCaller  # which program is behind it, for a log
 }
