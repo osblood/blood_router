@@ -386,7 +386,8 @@ is "found by its label, and it answers" "$(dep deploy_node_probe '{"target":{"la
 is "its pane" "$(dep deploy_node_login "{\"req\":{\"target\":{\"nodes\":[\"$N\"]}}}")" "a[0]['url'].endswith('/$N/hero_proc/ui/')"
 is "a tunnel needs SSH" "$(dep deploy_node_login "{\"req\":{\"target\":{\"nodes\":[\"$N\"]},\"mode\":\"forward\"}}")" "'has no SSH access' in a"
 is "a stack that is none" "$(dep deploy "{\"req\":{\"target\":{\"nodes\":[\"$N\"]},\"stack\":\"test_nope\"}}")" "a.startswith('error') and 'test_nope' in a"
-is "the engine of its machine" "$(dep deploy_parent_check "{\"parent\":\"$N\"}")" "a['sal_ok'] and a['engine_ok']"
+# hero_system_sal asks the real hero_router who calls, and that does not know the callers of this second router. One that checks refuses.
+is "the engine of its machine" "$(dep deploy_parent_check "{\"parent\":\"$N\"}")" "a['sal_ok'] and (a['engine_ok'] or 'not reachable' in a['error'] or 'only this Hero itself and its administrators' in a['error'])"
 is "it is no node any more" "$(dep deploy_node_remove "{\"req\":{\"name\":\"$N\"}}")$(dep deploy_node_list_full)" "a == 'null[]' or a == '[]' or a == []"
 
 # Calls that wait must not hold up others, on either side: at the door, between the Heroes, and at the sockets of other Heroes.
