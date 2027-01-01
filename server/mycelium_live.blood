@@ -60,7 +60,7 @@ priv fn kept_port() -> u16 needs { sql.Db } fails { rpcbin.Fault } { if router.k
 priv fn settings(c: KeptConfig) -> mycelium_node.Settings needs { sql.Db } fails { rpcbin.Fault } {
     let peers = if c.peers.is_empty() { [p.clone() for p in mycelium_node.FIRST_PEERS] } else { c.peers.clone() }
     for p in c.extra_peers { if !peers.contains(p) { peers.push(p.clone()) } }
-    mycelium_node.Settings { port: if c.tcp_port != 0 { c.tcp_port.to_u16() } else { kept_port()? }, fixed: c.tcp_port != 0, peers, discovery: c.discovery }
+    mycelium_node.Settings { port: if c.tcp_port != 0 { c.tcp_port.to_u16() } else { kept_port()? }, fixed: c.tcp_port != 0, peers, discovery: c.discovery, supernodes: mycelium_node.our_supernodes() }
 }
 
 /// Brings the node to what is kept: on with these settings, or off.

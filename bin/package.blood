@@ -5,7 +5,7 @@ Package {
     // `std.os.Libc`: the server of rpcbin needs it.
     ffi: Ffi {}
     deps: [
-        // Only for `mycelium_node.Wires`, which `main` provides.
+        // Only for what the node needs of C, which `main` provides.
         Dep { name: "mycelium_node", source: .Path { path: "../lib/mycelium_node" }, caps: [.Net, .Clock], allow_ffi: true },
         Dep { name: "edge_seal", source: .Path { path: "../lib/edge_seal" }, allow_ffi: true },
         Dep { name: "node_program", source: .Path { path: "../lib/node_program" }, allow_ffi: true },

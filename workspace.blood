@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.29"
-    members: ["bin", "server", "lib/rpcbin", "lib/store", "lib/command_line", "lib/webrpc", "lib/oschema", "lib/openrpc", "lib/json_wire", "lib/mycelium_node", "lib/edge_seal", "lib/supernode_net", "lib/fast_relay", "lib/node_program", "lib/hero_link", "lib/ledger_door"]
+    members: ["bin", "server", "lib/rpcbin", "lib/store", "lib/command_line", "lib/webrpc", "lib/oschema", "lib/openrpc", "lib/json_wire", "lib/mycelium_node", "lib/edge_seal", "lib/fast_relay", "lib/supernode_net", "lib/node_program", "lib/hero_link", "lib/ledger_door"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },

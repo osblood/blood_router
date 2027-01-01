@@ -44,7 +44,7 @@ endif
 openssl: libs ## macOS: put the OpenSSL 3 of Homebrew where the build finds it, for the router and for the library of the node
 ifeq ($(shell uname -s),Darwin)
 	@from=$$(brew --prefix openssl@3 2>/dev/null); [ -e "$$from/lib/libcrypto.a" ] || { echo "OpenSSL 3 is not there: brew install openssl@3" >&2; exit 1; }; \
-	for to in server lib/mycelium_node; do to=$$to/openssl; \
+	for to in server lib/mycelium_node lib/edge_seal; do to=$$to/openssl; \
 	cmp -s "$$from/lib/libcrypto.a" $$to/lib/libcrypto.a || { rm -rf $$to && mkdir -p $$to/include $$to/lib && cp -RL "$$from/include/openssl" $$to/include/ && cp -L "$$from/lib/libcrypto.a" $$to/lib/; }; done
 endif
 gen: openssl
