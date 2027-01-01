@@ -16,7 +16,7 @@ WAS=$HOME/hero/bin/hero_router NOW=$LIVE ENTRY=hrouter
 if [ -x "$WAS" ]; then NOW=$WAS ENTRY=hero_router; fi
 is_blood() { "$1" --help 2>&1 | grep -q "written in Blood"; }
 well() { for _ in $(seq 150); do curl -s -m 1 --unix-socket "$SOCK" http://x/health > /dev/null 2>&1 && "$NEW" call hero_router router router_info > /dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
-running() { hproc service list 2> /dev/null | awk '/●/ && $3 == "running" {print $2}' | grep -v '^test_' | sed 's/^hero_router$/hrouter/' | sort; }
+running() { hproc service list 2> /dev/null | awk '/●/ && $3 == "running" {print $2}' | grep -vE '^(ui_)?test_' | sed 's/^hero_router$/hrouter/' | sort; }
 gone() { for _ in $(seq 150); do pgrep -u "$(id -u)" -f "^($LIVE|$WAS) --server" > /dev/null || return 0; sleep 0.1; done; echo "it does not stop"; return 1; }
 keys() { [ ! -e "$HOME/.ssh/authorized_keys" ] || awk 'NF && $1 !~ /^#/' "$HOME/.ssh/authorized_keys" | sort; }
 # Of this account, whoever built it: who may write this file has all rights of the router.
