@@ -13,7 +13,7 @@ tick   = true
 
 [needs]
 services   = ["hero_router", "hero_foundry", "hero_communicator"]
-rpc        = ["hero_router.vault.*", "hero_foundry.repo.repo_share_grant", "hero_foundry.repo.repo_share_revoke", "hero_communicator.contacts.contact_list_full", "hero_communicator.groups.group_list_full", "hero_communicator.messages.share_invite_box", "hero_communicator.messages.share_invite_send"]
+rpc        = ["hero_router.vault.*", "hero_router.remoting.info_get", "hero_foundry.repo.repo_share_grant", "hero_foundry.repo.repo_share_revoke", "hero_communicator.contacts.contact_list_full", "hero_communicator.groups.group_list_full", "hero_communicator.messages.share_invite_box", "hero_communicator.messages.share_invite_send"]
 streams    = []
 flows      = []
 store_mb   = 1

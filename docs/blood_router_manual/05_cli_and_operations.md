@@ -15,7 +15,7 @@ The `hrouter` binary combines the daemon (`--server`), `hero_proc` lifecycle com
 | `hrouter --list [--json]` | List all running instances of this binary |
 | `hrouter --logs [-n 200] [-f]` | Show the last `N` log lines or follow live logs |
 | `hrouter --info [--json]` / `--version [--json]` | Print service identity, version, and embedded commit hash |
-| `hrouter --meta` | Print embedded OSchemas, happs, happs2, and flows as JSON |
+| `hrouter --meta` | Print embedded OSchemas, happs2, and flows as JSON |
 | `hrouter --register` / `--delete` | Register with or remove from `hero_proc` (preserves binary and data) |
 | `hrouter services [NAME]` | List all local services with method-ID verification, or list every method and binary ID of one service |
 | `hrouter call SERVICE DOMAIN METHOD [JSON]` | Send one JSON-RPC call to any local service as this Hero |

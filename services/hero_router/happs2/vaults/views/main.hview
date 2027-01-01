@@ -4,6 +4,7 @@
 view main "Vaults"
 
 use hero_router.vault
+use hero_router.remoting
 use hero_foundry.repo
 use hero_communicator.contacts
 use hero_communicator.groups
@@ -38,6 +39,9 @@ state s_to: [string] = []
 state s_find: string = ""
 state s_note: string = ""
 
+# The key of this Hero: says which folders are its own.
+query me = hero_router.remoting.info_get()
+    when syncing != 0
 query book = hero_communicator.contacts.contact_list_full()
     when syncing != 0
 query groups = hero_communicator.groups.group_list_full()
@@ -81,7 +85,7 @@ let has_conflict = size(ed_repos) > 0 && size(pv_conflicts) > 0
 let can_save_editor = (edit_vid > 0 || (ed_name.trim() != "" && name_hint == "")) && !has_conflict
 
 # ── syncing a vault with people ──
-let own_key = ui.heroes.filter(h, h.?selected.orValue(false)).map(h, h.?pubkey.orValue("").lowerAscii()).first().orValue("")
+let own_key = me.?value.?pubkey.orValue("").lowerAscii()
 let s_vault = all.filter(v, v.vid == syncing)
 let s_label = s_vault.map(v, shown(v)).first().orValue("")
 let s_vname = s_vault.map(v, v.name).first().orValue("")
@@ -93,7 +97,7 @@ let s_git = size(s_entries) - size(s_found)
 let s_foreign = s_found.filter(r, r.?foundry.?introducer.orValue("") != "" && r.?foundry.?introducer.orValue("").lowerAscii() != own_key).map(r, r.?foundry.?name.orValue(""))
 let s_partial = s_found.filter(r, size(r.exclude) > 0 || (size(r.include) > 0 && r.include != ["*"])).map(r, r.?foundry.?name.orValue(""))
 let s_system = s_repos.filter(n, n == "default" || n.startsWith("hero_"))
-let s_why = size(s_repos) == 0 ? "This vault has no Foundry folder to sync yet." : size(s_system) > 0 ? s_system.join(", ") + " holds an app's own data on this Hero, so this vault cannot be synced. Take it out of the vault first." : size(s_foreign) > 0 ? s_foreign.join(", ") + " came from another Hero; only its owner can let others in." : size(s_partial) > 0 ? s_partial.join(", ") + " is only partly in this vault, and a folder syncs whole. Select all of it, or take it out." : ""
+let s_why = own_key == "" ? (me.?error.hasValue() ? "Could not read the key of this Hero: " + me.?error.?message.orValue("") : "Reading the key of this Hero…") : size(s_repos) == 0 ? "This vault has no Foundry folder to sync yet." : size(s_system) > 0 ? s_system.join(", ") + " holds an app's own data on this Hero, so this vault cannot be synced. Take it out of the vault first." : size(s_foreign) > 0 ? s_foreign.join(", ") + " came from another Hero; only its owner can let others in." : size(s_partial) > 0 ? s_partial.join(", ") + " is only partly in this vault, and a folder syncs whole. Select all of it, or take it out." : ""
 let people = book.?value.orValue([]).filter(c, !c.trashed && c.address.contains("@"))
 let s_groups = groups.?value.orValue([]).filter(g, size(g.member_sids) > 0)
 let s_typed = s_find.trim().lowerAscii()
