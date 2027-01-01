@@ -38,7 +38,21 @@ priv fn describe(files: Vec<rpcbin.MetaFile>, mut out: ServiceMetadata) {
     }
 }
 
-priv struct Pack { priv hash: Vec<u8>, priv packed: Vec<u8> }
+pub struct Pack { pub hash: Vec<u8>, pub packed: Vec<u8> }
+
+/// The screens that a service carries, as the list of happs has them.
+pub fn offers_of(s: ServiceMetadata, kind: HappKind) -> Vec<HappOffer> {
+    let out: Vec<HappOffer> = []
+    if kind != .Happs2 { for h in s.happs { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs, happ: h.clone() }) } }
+    if kind != .Happs { for h in s.happs2 { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs2, happ: h.clone() }) } }
+    out
+}
+/// The same, of what came from somewhere else.
+pub fn offers_in(name: str, p: Pack, kind: HappKind) -> Vec<HappOffer> {
+    let one = ServiceMetadata { r#service: name.clone(), title: name.clone(), hash: rpcbin.hex(p.hash) }
+    describe(rpcbin.unpack_meta(p.packed, p.hash) ?? [], mut one)
+    offers_of(one, kind)
+}
 
 /// All that a service carries, from itself. Nothing: it carries nothing, or does not run.
 priv fn pack_of(name: str) -> Option<Pack> needs { router.Box, std.sys.Net, std.sys.Fs } {

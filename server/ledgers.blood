@@ -327,6 +327,103 @@ priv fn who_asks(session: Vec<u8>) -> rpcbin.SessionInfo needs { router.sessions
 /// `<domain>/<method>` of a full name.
 priv fn in_app(full: str) -> str { let p = full.split("/"); if p.len() == 3 { "${p[1]}/${p[2]}" } else { full.clone() } }
 
+// The screens of the apps. They come with the app, so from a node. A screen asks calls in the name of the user, so it matters whose it is.
+
+/// What most nodes carry for this app. One on this Hero is asked first: its binary was checked here against the SHA-256 on the ledger.
+/// Of nodes elsewhere more than half have to carry the same.
+priv fn pack_at(name: str, app: str) -> router.services.Pack
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    let (said, near): (Vec<(LedgerNode, Vec<u8>)>, bool) = ([], false)
+    for n in Doors.nodes(name) {
+        if near && !n.hero.is_empty() { continue }
+        let h: Vec<u8> = try { part_at(n, app, rpcbin.META_HASH)? } catch { rpcbin.Fault { .. } => continue }
+        if h.len() != 32 { continue }
+        if n.hero.is_empty() && !near { near = true; said.clear() }
+        said.push((n.clone(), h))
+    }
+    let .Some(hash) = most(said, near) else { fail store.refused(if said.is_empty() { "$app on $name carries no screens, or no node answers" } else { "the nodes of $name do not carry the same screens for $app" }) }
+    for (n, h) in said {
+        if h != hash { continue }
+        let packed: Vec<u8> = try { part_at(n, app, rpcbin.META_FILES)? } catch { rpcbin.Fault { .. } => continue }
+        if (try rpcbin.unpack_meta(packed, hash)) is .Ok(_) { return router.services.Pack { hash, packed } }
+    }
+    fail store.refused("no node of $name gives the screens of $app")
+}
+priv fn most(said: Vec<(LedgerNode, Vec<u8>)>, near: bool) -> Option<Vec<u8>> {
+    let best: Option<(u64, Vec<u8>)> = .None
+    for (_, h) in said {
+        let n = 0u64
+        for (_, other) in said { if other == h { n += 1 } }
+        let more = if best is .Some((b, _)) { n > b } else { true }
+        if more { best = .Some((n, h.clone())) }
+    }
+    let .Some((n, h)) = best else { return .None }
+    if near || n * 2 > said.len() { .Some(h) } else { .None }
+}
+priv fn part_at(n: LedgerNode, app: str, part: u8) -> Vec<u8>
+    needs { router.frames.Lines, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    if n.hero.is_empty() { rpcbin.ask_meta(router.socket_at(router.Box.sockets(), n.app_name(app)), part)? } else { router.frames.carried_there(n.hero, n.app_name(app), part)? }
+}
+
+priv fn answer_meta(name: str, app: str, part: u8) -> Vec<u8>
+    needs { Doors, router.Interfaces, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip, rpcbin.Fault }
+{
+    if app == router.CONTRACT { return if part == rpcbin.META_API { rpcbin.ask_meta(own_socket(), part)? } else { [] } }
+    match part {
+        rpcbin.META_API => known(name, app, false)?.api,
+        rpcbin.META_HASH => pack_at(name, app)?.hash,
+        rpcbin.META_FILES => pack_at(name, app)?.packed,
+        _ => [],
+    }
+}
+priv fn own_socket() -> str needs { router.Box } { router.socket_at(router.Box.sockets(), router.Box.facts().name) }
+
+/// `<group>/hero_router`: what a window asks of a router, for the apps of this ledger. Their screens, and from this router itself the
+/// address that signs and what waits for a yes. Nothing else of this Hero.
+/// A yes is not given here: a screen that came from the ledger would say it to its own calls. That is for the screens of this router.
+priv fn answer_own(name: str, m: Vec<u8>) -> Vec<u8>
+    needs { Doors, router.sessions.Table, router.remoting.Known, sql.Db, store.Place, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
+{
+    if m.len() < 26 { fail rpcbin.Fault { status: 2, code: -32600, text: "a call that is cut" } }
+    let (_, at) = hero_link.number(m, 25) catch { hero_link.Damaged { what } => fail rpcbin.Fault { status: 2, code: -32600, text: what } }
+    need_owner(name, who_asks(m[1..17].to_vec())?)?
+    let (id, params, method) = (m[17..25].to_vec(), m[at..m.len()].to_vec(), "")
+    // Under the name that its definitions have: that of this router, which is hero_router when it stands in for that one.
+    for service in [router.CONTRACT, router.Box.facts().name] { for x in router.rpc_methods(service) { if x.id == id { method = in_app(x.full) } } }
+    let .Some(row) = Doors.row(name) else { fail rpcbin.Fault { status: 8, code: LOST, text: "there is no group $name any more" } }
+    match method {
+        "services/happ_list" => {
+            let req = rpcbin.unpack_param<router.services.HappListArgs>(params) catch { rpcbin.Malformed { what } => fail rpcbin.Fault { status: 6, code: -32602, text: what } }
+            let out: Vec<router.services.HappOffer> = []
+            for app in row.apps {
+                let p = pack_at(name, app) catch { rpcbin.Fault { .. } => continue }
+                for o in router.services.offers_in(app, p, req.kind) { out.push(o.clone()) }
+            }
+            rpcbin.pack(out)
+        },
+        "services/metadata_pack" => {
+            let req = rpcbin.unpack_param<router.services.MetadataRef>(params) catch { rpcbin.Malformed { what } => fail rpcbin.Fault { status: 6, code: -32602, text: what } }
+            if !row.apps.contains(req.r#service) { fail store.refused("$name has no app ${req.r#service}") }
+            let p = pack_at(name, req.r#service)?
+            rpcbin.pack(router.services.MetadataPack { hash: rpcbin.hex(p.hash), packed: rpcbin.Bin { bytes: p.packed.clone() } })
+        },
+        "ledgers/key_address" | "ledgers/group_copies" | "ledgers/calls_asked" | "ledgers/calls_last" => {
+            let r = router.hear(own_socket(), router.send_out(own_socket(), m)?, 30000)?
+            if r.status == 0 { return r.result.clone() }
+            let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result.clone()) catch { _ => fail rpcbin.Fault { status: 9, code: -32059, text: "an error that cannot be read" } }
+            fail rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data }
+        },
+        _ => fail rpcbin.Fault { status: 14, code: -32601, text: "$name is a ledger: ask `local` for this" },
+    }
+}
+
+/// It signs for the owner of this Hero. Another Hero has a door and a key of its own.
+priv fn need_owner(name: str, who: rpcbin.SessionInfo) fails { rpcbin.Fault } {
+    if !who.box && !(who.admin && who.router_key is .None) { fail rpcbin.Fault { status: 4, code: -32054, text: "$name signs for the owner of this Hero: only this Hero and its admins may ask it" } }
+}
+
 /// One message, and what to answer. `by`: who it is for, as they say themselves.
 pub fn reply(name: str, app: str, by: str, m: Vec<u8>) -> rpcbin.Reply
     needs { Doors, ledger_door.Sys, router.Interfaces, router.deployer.Yard, router.sessions.Table, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
@@ -334,9 +431,10 @@ pub fn reply(name: str, app: str, by: str, m: Vec<u8>) -> rpcbin.Reply
     Doors.touch(name, std.sys.Clock.now())
     try {
         let bytes: Vec<u8> = match m[0] {
+            rpcbin.KIND_INFO if app == router.CONTRACT => rpcbin.pack(rpcbin.info(own_socket())?),
             rpcbin.KIND_INFO => { let k = known(name, app, false)?; rpcbin.pack(rpcbin.ServiceInfo { name: app.clone(), version: k.version.clone(), commit: rpcbin.Bin { bytes: [] }, methods: rpcbin.Bin { bytes: k.mark.clone() }, ready: true, problem: "" }) },
-            rpcbin.KIND_META => { let nothing: Vec<u8> = []; if m.len() != 2 || m[1] != rpcbin.META_API { nothing } else { known(name, app, false)?.api } },
-            rpcbin.KIND_CALL => answer_call(name, app, by, m)?,
+            rpcbin.KIND_META => answer_meta(name, app, if m.len() == 2 { m[1] } else { 255 })?,
+            rpcbin.KIND_CALL => if app == router.CONTRACT { answer_own(name, m)? } else { answer_call(name, app, by, m)? },
             _ => fail Trip.Said { fault: rpcbin.Fault { status: 2, code: -32600, text: "another kind of message" } },
         }
         rpcbin.Reply { status: 0, result: bytes }
@@ -354,8 +452,7 @@ priv fn answer_call(name: str, app: str, by: str, m: Vec<u8>) -> Vec<u8>
     if m.len() < 26 { fail rpcbin.Fault { status: 2, code: -32600, text: "a call that is cut" } }
     let (_, at) = hero_link.number(m, 25) catch { hero_link.Damaged { what } => fail rpcbin.Fault { status: 2, code: -32600, text: what } }
     let who = who_asks(m[1..17].to_vec())?
-    // It signs for the owner of this Hero. Another Hero has a door and a key of its own.
-    if !who.box && !(who.admin && who.router_key is .None) { fail rpcbin.Fault { status: 4, code: -32054, text: "$name signs for the owner of this Hero: only this Hero and its admins may ask it" } }
+    need_owner(name, who)?
     let (id, params) = (m[17..25].to_vec(), m[at..m.len()].to_vec())
     for x in ledger_door.app.AppApi.Rpc.methods(app) { if x.reads && x.id == id { let (_, b) = at_one(name, app, id, params, READ_NS)?; return b } }
     for again in [false, true] {
@@ -410,8 +507,10 @@ pub fn watch()
 /// Its apps get their sockets; those it had before and has no more lose them.
 pub fn open_group(g: LedgerGroup) needs { Doors, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
     Doors.set(g)
-    router.frames.unmount_all("$MARK${g.name}", g.apps)
-    for app in g.apps { router.frames.mount_at("$MARK${g.name}", g.name, app)? }
+    let all = g.apps.clone()
+    all.push(router.CONTRACT.clone())
+    router.frames.unmount_all("$MARK${g.name}", all)
+    for app in all { router.frames.mount_at("$MARK${g.name}", g.name, app)? }
 }
 pub fn close_group(name: str) needs { Doors, router.frames.Lines, std.sys.Fs } { router.frames.unmount_all("$MARK$name", []); Doors.drop(name) }
 

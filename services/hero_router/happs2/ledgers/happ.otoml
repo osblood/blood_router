@@ -1,0 +1,27 @@
+O:
+format = "hero.happ/1"
+name   = "ledgers"
+id     = "hero.router_ledgers"
+title  = "Ledgers"
+line   = "The ledgers this Hero uses, your address on them, and the calls that wait for your yes."
+stage  = "test"
+entry  = "views/main.hview"
+icon   = "shield"
+group  = "My apps"
+core   = false
+tick   = true
+
+[needs]
+services   = ["hero_router"]
+rpc        = ["hero_router.ledgers.*"]
+streams    = []
+flows      = []
+store_mb   = 1
+mutating   = true
+books      = false
+rents      = false
+privileged = true
+
+[limits]
+memory_mb      = 64
+fuel_per_event = 2000000000

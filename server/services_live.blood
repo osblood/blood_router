@@ -123,8 +123,7 @@ pub layer ServicesApi.Live: ServicesApi needs { router.frames.Lines, router.usag
     fn happ_list(req: HappListArgs) -> std.Vec<HappOffer> fails { rpcbin.Fault } {
         let out: Vec<HappOffer> = []
         for s in listed(req.hero)? {
-            if req.kind != .Happs2 { for h in s.happs { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs, happ: h.clone() }) } }
-            if req.kind != .Happs { for h in s.happs2 { out.push(HappOffer { r#service: s.r#service.clone(), title: s.title.clone(), hash: s.hash.clone(), kind: .Happs2, happ: h.clone() }) } }
+            for o in offers_of(s, req.kind) { out.push(o.clone()) }
         }
         out
     }

@@ -9,7 +9,7 @@ INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_tests
 contract: ## Copy the contract again from ../hero_router. Commit it by itself
 	@# The domain mycelium and its screen say more here (traffic_get), and so does sessions (session_caller): compare these by hand.
 	@# The domain ledgers is only here.
-	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /oschemas/sessions/ --exclude /oschemas/ledgers/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
+	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /oschemas/sessions/ --exclude /oschemas/ledgers/ --exclude /happs2/ledgers/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
 	@git status --short services
 
 # The contract of apps on a ledger, for lib/ledger_door.

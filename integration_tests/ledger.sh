@@ -62,6 +62,33 @@ is "a visitor gets nothing" "$(ask $group/coin/api/coin/rpc balance_of "{\"owner
 is "its definitions" "$(curl -sS --unix-socket "$DOOR" "http://localhost/$group/coin/api/coin/openrpc.json")" "any(m['name'].endswith('transfer') for m in a['methods'])"
 is "no app, no address" "$(ask $group/names/api/names/rpc x '{}')" "'error' in a"
 
+echo "== the screens of the app, as a window asks for them"
+R=$group/hero_router/api
+is "the screens of this ledger" "$(ask $R/services/rpc happ_list '{"req":{"hero":"","kind":"happs2"}}')" "[(x['service'], x['happ']['name'], len(x['hash'])) for x in a['result']] == [('coin', 'money', 64)]"
+ask $R/services/rpc metadata_pack '{"req":{"hero":"","service":"coin"}}' > "$work/pack_group"
+call services metadata_pack "{\"req\":{\"hero\":\"\",\"service\":\"${name}_00_coin\"}}" > "$work/pack_here"
+is "the same files as the app at a node has" "$(python3 - "$work/pack_group" "$work/pack_here" <<'P'
+import json, sys
+a, b = json.load(open(sys.argv[1]))["result"], json.load(open(sys.argv[2]))
+print(json.dumps([a["hash"] == b["hash"], a["packed"] == b["packed"], len(str(a["packed"])) > 1000]))
+P
+)" "a == [True, True, True]"
+is "no screens of an app that is not on it" "$(ask $R/services/rpc metadata_pack '{"req":{"hero":"","service":"hero_proc"}}')" "'has no app hero_proc' in a['error']['message']"
+is "the address that signs" "$(ask $R/ledgers/rpc key_address '{}')" "a['result'] == '$US'"
+is "a screen from the ledger gives no yes" "$(ask $R/ledgers/rpc call_answer '{"req":{"sid":"0001","yes":true}}')" "'ask \`local\`' in a['error']['message']"
+is "and changes no limits" "$(ask $R/ledgers/rpc ledger_group_list_full '{}')" "'ask \`local\`' in a['error']['message']"
+is "nor gets at the rest of this Hero" "$(ask $R/secrets/rpc secret_list '{}')" "'error' in a"
+is "a visitor gets no address" "$(ask $R/ledgers/rpc key_address '{}' -H 'x-hero-peer: x')" "'only this Hero and its admins' in a['error']['message']"
+
+echo "== who calls"
+mint() { ask $group/coin/api/coin/rpc mint "{\"input\":{\"to\":\"$US\",\"amount\":5}}"; }
+said=$(mint)
+is "a method without a rule is asked" "$said" "a['error']['code'] == -32090"
+sid=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["error"]["data"]; print((json.loads(d) if isinstance(d, str) else d)["ask"])' <<< "$said")
+call ledgers call_answer "{\"req\":{\"sid\":\"$sid\",\"yes\":true}}" > /dev/null
+is "an admin of this Hero is no admin of the app" "$(mint)" "'only for an admin of this app' in a['error']['message']"
+is "nor has a read the rights of this Hero" "$(ask $group/coin/api/coin/rpc export '{"dir":"/"}')" "'only a caller of this Hero itself' in a['error']['message']"
+
 echo "== an ordinary client, on the socket of the group"
 timeout 60 "$L/target/try_apps" plain $name $group/coin 40
 of() { pgrep -f "$1/hcoin ledger=$name node=${name}_0$2 " | head -1 || true; }
