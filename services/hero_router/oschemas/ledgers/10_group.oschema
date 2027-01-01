@@ -22,6 +22,6 @@ LedgerGroup = {
   name:   str @index    # [a-z][a-z0-9_]{0,39}; not the name of another Hero
   ledger: str           # the name the nodes give their ledger: part of its method ids
   nodes:  [LedgerNode]  # 1..32; those at this Hero that the ledger names itself are found
-  apps:   [str]         # 1..32
+  apps:   [str]         # at most 32; empty=all that are on the ledger, also those that come later
   rules:  [LedgerRule]
 }

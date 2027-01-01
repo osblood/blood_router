@@ -20,7 +20,7 @@ priv fn check_group(g: LedgerGroup, all: Vec<LedgerGroup>, heroes: Vec<str>) fai
         if o.sid == g.sid && g.sid is .Some(_) && o.name != g.name { fail store.refused("the name of a group stays: make another one") }
     }
     if !is_plain(g.ledger) { fail store.refused("`ledger` is the name of the ledger, such as hledger") }
-    if g.nodes.is_empty() || g.nodes.len() > 32 || g.apps.is_empty() || g.apps.len() > 32 { fail store.refused("a group has 1 to 32 nodes and 1 to 32 apps") }
+    if g.nodes.is_empty() || g.nodes.len() > 32 || g.apps.len() > 32 { fail store.refused("a group has 1 to 32 nodes, and at most 32 apps") }
     let seen: Vec<str> = []
     for a in g.apps { if !is_plain(a) || seen.contains(a) { fail store.refused("`$a` is not the name of an app, or it is there twice") }; seen.push(a.clone()) }
     for n in g.nodes {
@@ -66,7 +66,7 @@ priv fn near_only() needs { rpcbin.Caller } fails { rpcbin.Fault } {
     who.require_admin()?
 }
 
-pub layer LedgersApi.Live: LedgersApi needs { Doors, ledger_door.Sys, rpcbin.Caller, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub layer LedgersApi.Live: LedgersApi needs { Doors, ledger_door.Sys, rpcbin.Caller, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     fn key_address() -> str fails { rpcbin.Fault } { near_only()?; keys_here()?.address() }
     fn key_copy(password: str) -> str fails { rpcbin.Fault } { router.signing.box_only("key_copy")?; copy_out(password)? }
     fn key_restore(req: LedgerKeyRestore) -> str fails { rpcbin.Fault } { router.signing.box_only("key_restore")?; copy_in(req.text, req.password, req.replace)? }
@@ -74,6 +74,7 @@ pub layer LedgersApi.Live: LedgersApi needs { Doors, ledger_door.Sys, rpcbin.Cal
         near_only()?
         let .Some(g) = Doors.row(name) else { fail store.refused("there is no group `$name`") }
         find_nodes(name)
+        if Doors.follows(name) { find_apps(name) }
         look(name, true)
         let out: Vec<LedgerCopy> = []
         for app in g.apps { for n in Doors.nodes(name) { let p = Doors.pace(name, n, app); out.push(LedgerCopy { node: n.clone(), app: app.clone(), up: p.up, micros: p.ns / 1000, height: p.height, writer: p.writer, why: p.why.clone() }) } }

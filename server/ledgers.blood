@@ -33,6 +33,8 @@ pub struct Group {
     pub row: LedgerGroup,
     /// Nodes of this Hero that the ledger named itself.
     pub found: Vec<LedgerNode> = [],
+    /// When the row names no apps: all that the ledger has, as a node said last.
+    pub found_apps: Vec<str> = [],
     /// By the mark of the node and the app.
     pub paces: Map<str, Pace> = Map.new(), pub apps: Map<str, AppKnown> = Map.new(),
     /// What this door wrote is in this block: who reads through it sees that, at any copy.
@@ -47,6 +49,8 @@ pub fn LedgerNode.mark(n: LedgerNode) -> str { "${n.hero}/${n.service}" }
 /// The name of an app at this node.
 pub fn LedgerNode.app_name(n: LedgerNode, app: str) -> str { if n.apps.is_empty() { app.clone() } else { n.apps.replace("{app}", app).replace("{node}", n.service) } }
 priv fn all_nodes(g: Group) -> Vec<LedgerNode> { let out = [n.clone() for n in g.row.nodes]; for n in g.found { out.push(n.clone()) }; out }
+/// The apps that are served here: those of the row, or all that are on the ledger.
+priv fn apps_of(g: Group) -> Vec<str> { if g.row.apps.is_empty() { g.found_apps.clone() } else { g.row.apps.clone() } }
 priv fn at_of(n: LedgerNode, app: str) -> str { "${n.mark()} $app" }
 
 /// The fastest copy that was not tried yet and has block `seen`. A writer first when they are as fast: a call is on the ledger a step earlier.
@@ -62,11 +66,18 @@ priv fn fastest(g: Group, app: str, tried: Vec<str>) -> Option<LedgerNode> {
     if best is .Some((_, n)) { .Some(n) } else { .None }
 }
 
+priv fn no_apps() -> Vec<str> { [] }
+
 pub shareable service Doors {
     fn set(row: LedgerGroup)
     fn drop(name: str)
     fn names() -> Vec<str>
+    /// With the apps that it has now, also when the row says "all".
     fn row(name: str) -> Option<LedgerGroup>
+    /// Whether it follows the ledger for which apps there are.
+    fn follows(name: str) -> bool
+    /// Gives whether that is something new.
+    fn set_apps(name: str, apps: Vec<str>) -> bool
     fn nodes(name: str) -> Vec<LedgerNode>
     fn find(name: str, n: LedgerNode, writer: bool)
     fn best(name: str, app: str, tried: Vec<str>) -> Option<LedgerNode>
@@ -86,10 +97,15 @@ pub shareable service Doors {
 }
 
 pub layer Doors.Kept(all: std.sync.Mutex<Board>): Doors {
-    fn set(row: LedgerGroup) { all.with { mut b => let _ = b.groups.insert(row.name.clone(), Group { row: row.clone() }) } }
+    fn set(row: LedgerGroup) { all.with { mut b =>
+        let found = match b.groups.get_view(row.name) { .Some(g) => g.found_apps.clone(), .None => no_apps() }
+        let _ = b.groups.insert(row.name.clone(), Group { row: row.clone(), found_apps: found })
+    } }
     fn drop(name: str) { all.with { mut b => let _ = b.groups.remove(name) } }
     fn names() -> Vec<str> { all.with { mut b => [k.clone() for (k, _) in b.groups.entries()] } }
-    fn row(name: str) -> Option<LedgerGroup> { all.with { mut b => match b.groups.get_view(name) { .Some(g) => Option.Some(g.row.clone()), .None => Option.None } } }
+    fn row(name: str) -> Option<LedgerGroup> { all.with { mut b => match b.groups.get_view(name) { .Some(g) => Option.Some(LedgerGroup { apps: apps_of(g), ..g.row.clone() }), .None => Option.None } } }
+    fn follows(name: str) -> bool { all.with { mut b => match b.groups.get_view(name) { .Some(g) => g.row.apps.is_empty(), .None => false } } }
+    fn set_apps(name: str, apps: Vec<str>) -> bool { all.with { mut b => if b.groups.remove(name) is .Some(g) { let new = g.found_apps != apps; g.found_apps = apps.clone(); let _ = b.groups.insert(name.clone(), g); new } else { false } } }
     fn nodes(name: str) -> Vec<LedgerNode> { all.with { mut b =>
         let none: Vec<LedgerNode> = []
         match b.groups.get_view(name) { .Some(g) => all_nodes(g), .None => none }
@@ -99,7 +115,7 @@ pub layer Doors.Kept(all: std.sync.Mutex<Board>): Doors {
             let has = false
             for x in all_nodes(g) { if x.mark() == n.mark() { has = true } }
             if !has && g.found.len() < 32 { g.found.push(n.clone()) }
-            for app in g.row.apps { let p = g.paces.lookup(at_of(n, app)) ?? Pace {}; p.writer = writer; let _ = g.paces.insert(at_of(n, app), p) }
+            for app in apps_of(g) { let p = g.paces.lookup(at_of(n, app)) ?? Pace {}; p.writer = writer; let _ = g.paces.insert(at_of(n, app), p) }
             let _ = b.groups.insert(name.clone(), g)
         }
     } }
@@ -206,6 +222,27 @@ pub fn find_nodes(name: str)
         for e in all { if router.is_name(e.r#service) { Doors.find(name, LedgerNode { hero: "", r#service: e.r#service.clone(), apps: n.apps.clone() }, e.writer) } }
         return ()
     }
+}
+
+priv const MOST_APPS: u64 = 32
+/// Asks the nodes, one after another, which apps are on the ledger, and gives those their sockets. One that is new comes by itself.
+priv fn find_apps(name: str)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Some(row) = Doors.row(name) else { return () }
+    let id = id_in(ledger_door.node.NodeApi.Rpc.methods(row.ledger), "apps")
+    for n in Doors.nodes(name) {
+        let b = ask(n, n.r#service, id, [], if n.hero.is_empty() { 500 } else { 5000 }) catch { Trip.Said { .. } | Trip.Lost { .. } => continue }
+        let all = rpcbin.unpack<Vec<ledger_door.node.AppEntry>>(b) catch { rpcbin.Malformed { .. } => continue }
+        let names = names_in(all)
+        if Doors.set_apps(name, names) { mount_apps(name, names) catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("ledgers: $name: $text") } }
+        return ()
+    }
+}
+priv fn names_in(all: Vec<ledger_door.node.AppEntry>) -> Vec<str> {
+    let out = [e.name.clone() for e in all if is_plain(e.name) && e.name != router.CONTRACT && e.releases.len() > 0]
+    out.sort()
+    if out.len() > MOST_APPS { out.slice(0, MOST_APPS) } else { out }
 }
 
 /// Does something at the fastest copy, else at the next, until one answers or the time is over.
@@ -497,6 +534,7 @@ pub fn watch()
     while (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) {
         for name in Doors.names() {
             if (Doors.in_use(name, std.sys.Clock.now()) && round % 20 == 0) || round % 600 == 0 { find_nodes(name) }
+            if Doors.follows(name) && ((Doors.in_use(name, std.sys.Clock.now()) && round % 20 == 0) || round % 300 == 0 || (round % 10 == 0 && (Doors.row(name) ?? LedgerGroup { name: "", ledger: "", nodes: [], apps: ["-"], rules: [] }).apps.is_empty())) { find_apps(name) }
             look(name, false)
         }
         round += 1
@@ -507,10 +545,13 @@ pub fn watch()
 /// Its apps get their sockets; those it had before and has no more lose them.
 pub fn open_group(g: LedgerGroup) needs { Doors, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
     Doors.set(g)
-    let all = g.apps.clone()
+    mount_apps(g.name, (Doors.row(g.name) ?? g.clone()).apps)?
+}
+priv fn mount_apps(name: str, apps: Vec<str>) needs { router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
+    let all = apps.clone()
     all.push(router.CONTRACT.clone())
-    router.frames.unmount_all("$MARK${g.name}", all)
-    for app in all { router.frames.mount_at("$MARK${g.name}", g.name, app)? }
+    router.frames.unmount_all("$MARK$name", all)
+    for app in all { router.frames.mount_at("$MARK$name", name, app)? }
 }
 pub fn close_group(name: str) needs { Doors, router.frames.Lines, std.sys.Fs } { router.frames.unmount_all("$MARK$name", []); Doors.drop(name) }
 
@@ -535,4 +576,13 @@ test "only what the app says ends a call" {
         assert end == ends
     }
     assert (try { read_answer(rpcbin.Reply { status: 0, result: [7] }, "x", false)? } catch { Trip.Said { .. } | Trip.Lost { .. } => [] }) == [7]
+}
+
+test "the apps are those of the row, or all that the ledger has" {
+    let e = [ledger_door.node.AppEntry { name: n.clone(), admins: [], releases: if n == "later" { [] } else { [ledger_door.node.Release { version: "1", height: 1, program: "h", commit: "", files: [] }] } } for n in ["vote", "coin", "later", "hero_router", "../x"]]
+    assert names_in(e) == ["coin", "vote"]
+    let g = Group { row: sample(), found_apps: ["coin", "vote"] }
+    assert apps_of(g) == ["coin"]
+    g.row.apps = []
+    assert apps_of(g) == ["coin", "vote"]
 }
