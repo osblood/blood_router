@@ -58,7 +58,9 @@ back() {
   exit 1
 }
 trap back ERR INT TERM
-hproc -q service stop $ENTRY; gone
+# A router of before January 2027 looks for the program hero_proc. Where that is hproc already it started in screen, and stops itself.
+if hproc service list 2> /dev/null | awk '{print $2}' | grep -qx "$ENTRY"; then hproc -q service stop "$ENTRY"; else "$NOW" --stop; fi
+gone
 if [ $FIRST = yes ]; then
   "$HERE/scripts/snapshot.py" "$HOME/hero/var/osis/hero_router.sqlite" "$KEPT/$N.sqlite"
   cp -a "$HOME/hero/var/hero/var/signing_keys" "$KEPT/signing_keys_$N"
