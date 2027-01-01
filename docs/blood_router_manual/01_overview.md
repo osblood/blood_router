@@ -2,6 +2,8 @@
 
 Blood Router (`hrouter`) is the single entry door of a Hero node: it discovers local services, enforces caller access, routes JSON-RPC, MCP, and AI model requests, safeguards encrypted secrets, connects peers over an embedded Mycelium overlay network, and isolates app workspaces into vaults.
 
+> **Part of Hero OS.** [Hero OS](https://bloodos.twin.tf/hero-os/) is all our apps together: one place to work for people and agents, on a machine that is yours. `hrouter` is one of them. It is the door that every call goes through.
+
 Written in Blood, `blood_router` implements the complete `hero_router` contract — all **21 domains** and **596 RPC methods** — in one self-contained ~24 MB binary. It can run side by side with the legacy Rust `hero_router` for testing, or replace it in place with automatic verification and rollback (`make take-over`).
 
 <!-- mdbooklet:image width="100%" align="center" caption="Figure 1: The Hero Router Overview screen in Hero Navigator, summarizing live services, reachable peers, hourly AI traffic, and actionable health alerts." -->
