@@ -7,6 +7,7 @@ Package {
     ffi: Ffi { symbols: ["hero_carried_*", "hero_seal_*", "hero_keys_*", "hero_peer_*", "hero_ports_*", "mycelium_x_*", "mallopt"], common: Link { c_sources: ["gen/carried.c", "seal.c", "keys.c", "enclave.c", "peer.c", "ports.c"], include_dirs: ["gen"], libs: ["crypto"] }, macos: Link { include_dirs: ["openssl/include"], lib_dirs: ["openssl/lib"], frameworks: ["Security", "CoreFoundation"] } }
     deps: [
         Dep { name: "rpcbin" },
+        Dep { name: "hero_link" },
         Dep { name: "mycelium_node", source: .Path { path: "../lib/mycelium_node" }, caps: [.Net, .Clock], allow_ffi: true },
         Dep { name: "command_line" },
         Dep { name: "webrpc", caps: [.Fs, .Net, .Clock, .Random] },

@@ -255,7 +255,7 @@ priv fn serve_stream(from: str, v: std.json.Value, l: Letter) -> Option<Said>
 }
 
 /// Whose answer is to come: which message it was, from whom, for what, and since when. `frame`: it was a packed call.
-pub struct LetterDue { pub id: str, pub ip: str, pub from: str, pub targets: Vec<str>, pub start: u64, pub size: u64, pub frame: Option<(Vec<u8>, router.frames.CallId)> }
+pub struct LetterDue { pub id: str, pub ip: str, pub from: str, pub targets: Vec<str>, pub start: u64, pub size: u64, pub frame: Option<(Vec<u8>, hero_link.CallId)> }
 
 /// Those whose answers are to come, each under its ticket.
 pub shareable service Dues {

@@ -61,7 +61,7 @@ pub shareable service Lines {
     fn once(peer: str, nonce: Vec<u8>, at: i64) -> Option<Once> fails { rpcbin.Fault }
     fn keep_once(peer: str, nonce: Vec<u8>, answer: Option<Vec<u8>>, at: i64)
     /// Keeps a piece. `.Some`: the whole call, which is to be made now.
-    fn piece(session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault }
+    fn piece(session: Vec<u8>, peer: str, p: hero_link.Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault }
     /// Whether one more message of a stranger can be worked on.
     fn enter() -> bool
     fn exit()
@@ -111,10 +111,11 @@ priv fn make_room(mut b: Book, peer: str, stranger: bool) fails { rpcbin.Fault }
     }
 }
 
-priv fn put_together(mut b: Book, session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } {
+priv fn put_together(mut b: Book, session: Vec<u8>, peer: str, p: hero_link.Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } {
     let bad = rpcbin.Fault { status: 2, code: -32600, text: "" }
-    if p.size > rpcbin.MAX_LOCAL_CALL { fail rpcbin.Fault { text: too_large(p.size, rpcbin.MAX_LOCAL_CALL), ..bad } }
-    let key = joined(session, p.id)
+    if p.size > rpcbin.MAX_LOCAL_CALL { fail rpcbin.Fault { text: hero_link.too_large(p.size, rpcbin.MAX_LOCAL_CALL), ..bad } }
+    let key = session.clone()
+    key.append_copy(p.id)
     if p.at == 0 && b.held.get_view(key) is .None {
         let (count, theirs, all) = (0u64, 0u64, 0u64)
         for (_, h) in b.held.entries() { all += h.size; if h.peer == peer { count += 1; theirs += h.size } }
@@ -161,7 +162,7 @@ pub layer Lines.Kept(all: std.sync.Mutex<Book>): Lines {
         }
     }
     fn keep_once(peer: str, nonce: Vec<u8>, answer: Option<Vec<u8>>, at: i64) { all.with { mut b => let _ = b.onces.insert("$peer/${rpcbin.hex(nonce)}", Once { peer: peer.clone(), at, answer: answer.clone() }) } }
-    fn piece(session: Vec<u8>, peer: str, p: Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } { all.with { mut b => expire(mut b, at); put_together(mut b, session, peer, p, at)? } }
+    fn piece(session: Vec<u8>, peer: str, p: hero_link.Piece, at: i64) -> Option<Vec<u8>> fails { rpcbin.Fault } { all.with { mut b => expire(mut b, at); put_together(mut b, session, peer, p, at)? } }
     fn enter() -> bool { all.with { mut b => let good = b.strangers < STRANGERS_AT_WORK; if good { b.strangers += 1 }; good } }
     fn exit() { all.with { mut b => b.strangers -= 1 } }
     fn mine(mark: str, at: i64) -> Option<Mine> {
@@ -218,7 +219,7 @@ priv fn hosted(name: str) -> Option<Hosted> needs { router.Box, router.Interface
     .Some(Hosted { name: here, right, path, commit: info.commit.bytes.clone(), build, methods })
 }
 
-priv fn open_here(peer: str, stranger: bool, o: Opening) -> Opened
+priv fn open_here(peer: str, stranger: bool, o: hero_link.Opening) -> hero_link.Opened
     needs { Lines, router.Box, router.Interfaces, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     if o.services.len() > (if stranger { 4u64 } else { 64 }) || o.first_calls.len() > (if stranger { 0u64 } else { 16 }) { fail store.refused("OPEN names too many services or first calls") }
@@ -233,7 +234,7 @@ priv fn open_here(peer: str, stranger: bool, o: Opening) -> Opened
     if o.vid < 0 { fail store.refused("a vault has no negative number") }
     let of = rpcbin.LocalSession { r#service: router.NAME, flow: o.flow.clone(), vid: o.vid.to_u64(), lang: o.lang.clone(), user_key: user, router_key: if o.anonymous { .None } else { .Some(peer.clone()) }, anonymous: o.anonymous }
     let allowed: Map<Vec<u8>, Aim> = Map.new()
-    let entries: Vec<Entry> = []
+    let entries: Vec<hero_link.Entry> = []
     let names: Vec<str> = []
     for name in o.services {
         if names.contains(name) { continue }
@@ -251,13 +252,13 @@ priv fn open_here(peer: str, stranger: bool, o: Opening) -> Opened
         // A stranger does not hear of a service it may not call.
         if stranger && ids.is_empty() { continue }
         let all = ids.len() == flags.len()
-        entries.push(Entry { r#service: name.clone(), commit: rpcbin.Bin { bytes: h.commit.clone() }, all, may: rpcbin.Bin { bytes: if all { [] } else { bits_of(flags) } }, calls: rpcbin.Bin { bytes: mark_of_calls(ids) } })
+        entries.push(hero_link.Entry { r#service: name.clone(), commit: rpcbin.Bin { bytes: h.commit.clone() }, all, may: rpcbin.Bin { bytes: if all { [] } else { hero_link.bits_of(flags) } }, calls: rpcbin.Bin { bytes: hero_link.mark_of_calls(ids) } })
     }
     if stranger && entries.is_empty() { fail store.refused("this router key holds no grant here") }
-    let view_id = mark_of_view(entries)
+    let view_id = hero_link.mark_of_view(entries)
     let id = router.random(16)?
     Lines.welcome(id, Guest { peer: peer.clone(), stranger, of, view_id: view_id.clone(), services: names, allowed, used: router.now() })?
-    Opened { session_id: rpcbin.Bin { bytes: id }, view_id: rpcbin.Bin { bytes: view_id }, entries }
+    hero_link.Opened { session_id: rpcbin.Bin { bytes: id }, view_id: rpcbin.Bin { bytes: view_id }, entries }
 }
 
 /// What a service here carries, or which there are, for who may call one of its methods.
@@ -265,7 +266,7 @@ priv fn tell(g: Guest, id: Vec<u8>, name: str) -> rpcbin.Reply
     needs { router.Box, router.Interfaces, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let bytes: Vec<u8> = []
-    if asks_meta(id) is .Some(part) {
+    if hero_link.asks_meta(id) is .Some(part) {
         // One that is not there and one that is not for them look the same.
         let none = "this Hero has no such service for you"
         let .Some(h) = hosted(name) else { return refusal(14, none) }
@@ -285,20 +286,20 @@ priv fn may_any(g: Guest, h: Hosted) -> bool needs { router.remoting.Known, rout
 }
 
 /// The answer to a call in a session of another Hero, and what it was for.
-priv fn do_call(g: Guest, session: Vec<u8>, c: Call, mut target: str, parks: bool, mut later: Option<router.Held>) -> rpcbin.Reply
+priv fn do_call(g: Guest, session: Vec<u8>, c: hero_link.Call, mut target: str, parks: bool, mut later: Option<router.Held>) -> rpcbin.Reply
     needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     // The rights are those of the call it is a piece of.
     let method = c.id.method.clone()
     let params = c.params.clone()
-    let piece: Option<Piece> = .None
-    if method == piece_id() && !g.stranger {
-        let .Some(p) = get_piece(params) else { return refusal(2, "a piece that cannot be read") }
+    let piece: Option<hero_link.Piece> = .None
+    if method == hero_link.piece_id() && !g.stranger {
+        let .Some(p) = hero_link.get_piece(params) else { return refusal(2, "a piece that cannot be read") }
         method = p.method.clone()
         piece = .Some(p)
     }
     if !is_device(g.peer, g.of.user_key)? { return empty(5) }
-    if method == list_id() || asks_meta(method) is .Some(_) {
+    if method == hero_link.list_id() || hero_link.asks_meta(method) is .Some(_) {
         target = "${std.text.from_utf8(params) ?? "?"}/metadata/get"
         return if piece is .Some(_) { empty(14) } else { tell(g, method, std.text.from_utf8(params) ?? "")? }
     }
@@ -351,24 +352,24 @@ priv fn pass_on(path: str, of: rpcbin.LocalSession, method: Vec<u8>, params: Vec
 }
 
 /// A call that is under way, and what its answer is to carry.
-pub struct Later { pub held: router.Held, priv view_id: Vec<u8>, priv id: CallId }
+pub struct Later { pub held: router.Held, priv view_id: Vec<u8>, priv id: hero_link.CallId }
 /// The message for that answer, and what became of the call in the words of HTTP.
-pub fn answer_later(view_id: Vec<u8>, id: CallId, r: rpcbin.Reply) -> (Vec<u8>, u16) { (put_reply(r.status, r.result, view_id, id), in_http(r.status)) }
+pub fn answer_later(view_id: Vec<u8>, id: hero_link.CallId, r: rpcbin.Reply) -> (Vec<u8>, u16) { (hero_link.put_reply(r.status, r.result, view_id, id), in_http(r.status)) }
 priv fn in_http(status: u8) -> u16 { match status { 0 => 200, 1 | 6 => 400, 4 => 403, 5 => 409, 8 => 503, 9 => 504, 14 => 404, _ => 500 } }
 
 /// One CALL, in the session it names.
 priv fn take_call(peer: str, stranger: bool, b: Vec<u8>, mut target: str, mut status: u8, parks: bool, mut later: Option<Later>) -> Vec<u8>
-    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Damaged }
+    needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { hero_link.Damaged }
 {
-    let id = id_of_call(b)?
+    let id = hero_link.id_of_call(b)?
     // It ended, or this router started again: nothing was done, and the caller opens another.
-    let .Some(g) = Lines.guest(id.session, peer, stranger, router.now()) else { status = 5; return put_reply(5, [], no_view(), id) }
-    let c = get_call(b, g.view_id)?
+    let .Some(g) = Lines.guest(id.session, peer, stranger, router.now()) else { status = 5; return hero_link.put_reply(5, [], hero_link.no_view(), id) }
+    let c = hero_link.get_call(b, g.view_id)?
     let held: Option<router.Held> = .None
     let r = do_call(g, id.session, c, mut target, parks, mut held) catch { rpcbin.Fault { text, .. } => refusal(9, text) }
     if held is .Some(h) { later = .Some(Later { held: h, view_id: g.view_id.clone(), id }); return [] }
     status = r.status
-    put_reply(r.status, r.result, g.view_id, id)
+    hero_link.put_reply(r.status, r.result, g.view_id, id)
 }
 
 /// Whether a message is one of these. JSON never begins so.
@@ -383,49 +384,49 @@ pub fn answer_frame(peer: str, b: Vec<u8>, mut later: Option<Later>) -> (Option<
     let target = "?/?/?"
     if b.len() > (if stranger { STRANGER_FRAME } else { MOST_FRAME }) {
         // One with a session hears it at once, and does not wait for an answer.
-        if !stranger && b[0] == CALL { if (try id_of_call(b[0..std.num.min(b.len(), 64)].to_vec())) is .Ok(id) { if Lines.guest(id.session, peer, false, router.now()) is .Some(g) {
-            let r = refusal(2, too_large(b.len(), rpcbin.MAX_CALL))
-            return (.Some(put_reply(2, r.result, g.view_id, id)), target, 413)
+        if !stranger && b[0] == hero_link.CALL { if (try hero_link.id_of_call(b[0..std.num.min(b.len(), 64)].to_vec())) is .Ok(id) { if Lines.guest(id.session, peer, false, router.now()) is .Some(g) {
+            let r = refusal(2, hero_link.too_large(b.len(), rpcbin.MAX_CALL))
+            return (.Some(hero_link.put_reply(2, r.result, g.view_id, id)), target, 413)
         } } }
         return (.None, target, 413)
     }
     if stranger && !Lines.enter() {
-        let out: Option<Vec<u8>> = if b[0] == CALL { try { .Some(put_reply(5, [], no_view(), id_of_call(b)?)) } catch { Damaged { .. } => .None } } else { .Some(put_opened(no_session("too many calls of routers without a grant, try again"))) }
+        let out: Option<Vec<u8>> = if b[0] == hero_link.CALL { try { .Some(hero_link.put_reply(5, [], hero_link.no_view(), hero_link.id_of_call(b)?)) } catch { hero_link.Damaged { .. } => .None } } else { .Some(hero_link.put_opened(no_session("too many calls of routers without a grant, try again"))) }
         return (out, target, 429)
     }
     defer if stranger { Lines.exit() }
     try {
         match b[0] {
-            OPEN => {
-                let o = get_opening(b)?
+            hero_link.OPEN => {
+                let o = hero_link.get_opening(b)?
                 target = "${if o.services.is_empty() { "?" } else { o.services[0].clone() }}/session/open"
-                if o.peer_router_key.lower() != peer { fail damaged("OPEN peer_router_key does not match Mycelium src_pk") }
+                if o.peer_router_key.lower() != peer { fail hero_link.Damaged { what: "OPEN peer_router_key does not match Mycelium src_pk" } }
                 let r = open_all(peer, stranger, o) catch { rpcbin.Fault { text, .. } => no_session(text) }
-                (.Some(put_opened(r)), target, if r.refused is .Some(_) { 403 } else { 200 })
+                (.Some(hero_link.put_opened(r)), target, if r.refused is .Some(_) { 403 } else { 200 })
             },
-            CALL => {
+            hero_link.CALL => {
                 let status: u8 = 0
                 let out = take_call(peer, stranger, b, mut target, mut status, true, mut later)?
                 if later is .Some(_) { return (.None, target, 200) }
                 (.Some(out), target, in_http(status))
             },
-            CLOSE => {
+            hero_link.CLOSE => {
                 target = "?/session/close"
-                if b.len() < 19 { fail damaged("the frame is cut") }
+                if b.len() < 19 { fail hero_link.Damaged { what: "the frame is cut" } }
                 let session = b[2..18].to_vec()
-                let .Some(g) = Lines.guest(session, peer, stranger, router.now()) else { fail damaged("unknown or expired session") }
-                let seq = get_close(b, g.view_id)?
+                let .Some(g) = Lines.guest(session, peer, stranger, router.now()) else { fail hero_link.Damaged { what: "unknown or expired session" } }
+                let seq = hero_link.get_close(b, g.view_id)?
                 Lines.leave(session)
-                (.Some(put_reply(0, [], g.view_id, CallId { session, method: Vec.filled(8, 0u8), seq })), target, 200)
+                (.Some(hero_link.put_reply(0, [], g.view_id, hero_link.CallId { session, method: Vec.filled(8, 0u8), seq })), target, 200)
             },
             _ => (.None, target, 400),
         }
-    } catch { Damaged { .. } => (.None, target, 400) }
+    } catch { hero_link.Damaged { .. } => (.None, target, 400) }
 }
-priv fn no_session(why: str) -> Opened { Opened { session_id: rpcbin.Bin { bytes: no_view() }, view_id: rpcbin.Bin { bytes: no_view() }, refused: .Some(why.clone()) } }
+priv fn no_session(why: str) -> hero_link.Opened { hero_link.Opened { session_id: rpcbin.Bin { bytes: hero_link.no_view() }, view_id: rpcbin.Bin { bytes: hero_link.no_view() }, refused: .Some(why.clone()) } }
 
 /// An opening, with the calls that came in it. Those are done only when the caller already knew what it may call.
-priv fn open_all(peer: str, stranger: bool, o: Opening) -> Opened
+priv fn open_all(peer: str, stranger: bool, o: hero_link.Opening) -> hero_link.Opened
     needs { std.os.Libc, Lines, router.Box, router.Interfaces, router.Upstream, rpcbin.Sessions, router.lazy.Bedroom, router.remoting.Known, router.catalog.Shelf, sql.Db, store.Place, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { rpcbin.Fault }
 {
     let nonce: Option<Vec<u8>> = if o.nonce is .Some(n) && !stranger { .Some(n.bytes.clone()) } else { .None }
@@ -433,17 +434,17 @@ priv fn open_all(peer: str, stranger: bool, o: Opening) -> Opened
         if n.len() != 16 { fail store.refused("a nonce is 16 bytes") }
         if Lines.once(peer, n, router.now())? is .Some(was) {
             let .Some(bytes) = was.answer else { fail store.refused("this OPEN ran already and its replies are not kept") }
-            return rpcbin.unpack<Opened>(bytes) catch { rpcbin.Malformed { .. } => fail store.refused("this OPEN ran already and its replies are not kept") }
+            return rpcbin.unpack<hero_link.Opened>(bytes) catch { rpcbin.Malformed { .. } => fail store.refused("this OPEN ran already and its replies are not kept") }
         }
     }
     let out = open_here(peer, stranger, o)?
     if o.view_id is .Some(v) && v.bytes == out.view_id.bytes {
         for i in 0..o.first_calls.len() {
             let (target, status) = ("", 0u8)
-            let c = put_call(Call { id: CallId { session: out.session_id.bytes.clone(), method: o.first_calls[i].method_id.bytes.clone(), seq: i + 1 }, params: o.first_calls[i].params.bytes.clone() }, v.bytes)
+            let c = hero_link.put_call(hero_link.Call { id: hero_link.CallId { session: out.session_id.bytes.clone(), method: o.first_calls[i].method_id.bytes.clone(), seq: i + 1 }, params: o.first_calls[i].params.bytes.clone() }, v.bytes)
             // These answers go in one message, so each is waited for.
             let none: Option<Later> = .None
-            out.first_replies.push(rpcbin.Bin { bytes: take_call(peer, stranger, c, mut target, mut status, false, mut none) catch { Damaged { what } => fail store.refused(what) } })
+            out.first_replies.push(rpcbin.Bin { bytes: take_call(peer, stranger, c, mut target, mut status, false, mut none) catch { hero_link.Damaged { what } => fail store.refused(what) } })
         }
     }
     if nonce is .Some(n) {
