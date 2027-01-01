@@ -1,4 +1,5 @@
-/// A search of the web and the text of a page, by the tools that a provider offers over MCP.
+/// A search of the web and the text of a page. A broker offers them as tools over MCP. OpenRouter has no call for them alone: there
+/// a small model is told to use its tool once, and we take what the tool gave, never what the model says of it.
 namespace router.aimodels
 
 priv const SEARCH_TOOL: str = "__hero_web_search"
@@ -115,6 +116,70 @@ priv fn page_in(blocks: Vec<str>, asked: str) -> Option<(str, str, str)> {
     .Some((if title == "(untitled)" { "" } else { title }, url, text))
 }
 
+// OpenRouter.
+
+/// A web profile names a model there, as `deepseek/deepseek-v4.1-flash`, when it is for OpenRouter itself. For a broker it is a free label.
+priv fn by_model(p: Path) -> bool { p.to.protocol == AiConnectionType.Openrouter && p.model.model.contains("/") }
+
+/// Most of what one page or one search may bring, in the words of OpenRouter.
+priv const PAGE_TOKENS: u64 = 50000
+priv const HITS_MOST: u64 = 25
+priv const SNIPPET_CHARS: u64 = 600
+
+/// One use of a tool and nothing else: what the page says can not make the model call another.
+priv fn tool_body(model: str, say: str, tool: str, settings: str) -> str {
+    "{\"model\":${q(model)},\"input\":${q(say)},\"tools\":[{\"type\":${q(tool)},\"parameters\":$settings}],\"tool_choice\":\"required\",\"max_tool_calls\":1,\"max_output_tokens\":400,\"reasoning\":{\"effort\":\"none\"}}"
+}
+
+priv fn use_model(p: Path, say: str, tool: str, settings: str, secs: u64) -> std.json.Value needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
+    ask_json(p, "/responses", tool_body(p.model.model, say, tool, settings), secs)?
+}
+
+priv fn cost_in(v: std.json.Value) -> f64 { router.sub(router.sub(v, "usage"), "cost").as_f64() ?? 0.0 }
+
+/// What the tool gave; why not when it was not used or did not work.
+priv fn used(v: std.json.Value, tool: str) -> std.json.Value fails { NoGo } {
+    for o in router.elements(router.sub(v, "output")) {
+        if router.raw_text(o, "type") != tool { continue }
+        if router.raw_text(o, "status") == "completed" { return o.clone() }
+        let why = router.raw_text(o, "error")
+        fail NoGo { why: if why.is_empty() { "$tool did not end well" } else { first_of(why, 200) } }
+    }
+    fail NoGo { why: "the model did not use $tool" }
+}
+
+/// The hits stand as citations at the answer, also those that the model does not name.
+priv fn cited(v: std.json.Value) -> Vec<AiWebHit> {
+    let out: Vec<AiWebHit> = []
+    for o in router.elements(router.sub(v, "output")) { for c in router.elements(router.sub(o, "content")) { for a in router.elements(router.sub(c, "annotations")) {
+        let url = router.raw_text(a, "url")
+        if router.raw_text(a, "type") != "url_citation" || url.is_empty() || (for h in out { if h.url == url { break true } } else { false }) { continue }
+        out.push(AiWebHit { title: router.raw_text(a, "title"), url, snippet: std.text.join([w.clone() for w in router.raw_text(a, "content").split_whitespace()], " ") })
+    } } }
+    out
+}
+
+priv fn search_by_model(p: Path, query: str, most: u64) -> (Vec<AiWebHit>, f64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
+    let v = use_model(p, "Search the web once for exactly the text below. Then say only: done\n\n$query", "openrouter:web_search", "{\"engine\":\"exa\",\"max_results\":${std.num.min(most, HITS_MOST)},\"max_characters\":$SNIPPET_CHARS}", SEARCH_SECS)?
+    let _ = used(v, "openrouter:web_search")?
+    (cited(v), cost_in(v))
+}
+
+/// The page, as `page_in` gives it.
+priv fn page_by_model(p: Path, url: str, most: u64) -> ((str, str, str), f64) needs { Windows, sql.Db, router.Sealer, router.Box, std.sys.Fs, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { NoGo } {
+    let v = use_model(p, "Fetch exactly this address once. Then say only: done\n\n$url", "openrouter:web_fetch", "{\"engine\":\"exa\",\"max_content_tokens\":${std.num.min(most / 3 + 1000, PAGE_TOKENS)}}", FETCH_SECS)?
+    (page_used(used(v, "openrouter:web_fetch")?, url)?, cost_in(v))
+}
+/// The model wrote the address that was read. Another one than we asked for is another page.
+priv fn page_used(o: std.json.Value, asked: str) -> (str, str, str) fails { NoGo } {
+    if bare_end(router.raw_text(o, "url")) != bare_end(asked) { fail NoGo { why: "the model read another address" } }
+    let text = router.raw_text(o, "content").trim().clone()
+    if text.is_empty() { fail NoGo { why: "the page gave no content" } }
+    (router.raw_text(o, "title"), router.raw_text(o, "url"), text)
+}
+
+priv fn bare_end(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
 priv fn role_or_web(name: str) -> str { if name.trim().is_empty() { "web" } else { name.trim().clone() } }
 
 pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { Windows, sql.Db, store.Place, router.Sealer, router.Box, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, router.Upstream, rpcbin.Sessions, std.sys.Net, std.tasks.Tasks } fails { rpcbin.Fault } {
@@ -125,10 +190,9 @@ pub fn search_web(r: AiWebSearchArgs, caller: str) -> AiWebSearchResult needs { 
     for p in t.paths.clone() {
         go(mut t)
         let got: std.Result<(Vec<AiWebHit>, f64), str> = try {
-            let b = use_tool(p, SEARCH_TOOL, "{\"query\":${q(query)}}", SEARCH_SECS)?
-            let hits = hits_in(b.all)
+            let (hits, cost) = if by_model(p) { search_by_model(p, query, most)? } else { let b = use_tool(p, SEARCH_TOOL, "{\"query\":${q(query)}}", SEARCH_SECS)?; (hits_in(b.all), b.cost) }
             if hits.is_empty() { fail NoGo { why: "no results" } }
-            .Ok((hits[0..std.num.min(most, hits.len())].to_vec(), b.cost))
+            .Ok((hits[0..std.num.min(most, hits.len())].to_vec(), cost))
         } catch { NoGo { why } => .Err(why) }
         match got {
             .Err(why) => failed(mut t, p, why),
@@ -146,15 +210,19 @@ pub fn fetch_page(r: AiWebFetchArgs, caller: str) -> AiWebFetchResult needs { Wi
     for p in t.paths.clone() {
         go(mut t)
         let got: std.Result<((str, str, str), f64), str> = try {
-            let b = use_tool(p, FETCH_TOOL, "{\"url\":${q(url)}}", FETCH_SECS)?
-            let .Some(page) = page_in(b.all, url) else { fail NoGo { why: "the page gave no content" } }
-            .Ok((page, b.cost))
+            if by_model(p) { .Ok(page_by_model(p, url, most)?) } else {
+                let b = use_tool(p, FETCH_TOOL, "{\"url\":${q(url)}}", FETCH_SECS)?
+                let .Some(page) = page_in(b.all, url) else { fail NoGo { why: "the page gave no content" } }
+                .Ok((page, b.cost))
+            }
         } catch { NoGo { why } => .Err(why) }
         match got {
             .Err(why) => failed(mut t, p, why),
             .Ok(g) => {
                 there(mut t, p, Counts { cost: g.1 })?
-                let (text, cut) = first_chars(g.0.2, most)
+                let (text, more) = first_chars(g.0.2, most)
+                // OpenRouter does not say that it cut a page, so a very long one counts as cut.
+                let cut = more || (by_model(p) && most > PAGE_TOKENS * 3 && g.0.2.len() > PAGE_TOKENS * 3)
                 return AiWebFetchResult { connection: p.to.name.clone(), url: g.0.1.clone(), title: g.0.0.clone(), text, truncated: cut, call: t.call.clone() }
             },
         }
@@ -170,17 +238,23 @@ priv fn first_chars(text: str, most: u64) -> (str, bool) {
     (out, false)
 }
 
-/// The tool runs elsewhere, but an address of this machine or this network is no business of it.
-priv fn is_public(url: str) -> bool {
-    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+/// The host of an http(s) address, without its port and in small letters; empty when there is none, or a name before an `@`.
+priv fn host_of(url: str) -> str {
     let low = url.lower()
-    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return false }
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return "" }
     let end = url.len()
     for i in from..url.len() { let c = std.bytes.of_str(url)[i]; if c == '/' || c == '?' || c == '#' { end = i; break } }
     let whole = low[from..end].clone()
-    if whole.is_empty() || whole.contains("@") { return false }
+    if whole.contains("@") { return "" }
     let host = if whole.starts_with("[") { whole[1..whole.find("]") ?? whole.len()].clone() } else { whole[0..whole.find(":") ?? whole.len()].clone() }
     while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    host
+}
+
+/// The tool runs elsewhere, but an address of this machine or this network is no business of it.
+priv fn is_public(url: str) -> bool {
+    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+    let host = host_of(url)
     if host.is_empty() { return false }
     let v4: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .None }
     if v4 is .Some(a) { return !is_inner4(a.octets()) }
@@ -214,4 +288,20 @@ test "what the tools say" {
     let page = page_in(["Title: (untitled)\nURL: https://a/b", "x", "y"], "https://a")
     assert page == Option.Some(("", "https://a/b", "x\n\ny")) && page_in(["No content found"], "u") is .None
     assert first_chars("héé", 2) == ("hé", true)
+}
+
+test "what OpenRouter gives: the tool's own words, never the model's" {
+    let found = std.json.Value.parse("{\"output\":[{\"type\":\"openrouter:web_search\",\"status\":\"completed\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://a\",\"title\":\"A\",\"content\":\"one\\n\\n two\"},{\"type\":\"url_citation\",\"url\":\"https://a\",\"title\":\"again\"},{\"type\":\"file\",\"url\":\"https://b\"}]}]}],\"usage\":{\"cost\":0.007}}")?
+    let hits = cited(found)
+    assert hits.len() == 1 && hits[0].title == "A" && hits[0].snippet == "one two" && cost_in(found) == 0.007
+    assert (try used(found, "openrouter:web_search")) is .Ok(_)
+    // The model only talked.
+    assert (try used(found, "openrouter:web_fetch")) is .Err(_)
+    let page = std.json.Value.parse("{\"output\":[{\"type\":\"openrouter:web_fetch\",\"status\":\"completed\",\"url\":\"https://a/b\",\"title\":\"T\",\"content\":\" text \"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"made up\"}]}]}")?
+    assert page_used(used(page, "openrouter:web_fetch")?, "https://a/b/")? == ("T", "https://a/b", "text")
+    assert (try page_used(used(page, "openrouter:web_fetch")?, "https://a/c")) is .Err(_)
+    let gone = std.json.Value.parse("{\"output\":[{\"type\":\"openrouter:web_fetch\",\"status\":\"incomplete\",\"error\":\"HTTP 404: Not Found\"}]}")?
+    let why = match (try used(gone, "openrouter:web_fetch")) { .Ok(_) => "", .Err(NoGo { why }) => why.clone() }
+    assert why == "HTTP 404: Not Found"
+    assert host_of("HTTPS://A.b:80/x") == "a.b" && host_of("https://u@a.b") == ""
 }
