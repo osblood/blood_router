@@ -1,0 +1,439 @@
+/// The door to the apps of a ledger. To who calls `/<group>/<app>`, here or at the socket `<group>/<app>/rpc_bin.sock`, that is a
+/// service as any other. Behind it are many copies, one at each node. What happens with a call:
+///
+/// | The method | What happens |
+/// |---|---|
+/// | only reads | the fastest copy answers; does that one not answer, then the next |
+/// | changes something | first the limits of the user, see ledgers_limits.blood. Then it is signed here, sent to the fastest copy, and sent again to another one until it is known what came of it. It is done once |
+///
+/// The contract with the apps, and the signature, are in `lib/ledger_door`.
+namespace router.ledgers
+
+/// For who a socket is, in the list of router.frames: behind it is the name of a group, and not the key of a Hero.
+pub const MARK: str = "ledger:"
+/// The sockets of a group are asked how they are this often, while it is in use; those of another Hero, and those that are gone, less.
+priv const LOOK_NS: u64 = 200000000
+priv const FAR_LOOK_NS: u64 = 2000000000
+priv const GONE_LOOK_NS: u64 = 5000000000
+priv const QUIET_LOOK_NS: u64 = 30000000000
+/// Without a call for so long a group is quiet.
+priv const QUIET_NS: u64 = 60000000000
+priv const WRITE_NS: u64 = 90000000000
+priv const READ_NS: u64 = 30000000000
+priv const LOST: i64 = -32058
+/// This call is surely not on the ledger, and the number of a call was used by another one: see the contract.
+priv const NO_CALL: i64 = -32072
+priv const NUMBER_USED: i64 = -32061
+
+/// How one copy of an app is.
+pub struct Pace { pub up: bool = false, pub ns: u64 = 0, pub height: u64 = 0, pub writer: bool = false, pub version: str = "", pub why: str = "not asked yet", pub next: u64 = 0 }
+/// What an app can do. It comes from the app: the router knows none of them.
+pub struct AppKnown { pub chain: str, pub version: str, pub methods: Vec<ledger_door.app.MethodInfo>, pub api: Vec<u8>, pub mark: Vec<u8> }
+pub struct Group {
+    pub row: LedgerGroup,
+    /// Nodes of this Hero that the ledger named itself.
+    pub found: Vec<LedgerNode> = [],
+    /// By the mark of the node and the app.
+    pub paces: Map<str, Pace> = Map.new(), pub apps: Map<str, AppKnown> = Map.new(),
+    /// What this door wrote is in this block: who reads through it sees that, at any copy.
+    pub seen: u64 = 0,
+    /// The number for the next call; 0: to be asked for.
+    pub number: u64 = 0,
+    pub busy: bool = false, pub used: u64 = 0,
+}
+pub struct Board { pub groups: Map<str, Group> = Map.new(), pub keys: Option<ledger_door.Keys> = .None }
+
+pub fn LedgerNode.mark(n: LedgerNode) -> str { "${n.hero}/${n.service}" }
+/// The name of an app at this node.
+pub fn LedgerNode.app_name(n: LedgerNode, app: str) -> str { if n.apps.is_empty() { app.clone() } else { n.apps.replace("{app}", app).replace("{node}", n.service) } }
+priv fn all_nodes(g: Group) -> Vec<LedgerNode> { let out = [n.clone() for n in g.row.nodes]; for n in g.found { out.push(n.clone()) }; out }
+priv fn at_of(n: LedgerNode, app: str) -> str { "${n.mark()} $app" }
+
+/// The fastest copy that was not tried yet and has block `seen`. A writer first when they are as fast: a call is on the ledger a step earlier.
+priv fn fastest(g: Group, app: str, tried: Vec<str>) -> Option<LedgerNode> {
+    let best: Option<(u64, LedgerNode)> = .None
+    for n in all_nodes(g) {
+        let .Some(p) = g.paces.lookup(at_of(n, app)) else { continue }
+        if !p.up || p.height < g.seen || tried.contains(n.mark()) { continue }
+        let cost = if p.writer { p.ns - p.ns / 4 } else { p.ns }
+        let better = if best is .Some((c, _)) { cost < c } else { true }
+        if better { best = .Some((cost, n.clone())) }
+    }
+    if best is .Some((_, n)) { .Some(n) } else { .None }
+}
+
+pub shareable service Doors {
+    fn set(row: LedgerGroup)
+    fn drop(name: str)
+    fn names() -> Vec<str>
+    fn row(name: str) -> Option<LedgerGroup>
+    fn nodes(name: str) -> Vec<LedgerNode>
+    fn find(name: str, n: LedgerNode, writer: bool)
+    fn best(name: str, app: str, tried: Vec<str>) -> Option<LedgerNode>
+    fn pace(name: str, n: LedgerNode, app: str) -> Pace
+    fn set_pace(name: str, n: LedgerNode, app: str, p: Pace)
+    fn known(name: str, app: str) -> Option<AppKnown>
+    fn keep_known(name: str, app: str, k: AppKnown)
+    fn touch(name: str, now: u64)
+    fn in_use(name: str, now: u64) -> bool
+    /// One call of a key at a time: the ledger wants its numbers in order.
+    fn take_turn(name: str) -> bool
+    fn end_turn(name: str)
+    fn take_number(name: str) -> u64
+    fn settled(name: str, next: u64, height: u64)
+    fn keys() -> Option<ledger_door.Keys>
+    fn keep_keys(k: Option<ledger_door.Keys>)
+}
+
+pub layer Doors.Kept(all: std.sync.Mutex<Board>): Doors {
+    fn set(row: LedgerGroup) { all.with { mut b => let _ = b.groups.insert(row.name.clone(), Group { row: row.clone() }) } }
+    fn drop(name: str) { all.with { mut b => let _ = b.groups.remove(name) } }
+    fn names() -> Vec<str> { all.with { mut b => [k.clone() for (k, _) in b.groups.entries()] } }
+    fn row(name: str) -> Option<LedgerGroup> { all.with { mut b => match b.groups.get_view(name) { .Some(g) => Option.Some(g.row.clone()), .None => Option.None } } }
+    fn nodes(name: str) -> Vec<LedgerNode> { all.with { mut b =>
+        let none: Vec<LedgerNode> = []
+        match b.groups.get_view(name) { .Some(g) => all_nodes(g), .None => none }
+    } }
+    fn find(name: str, n: LedgerNode, writer: bool) { all.with { mut b =>
+        if b.groups.remove(name) is .Some(g) {
+            let has = false
+            for x in all_nodes(g) { if x.mark() == n.mark() { has = true } }
+            if !has && g.found.len() < 32 { g.found.push(n.clone()) }
+            for app in g.row.apps { let p = g.paces.lookup(at_of(n, app)) ?? Pace {}; p.writer = writer; let _ = g.paces.insert(at_of(n, app), p) }
+            let _ = b.groups.insert(name.clone(), g)
+        }
+    } }
+    fn best(name: str, app: str, tried: Vec<str>) -> Option<LedgerNode> { all.with { mut b => match b.groups.get_view(name) { .Some(g) => fastest(g, app, tried), .None => Option.None } } }
+    fn pace(name: str, n: LedgerNode, app: str) -> Pace { all.with { mut b => match b.groups.get_view(name) { .Some(g) => g.paces.lookup(at_of(n, app)) ?? Pace {}, .None => Pace {} } } }
+    fn set_pace(name: str, n: LedgerNode, app: str, p: Pace) { all.with { mut b => if b.groups.remove(name) is .Some(g) {
+        let was = g.paces.lookup(at_of(n, app)) ?? Pace {}
+        // One slow answer says little.
+        let ns = if was.up && p.up { (was.ns * 3 + p.ns) / 4 } else { p.ns }
+        let _ = g.paces.insert(at_of(n, app), Pace { ns, writer: was.writer, up: p.up, height: p.height, version: p.version.clone(), why: p.why.clone(), next: p.next })
+        let _ = b.groups.insert(name.clone(), g)
+    } } }
+    fn known(name: str, app: str) -> Option<AppKnown> { all.with { mut b => match b.groups.get_view(name) { .Some(g) => g.apps.lookup(app), .None => Option.None } } }
+    fn keep_known(name: str, app: str, k: AppKnown) { all.with { mut b => if b.groups.remove(name) is .Some(g) { let _ = g.apps.insert(app.clone(), k.clone()); let _ = b.groups.insert(name.clone(), g) } } }
+    fn touch(name: str, now: u64) { all.with { mut b => if b.groups.remove(name) is .Some(g) { g.used = now; let _ = b.groups.insert(name.clone(), g) } } }
+    fn in_use(name: str, now: u64) -> bool { all.with { mut b => match b.groups.get_view(name) { .Some(g) => g.used > 0 && now < g.used + QUIET_NS, .None => false } } }
+    fn take_turn(name: str) -> bool { all.with { mut b => if b.groups.remove(name) is .Some(g) { let free = !g.busy; g.busy = true; let _ = b.groups.insert(name.clone(), g); free } else { false } } }
+    fn end_turn(name: str) { all.with { mut b => if b.groups.remove(name) is .Some(g) { g.busy = false; let _ = b.groups.insert(name.clone(), g) } } }
+    fn take_number(name: str) -> u64 { all.with { mut b => if b.groups.remove(name) is .Some(g) { let n = g.number; g.number = 0; let _ = b.groups.insert(name.clone(), g); n } else { 0 } } }
+    fn settled(name: str, next: u64, height: u64) { all.with { mut b => if b.groups.remove(name) is .Some(g) { g.number = next; g.seen = std.num.max(g.seen, height); let _ = b.groups.insert(name.clone(), g) } } }
+    fn keys() -> Option<ledger_door.Keys> { all.with { mut b => b.keys } }
+    fn keep_keys(k: Option<ledger_door.Keys>) { all.with { mut b => b.keys = k; for name in [n.clone() for (n, _) in b.groups.entries()] { if b.groups.remove(name) is .Some(g) { g.number = 0; let _ = b.groups.insert(name.clone(), g) } } } }
+}
+
+// Asking one copy.
+
+/// No answer: the copy is gone, hangs, or cannot say. What was asked may have been done.
+priv enum Trip { Lost { text: str }, Said { fault: rpcbin.Fault } }
+priv fn lost(text: str) -> Trip { Trip.Lost { text: text.clone() } }
+
+/// What an answer means. Only what the app itself says ends a call; all else is a reason to ask another copy.
+priv fn read_answer(r: rpcbin.Reply, name: str, far: bool) -> Vec<u8> fails { Trip } {
+    if r.status == 0 { return r.result.clone() }
+    let e = rpcbin.unpack<rpcbin.ErrorBody>(r.result.clone()) catch { _ => fail lost("$name: an error that cannot be read") }
+    let by_app = r.status == 1 || r.status == 6 || (r.status == 4 && !far)
+    if !by_app || e.code == -32053 || e.code == LOST || e.code == -32059 { fail lost(e.text) }
+    fail Trip.Said { fault: rpcbin.Fault { status: r.status, code: e.code, text: e.text, data: e.data } }
+}
+
+priv fn ask(n: LedgerNode, name: str, id: Vec<u8>, params: Vec<u8>, ms: i64) -> Vec<u8>
+    needs { std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    let us = rpcbin.LocalSession { r#service: router.NAME }
+    if !n.hero.is_empty() { return read_answer(router.frames.call_there_within(n.hero, name, us, id, params, std.num.max(ms.to_u64() / 1000, 1)), name, true)? }
+    let path = router.socket_at(router.Box.sockets(), name)
+    for again in [false, true] {
+        let r = try {
+            let m = rpcbin.call_head(rpcbin.KIND_CALL, router.session_of(us, again)?, id)
+            m.append_copy(params)
+            router.hear(path, router.send_out(path, m)?, ms)?
+        } catch { rpcbin.Fault { text, .. } => fail lost("$name: $text") }
+        // It does not know this session: that says nothing about the call, and nothing was done.
+        if r.status == 3 && !again { continue }
+        return read_answer(r, name, false)?
+    }
+    fail lost("$name takes no session")
+}
+
+priv fn id_in(all: Vec<rpcbin.Method>, method: str) -> Vec<u8> { for m in all { if m.full.ends_with("/$method") { return m.id.clone() } }; [] }
+/// A method that every app has beside its own.
+priv fn common(app: str, method: str) -> Vec<u8> { id_in(ledger_door.app.AppApi.Rpc.methods(app), method) }
+
+priv fn ask_app<R: rpcbin.Wire>(n: LedgerNode, app: str, method: str, params: Vec<u8>, ms: i64) -> R
+    needs { std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    let b = ask(n, n.app_name(app), common(app, method), params, ms)?
+    rpcbin.unpack<R>(b) catch { rpcbin.Malformed { what } => fail lost(what) }
+}
+
+// How they are.
+
+priv fn look_at(name: str, n: LedgerNode, app: str)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let from_ = std.sys.Clock.now()
+    let p = try {
+        let s = ask_app<ledger_door.app.AppStatus>(n, app, "status", [], if n.hero.is_empty() { 500 } else { 3000 })?
+        let why = if !s.trouble.is_empty() { s.trouble.clone() } else if s.height == 0 { "it has no block yet" } else { "" }
+        Pace { up: why.is_empty(), ns: std.sys.Clock.now() - from_, height: s.height, version: s.version.clone(), why }
+    } catch { Trip.Lost { text } => Pace { why: text }, Trip.Said { fault } => Pace { why: fault.text } }
+    let now = std.sys.Clock.now()
+    p.next = now + (if !Doors.in_use(name, now) { QUIET_LOOK_NS } else if !p.up { GONE_LOOK_NS } else if n.hero.is_empty() { LOOK_NS } else { FAR_LOOK_NS })
+    Doors.set_pace(name, n, app, p)
+}
+
+/// Asks every copy how it is, or only those whose time it is. One after the other: it takes no threads, and most answer at once.
+pub fn look(name: str, every: bool)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(row) = Doors.row(name) else { return () }
+    for n in Doors.nodes(name) { for app in row.apps { if every || Doors.pace(name, n, app).next <= std.sys.Clock.now() { look_at(name, n, app) } } }
+}
+
+/// The ledger says itself which nodes it has, and who writes now. It knows them by the names of their sockets, so this finds those of this Hero.
+pub fn find_nodes(name: str)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(row) = Doors.row(name) else { return () }
+    let id = id_in(ledger_door.node.NodeApi.Rpc.methods(row.ledger), "endpoints")
+    for n in Doors.nodes(name) {
+        if !n.hero.is_empty() { continue }
+        let b = ask(n, n.r#service, id, [], 500) catch { Trip.Said { .. } | Trip.Lost { .. } => continue }
+        let all = rpcbin.unpack<Vec<ledger_door.node.Endpoint>>(b) catch { rpcbin.Malformed { .. } => continue }
+        for e in all { if router.is_name(e.r#service) { Doors.find(name, LedgerNode { hero: "", r#service: e.r#service.clone(), apps: n.apps.clone() }, e.writer) } }
+        return ()
+    }
+}
+
+/// Does something at the fastest copy, else at the next, until one answers or the time is over.
+priv fn at_one(name: str, app: str, id: Vec<u8>, params: Vec<u8>, ns: u64) -> (LedgerNode, Vec<u8>)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    let until = std.sys.Clock.now() + ns
+    let (tried, why): (Vec<str>, str) = ([], "no copy of $app answers")
+    while std.sys.Clock.now() < until {
+        let .Some(n) = Doors.best(name, app, tried) else {
+            tried.clear()
+            look_again(name, app)?
+            continue
+        }
+        let got: Option<Vec<u8>> = try { .Some(ask(n, n.app_name(app), id, params, if n.hero.is_empty() { 5000 } else { 15000 })?) } catch { Trip.Lost { text } => { why = text; .None }, Trip.Said { fault } => fail Trip.Said { fault } }
+        if got is .Some(b) { return (n, b) }
+        tried.push(n.mark())
+        down(name, n, app, why)
+    }
+    fail lost(why)
+}
+/// None of them is good now: asks all, and waits a moment when that did not help.
+priv fn look_again(name: str, app: str)
+    needs { Doors, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    if Doors.row(name) is .None { fail lost("there is no group $name any more") }
+    look(name, true)
+    if Doors.best(name, app, []) is .None { if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { fail lost("the router stops") } }
+}
+priv fn down(name: str, n: LedgerNode, app: str, why: str) needs { Doors, std.sys.Clock } { Doors.set_pace(name, n, app, Pace { why: why.clone(), next: std.sys.Clock.now() + LOOK_NS }) }
+
+/// What the app can do: read again when it has another version, or when somebody asks for a method that is not in the list.
+priv fn known(name: str, app: str, again: bool) -> AppKnown
+    needs { Doors, router.Interfaces, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    if !again && Doors.known(name, app) is .Some(k) {
+        let now = if Doors.best(name, app, []) is .Some(n) { Doors.pace(name, n, app).version } else { k.version.clone() }
+        if now == k.version { return k }
+    }
+    let (_, b) = at_one(name, app, common(app, "status"), [], READ_NS)?
+    let s = rpcbin.unpack<ledger_door.app.AppStatus>(b) catch { rpcbin.Malformed { what } => fail lost(what) }
+    let (n, c) = at_one(name, app, common(app, "methods"), [], READ_NS)?
+    let methods = rpcbin.unpack<Vec<ledger_door.app.MethodInfo>>(c) catch { rpcbin.Malformed { what } => fail lost(what) }
+    let there = n.app_name(app)
+    let (api, x) = try {
+        let api = if n.hero.is_empty() { rpcbin.ask_meta(router.socket_at(router.Box.sockets(), there), rpcbin.META_API)? } else { router.frames.carried_there(n.hero, there, rpcbin.META_API)? }
+        (api, json_wire.Interface.read(app, api)?)
+    } catch { rpcbin.Fault { text, .. } => fail lost("$there: $text"), json_wire.NotDefinitions { what } => fail lost("$there does not say what its methods are: $what") }
+    let mark = std.crypto.sha256(api).to_vec()
+    router.Interfaces.keep("$name/$app", mark, x, router.About { title: "$app on $name" })
+    let k = AppKnown { chain: s.ledger.clone(), version: s.version.clone(), methods, api, mark }
+    Doors.keep_known(name, app, k)
+    k
+}
+
+// A call that changes something.
+
+priv struct Sent { bytes: Vec<u8>, height: u64, number: u64 }
+
+/// Signs a call and brings it to the ledger, once. The number of the key makes that sure: the ledger takes each number one time. So
+/// the same signed call can go to as many copies as needed. A new number is only taken when it is sure that the old call is not there.
+priv fn bring(name: str, app: str, keys: ledger_door.Keys, chain: str, method: Vec<u8>, params: Vec<u8>) -> Sent
+    needs { Doors, ledger_door.Sys, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Trip }
+{
+    let me = keys.address()
+    let until = std.sys.Clock.now() + WRITE_NS
+    let why = "no copy of $app answers"
+    while std.sys.Clock.now() < until {
+        let number = Doors.take_number(name)
+        if number == 0 {
+            let (_, b) = at_one(name, app, common(app, "next_number"), rpcbin.pack_param(me), READ_NS)?
+            number = rpcbin.unpack<u64>(b) catch { rpcbin.Malformed { what } => fail lost(what) }
+        }
+        // After this time the ledger does not take it any more. The last digits make two calls of two doors differ.
+        let r: Vec<u8> = std.sys.Random.bytes(2) catch { std.os.Errno { .. } => [0, 0] }
+        let good_until = router.now().to_u64() * 1000 + 61000 + r[0].to_u64() * 4 + r[1].to_u64() % 4
+        let .Some(c) = keys.signed(chain, method, params, number, good_until) else { fail Trip.Said { fault: rpcbin.Fault { status: 1, code: -32603, text: "this computer made a wrong signature: nothing was sent" } } }
+        let call = ledger_door.app.CallName { caller: me.clone(), number, id: ledger_door.call_id(c) }
+        let (tried, sent): (Vec<str>, bool) = ([], false)
+        while std.sys.Clock.now() < until {
+            let .Some(n) = Doors.best(name, app, tried) else {
+                tried.clear()
+                look_again(name, app)?
+                continue
+            }
+            let got: Option<ledger_door.app.CallResult> = try { .Some(ask_app<ledger_door.app.CallResult>(n, app, "call_signed", rpcbin.pack_param(c), if n.hero.is_empty() { 3000 } else { 15000 })?) } catch { Trip.Lost { text } => { why = text; .None }, Trip.Said { fault } => { why = fault.text; .None } }
+            let .Some(x) = got else { sent = true; tried.push(n.mark()); down(name, n, app, why); continue }
+            if x.height == 0 {
+                // Refused. When it was sent before, it may be there already: then that is the answer.
+                if sent {
+                    let before: Option<ledger_door.app.CallResult> = try { .Some(ask_app<ledger_door.app.CallResult>(n, app, "result_of", rpcbin.pack_param(call), 30000)?) } catch {
+                        Trip.Lost { text } => { why = text; tried.push(n.mark()); down(name, n, app, why); continue },
+                        Trip.Said { fault } => if fault.code == NO_CALL { .None } else { why = fault.text; tried.push(n.mark()); continue },
+                    }
+                    if before is .Some(y) { return said(name, number, y)? }
+                }
+                // Somebody else used this number for the same key: again, with the next one.
+                if x.code == NUMBER_USED { break }
+                fail Trip.Said { fault: rpcbin.Fault { status: x.status.to_u8(), code: x.code, text: x.text } }
+            }
+            return said(name, number, x)?
+        }
+    }
+    fail lost("it is not known what came of this call: $why")
+}
+priv fn said(name: str, number: u64, x: ledger_door.app.CallResult) -> Sent needs { Doors } fails { Trip } {
+    Doors.settled(name, number + 1, x.height)
+    if x.status != 0 { fail Trip.Said { fault: rpcbin.Fault { status: x.status.to_u8(), code: x.code, text: x.text.clone(), data: if x.data.is_empty() { .None } else { .Some(x.data.clone()) } } } }
+    Sent { bytes: std.enc.hex_decode_vec(x.reply) catch { _ => fail lost("the answer is not hex") }, height: x.height, number }
+}
+
+// What comes in at the socket of a group.
+
+/// Who asks. A session of this program itself is in its own table; that of a test may be in the one of hero_router.
+priv fn who_asks(session: Vec<u8>) -> rpcbin.SessionInfo needs { router.sessions.Table, router.remoting.Known, sql.Db, store.Place, rpcbin.Sessions, std.sys.Clock } fails { rpcbin.Fault } {
+    router.sessions.own(session) catch { rpcbin.Fault { .. } => return rpcbin.Sessions.session_get(rpcbin.Bin { bytes: session.clone() })? }
+}
+
+/// `<domain>/<method>` of a full name.
+priv fn in_app(full: str) -> str { let p = full.split("/"); if p.len() == 3 { "${p[1]}/${p[2]}" } else { full.clone() } }
+
+/// One message, and what to answer. `by`: who it is for, as they say themselves.
+pub fn reply(name: str, app: str, by: str, m: Vec<u8>) -> rpcbin.Reply
+    needs { Doors, ledger_door.Sys, router.Interfaces, router.deployer.Yard, router.sessions.Table, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    Doors.touch(name, std.sys.Clock.now())
+    try {
+        let bytes: Vec<u8> = match m[0] {
+            rpcbin.KIND_INFO => { let k = known(name, app, false)?; rpcbin.pack(rpcbin.ServiceInfo { name: app.clone(), version: k.version.clone(), commit: rpcbin.Bin { bytes: [] }, methods: rpcbin.Bin { bytes: k.mark.clone() }, ready: true, problem: "" }) },
+            rpcbin.KIND_META => { let nothing: Vec<u8> = []; if m.len() != 2 || m[1] != rpcbin.META_API { nothing } else { known(name, app, false)?.api } },
+            rpcbin.KIND_CALL => answer_call(name, app, by, m)?,
+            _ => fail Trip.Said { fault: rpcbin.Fault { status: 2, code: -32600, text: "another kind of message" } },
+        }
+        rpcbin.Reply { status: 0, result: bytes }
+    } catch {
+        Trip.Lost { text } => no_reply(8, LOST, text, .None),
+        Trip.Said { fault } => no_reply(fault.status, fault.code, fault.text, fault.data),
+        rpcbin.Fault { status, code, text, data } => no_reply(status, code, text, data),
+    }
+}
+priv fn no_reply(status: u8, code: i64, text: str, data: Option<str>) -> rpcbin.Reply { rpcbin.Reply { status, result: rpcbin.pack(rpcbin.ErrorBody { code, text: text.clone(), data: data.clone() }) } }
+
+priv fn answer_call(name: str, app: str, by: str, m: Vec<u8>) -> Vec<u8>
+    needs { Doors, ledger_door.Sys, router.Interfaces, router.deployer.Yard, router.sessions.Table, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trip, rpcbin.Fault }
+{
+    if m.len() < 26 { fail rpcbin.Fault { status: 2, code: -32600, text: "a call that is cut" } }
+    let (_, at) = hero_link.number(m, 25) catch { hero_link.Damaged { what } => fail rpcbin.Fault { status: 2, code: -32600, text: what } }
+    let who = who_asks(m[1..17].to_vec())?
+    // It signs for the owner of this Hero. Another Hero has a door and a key of its own.
+    if !who.box && !(who.admin && who.router_key is .None) { fail rpcbin.Fault { status: 4, code: -32054, text: "$name signs for the owner of this Hero: only this Hero and its admins may ask it" } }
+    let (id, params) = (m[17..25].to_vec(), m[at..m.len()].to_vec())
+    for x in ledger_door.app.AppApi.Rpc.methods(app) { if x.reads && x.id == id { let (_, b) = at_one(name, app, id, params, READ_NS)?; return b } }
+    for again in [false, true] {
+        let k = known(name, app, again)?
+        for x in k.methods {
+            if x.id.bytes != id { continue }
+            if x.reads { let (_, b) = at_one(name, app, id, params, READ_NS)?; return b }
+            return write(name, app, by, in_app(x.full), k.chain, id, params)?
+        }
+    }
+    fail rpcbin.Fault { status: 14, code: -32601, text: "$app has no method with this id" }
+}
+
+priv fn write(name: str, app: str, by: str, method: str, chain: str, id: Vec<u8>, params: Vec<u8>) -> Vec<u8>
+    needs { Doors, ledger_door.Sys, router.Interfaces, router.deployer.Yard, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trip, rpcbin.Fault }
+{
+    let .Some(row) = Doors.row(name) else { fail rpcbin.Fault { status: 8, code: LOST, text: "there is no group $name any more" } }
+    let text = router.Interfaces.show_params("$name/$app", method.split("/")[0], method.split("/")[1], params)?
+    let keys = keys_here()?
+    let until = std.sys.Clock.now() + WRITE_NS
+    while !Doors.take_turn(name) {
+        if std.sys.Clock.now() > until { fail rpcbin.Fault { status: 7, code: LOST, text: "calls before this one take too long" } }
+        if (try std.tasks.sleep(std.time.nanos(500000))) is .Err(_) { fail lost("the router stops") }
+    }
+    defer Doors.end_turn(name)
+    // Only in its turn: two at once could each be within the limit, and not together.
+    let c = allowed(row, app, method, text, by)?
+    let out = try { bring(name, app, keys, chain, id, params)? } catch {
+        Trip.Lost { text: why } => { note(LedgerCall { state: .Unknown, why: why.clone(), ..c })?; fail lost(why) },
+        Trip.Said { fault } => { note(LedgerCall { state: .Failed, why: fault.text.clone(), ..c })?; fail Trip.Said { fault } },
+    }
+    note(LedgerCall { state: .Done, height: out.height, number: out.number, ..c })?
+    out.bytes
+}
+
+/// Gives each group its sockets, and looks how its nodes are.
+pub fn watch()
+    needs { Doors, router.remoting.Known, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    try { for g in store.all<LedgerGroup>()? { open_group(g)? } } catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("ledgers: $text") }
+    let (round, cleaned) = (0u64, 0i64)
+    while (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) {
+        for name in Doors.names() {
+            if (Doors.in_use(name, std.sys.Clock.now()) && round % 20 == 0) || round % 600 == 0 { find_nodes(name) }
+            look(name, false)
+        }
+        round += 1
+        if router.now() - cleaned > 86400 { cleaned = router.now(); forget_old() catch { rpcbin.Fault { text, .. } => std.sys.Stdio.eprintln("ledgers: $text") } }
+    }
+}
+
+/// Its apps get their sockets; those it had before and has no more lose them.
+pub fn open_group(g: LedgerGroup) needs { Doors, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
+    Doors.set(g)
+    router.frames.unmount_all("$MARK${g.name}", g.apps)
+    for app in g.apps { router.frames.mount_at("$MARK${g.name}", g.name, app)? }
+}
+pub fn close_group(name: str) needs { Doors, router.frames.Lines, std.sys.Fs } { router.frames.unmount_all("$MARK$name", []); Doors.drop(name) }
+
+test "the fastest copy, a writer first, and never one that is behind what was written" {
+    let n = [LedgerNode { hero: "", r#service: "a", apps: "{node}_{app}" }, LedgerNode { hero: "", r#service: "b", apps: "" }, LedgerNode { hero: "ab", r#service: "a", apps: "" }]
+    assert n[0].app_name("coin") == "a_coin" && n[1].app_name("coin") == "coin" && n[0].mark() != n[2].mark()
+    let g = Group { row: LedgerGroup { name: "g", ledger: "l", nodes: [x.clone() for x in n], apps: ["coin"], rules: [] } }
+    assert fastest(g, "coin", []) is .None
+    for (i, ns, writer) in [(0u64, 100u64, false), (1, 120, true), (2, 90, false)] { let _ = g.paces.insert(at_of(n[i], "coin"), Pace { up: true, ns, height: 5 + i, writer }) }
+    // 120 less a quarter is 90: the same as the third, and the first of the two stays.
+    assert (fastest(g, "coin", []) ?? n[0]).mark() == n[1].mark()
+    assert (fastest(g, "coin", [n[1].mark()]) ?? n[0]).mark() == n[2].mark()
+    g.seen = 7
+    assert (fastest(g, "coin", []) ?? n[0]).mark() == n[2].mark()
+    g.seen = 8
+    assert fastest(g, "coin", []) is .None && fastest(g, "names", []) is .None
+}
+
+test "only what the app says ends a call" {
+    for (status, code, far, ends) in [(1u8, -32001i64, false, true), (6, -32602, true, true), (4, -32054, false, true), (4, -32054, true, false), (3, -32053, false, false), (8, -32058, false, false), (9, -32000, true, false), (14, -32000, true, false), (2, -32000, true, false), (1, -32058, false, false)] {
+        let end = try { let _ = read_answer(no_reply(status, code, "x", .None), "x", far)?; false } catch { Trip.Said { .. } => true, Trip.Lost { .. } => false }
+        assert end == ends
+    }
+    assert (try { read_answer(rpcbin.Reply { status: 0, result: [7] }, "x", false)? } catch { Trip.Said { .. } | Trip.Lost { .. } => [] }) == [7]
+}

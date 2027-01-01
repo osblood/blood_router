@@ -143,16 +143,16 @@ priv fn mode_of(blob: Vec<u8>) -> u8 fails { rpcbin.Fault } {
 }
 
 /// Sealed under a password: the salt, the nonce and the text.
-struct Shut { pub salt: Vec<u8>, pub nonce: Vec<u8>, pub text: Vec<u8> }
+pub struct Shut { pub salt: Vec<u8>, pub nonce: Vec<u8>, pub text: Vec<u8> }
 
-priv fn shut_with(words: str, about: Vec<u8>, plain: Vec<u8>, w: Work) -> Shut needs { router.Sealer, std.sys.Random } fails { rpcbin.Fault } {
+pub fn shut_with(words: str, about: Vec<u8>, plain: Vec<u8>, w: Work) -> Shut needs { router.Sealer, std.sys.Random } fails { rpcbin.Fault } {
     let (salt, nonce) = (router.random(16)?, router.random(router.LONG_NONCE_BYTES)?)
     let key = from_words(words, salt, w)?
     let text = router.seal_long(key, nonce, about, plain) catch { router.NotOpened {} => fail broke("crypto", "sealing a chain key failed") }
     router.wipe(mut key)
     Shut { salt, nonce, text }
 }
-priv fn open_with(words: str, about: Vec<u8>, s: Shut, w: Work) -> Vec<u8> needs { router.Sealer } fails { rpcbin.Fault } {
+pub fn open_with(words: str, about: Vec<u8>, s: Shut, w: Work) -> Vec<u8> needs { router.Sealer } fails { rpcbin.Fault } {
     if s.salt.len() != 16 || s.nonce.len() != router.LONG_NONCE_BYTES { fail broke("crypto", "malformed sealed payload") }
     let key = from_words(words, s.salt, w)?
     let out = router.unseal_long(key, s.nonce, about, s.text) catch { router.NotOpened {} => fail unproved("wrong password, or the sealed payload was altered") }
@@ -262,7 +262,7 @@ priv fn grain_of(by: Asker, op: str, mut r: ChainRow, password: str) -> Grain ne
 
 // What may be asked for.
 
-priv fn good_password(x: str) fails { rpcbin.Fault } { if letters(x) < PASSWORD_LETTERS { fail wrong("a password key needs a password of at least $PASSWORD_LETTERS characters") } }
+pub fn good_password(x: str) fails { rpcbin.Fault } { if letters(x) < PASSWORD_LETTERS { fail wrong("a password key needs a password of at least $PASSWORD_LETTERS characters") } }
 
 /// Characters that nobody sees.
 pub fn has_control(x: str) -> bool {

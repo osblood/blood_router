@@ -127,7 +127,7 @@ pub layer RemotingApi.Live: RemotingApi needs { router.deployer.Yard, router.Por
         let about = std.text.trim(req.description ?? "").clone()
         let row = RemoteRouter { pubkey: key.clone(), name: if given.is_empty() { "hero-${key[0..8]}" } else { given }, description: if about.is_empty() { .None } else { .Some(about) }, ui_source_local: false }
         let fresh = row_of(key)? is .None
-        if fresh { check_row(row, store.all<RemoteRouter>()?)? }
+        if fresh { check_row(row, store.all<RemoteRouter>()?)?; not_a_group(row.name)? }
         pair_with(req, text_of(profile()?.name))?
         if fresh && row_of(key)? is .None { let _ = store.set<RemoteRouter>(row)? }
         let _ = asked_now(key)?

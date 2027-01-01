@@ -1,0 +1,72 @@
+# on_ledger.app — what every app on the ledger has beside its own methods
+
+# What came of a signed call.
+CallResult = {
+  status: u64    # 0=done
+  code:   i64    # of the error, 0=none
+  text:   str    # of the error
+  reply:  str    # result as it goes over the binary socket, in hex
+  data:   str    # of the error, JSON; empty=none
+  height: u64    # the block it is in; 0=it is not on the ledger, and never will be with this number
+}
+
+# Where this copy of the app stands.
+AppStatus = {
+  app:    str
+  ledger: str   # what to sign for: name of the ledger, hash of how it began, and the app
+  height: u64   # it ran everything up to here
+  place:  u64   # so many blocks had something for it
+  root:   str   # hash over all its rows after `place`: the same at every copy
+  time:   u64   # of the last block with something for it, ms since 1970
+  version: str  # of its rules, in the last block
+  trouble: str  # empty=none; else it stopped, and why
+}
+
+# Which call.
+CallName = {
+  caller: str   # address
+  number: u64   # its number in the signed call
+  id:     str   # first 32 hex digits of SHA-256 of its signature
+}
+
+# Something that one app did, for another one to rely on.
+Fact = {
+  height: u64    # the block in which it became so
+  value:  obin   # the row, as it goes over the binary socket
+}
+
+# For `Fact`.
+FactInput = {
+  kind: str
+  sid: str
+  before: u64
+}
+
+# A method of the app itself, for who passes calls on.
+MethodInfo = {
+  full:  str
+  id:    obin
+  auth:  str
+  reads: bool
+}
+
+service AppService {
+  version:     "0.1.0"
+  description: "Signed calls, and facts for other apps"
+
+  # Puts a signed call on the ledger, and answers when this copy of the app ran it.
+  call_signed(call: node:SignedCall) -> CallResult
+
+  # The number for the next call of this address.
+  next_number(address: str) -> u64  @readonly
+
+  # What came of a call, for who lost the connection while waiting. It first runs all that is on the ledger now, so error -32072 is sure: this call is not on it. Only for the last 500 blocks of the app.
+  result_of(call: CallName) -> CallResult  @readonly
+
+  methods() -> [MethodInfo]  @readonly
+
+  status() -> AppStatus  @readonly
+
+  # A row that never changes again, of before block `before`. Waits until this copy ran all that is before it: so the answer is the same at every node. Error -32070: there is none.
+  fact(input: FactInput) -> Fact  @readonly
+}

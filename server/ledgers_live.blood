@@ -1,0 +1,108 @@
+/// The methods of `ledgers`, and what is checked around its rows.
+namespace router.ledgers
+
+/// `<domain>/<method>`, or `*`.
+priv fn is_method(x: str) -> bool { let p = x.split("/"); x == "*" || (p.len() == 2 && router.is_name(p[0]) && router.is_name(p[1])) }
+/// The name of a group or an app: a part of an address, and a folder.
+priv fn is_plain(x: str) -> bool {
+    let b = std.bytes.of_str(x)
+    if b.is_empty() || b.len() > 40 || b[0] < 97 || b[0] > 122 { return false }
+    for c in b { if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false } }
+    true
+}
+
+priv fn check_group(g: LedgerGroup, all: Vec<LedgerGroup>, heroes: Vec<str>) fails { rpcbin.Fault } {
+    if !is_plain(g.name) { fail store.refused("the name of a group has small letters, digits and _, and begins with a letter") }
+    let _ = router.remoting.remote_name(g.name)?
+    if heroes.contains(g.name) { fail store.refused("`${g.name}` is the name of another Hero here") }
+    for o in all {
+        if o.name == g.name && o.sid != g.sid { fail store.refused("there is a group `${g.name}` already") }
+        if o.sid == g.sid && g.sid is .Some(_) && o.name != g.name { fail store.refused("the name of a group stays: make another one") }
+    }
+    if !is_plain(g.ledger) { fail store.refused("`ledger` is the name of the ledger, such as hledger") }
+    if g.nodes.is_empty() || g.nodes.len() > 32 || g.apps.is_empty() || g.apps.len() > 32 { fail store.refused("a group has 1 to 32 nodes and 1 to 32 apps") }
+    let seen: Vec<str> = []
+    for a in g.apps { if !is_plain(a) || seen.contains(a) { fail store.refused("`$a` is not the name of an app, or it is there twice") }; seen.push(a.clone()) }
+    for n in g.nodes {
+        if !n.hero.is_empty() && router.hex_key(n.hero, 64) != Option.Some(n.hero.clone()) { fail store.refused("a Hero is named by its key, 64 small hex digits") }
+        if !router.is_name(n.r#service) || !router.is_name(n.app_name("a")) || (!n.apps.is_empty() && !n.apps.contains("{app}")) { fail store.refused("`${n.r#service}` with `${n.apps}` gives no names of services") }
+        if seen.contains(n.mark()) { fail store.refused("node ${n.mark()} is there twice") }
+        seen.push(n.mark())
+    }
+    let ruled: Vec<str> = []
+    for r in g.rules {
+        if !is_method(r.method) || ruled.contains(r.method) { fail store.refused("`${r.method}` is not <domain>/<method>, or it has two rules") }
+        ruled.push(r.method.clone())
+        if r.amount is .None && (r.ask_above is .Some(_) || r.most_a_day is .Some(_)) { fail store.refused("the rule for ${r.method} has a limit for the amount, and does not say where the amount is") }
+    }
+}
+
+priv fn by_router() -> rpcbin.Fault { store.refused("what was signed is written by the router; say yes or no with call_answer") }
+
+pub layer LedgersRows.Checked: LedgersRows needs { LedgersRows, Doors, router.frames.Lines, router.Box, std.sys.Fs, std.sys.Net, rpcbin.Caller, sql.Db, store.Place, std.sys.Clock } {
+    fn ledger_group_set(data: LedgerGroup) -> str fails { rpcbin.Fault } {
+        near_only()?
+        check_group(data, store.all<LedgerGroup>()?, [r.name.clone() for r in store.all<router.remoting.RemoteRouter>()?])?
+        let sid = LedgersRows.ledger_group_set(data)?
+        open_group(store.get<LedgerGroup>(sid)?)?
+        sid
+    }
+    fn ledger_group_delete(sid: str) -> bool fails { rpcbin.Fault } {
+        near_only()?
+        if store.find<LedgerGroup>(sid)? is .Some(g) { close_group(g.name) }
+        LedgersRows.ledger_group_delete(sid)?
+    }
+    fn ledger_call_set(data: LedgerCall) -> str fails { rpcbin.Fault } { fail by_router() }
+    fn ledger_call_delete(sid: str) -> bool fails { rpcbin.Fault } { fail by_router() }
+    fn seed(dir: str) -> i64 fails { rpcbin.Fault } { fail by_router() }
+    fn apply(dir: str) -> i64 fails { rpcbin.Fault } { fail by_router() }
+    ..
+}
+
+/// It is about the money of the owner: another Hero has no part in it, whatever it was given here.
+priv fn near_only() needs { rpcbin.Caller } fails { rpcbin.Fault } {
+    let who = rpcbin.Caller.who()
+    if !who.box && who.router_key is .Some(_) { fail rpcbin.Fault { status: 4, code: -32054, text: "ledgers is for this Hero and its own admins" } }
+    who.require_admin()?
+}
+
+pub layer LedgersApi.Live: LedgersApi needs { Doors, ledger_door.Sys, rpcbin.Caller, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.os.Libc, router.frames.Lines, router.usage.Tally, router.Node, router.Box, router.Upstream, rpcbin.Sessions, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    fn key_address() -> str fails { rpcbin.Fault } { near_only()?; keys_here()?.address() }
+    fn key_copy(password: str) -> str fails { rpcbin.Fault } { router.signing.box_only("key_copy")?; copy_out(password)? }
+    fn key_restore(req: LedgerKeyRestore) -> str fails { rpcbin.Fault } { router.signing.box_only("key_restore")?; copy_in(req.text, req.password, req.replace)? }
+    fn group_copies(name: str) -> std.Vec<LedgerCopy> fails { rpcbin.Fault } {
+        near_only()?
+        let .Some(g) = Doors.row(name) else { fail store.refused("there is no group `$name`") }
+        find_nodes(name)
+        look(name, true)
+        let out: Vec<LedgerCopy> = []
+        for app in g.apps { for n in Doors.nodes(name) { let p = Doors.pace(name, n, app); out.push(LedgerCopy { node: n.clone(), app: app.clone(), up: p.up, micros: p.ns / 1000, height: p.height, writer: p.writer, why: p.why.clone() }) } }
+        out.sort_by() { a, b => if a.up != b.up { if a.up { .Less } else { .Greater } } else { a.micros.cmp(b.micros) } }
+        out
+    }
+    fn calls_asked() -> std.Vec<LedgerCall> fails { rpcbin.Fault } {
+        near_only()?
+        let all = store.having<LedgerCall>([store.word_cell("state", "asked")])?
+        all.sort_by() { a, b => a.at.secs.cmp(b.at.secs) }
+        all
+    }
+    fn calls_last(name: str) -> std.Vec<LedgerCall> fails { rpcbin.Fault } {
+        near_only()?
+        let all = store.having<LedgerCall>([store.word_cell("group", name)])?
+        all.sort_by() { a, b => if a.at.secs != b.at.secs { b.at.secs.cmp(a.at.secs) } else { std.text.cmp(b.sid ?? "", a.sid ?? "") } }
+        all.slice(0, std.num.min(all.len(), 200))
+    }
+    fn call_answer(req: LedgerAnswer) -> LedgerCall fails { rpcbin.Fault } { near_only()?; answer_ask(req.sid, req.yes)? }
+}
+
+priv fn sample() -> LedgerGroup { LedgerGroup { name: "ledgerabc", ledger: "hledger", nodes: [LedgerNode { hero: "", r#service: "hledger", apps: "" }], apps: ["coin"], rules: [] } }
+priv fn good(x: LedgerGroup, heroes: Vec<str>) -> bool { try { check_group(x, [LedgerGroup { sid: .Some("1"), ..sample() }], heroes)?; true } catch { rpcbin.Fault { .. } => false } }
+test "a group that cannot work is refused" {
+    let g = sample()
+    assert good(LedgerGroup { name: "other", ..g.clone() }, []) && good(LedgerGroup { sid: .Some("1"), ..g.clone() }, [])
+    assert !good(g, []) && !good(LedgerGroup { sid: .Some("1"), name: "other", ..g.clone() }, []) && !good(LedgerGroup { name: "other", ..g.clone() }, ["other"])
+    for name in ["local", "api", "Abc", "1a", "a.b", "../x", ""] { assert !good(LedgerGroup { name: name.clone(), ..g.clone() }, []) }
+    let h = LedgerGroup { name: "other", ..g.clone() }
+    assert !good(LedgerGroup { nodes: [], ..h.clone() }, []) && !good(LedgerGroup { apps: ["coin", "coin"], ..h.clone() }, []) && !good(LedgerGroup { nodes: [LedgerNode { hero: "xx", r#service: "a", apps: "" }], ..h.clone() }, [])
+    assert !good(LedgerGroup { nodes: [LedgerNode { hero: "", r#service: "a", apps: "b" }], ..h.clone() }, []) && !good(LedgerGroup { rules: [LedgerRule { method: "*", amount: .None, ask_above: .Some(1), most_a_day: .None, calls_a_day: .None }], ..h }, [])
+}

@@ -45,6 +45,10 @@ priv fn check_services(names: Vec<str>) fails { rpcbin.Fault } {
     }
 }
 
+/// `/<name>/...` is a Hero or a group of a ledger, never both.
+pub fn not_a_group(name: str) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
+    for g in store.all<router.ledgers.LedgerGroup>()? { if g.name == name { fail store.refused("`$name` is the name of a group of a ledger here") } }
+}
 /// Whether the row may be written, beside those that are there.
 pub fn check_row(row: RemoteRouter, all: Vec<RemoteRouter>) fails { rpcbin.Fault } {
     let key = router.router_key(row.pubkey)?
@@ -115,6 +119,7 @@ pub layer RemotingRows.Checked: RemotingRows needs { router.frames.Lines, router
     }
     fn remote_router_set(data: RemoteRouter) -> str fails { rpcbin.Fault } {
         check_row(data, store.all<RemoteRouter>()?)?
+        not_a_group(data.name)?
         let sid = RemotingRows.remote_router_set(data)?
         router.frames.settle()?
         sid

@@ -14,6 +14,8 @@ pub shareable service Interfaces {
     /// The params are all of `doc`, or its field `params`. It is read before, so that nobody waits for that.
     fn pack_doc(name: str, domain: str, method: str, doc: std.json.Doc, inside: bool) -> Packed fails { rpcbin.Fault }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
+    /// The params of a packed call, as JSON.
+    fn show_params(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault }
     /// The ids of its live streams that are at this address.
     fn streams_at(name: str, address: str) -> Vec<Vec<u8>>
     /// What it said in INFO of its methods, and `domain/method` with the id of each, by name.
@@ -63,6 +65,14 @@ priv fn show_in(r: Read, domain: str, method: str, bytes: Vec<u8>) -> str fails 
     }
 }
 
+priv fn params_in(r: Read, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
+    let (d, m) = place_of(r, domain, method)?
+    let known: view json_wire.Domain = r.interface.domains[d]
+    try { known.show_params(known.methods[m], bytes)? } catch {
+        json_wire.BadValue { field, what } => fail rpcbin.Fault { status: 6, code: -32602, text: "invalid params for $domain.$method: ${json_wire.BadValue { field, what }.text()}" },
+    }
+}
+
 pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
     fn has(name: str, methods: Vec<u8>) -> bool { all.with { mut m => match m.get_view(name) { .Some(r) => r.methods == methods, .None => false } } }
     fn keep(name: str, methods: Vec<u8>, x: json_wire.Interface, about: About) {
@@ -96,6 +106,9 @@ pub layer Interfaces.Kept(all: std.sync.Mutex<Map<str, Read>>): Interfaces {
     }
     fn show(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
         all.with { mut m => match m.get_view(name) { .Some(r) => show_in(r, domain, method, bytes)?, .None => fail not_here(name) } }
+    }
+    fn show_params(name: str, domain: str, method: str, bytes: Vec<u8>) -> str fails { rpcbin.Fault } {
+        all.with { mut m => match m.get_view(name) { .Some(r) => params_in(r, domain, method, bytes)?, .None => fail not_here(name) } }
     }
 }
 

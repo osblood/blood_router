@@ -1,0 +1,33 @@
+namespace ledger_door
+
+priv fn sample() -> Option<Keys> needs { Sys } { let seed: Vec<u8> = []; for i in 0..64 { seed.push(i.to_u8()) }; Keys.of_seed(seed) }
+
+test "an address and the text of a call are those of blood_ledger" {
+    provide { Sys } {
+        let .Some(k) = sample() else { assert false; return () }
+        // From `hledger crypto` in blood_ledger, for the same 64 bytes.
+        assert k.address() == "9dca8fb368bc4266ea9a34ffe40f0b200ad2469f69f879e2ac3895f3d4999f65"
+        // A signature is random in its second half, so the text under it is compared, and the ledger checks the rest in integration_tests/ledger.sh.
+        assert std.enc.hex_str(framed("call", "abc:12/coin", [1, 2])) == "09686c65646765722f310463616c6c0b6162633a31322f636f696e0102"
+        assert Keys.of_seed([1, 2, 3]) is .None
+        k.close()
+    }
+}
+
+test "a signature is good for this call and no other" {
+    provide { Sys } {
+        let .Some(k) = sample() else { assert false; return () }
+        let .Some(c) = k.signed("abc:12/coin", [1, 2, 3, 4, 5, 6, 7, 8], [9], 4, 99) else { assert false; return () }
+        assert c.sig.len() == 2 * SIG && c.number == 4 && c.until == 99 && c.params == "09" && call_id(c).len() == 32
+        let (ed, ml) = both(k)
+        let sig = std.enc.hex_decode_vec(c.sig)?
+        let text = framed("call", "abc:12/coin", rpcbin.pack(CallText { method: rpcbin.Bin { bytes: [1, 2, 3, 4, 5, 6, 7, 8] }, params: rpcbin.Bin { bytes: [9] }, number: 4, until: 99 }))
+        assert Sys.check(ed, ml, text, sig) == 1
+        text[text.len() - 1] = text[text.len() - 1] ^ 1
+        assert Sys.check(ed, ml, text, sig) == 0
+        text[text.len() - 1] = text[text.len() - 1] ^ 1
+        // Each half by itself: one good signature is not enough.
+        for at in [5u64, 64 + 5] { let bad = sig.clone(); bad[at] = bad[at] ^ 1; assert Sys.check(ed, ml, text, bad) == 0 }
+        k.close()
+    }
+}

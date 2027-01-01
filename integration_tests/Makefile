@@ -14,6 +14,7 @@ PORT_network := 19920
 PORT_drops := 19930
 PORT_enclave := 19940
 PORT_changed := 19950
+PORT_ledger := 19960
 # More of the environment, such as HROUTER_STANDS_IN=1: it answers what is asked of hero_router at its own door.
 EXTRA :=
 HNAV := $(abspath ../../blood_navigator/target)/hnav
@@ -21,7 +22,7 @@ NR := $(shell date +%Y%m%d_%H%M%S)
 # A folder for each start: the drops and pools of a router are beside its store, and those of a run before would come along.
 FILE := $(DATA)/$(NR)/integration.sqlite
 
-.PHONY: changed alone all_at_once doorway crowd all build run start steps signing network settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
+.PHONY: changed alone all_at_once doorway crowd all build run start steps signing network ledger settings drops pair pages restart compare compare_answers compare_mcp compare_flows compare_pages compare_repos live stop logs clean
 all: ## build, start, every step, stop
 	@$(MAKE) --no-print-directory build
 	@$(MAKE) --no-print-directory run
@@ -67,6 +68,10 @@ enclave: ## the same with keys in the Secure Enclave, on a Mac
 network: ## calls, pages and streams between this one, itself and hero_router. The second router is linked over QUIC
 	@LINK=quic ./nodes.sh start $(BIN) $(SERVICE)
 	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
+
+ledger: ## the door to the apps of a ledger of ../blood_ledger, here and from a second router
+	@./nodes.sh start $(BIN) $(SERVICE)
+	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./ledger.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
 doorway: ## 60 and 200 calls at the door that wait, while pages and short calls must come through
 	@trap '$(MAKE) -s stop' EXIT; $(MAKE) -s stop; $(MAKE) -s start; sleep 1; for n in 60 200; do python3 doorway.py $(SERVICE) $$n 3000 || exit 1; done

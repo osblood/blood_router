@@ -414,7 +414,7 @@ for p in chat/completions messages; do
     done
 done
 is "refusals are those of hero_router" "$SAME$(both models/test_nope | uniq | wc -l)$(both models/fast | uniq | wc -l)$(both models -H 'X-Hero-Person: x' | uniq | wc -l)" "a == '1' * 13 or a == 1111111111111"
-is "no web search without a role for it" "$(ai ai_web_search '{"req":{"query":"blood"}}')$(ai ai_web_fetch '{"req":{"url":"http://127.0.0.1/"}}')" "'no alias or model named' in a and 'public host' in a"
+is "no web search without a key for it" "$(ai ai_web_search '{"req":{"query":"blood"}}')$(ai ai_web_fetch '{"req":{"url":"http://127.0.0.1/"}}')" "'no model of \`web\` answered' in a and 'has no key' in a and 'public host' in a"
 is "no vectors, sound or picture either" "$(ai ai_embed '{"req":{"name":"test_live","texts":["a"]}}')$(ai ai_speak '{"req":{"name":"test_live","text":"a"}}')$(ai ai_image '{"req":{"name":"test_live","prompt":"a"}}')" "'is a completion model, not a embedding model' in a and 'not a tts model' in a and 'not a image model' in a"
 is "a test measures and is kept" "$(ai ai_model_test '{"req":{"model":"test_live","samples":1,"prompt_tokens":200,"output_tokens":100}}')$(ai ai_benchmark_list '{"model":"test_live"}')" "json.loads(a.split('][')[0] + ']')[0]['ok'] and json.loads(a.split('][')[0] + ']')[0]['latency_ms'] > 0 and a.count('tested_at') == 2"
 is "they all go again" "$(ai ai_alias_delete "{\"sid\":\"$A\"}") $(for m in $M1 $M2 $M3; do ai ai_model_delete "{\"sid\":\"$m\"}"; done) $(for c in $C $D; do ai ai_connection_delete "{\"sid\":\"$c\"}"; done)" "a.split() == ['true'] * 6"

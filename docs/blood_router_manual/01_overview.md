@@ -22,6 +22,7 @@ Every interactive app, CLI tool, AI agent, and remote Hero talks through the rou
 | **Peers & Overlay Network** | Pairs with other Heroes via 64-hex keys, enforces per-peer grants, and runs an embedded Mycelium TCP/QUIC overlay with Drop Pools | Router app → *Access*, *Network* |
 | **MCP & Service Catalog** | Indexes every local and remote method in SQLite, serves MCP tools to AI agents, and matches plain-language intent queries | Router app → *MCP and catalog*; `/local/mcp` |
 | **Isolated Vaults** | Separates personal, project, and company workspaces by mapping Foundry and Git repositories per `X-VID` vault | Vaults app (`happs2/vaults`) |
+| **Apps on a Ledger** | One address for an app at many nodes of a ledger: signs for you within limits, asks you for the rest, and goes around a node that is gone | `ledgers` domain, `/<group>/<app>/api/...` |
 <!-- mdbooklet:avoid-break-end -->
 
 ## Two Built-In Navigator Apps

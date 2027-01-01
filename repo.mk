@@ -8,8 +8,19 @@ INTEGRATION_CMD = $(MAKE) --no-print-directory -C integration_tests
 .PHONY: contract
 contract: ## Copy the contract again from ../hero_router. Commit it by itself
 	@# The domain mycelium and its screen say more here (traffic_get), and so does sessions (session_caller): compare these by hand.
-	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /oschemas/sessions/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
+	@# The domain ledgers is only here.
+	@rsync -a --delete --exclude /oschemas/mycelium/ --exclude /oschemas/sessions/ --exclude /oschemas/ledgers/ --exclude /happs2/router/views/mycelium.hview --exclude /happs2/router/views/contracts/hero_router.mycelium.json ../hero_router/services/hero_router/ services/hero_router/
 	@git status --short services
+
+# The contract of apps on a ledger, for lib/ledger_door.
+.PHONY: ledger-contract ledger-gen
+ledger-contract: ## Copy the contract of apps on a ledger again from ../blood_ledger
+	@rsync -a --delete ../blood_ledger/services/on_ledger/oschemas/ lib/ledger_door/oschemas/
+	@git status --short lib/ledger_door
+ledger-gen: libs
+	@$(MAKE) --no-print-directory -C $(OSCHEMA_REPO) generator >/dev/null
+	@$(OSCHEMA) gen lib/ledger_door/oschemas on_ledger lib/ledger_door ledger_door >/dev/null && rm -f lib/ledger_door/app_live.blood lib/ledger_door/node_live.blood
+gen: ledger-gen
 
 .PHONY: deployments
 deployments: ## Make server/deployments.blood again from ../hero_lab

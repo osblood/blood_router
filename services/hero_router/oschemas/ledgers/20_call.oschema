@@ -1,0 +1,48 @@
+# hero_router.ledgers — what was signed, and what waits for a yes
+
+# asked=waits for the user | allowed=the user said yes, and the same call goes through once within 10 minutes | refused=the user said no
+# sent=on its way | done=the app did it | failed=the app refused it: nothing changed | unknown=no node could say what came of it
+LedgerCallState = "asked" | "allowed" | "refused" | "sent" | "done" | "failed" | "unknown"
+
+# A call that changes something [rootobject]
+# Written by the router only, kept for 90 days.
+LedgerCall = {
+  group:   str @index
+  app:     str
+  method:  str              # "<domain>/<method>"
+  params:  str              # JSON, cut after 2000 characters
+  mark:    str @index       # hash of app, method and params: what a yes is for
+  amount:  u64              # 0=moves nothing, or it cannot be read
+  day:     str @index       # UTC, such as 2027-01-31
+  state:   LedgerCallState @index
+  asked:   bool             # the user was asked: then it does not count for the limits of a day
+  why:     str              # why it was asked, or the error
+  by:      str              # who it was made for, as they say themselves
+  at:      otime
+  height:  u64              # the block; 0=none
+  number:  u64              # of this key on that ledger
+}
+
+# One node as it was at the last look.
+LedgerCopy = {
+  node:    LedgerNode
+  app:     str
+  up:      bool
+  micros:  u64   # how long an answer takes
+  height:  u64   # it ran everything up to this block
+  writer:  bool  # it writes blocks now
+  why:     str   # why it is not up
+}
+
+# For `call_answer`.
+LedgerAnswer = {
+  sid: str   # of the LedgerCall
+  yes: bool
+}
+
+# For `key_restore`.
+LedgerKeyRestore = {
+  text:     str   # from key_copy
+  password: str
+  replace:  bool  # true=the key that is here now goes for good
+}

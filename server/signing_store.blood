@@ -200,7 +200,7 @@ priv fn machine_secret() -> Vec<u8> needs { router.Box, std.sys.Fs, std.sys.Rand
         return std.bytes.of_str(s)
     }
     // A key that was sealed with it says that there was one.
-    if there(path) || (for w in all_working() { if w.provider == "software_vault" { break true } } else { false }) || there("${root()}/chain/seal.json") { fail broke("store", "$path is missing, and the keys of this Hero open only with it: put it back from a backup") }
+    if there(path) || (for w in all_working() { if w.provider == "software_vault" { break true } } else { false }) || there("${root()}/chain/seal.json") || there("${root()}/ledger/key.bin") { fail broke("store", "$path is missing, and the keys of this Hero open only with it: put it back from a backup") }
     let made = router.base64(router.random(48)?)
     keep_text(path, made)?
     std.bytes.of_str(made)
