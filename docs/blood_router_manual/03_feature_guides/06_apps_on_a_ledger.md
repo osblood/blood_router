@@ -42,6 +42,14 @@ The program that called gets error -32090 with the number of the question, and y
 
 `calls_last` shows what was signed: the call, the amount, and the block it is in.
 
+## The screens
+
+**`hnav --app hero_router/ledgers` shows your address, what waits for your yes, how the nodes are, and what was signed last.**
+
+An app can bring a screen of its own: `hnav --app ledgerabc:coin/money`. The router passes it on. It believes a node of this Hero first, since its binary was checked by its hash. Of nodes elsewhere, more than half must carry the same screen.
+
+Such a screen can call the apps of its ledger, and read your address and your last calls on it. It cannot say yes, change limits, or call anything else of this Hero. It asks at `/ledgerabc/hero_router/`, where nothing more is there.
+
 ## The key
 
 **There is one key for all groups, and it is made at the first use.** It signs in two ways, Ed25519 and ML-DSA-65, and both must be good. `key_address` gives its address.
