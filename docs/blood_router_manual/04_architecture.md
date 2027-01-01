@@ -29,7 +29,17 @@ The diagram below maps how Blood Router's ingress doors, core engine, overlay tr
 - Navigator Apps (happs2)
   - Router console (happs2/router)
   - Vaults manager (happs2/vaults)
+  - Ledgers (happs2/ledgers)
 ```
+
+## Key Differences from the Rust Router
+
+Blood Router has the contract of `hero_router`: **22 domains** and **629 RPC methods** on 1 January 2027 (`hrouter services` counts them), in one program of some 26 MB. It can run beside the Rust router for testing, or [take its place](05_cli_and_operations.md#taking-over-from-rust-hero_router). What it does otherwise:
+
+- **OpenSSL 3 for secrets:** Secrets use ChaCha20-Poly1305 through system OpenSSL 3 (`libcrypto.so.3` on Linux; statically linked inside `hrouter` on macOS). The master key lives beside the database in `<database>.key` (mode `0600`) and is sealed by the macOS Secure Enclave when available.
+- **No Foundry startup cycle:** Vault definitions and OSIS storage paths are kept directly in the router's SQLite database so the router boots cleanly before Foundry starts.
+- **Live discovery and fresh codegen:** Listed services reflect active sockets right now, and Python/JavaScript/hflow clients are generated fresh from the live schema on every request rather than served from stale disk caches.
+- **Smaller and faster to build:** See the measurements below.
 
 ## Non-Blocking Parked Calls
 

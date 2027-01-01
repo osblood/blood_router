@@ -1,44 +1,73 @@
 # Overview
 
-Blood Router (`hrouter`) is the single entry door of a Hero node: it discovers local services, enforces caller access, routes JSON-RPC, MCP, and AI model requests, safeguards encrypted secrets, connects peers over an embedded Mycelium overlay network, and isolates app workspaces into vaults.
+**Blood Router is the door of your Hero: it finds every service, looks who asks, and brings each call to where it belongs.** A Hero is a machine, or an account on one, with many small services. The app is called `hrouter`.
 
-> **Part of Hero OS.** [Hero OS](https://bloodos.twin.tf/hero-os/) is all our apps together: one place to work for people and agents, on a machine that is yours. `hrouter` is one of them. It is the door that every call goes through.
+> **Part of Hero OS.** [Hero OS](https://bloodos.twin.tf/hero-os/) is all our apps together: one place to work for people and agents, on a machine that is yours. `hrouter` is one of them. It is the door for every call from outside.
 
-Written in Blood, `blood_router` implements the complete `hero_router` contract — all **21 domains** and **596 RPC methods** — in one self-contained ~24 MB binary. It can run side by side with the legacy Rust `hero_router` for testing, or replace it in place with automatic verification and rollback (`make take-over`).
+## Why we made it
+
+Most systems give each service a web server, a login, an API and documentation of its own. So the same hard things are made twenty times, and twenty times a bit wrong. And when you want to give a colleague one thing, or change your AI provider, you have to do it in each app.
+
+Here a service only does its work. It has one Unix socket, which is a file on your machine and no port in the network. Who asks, from where, and in which language is the job of the router. We had such a router in Rust, `hero_router`. This one is written in Blood, answers to the same calls, and can take its place.
+
+## What it does
+
+| Area | What you get | More |
+|---|---|---|
+| **Services** | it finds what runs, and gives each service an address for JSON, documentation, and clients in Python and JavaScript | [Routing](03_feature_guides/01_routing_and_catalog.md) |
+| **Agents** | each method is a tool for an AI agent (over MCP), with a search in plain words | [Routing](03_feature_guides/01_routing_and_catalog.md) |
+| **AI models** | one place for your providers and their keys. An app asks for a role such as `fast` or `expert`, and the next model takes over when the first fails | [AI models](03_feature_guides/02_ai_models_and_failover.md) |
+| **Secrets and keys** | passwords and keys, encrypted, with a log of who asked for one. Signing, and the keys for SSH | [Secrets](03_feature_guides/03_secrets_and_identity.md) |
+| **Other Heroes** | you call the service of a friend as if it were here. You say what they may call at yours | [Peers](03_feature_guides/04_peers_and_remoting.md) |
+| **Vaults** | the data of a project or a company apart from your own | [Vaults](03_feature_guides/05_vaults.md) |
+| **Apps on a ledger** | one address for an app at many nodes. It signs for you within your limits, and asks you for the rest | [Ledgers](03_feature_guides/06_apps_on_a_ledger.md) |
+
+There are three screens for it in the Navigator, the window of Hero OS: **Router** for all of the above, **Vaults**, and **Ledgers**.
 
 <!-- mdbooklet:image width="100%" align="center" caption="Figure 1: The Hero Router Overview screen in Hero Navigator, summarizing live services, reachable peers, hourly AI traffic, and actionable health alerts." -->
 ![Hero Router Overview dashboard](./img/01_overview.png)
 
-## What Hero Router Does for You
+## How it fits together
 
-Every interactive app, CLI tool, AI agent, and remote Hero talks through the router rather than wiring directly into dozens of individual service sockets.
+<!-- mdbooklet:image width="100%" align="center" caption="Everybody comes in by one door, and the services behind it need no door of their own" -->
+![Who calls the router, and what the router calls](svg/parts.svg)
 
-<!-- mdbooklet:avoid-break-start -->
-| Area | What it manages | Where you use it |
-|---|---|---|
-| **Services & Routing** | Auto-discovers local service sockets, translates JSON to packed binary RPC calls, streams SSE events, and sleeps/wakes idle services | Router app → *Services*, *Sleep*; `hrouter call` |
-| **AI Models & Failover** | Centralizes cloud and local AI providers, ordered failover roles (`fast`, `pro`, `expert`, `embed`), and OpenAI/Anthropic HTTP endpoints | Router app → *AI models*; `/v1/chat/completions`, `/v1/messages` |
-| **Secrets & Signing** | Stores encrypted credentials (ChaCha20-Poly1305), manages OpenPGP/NEAR signing masters, audit logs, and SSH `authorized_keys` | Router app → *Secrets*, *Signing*, *SSH keys* |
-| **Peers & Overlay Network** | Pairs with other Heroes via 64-hex keys, enforces per-peer grants, and runs an embedded Mycelium TCP/QUIC overlay with Drop Pools | Router app → *Access*, *Network* |
-| **MCP & Service Catalog** | Indexes every local and remote method in SQLite, serves MCP tools to AI agents, and matches plain-language intent queries | Router app → *MCP and catalog*; `/local/mcp` |
-| **Isolated Vaults** | Separates personal, project, and company workspaces by mapping Foundry and Git repositories per `X-VID` vault | Vaults app (`happs2/vaults`) |
-| **Apps on a Ledger** | One address for an app at many nodes of a ledger: signs for you within limits, asks you for the rest, and goes around a node that is gone | `ledgers` domain, `/<group>/<app>/api/...` |
-<!-- mdbooklet:avoid-break-end -->
+1. A script, an agent or another Hero comes to the router, each in its own language.
+2. The router looks who it is and what they may do. Then it makes the small binary call that every service knows.
+3. The answer goes back the same way. When a call goes to another Hero, the router there looks again whether you may.
+4. An app on this machine goes straight to the socket of a service. The service then asks the router who is calling.
+5. What the router has to remember is in SQLite files on your disk. The network between Heroes, Mycelium, is inside the app.
 
-## Two Built-In Navigator Apps
+More in [Architecture and Performance](04_architecture.md).
 
-Blood Router carries two native Hero Navigator (`hnav`) applications inside `services/hero_router/happs2/`:
+## What makes it different
 
-- **Router (`happs2/router`)** — the full operator and end-user console for monitoring services, checking *Needs attention* alerts, managing AI providers and failover roles, pairing peers, inspecting secrets, browsing the MCP catalog, and watching Mycelium links.
-- **Vaults (`happs2/vaults`)** — a focused workspace manager for creating, previewing, inspecting, archiving, and removing isolated data vaults on your Hero.
+- **A new service can be used at once.** It carries the description of its methods, and the router makes the rest from it. Nobody writes a tool for an agent by hand.
+- **Closed until you open it.** A new method of the router is for this Hero and its admins only, until somebody opens it. Another Hero gets what you name: a service, a part of it, or one method.
+- **No app holds the key of an AI provider.** So you change the provider in one place.
+- **The network is in it.** Two Heroes find each other by their key, without an account at a company between them.
+- **Light for each call.** With 64 connections it used 95 µs of processor time for a small call, and our Rust router 693. That was on two cores of a busy machine, and the Rust one is built to be small, not fast. [How it was measured](04_architecture.md).
 
-Both apps include a live node switcher in the top bar (*This Hero (local)* and any reachable remote peer) so you can inspect local and remote Heroes from the same window.
+The Rust router still does some things that this one does not: WebSockets, and services that have a web server of their own. It also runs with 12 threads, and this one with 224.
 
-## Key Differences from the Rust Router
+## How far it is
 
-Blood Router preserves wire and contract compatibility with `hero_router` while simplifying deployment and runtime overhead:
+- **It works:** since 30 December 2026 it is the router of two of our accounts. In a test that put it in the place of the Rust one, 19 of the 20 services that ran gave their answer. The other one had been stopped.
+- **You can go back:** `make take-over` keeps a copy of the old router and its data, and `make give-back` brings them back.
+- **Look out on Linux:** the key of your secrets is a file beside the database. Who copies both files has your secrets. On a Mac the key is sealed by the chip of that machine.
+- **Never tried:** making a new Hero in a container or over SSH, putting a service to sleep for real and waking it, and the network drive with real files. Of the models, speech, pictures and films were not tried.
 
-- **Audited OpenSSL 3 encryption for secrets:** Secrets use ChaCha20-Poly1305 through system OpenSSL 3 (`libcrypto.so.3` on Linux; statically linked inside `hrouter` on macOS). The master key lives beside the database in `<database>.key` (mode `0600`) and is sealed by the macOS Secure Enclave when available.
-- **No Foundry startup cycle:** Vault definitions and OSIS storage paths are kept directly in the router's SQLite database so the router boots cleanly before Foundry starts.
-- **Live discovery and fresh codegen:** Listed services reflect active sockets right now, and Python/JavaScript/hflow clients are generated fresh from the live schema on every request rather than served from stale disk caches.
-- **Smaller, faster binary:** At ~24 MB on disk and ~49 MB RSS at rest, `hrouter` compiles from scratch in roughly 30 seconds and delivers 4×–11× higher forwarded RPC throughput under concurrency (see [Architecture and Performance](./04_architecture.md)).
+The [README](https://forge.ourworld.tf/blood_code/blood_router) has the state of each part.
+
+## Where to go
+
+| You want to | Read |
+|---|---|
+| see it in five minutes | [Getting Started](02_getting_started.md) |
+| find a service, or let an agent use it | [Routing, Services, and MCP Catalog](03_feature_guides/01_routing_and_catalog.md) |
+| choose AI models | [AI Models and Failover](03_feature_guides/02_ai_models_and_failover.md) |
+| keep a secret, or decide who may call | [Secrets, Signing, and Access](03_feature_guides/03_secrets_and_identity.md) |
+| work with another Hero | [Peers, Remoting, and Mycelium](03_feature_guides/04_peers_and_remoting.md) |
+| know how it is made, and how fast it is | [Architecture and Performance](04_architecture.md) |
+| run it, or put it in the place of the Rust one | [CLI and Service Operations](05_cli_and_operations.md) |
+| look up a method | [Schemas](06_schemas.md) |

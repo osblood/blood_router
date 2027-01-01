@@ -38,6 +38,8 @@ hnav --app ~/hero/code/blood_router/services/hero_router/happs2/vaults
 
 When **Router** opens, the **Overview** screen displays five live summary tiles (**Running**, **Not running**, **Known**, **Peers**, and **AI calls 1 h**), a **Needs attention** alert panel with direct repair links, and quick-access cards for running services.
 
+Both apps have a node switcher in the top bar (*This Hero (local)* and any remote peer that can be reached), so you can look at another Hero from the same window. A third app, **Ledgers** (`hnav --app hero_router/ledgers`), is described in [Apps on a Ledger](03_feature_guides/06_apps_on_a_ledger.md).
+
 ### Step 2: Check Running Services and Surfaces
 
 Click **Services** in the left sidebar to inspect every discovered service, its health pill, exposed surfaces (`api`, `mcp`, `ui`, `admin`), domain and method counts, and idle-sleep state.
