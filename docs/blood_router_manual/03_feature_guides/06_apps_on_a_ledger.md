@@ -23,6 +23,7 @@ hrouter call hero_router ledgers ledger_group_set '{"data":{
 |---|---|
 | `name` | the first part of the address: small letters, digits and `_`. It cannot be the name of another Hero |
 | `nodes` | where to begin. `hero` is the key of another Hero, and empty for this one. Of nodes on this Hero one is enough: it names the others. Nodes at other Heroes are all named here |
+| `apps` | which apps you want. Leave it empty for all that are on the ledger: new ones then come by themselves, within half a minute. Nodes at another Hero must let yours call `node/apps` for that |
 | `apps` in a node | the service name of an app there, with `{app}` and `{node}` in it |
 | `rules` | what may be signed without asking you |
 
@@ -41,6 +42,10 @@ hrouter call hero_router ledgers ledger_group_set '{"data":{
 The program that called gets error -32090 with the number of the question, and you get a notice. Say yes or no with `call_answer`, then the program makes the same call again. A yes is for that one call, once, and stands for ten minutes. A no gives -32091.
 
 `calls_last` shows what was signed: the call, the amount, and the block it is in.
+
+## More than one identity
+
+**A router has one key, so it is one identity.** `hledger client add NAME --own` runs a second router beside this one, with its own key and its own network node, and gives it a name. See *Clients* in the manual of Blood Ledger.
 
 ## The screens
 

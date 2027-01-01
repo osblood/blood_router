@@ -509,13 +509,24 @@ priv fn call_once(name: str, domain: str, method: str, params: Option<str>) -> u
     code
 }
 
+/// `coin` is a service here. `christoph/coin` is that of another place in the folder of sockets: a client of a ledger, or another Hero.
+priv fn place_and_service(name: str) -> (str, str) {
+    let p = name.split("/")
+    if p.len() == 2 { (p[0].clone(), p[1].clone()) } else { ("local", name.clone()) }
+}
+test "a service here, and one at another place" {
+    assert place_and_service("coin") == ("local", "coin") && place_and_service("ann/coin") == ("ann", "coin")
+    for bad in ["a/b/c", "../coin", "/coin", "ann/", "ann/.."] { let (p, s) = place_and_service(bad); assert !is_name(p) || !is_name(s) }
+}
+
 /// A layer can only lend what came in as a param.
 priv fn call_with(all: std.sync.Mutex<Map<str, Read>>, name: str, domain: str, method: str, params: Option<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
     provide { Interfaces.Kept(all), rpcbin.Sessions.Remote(rpcbin.router()) } {
         try {
-            if !is_name(name) { fail not_here(name) }
-            let who = rpcbin.Sessions.session_open_local(rpcbin.LocalSession { r#service: NAME, clients: [rpcbin.ClientVersion { r#service: name.clone(), commit: rpcbin.Bin { bytes: [] } }] })?
-            let said: Result<str, rpcbin.Fault> = try call_json(rpcbin.socket_of(name), name, who.rpc_session.bytes, domain, method, params)
+            let (place, app) = place_and_service(name)
+            if !is_name(place) || !is_name(app) { fail not_here(name) }
+            let who = rpcbin.Sessions.session_open_local(rpcbin.LocalSession { r#service: NAME, clients: [rpcbin.ClientVersion { r#service: app.clone(), commit: rpcbin.Bin { bytes: [] } }] })?
+            let said: Result<str, rpcbin.Fault> = try call_json(rpcbin.socket_of(app).replace("/local/$app/", "/$place/$app/"), app, who.rpc_session.bytes, domain, method, params)
             let _ = rpcbin.Sessions.session_close(who.rpc_session) ?? false
             match said { .Ok(text) => command_line.say(text), .Err(e) => fail rpcbin.Fault { status: e.status, code: e.code, text: e.text.clone(), data: e.data.clone() } }
             0

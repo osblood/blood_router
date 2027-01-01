@@ -18,7 +18,7 @@ The `hrouter` binary combines the daemon (`--server`), `hero_proc` lifecycle com
 | `hrouter --meta` | Print embedded OSchemas, happs2, and flows as JSON |
 | `hrouter --register` / `--delete` | Register with or remove from `hero_proc` (preserves binary and data) |
 | `hrouter services [NAME]` | List all local services with method-ID verification, or list every method and binary ID of one service |
-| `hrouter call SERVICE DOMAIN METHOD [JSON]` | Send one JSON-RPC call to any local service as this Hero |
+| `hrouter call SERVICE DOMAIN METHOD [JSON]` | Send one JSON-RPC call to any local service as this Hero. `NAME/SERVICE` is one at another place in the folder of sockets, such as an app of a ledger: `christoph/coin` |
 <!-- mdbooklet:avoid-break-end -->
 
 ## Environment Variables
