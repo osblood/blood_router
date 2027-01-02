@@ -1,0 +1,7 @@
+/// How to speak to a client of a ledger (`hledger client`): its contract, and nothing else. It signs; who uses this does not.
+Package {
+    name: "ledger_client"
+    deps: [
+        Dep { name: "rpcbin", source: .Path { path: "../rpcbin" } },
+    ]
+}

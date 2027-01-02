@@ -1,70 +1,40 @@
-/// The key that this Hero signs with on a ledger. It is made here the first time it is needed, lies in the folder of the signing keys,
-/// sealed by the secret of this machine, and no method gives it out open. `key_copy` gives it sealed with a password.
+/// Earlier routers signed for the owner with a key of their own. That is the work of a client now, and money can be on the address of
+/// that key. So it stays where it is, sealed, and `key_out` hands it to a client. Nothing here signs with it, and nothing makes one.
 namespace router.ledgers
 
 priv const COPY: str = "ledgerkey1"
+/// 32 bytes for Ed25519, and 32 for ML-DSA-65.
+priv const SEED: u64 = 64
 priv fn key_path() -> str needs { router.Box } { "${router.signing.root()}/ledger/key.bin" }
 priv fn about_key() -> Vec<u8> { std.bytes.of_str("hero-ledger-key/v1") }
+priv fn broken_key() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "the ledger key of this Hero does not open: it belongs to another machine, or it was altered. Give the text of its copy" } }
 
-/// 64 bytes: who has them has all that is on the address.
-priv fn seed_here() -> Option<Vec<u8>> needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
-    if !router.signing.there(key_path()) { return .None }
+/// Who has this has all that is on the address.
+priv fn seed_here() -> Vec<u8> needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    if !router.signing.there(key_path()) { fail store.refused("this router has no key for a ledger: a client makes its own") }
     let blob = std.sys.Fs.read(key_path()) catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "${key_path()}: ${kind.message()}" } }
     if blob.len() <= router.LONG_NONCE_BYTES { fail broken_key() }
     let key = router.signing.chain_vault_key()?
     let seed = router.unseal_long(key, blob[0..router.LONG_NONCE_BYTES], about_key(), blob[router.LONG_NONCE_BYTES..blob.len()]) catch { router.NotOpened {} => fail broken_key() }
     router.wipe(mut key)
-    if seed.len() != ledger_door.SEED { fail broken_key() }
-    .Some(seed)
-}
-priv fn broken_key() -> rpcbin.Fault { rpcbin.Fault { status: 1, code: -32603, text: "the ledger key of this Hero does not open: it belongs to another machine, or it was altered. Put it back with key_restore" } }
-
-priv fn keep_seed(seed: Vec<u8>) needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
-    let key = router.signing.chain_vault_key()?
-    let blob = router.random(router.LONG_NONCE_BYTES)?
-    let sealed = router.seal_long(key, blob, about_key(), seed) catch { router.NotOpened {} => fail broken_key() }
-    router.wipe(mut key)
-    blob.append_move(sealed)
-    router.signing.keep_private(key_path(), blob)?
+    if seed.len() != SEED { fail broken_key() }
+    seed
 }
 
-/// The key, made when there is none.
-pub fn keys_here() -> ledger_door.Keys needs { Doors, ledger_door.Sys, router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
-    if Doors.keys() is .Some(k) { return k }
-    if seed_here()? is .None { keep_seed(router.random(ledger_door.SEED)?)? }
-    // What lies there counts, also when two made one at the same moment.
-    let .Some(seed) = seed_here()? else { fail broken_key() }
-    let made = ledger_door.Keys.of_seed(seed)
-    router.wipe(mut seed)
-    let .Some(k) = made else { fail broken_key() }
-    Doors.keep_keys(.Some(k))
-    k
-}
-
-/// For somewhere else, sealed with a password.
-pub fn copy_out(password: str) -> str needs { Doors, ledger_door.Sys, router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
-    router.signing.good_password(password)?
-    let address = keys_here()?.address()
-    let .Some(seed) = seed_here()? else { fail broken_key() }
-    let s = router.signing.shut_with(password, std.bytes.of_str("$COPY.$address"), seed, router.signing.HARD)?
-    router.wipe(mut seed)
-    "$COPY.$address.${std.enc.hex_str(s.salt)}${std.enc.hex_str(s.nonce)}${std.enc.hex_str(s.text)}"
-}
-
-/// Gives the address of the key that was put here.
-pub fn copy_in(text: str, password: str, replace: bool) -> str needs { Doors, ledger_door.Sys, router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+/// What `key_copy` of an earlier router gave.
+priv fn seed_in(text: str, password: str) -> Vec<u8> needs { router.Sealer } fails { rpcbin.Fault } {
     let parts = std.text.trim(text).split(".")
     let bytes: Vec<u8> = if parts.len() == 3 { std.enc.hex_decode_vec(parts[2]) catch { std.Malformed { .. } => [] } } else { [] }
     let at = 16 + router.LONG_NONCE_BYTES
-    if parts[0] != COPY || bytes.len() != at + ledger_door.SEED + 16 { fail store.refused("this is not a copy of a ledger key") }
-    // A key that does not open is no reason to keep it, so `replace` may put another in its place.
-    if router.signing.there(key_path()) && !replace {
-        if keys_here()?.address() == parts[1] { return parts[1].clone() }
-        fail store.refused("this Hero has a key already, and with it goes all that is on ${keys_here()?.address()}. Make a copy of that first, and then say `replace`")
-    }
-    let seed = router.signing.open_with(password, std.bytes.of_str("${parts[0]}.${parts[1]}"), router.signing.Shut { salt: bytes[0..16].to_vec(), nonce: bytes[16..at].to_vec(), text: bytes[at..bytes.len()].to_vec() }, router.signing.HARD)?
-    keep_seed(seed)?
+    if parts[0] != COPY || bytes.len() != at + SEED + 16 { fail store.refused("this is not a copy of a ledger key") }
+    router.signing.open_with(password, std.bytes.of_str("${parts[0]}.${parts[1]}"), router.signing.Shut { salt: bytes[0..16].to_vec(), nonce: bytes[16..at].to_vec(), text: bytes[at..bytes.len()].to_vec() }, router.signing.HARD)?
+}
+
+/// The file that only this account reads. Its text is what `hledger client add --key FILE` takes.
+pub fn key_out(text: str, password: str) -> str needs { router.Box, router.Sealer, std.sys.Fs, std.sys.Random } fails { rpcbin.Fault } {
+    let seed = if text.is_empty() { seed_here()? } else { seed_in(text, password)? }
+    let path = "${router.signing.root()}/ledger/client.key"
+    router.signing.keep_private(path, std.bytes.of_str(std.enc.hex_str(seed)))?
     router.wipe(mut seed)
-    Doors.keep_keys(.None)
-    keys_here()?.address()
+    path
 }

@@ -58,8 +58,8 @@ Thumbs.db
 # The libraries: `make libs` brings them from ../blood_lib.
 /lib/*
 !/lib/json_wire/
-!/lib/ledger_door/
-/lib/ledger_door/gen/
+!/lib/ledger_client/
+/lib/ledger_client/gen/
 
 # `make` writes the commit in it
 /server/stamp.blood

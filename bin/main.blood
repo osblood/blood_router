@@ -2,7 +2,7 @@
 namespace router
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, Inside, Allocator, Sealer, mycelium_node.Wires, edge_seal.Crypto, node_program.Udp, ledger_door.Sys, Accounts, Ports } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, Inside, Allocator, Sealer, mycelium_node.Wires, edge_seal.Crypto, node_program.Udp, Accounts, Ports } {
         run_main()
     }
 }

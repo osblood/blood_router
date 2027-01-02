@@ -69,7 +69,7 @@ network: ## calls, pages and streams between this one, itself and hero_router. T
 	@LINK=quic ./nodes.sh start $(BIN) $(SERVICE)
 	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./network.sh $(BIN) $(SERVICE) $(SERVICE)_far
 
-ledger: ## the door to the apps of a ledger of ../blood_ledger, here and from a second router
+ledger: ## the apps of a ledger of ../blood_ledger through a client of it, which signs: here, and refused from a second router
 	@./nodes.sh start $(BIN) $(SERVICE)
 	@trap './nodes.sh stop - $(SERVICE)' EXIT; ./ledger.sh $(BIN) $(SERVICE) $(SERVICE)_far
 

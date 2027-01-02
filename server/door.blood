@@ -206,7 +206,7 @@ pub fn awake(name: str) -> Option<str> needs { std.os.Libc, router.lazy.Bedroom,
 
 /// The socket of a service in an address, or why there is none.
 pub fn target(folder: str, node: str, name: str) -> str needs { std.sys.Fs } fails { NoWay } {
-    // An app of a ledger: see router.ledgers. Its socket is this router itself.
+    // An app of a ledger, at the socket of a client: see router.ledgers, and `let_in` there.
     if node != "local" && is_name(node) && is_name(name) && (std.sys.Fs.exists("$folder/$node/$name/rpc_bin.sock") ?? false) { return "$folder/$node/$name/rpc_bin.sock" }
     if node != "local" { fail NoWay { http: 404, text: "there is no Hero $node here" } }
     if !is_name(name) { fail NoWay { http: 404, text: "there is no service with this name" } }
@@ -329,6 +329,7 @@ pub fn answer_door(tcp: bool, meta: http.RequestMeta, mut req: http.Request, mut
         if key_refused(lines) is .Some(why) { return json_reply(401, error_body(id, rpcbin.Fault { status: 4, code: -32054, text: why })) }
         let of = who_sent(lines)?
         of.vid = vault_of(asked.query, lines, of.vid)?
+        if node != "local" { router.ledgers.let_in(node, name, of)? }
         let held = begin_here(path, if node == "local" { name } else { "$node/$name" }, domain, doc, req.body_bytes().to_vec(), of, id, caller_for(meta.conn_id.raw(), name, domain, of))?
         let mine = counted
         counted = false

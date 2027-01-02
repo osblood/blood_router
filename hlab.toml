@@ -15,8 +15,8 @@ run = [["rsync", "-a", "--delete", "--exclude", "/oschemas/mycelium/", "--exclud
 
 [[task]]
 name = "ledger-contract"
-line = "Copy the contract of apps on a ledger again from ../blood_ledger"
-run = [["rsync", "-a", "--delete", "../blood_ledger/services/on_ledger/oschemas/", "lib/ledger_door/oschemas/"], ["git", "status", "--short", "lib/ledger_door"]]
+line = "Copy the contract of a client of a ledger again from ../blood_ledger"
+run = [["rsync", "-a", "--delete", "../blood_ledger/services/ledger_client/oschemas/", "lib/ledger_client/oschemas/"], ["git", "status", "--short", "lib/ledger_client"]]
 
 [[task]]
 name = "deployments"

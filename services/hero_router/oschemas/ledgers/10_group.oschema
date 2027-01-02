@@ -1,27 +1,11 @@
-# hero_router.ledgers — one address for the apps of a ledger that runs at many nodes
+# hero_router.ledgers — the ledgers that this Hero has a client for. The client (`hledger client`) signs; this router only brings calls to it.
 
-# A node of the ledger, where its apps run too.
-LedgerNode = {
-  hero:    str  # 64-hex router key of the Hero it is at; ""=this one
-  service: str  # the node itself, such as `hledger`
-  apps:    str  # how an app is called there, with {app} and {node} in it; ""={app}
-}
-
-# What may be signed without asking. A method that changes something and has no rule is always asked.
-LedgerRule = {
-  method:       str  # "<domain>/<method>"; "*"=every other one
-  amount?:      str  # where the amount is in the params, such as `input.amount`; ?=this method moves nothing
-  ask_above?:   u64  # a larger amount is asked; ?=none
-  most_a_day?:  u64  # all amounts of one UTC day together; above it is asked; ?=no limit
-  calls_a_day?: u64  # more calls in one UTC day are asked; ?=no limit
-}
-
-# One ledger [rootobject]
-# Its apps are at /<name>/<app>/... here and at the socket <name>/<app>/rpc_bin.sock, as if they were services of this Hero.
+# One client that runs here. Its apps are at /<name>/<app>/... and at the socket <name>/<app>/rpc_bin.sock, as if they were services of this Hero.
 LedgerGroup = {
-  name:   str @index    # [a-z][a-z0-9_]{0,39}; not the name of another Hero
-  ledger: str           # the name the nodes give their ledger: part of its method ids
-  nodes:  [LedgerNode]  # 1..32; those at this Hero that the ledger names itself are found
-  apps:   [str]         # at most 32; empty=all that are on the ledger, also those that come later
-  rules:  [LedgerRule]
+  name:      str    # of the client
+  ledger:    str    # the name of the ledger
+  address:   str    # the address that it signs with
+  apps:      [str]
+  free:      u64    # so many calls a day it signs without asking
+  pay_a_day: u64    # so much a day it pays without asking
 }

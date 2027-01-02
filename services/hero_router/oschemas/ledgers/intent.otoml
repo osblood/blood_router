@@ -2,54 +2,51 @@ format  = "hero.intent/1"
 level   = "domain"
 module  = "hero_router"
 domain  = "ledgers"
-summary = "The door to apps on a ledger: one address for a group of nodes, signed calls within limits, a yes or no for large amounts, and the key that this Hero signs with."
+summary = "The ledgers that this Hero has a client for: their addresses, the apps and their copies, what was signed, and a yes or no to what waits. The client signs."
 source_hash = "HASH"
 
 purposes = [
   "Which address does this Hero have on the ledger?",
-  "Make a group of ledger nodes with one address",
+  "Which ledgers can I use here?",
   "Which copies of the coin app are up, and which is the fastest?",
   "Which payments wait for my yes?",
   "Say yes to the payment that waits",
   "Refuse the transfer of 5000",
   "What did this Hero sign on the ledger today?",
-  "Ask me first for every payment above 1000",
-  "Set a limit for what may be paid in a day",
-  "Keep a sealed copy of the ledger key",
-  "Put the ledger key back on a new computer",
+  "Move the old ledger key of the router to a client",
 ]
 
 [[method]]
+name    = "ledger_group_list_full"
+summary = "The clients of ledgers that run on this Hero, with address, apps and limits"
+purposes = ["Which ledgers does this Hero use?", "What may be paid in a day without asking?", "Which apps are on my ledger?"]
+
+[[method]]
 name    = "key_address"
-summary = "The address that this Hero signs with, the same on every ledger"
+summary = "The address of the only client of a ledger here"
 purposes = ["What is my address on the ledger?", "Where can somebody send me coins?", "Show the ledger address of this Hero"]
 
 [[method]]
-name    = "key_copy"
-summary = "The ledger key, sealed with a password, to keep elsewhere"
-purposes = ["Keep a copy of the ledger key", "Export the key of the ledger with a password", "Back up what signs my payments"]
-
-[[method]]
-name    = "key_restore"
-summary = "Puts a kept ledger key on this Hero"
-purposes = ["Put my ledger key back", "Restore the ledger key from its copy", "Use the key of my old computer for the ledger"]
-
-[[method]]
 name    = "group_copies"
-summary = "Every copy of every app of a group, the fastest first"
-purposes = ["Which nodes of the ledger group are up?", "Which ledger node is the fastest?", "Why can the ledger group not be reached?"]
+summary = "Every copy of every app of a client, the fastest first"
+purposes = ["Which nodes of the ledger are up?", "Which ledger node is the fastest?", "Why can the ledger not be reached?"]
 
 [[method]]
 name    = "calls_asked"
 summary = "The calls to a ledger that wait for a yes"
-purposes = ["Which payments wait for me?", "Is there a ledger call to approve?", "Show what the router wants to ask me about the ledger"]
+purposes = ["Which payments wait for me?", "Is there a ledger call to approve?", "Show what a ledger client wants to ask me"]
 
 [[method]]
 name    = "calls_last"
-summary = "The last signed calls of a group, newest first"
-purposes = ["What was signed on the ledger lately?", "Show the last payments through this group", "Did my last transfer go through?"]
+summary = "The last calls that a client signed, newest first"
+purposes = ["What was signed on the ledger lately?", "Show the last payments of this client", "Did my last transfer go through?"]
 
 [[method]]
 name    = "call_answer"
 summary = "Says yes or no to one call that waits"
 purposes = ["Approve the payment that waits", "Refuse this ledger call", "Say yes to the transfer"]
+
+[[method]]
+name    = "key_out"
+summary = "Writes the ledger key of an earlier router in a file for a client"
+purposes = ["Move the ledger key from the router to a client", "Use the old key copy of the router in a ledger client", "Keep my old ledger address"]

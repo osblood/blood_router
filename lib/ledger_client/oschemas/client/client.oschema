@@ -1,0 +1,71 @@
+# ledger_client.client — a client of a ledger says what it is, what it signed, and what waits for a yes. Only for the account it runs under.
+
+# Who this client is, and what it signs without asking.
+ClientInfo = {
+  name:      str
+  ledger:    str    # the name of the ledger
+  address:   str    # the address that it signs with
+  apps:      [str]  # those that have a socket now
+  free:      u64    # so many calls a day, those that pay not counted
+  pay_a_day: u64    # so much in coin/transfer a day
+}
+
+# One copy of an app as it was at the last look, a few seconds ago.
+ClientCopy = {
+  app:    str
+  node:   str   # the name of its socket, or its address in Mycelium
+  up:     bool
+  micros: u64   # how long an answer takes
+  height: u64   # it ran everything up to this block
+  writer: bool  # it writes blocks now
+}
+
+# asked=waits for a yes | sent=on its way | done=the app did it | failed=refused: nothing changed | unknown=it may have been done
+ClientCallState = "asked" | "sent" | "done" | "failed" | "unknown"
+
+# A call that changes something.
+ClientCall = {
+  id:     u64   # of this client; for `call_answer`
+  app:    str
+  method: str   # "<service>/<domain>/<method>"
+  params: str   # JSON; in `calls_last` cut after 500 characters
+  amount: u64   # 0=moves nothing, or it cannot be read
+  state:  ClientCallState
+  why:    str   # why it is asked, or the error
+  at:     u64   # seconds since 1970
+  height: u64   # the block; 0=none
+}
+
+# For `call_answer`.
+ClientAnswer = {
+  id:  u64
+  yes: bool
+}
+
+# What an app carries in its binary, such as its screens.
+ClientPack = {
+  hash:   obin   # SHA-256, 32 bytes
+  packed: obin
+}
+
+service Client {
+  version:     "0.1.0"
+  description: "One identity on a ledger: its address, its limits, what it signed and what waits for a yes."
+
+  about() -> ClientInfo  @readonly
+
+  # Every copy of every app, the fastest first.
+  copies() -> [ClientCopy]  @readonly
+
+  # What waits for a yes, oldest first.
+  calls_asked() -> [ClientCall]  @readonly
+
+  # The last 200 calls that were signed, newest first.
+  calls_last() -> [ClientCall]  @readonly
+
+  # Says yes or no to a call that waits. After a yes the same call goes through once, within 10 minutes.
+  call_answer(req: ClientAnswer) -> str
+
+  # What the app carries, when so many nodes carry the same that one of them is honest.
+  carried(app: str) -> ClientPack  @readonly
+}

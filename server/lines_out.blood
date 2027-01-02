@@ -218,7 +218,7 @@ pub fn mount(node: str, name: str) needs { Lines, sql.Db, store.Place, router.Bo
     mount_at(row.pubkey, place, name)?
 }
 
-/// The socket `<place>/<name>` here: what comes in there is for `hero`, or for a group of router.ledgers.
+/// The socket `<place>/<name>` here: what comes in there is for `hero`, or for a client of router.ledgers.
 pub fn mount_at(hero: str, place: str, name: str) needs { Lines, router.Box, std.sys.Fs, std.sys.Net } fails { rpcbin.Fault } {
     let folder = "${router.Box.sockets()}/$place/$name"
     let path = "$folder/rpc_bin.sock"
@@ -232,7 +232,7 @@ pub fn mount_at(hero: str, place: str, name: str) needs { Lines, router.Box, std
     } catch { std.sys.IoError { kind, .. } => fail rpcbin.Fault { status: 1, code: -32603, text: "no socket at $path: ${kind.message()}" } }
 }
 
-/// The sockets of a group go, except those of these apps.
+/// What was opened for it goes, except those of these apps.
 pub fn unmount_all(hero: str, except: Vec<str>) needs { Lines, std.sys.Fs } {
     for m in Lines.mounts() { if m.hero == hero && !except.contains(m.name) { Lines.unmount(m.path); std.sys.Fs.remove(m.path) ?? () } }
 }
@@ -284,7 +284,7 @@ priv fn is_gone(raw: i32) -> bool needs { std.sys.Poll } {
 }
 
 /// Answers one message, or goes on with a call whose answer came (`back`).
-priv fn answer_one(t: Talk) -> After needs { router.ledgers.Doors, ledger_door.Sys, router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+priv fn answer_one(t: Talk) -> After needs { router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let fd = std.os.from_raw(t.raw)
     // Only lent: who listens closes it.
     defer { let _ = std.os.into_raw(move fd) }
@@ -304,11 +304,8 @@ priv fn answer_one(t: Talk) -> After needs { router.ledgers.Doors, ledger_door.S
     } catch { std.sys.IoError { .. } => .Over, std.tasks.Timeout { .. } => .Over }
 }
 
-priv fn reply_to(t: Talk, m: Vec<u8>) -> Turn needs { std.os.Libc, router.ledgers.Doors, ledger_door.Sys, router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    if t.hero.starts_with(router.ledgers.MARK) {
-        let by = if m[0] == rpcbin.KIND_CALL && m.len() > 17 && router.sessions.Table.get(m[1..17].to_vec(), std.sys.Clock.now() / 1000000000) is .Some(s) { s.of.r#service.clone() } else { "" }
-        return .Now(router.ledgers.reply(t.hero[router.ledgers.MARK.len()..t.hero.len()].clone(), t.name, by, m))
-    }
+priv fn reply_to(t: Talk, m: Vec<u8>) -> Turn needs { std.os.Libc, router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    if t.hero.starts_with(router.ledgers.MARK) { return .Now(router.ledgers.reply(t.hero[router.ledgers.MARK.len()..t.hero.len()].clone(), m)) }
     if m[0] == rpcbin.KIND_INFO { return .Now(rpcbin.Reply { status: 0, result: rpcbin.pack(rpcbin.ServiceInfo { name: t.name.clone(), version: "", commit: rpcbin.Bin { bytes: [] }, methods: rpcbin.Bin { bytes: [] }, ready: true, problem: "" }) }) }
     // It is this Hero that asks: a program here that may open the socket may know how to use it.
     if m[0] == rpcbin.KIND_META && m.len() == 2 { return .Now(meta_there(t.hero, t.name, m[1], t.name)) }
@@ -323,7 +320,7 @@ priv fn reply_to(t: Talk, m: Vec<u8>) -> Turn needs { std.os.Libc, router.ledger
 }
 
 /// Does what the connections ask, one message after the other.
-pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { router.ledgers.Doors, ledger_door.Sys, router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn pass_calls(todo: std.sync.Channel<Talk>, done: std.sync.Channel<(u64, After)>) needs { router.Interfaces, router.Upstream, rpcbin.Sessions, router.deployer.Yard, router.remoting.Known, router.Sealer, sql.Db, store.Place, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Poll, Lines, router.sessions.Table, router.usage.Tally, router.Node, router.Box, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let t = todo.recv() catch { std.sync.ChannelClosed { .. } => return () }
         let more = answer_one(t)

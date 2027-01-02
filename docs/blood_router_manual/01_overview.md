@@ -20,7 +20,7 @@ Here a service only does its work. It has one Unix socket, which is a file on yo
 | **Secrets and keys** | passwords and keys, encrypted, with a log of who asked for one. Signing, and the keys for SSH | [Secrets](03_feature_guides/03_secrets_and_identity.md) |
 | **Other Heroes** | you call the service of a friend as if it were here. You say what they may call at yours | [Peers](03_feature_guides/04_peers_and_remoting.md) |
 | **Vaults** | the data of a project or a company apart from your own | [Vaults](03_feature_guides/05_vaults.md) |
-| **Apps on a ledger** | one address for an app at many nodes. It signs for you within your limits, and asks you for the rest | [Ledgers](03_feature_guides/06_apps_on_a_ledger.md) |
+| **Apps on a ledger** | an app at many nodes, called as a service here. A client of the ledger signs for you within your limits; the router passes on, and brings your yes | [Ledgers](03_feature_guides/06_apps_on_a_ledger.md) |
 
 There are three screens for it in the Navigator, the window of Hero OS: **Router** for all of the above, **Vaults**, and **Ledgers**.
 

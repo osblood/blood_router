@@ -9,8 +9,6 @@ Package {
         Dep { name: "mycelium_node", source: .Path { path: "../lib/mycelium_node" }, caps: [.Net, .Clock], allow_ffi: true },
         Dep { name: "edge_seal", source: .Path { path: "../lib/edge_seal" }, allow_ffi: true },
         Dep { name: "node_program", source: .Path { path: "../lib/node_program" }, allow_ffi: true },
-        // And for `ledger_door.Sys`.
-        Dep { name: "ledger_door", source: .Path { path: "../lib/ledger_door" }, allow_ffi: true },
         Dep { name: "router", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

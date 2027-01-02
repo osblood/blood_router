@@ -45,9 +45,9 @@ priv fn check_services(names: Vec<str>) fails { rpcbin.Fault } {
     }
 }
 
-/// `/<name>/...` is a Hero or a group of a ledger, never both.
-pub fn not_a_group(name: str) needs { sql.Db, store.Place } fails { rpcbin.Fault } {
-    for g in store.all<router.ledgers.LedgerGroup>()? { if g.name == name { fail store.refused("`$name` is the name of a group of a ledger here") } }
+/// `/<name>/...` is a Hero or a client of a ledger, never both.
+pub fn not_a_group(name: str) needs { router.Box, std.sys.Fs } fails { rpcbin.Fault } {
+    if router.ledgers.names().contains(name) { fail store.refused("`$name` is the name of a client of a ledger here") }
 }
 /// Whether the row may be written, beside those that are there.
 pub fn check_row(row: RemoteRouter, all: Vec<RemoteRouter>) fails { rpcbin.Fault } {

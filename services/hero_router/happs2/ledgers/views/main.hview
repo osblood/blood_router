@@ -1,34 +1,24 @@
-# The ledgers of this Hero: what waits for a yes, what was signed, and how the nodes are. Only this screen, of the router itself,
-# gives a yes: a screen that came with an app on the ledger cannot.
+# The clients of ledgers on this Hero: what waits for a yes, what was signed, and how the nodes are. The client signs; this screen only
+# asks it. And only this screen, of the router itself, brings a yes: a screen that came with an app on the ledger cannot.
 view main "Ledgers"
 
 use hero_router.ledgers
 
-state me: string = ""
-state no_key: string = ""
 state picked: string = "" route
 
-fn short(a: string) -> string = size(a) == 64 ? a.substring(0, 8) + "…" + a.substring(56) : a
 fn cut_of(r: string) -> string = r.endsWith("000000") ? r.substring(0, 3) : (r.endsWith("000") ? r.substring(0, 6) : r)
 fn gld(n: int) -> string = string(n / 1000000000) + (n % 1000000000 == 0 ? "" : "." + cut_of(string(1000000000 + n % 1000000000).substring(1)))
-fn word_of(s: string) -> string = s == "done" ? "Done" : (s == "failed" ? "Refused by the app" : (s == "asked" ? "Waits for you" : (s == "allowed" ? "You said yes" : (s == "refused" ? "You said no" : (s == "sent" ? "On its way" : "Not known")))))
-fn tone_of(s: string) -> string = s == "done" ? "success" : (s == "failed" or s == "refused" ? "danger" : (s == "asked" or s == "unknown" ? "warning" : "neutral"))
-
-action who = call hero_router.ledgers.key_address()
-    on ok: set me = result
-    on err: set no_key = err.message
-
-every 1s
-    if me == "" and no_key == "" and not who.running
-        who()
+fn word_of(s: string) -> string = s == "done" ? "Done" : (s == "failed" ? "Refused by the app" : (s == "asked" ? "Waits for you" : (s == "sent" ? "On its way" : "Not known")))
+fn tone_of(s: string) -> string = s == "done" ? "success" : (s == "failed" ? "danger" : (s == "asked" or s == "unknown" ? "warning" : "neutral"))
 
 query groups = hero_router.ledgers.ledger_group_list_full()
-    refresh every 30s
+    refresh every 10s
 query asked = hero_router.ledgers.calls_asked()
     refresh every 2s
 
 let all = groups.?value.orValue([])
 let name = picked != "" ? picked : (size(all) > 0 ? all[0].name : "")
+let mine = all.filter(g, g.name == name)
 
 query copies = hero_router.ledgers.group_copies(name=name)
     when name != ""
@@ -37,25 +27,19 @@ query last = hero_router.ledgers.calls_last(name=name)
     when name != ""
     refresh every 5s
 
-action answer(sid: string, yes: bool) = call hero_router.ledgers.call_answer(req={sid=sid, yes=yes})
+action answer(group: string, id: int, yes: bool) = call hero_router.ledgers.call_answer(req={group=group, id=id, yes=yes})
     on ok
-        toast success (string(result.state) == "allowed" ? "Yes. Make the same call again within 10 minutes" : "No. Nothing is signed")
+        toast success result
         reload asked
         reload last
     on err: toast danger err.message
 
 Column gap=4 padding=5
-    PageHead "Ledgers" sub="Apps that run at many nodes. This Hero signs for you, within limits."
-    if no_key != ""
-        Alert no_key title="There is no address" tone=danger
-    Card title="Your address"
-        Row gap=3 align=center wrap=true
-            Text (me == "" ? "…" : me) mono=true size=12
-            CopyButton me label="Copy" what="your address" size=sm disabled=(me == "")
+    PageHead "Ledgers" sub="Apps that run at many nodes. A client on this Hero signs for you, within its limits."
     LoadError of=asked title="Could not read what waits" method="hero_router.ledgers.calls_asked" retry=true
         on retry: reload asked
     Card title="Waits for your yes"
-        Table asked.?value.orValue([]) as c key=c.sid search=false
+        Table asked.?value.orValue([]) as c key=(c.group + string(c.id)) search=false
             Col "What" by=c.method
                 Column gap=1
                     Text (c.group + ": " + c.method) weight=medium
@@ -64,33 +48,38 @@ Column gap=4 padding=5
                 Text (c.amount == 0 ? "" : gld(c.amount))
             Col "Why it is asked" by=c.why
                 Text c.why tone=mut
-            Col "For" width="150px" by=c.by
-                Text c.by tone=mut
             Col "" width="150px"
                 Row gap=2
                     Button "Yes" size=sm tone=accent disabled=answer.running
-                        on click: answer(sid=c.sid, yes=true)
+                        on click: answer(group=c.group, id=c.id, yes=true)
                     Button "No" size=sm disabled=answer.running
-                        on click: answer(sid=c.sid, yes=false)
+                        on click: answer(group=c.group, id=c.id, yes=false)
             empty
                 Text "Nothing waits" tone=mut
     LoadError of=groups title="Could not read the ledgers" method="hero_router.ledgers.ledger_group_list_full" retry=true
         on retry: reload groups
     if size(all) == 0
-        Text "This Hero uses no ledger yet" tone=mut
+        Text "No client of a ledger runs here yet. Make one with: hledger client add NAME --start FILE" tone=mut
     else
         Row gap=2 wrap=true
             for g in all key g.name max 50
                 Button g.name size=sm tone=(g.name == name ? "accent" : "neutral")
                     on click: set picked = g.name
+        for g in mine key g.name max 1
+            Card title=("Address of " + g.name)
+                Column gap=2
+                    Row gap=3 align=center wrap=true
+                        Text g.address mono=true size=12
+                        CopyButton g.address label="Copy" what="the address" size=sm
+                    Text ("Without asking it pays " + gld(g.pay_a_day) + " a day, and makes " + string(g.free) + " other calls") tone=mut size=12
         Card title=("Copies of the apps on " + name)
             LoadError of=copies title="Could not ask the nodes" method="hero_router.ledgers.group_copies" retry=true
                 on retry: reload copies
-            Table copies.?value.orValue([]) as c key=(c.node.hero + c.node.service + c.app)
+            Table copies.?value.orValue([]) as c key=(c.node + c.app)
                 Col "App" by=c.app filter=true
                     Text c.app weight=medium
-                Col "Node" by=c.node.service
-                    Text (c.node.service + (c.node.hero == "" ? "" : " at " + short(c.node.hero)))
+                Col "Node" by=c.node
+                    Text c.node
                 Col "State" width="190px" by=(c.up ? "up" : "gone")
                     Row gap=2
                         Pill (c.up ? "Answers" : "Gone") tone=(c.up ? "success" : "danger")
@@ -99,13 +88,13 @@ Column gap=4 padding=5
                 Col "Block" width="100px" align=right by=c.height
                     Text string(c.height)
                 Col "Answer in" width="120px" align=right by=c.micros
-                    Text (c.up ? string(c.micros / 1000) + "." + string(c.micros % 1000 / 100) + " ms" : c.why) tone=mut
+                    Text (c.up ? string(c.micros / 1000) + "." + string(c.micros % 1000 / 100) + " ms" : "") tone=mut
                 empty
                     Text "No copies" tone=mut
         Card title="Signed last"
             LoadError of=last title="Could not read the calls" method="hero_router.ledgers.calls_last" retry=true
                 on retry: reload last
-            Table last.?value.orValue([]) as c key=c.sid
+            Table last.?value.orValue([]) as c key=string(c.id)
                 Col "What" by=c.method
                     Text c.method
                 Col "Amount" width="130px" align=right by=c.amount

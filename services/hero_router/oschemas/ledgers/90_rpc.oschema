@@ -1,27 +1,27 @@
-# hero_router.ledgers — the door to apps on a ledger. Only for programs of this Hero and its own admins, never for another Hero.
+# hero_router.ledgers — the clients of ledgers on this Hero. Only for programs of this Hero and its own admins, never for another Hero.
 
 service Ledgers {
-  version:     "0.1.0"
-  description: "One address for an app on a ledger: signs for the owner of this Hero within limits, takes the fastest node, and another when that is gone."
+  version:     "0.2.0"
+  description: "The ledgers this Hero has a client for: which there are, what they signed, and a yes or no to what waits. Nothing is signed here."
 
-  # The address that this Hero signs with, the same on every ledger. The first time the key is made.
-  key_address() -> str
+  # The clients that run on this Hero.
+  ledger_group_list_full() -> [LedgerGroup]  @readonly
 
-  # The key, sealed with a password, to keep elsewhere: who loses it loses all that is on its address. Only for this Hero itself.
-  key_copy(password: str) -> str
+  # The address of the only client. At /<client>/hero_router it is the one of that client: that is for the screens of its apps.
+  key_address() -> str  @readonly
 
-  # Puts a kept key here. Only for this Hero itself.
-  key_restore(req: LedgerKeyRestore) -> str
-
-  # Every copy of every app of a group, the fastest first. Looks now.
+  # Every copy of every app of a client, the fastest first.
   group_copies(name: str) -> [LedgerCopy]  @readonly
 
-  # What waits for a yes, oldest first.
+  # What waits for a yes at all clients, oldest first.
   calls_asked() -> [LedgerCall]  @readonly
 
-  # The last calls of a group, newest first, at most 200.
+  # The last calls that a client signed, newest first, at most 200.
   calls_last(name: str) -> [LedgerCall]  @readonly
 
-  # Says yes or no to one call. After a yes the program makes the same call again, and then it goes through once.
-  call_answer(req: LedgerAnswer) -> LedgerCall
+  # Brings a yes or no to the client. After a yes the program makes the same call again, and then it goes through once.
+  call_answer(req: LedgerAnswer) -> str
+
+  # Writes the key that earlier routers signed with in a file for `hledger client add --key`, and gives its path. The address stays the same. Only for this Hero itself.
+  key_out(req: LedgerKeyOut) -> str
 }

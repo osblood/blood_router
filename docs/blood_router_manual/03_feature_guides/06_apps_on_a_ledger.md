@@ -1,76 +1,57 @@
 # Apps on a Ledger
 
-**An app on a ledger has one address at your router, and is called as any other service.** The router signs for you, takes the fastest node, and takes another one when that is gone. The ledger itself is `blood_ledger`, still a prototype.
+**An app on a ledger is called as any other service of your Hero.** A client of the ledger, `hledger client`, signs for you and finds the nodes. The router shows each client that runs here, and passes calls on to it. The router signs nothing. The ledger itself is `blood_ledger`, still a prototype.
 
-| Without a group | With a group |
+| Who | Does |
 |---|---|
-| you make a key, sign each call with a number, and choose a node | you call `/ledgerabc/coin/api/coin/rpc`, or the socket `ledgerabc/coin` |
-| a node that falls out is your problem | the router goes to the next one, and looks first whether the call was done |
+| the client | has the key, signs, keeps the limits, asks you, finds the fastest node and goes around one that is gone |
+| the router | lets only you through, gives the screens of the apps to the Navigator, tells you that something waits, and brings your yes |
 
-## Make a group
+## Start a client
 
 ```bash
-hrouter call hero_router ledgers ledger_group_set '{"data":{
-  "name": "ledgerabc",
-  "ledger": "hledger",
-  "nodes": [{"hero": "", "service": "hledger", "apps": "{app}"}],
-  "apps": ["coin"],
-  "rules": [{"method": "coin/transfer", "amount": "input.amount",
-             "ask_above": 1000, "most_a_day": 20000, "calls_a_day": 500}]}}'
+hledger client add ledgerabc --start start.json --free 100 --pay-a-day 20000
 ```
 
-| Field | What it says |
+That is all: within some seconds `/ledgerabc/coin/api/coin/rpc` works, for every app on that ledger. More about clients is in the manual of Blood Ledger, on the pages about clients and limits.
+
+The name has small letters, digits and `_`. A client and another Hero cannot have the same name here. If they do, `/<name>/` is the Hero.
+
+## What you can ask
+
+| `hrouter call hero_router ledgers ...` | Gives |
 |---|---|
-| `name` | the first part of the address: small letters, digits and `_`. It cannot be the name of another Hero |
-| `nodes` | where to begin. `hero` is the key of another Hero, and empty for this one. Of nodes on this Hero one is enough: it names the others. Nodes at other Heroes are all named here |
-| `apps` | which apps you want. Leave it empty for all that are on the ledger: new ones then come by themselves, within half a minute. Nodes at another Hero must let yours call `node/apps` for that |
-| `apps` in a node | the service name of an app there, with `{app}` and `{node}` in it |
-| `rules` | what may be signed without asking you |
+| `ledger_group_list_full` | the clients here: address, apps and limits |
+| `group_copies '{"name":"ledgerabc"}'` | every copy of every app, the fastest first |
+| `calls_last '{"name":"ledgerabc"}'` | what it signed last, and the block it is in |
+| `calls_asked` | what waits for your yes, at all clients |
+| `call_answer '{"req":{"group":"ledgerabc","id":7,"yes":true}}'` | brings a yes or no |
 
-`group_copies` shows all copies, the fastest first, and why one cannot be used. For a node at another Hero, the owner there gives your Hero access to the service of the app.
-
-## What is signed, and what is asked
-
-**A method without a rule is always asked.** Reading needs no signature, and is never asked.
-
-| Rule | Then it asks |
-|---|---|
-| `ask_above` | when the number at `amount` is larger |
-| `most_a_day` | when all of today together would be more |
-| `calls_a_day` | when there were so many calls today |
-
-The program that called gets error -32090 with the number of the question, and you get a notice. Say yes or no with `call_answer`, then the program makes the same call again. A yes is for that one call, once, and stands for ten minutes. A no gives -32091.
-
-`calls_last` shows what was signed: the call, the amount, and the block it is in.
-
-## More than one identity
-
-**A router has one key, so it is one identity.** `hledger client add NAME --own` runs a second router beside this one, with its own key and its own network node, and gives it a name. See *Clients* in the manual of Blood Ledger.
+A call above the limits gives error -32090, and you get a notice. After your yes, make the same call again: it goes through once, within ten minutes. A no gives -32091. Clients whose name begins with `test_` give no notices.
 
 ## The screens
 
-**`hnav --app hero_router/ledgers` shows your address, what waits for your yes, how the nodes are, and what was signed last.**
+**`hnav --app hero_router/ledgers` shows what waits for your yes, your addresses, how the nodes are, and what was signed last.**
 
-An app can bring a screen of its own: `hnav --app ledgerabc:coin/money`. The router passes it on. It believes a node of this Hero first, since its binary was checked by its hash. Of nodes elsewhere, more than half must carry the same screen.
+An app can bring a screen of its own: `hnav --app ledgerabc:coin/money`. The client looks that enough nodes carry the same one, and the router passes it on.
 
-Such a screen can call the apps of its ledger, and read your address and your last calls on it. It cannot say yes, change limits, or call anything else of this Hero. It asks at `/ledgerabc/hero_router/`, where nothing more is there.
-
-## The key
-
-**There is one key for all groups, and it is made at the first use.** It signs in two ways, Ed25519 and ML-DSA-65, and both must be good. `key_address` gives its address.
-
-```bash
-hrouter call hero_router ledgers key_copy '{"password":"some long words"}'
-```
-
-Keep that text somewhere else. Without it, a lost disk is the loss of all that is on the address. `key_restore` puts it back.
+Such a screen can call the apps of its ledger, and read your address and your last calls there. It cannot say yes, change limits, or call anything else of this Hero. It asks at `/ledgerabc/hero_router/`, where nothing more is there.
 
 ## Who can use it
 
-- Programs on this Hero, and its own admins. Never another Hero, whatever access it has here.
-- **Every program that runs under your account can call it.** It can spend up to the limits. So set the limits to what you can miss.
-- One signed call at a time goes through a group. The next one waits for its block, which was about a tenth of a second in our tests.
+- Programs on this Hero, and its own admins. Never another Hero, whatever access it has here, and nobody who comes in through a proxy.
+- **Every program that runs under your account can call it**, up to the limits. So set the limits to what you can miss.
 
-## When a node falls out
+## The key of an earlier router
 
-A call that may have arrived is never simply made again. The router first asks another node what came of it. In `integration_tests/ledger.sh` a client made 280 payments while all nodes got a new binary, copies were killed, one hung and a node disappeared. Each payment was done once; the slowest took 3 seconds.
+**Before version 0.2.0 of `ledgers` the router signed itself, with one key for all its groups.** That key is still here, sealed, and the router does not use it any more. Give it to a client, and you keep your address and all that is on it:
+
+```bash
+hrouter call hero_router ledgers key_out '{"req":{"text":"","password":""}}'
+hledger client add NAME --start start.json --key FILE
+rm FILE
+```
+
+The first line gives the path of `FILE`. Only your account can read it, and who has it can spend all that is on the address. So remove it when the client runs. With a text from the old `key_copy`, give that and its password in `text` and `password`.
+
+The groups, their rules and their list of calls stay in the store of the router, and nothing reads them any more. A client has two limits, `--free` and `--pay-a-day`, and not one for each method.
