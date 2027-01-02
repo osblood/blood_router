@@ -1,0 +1,46 @@
+# What is in this repo. hlab has the rules: `hlab make` lists what it can do here.
+# blood_router: the contract is that of hero_router, the service has a name of its own
+# The program is hrouter (server/ and bin/), the service keeps the name blood_router.
+
+after_gen = [["scripts/ledger_gen.sh"]]
+
+[[program]]
+name = "hrouter"
+dir = "server"
+
+[[task]]
+name = "contract"
+line = "Copy the contract again from ../hero_router, not the screens: those are ours. Commit it by itself"
+run = [["rsync", "-a", "--delete", "--exclude", "/oschemas/mycelium/", "--exclude", "/oschemas/sessions/", "--exclude", "/oschemas/ledgers/", "--exclude", "/happs", "--exclude", "/happs2", "../hero_router/services/hero_router/", "services/hero_router/"], ["git", "status", "--short", "services"]]
+
+[[task]]
+name = "ledger-contract"
+line = "Copy the contract of apps on a ledger again from ../blood_ledger"
+run = [["rsync", "-a", "--delete", "../blood_ledger/services/on_ledger/oschemas/", "lib/ledger_door/oschemas/"], ["git", "status", "--short", "lib/ledger_door"]]
+
+[[task]]
+name = "deployments"
+line = "Make server/deployments.blood again from ../hero_lab"
+run = [["python3", "scripts/deployments.py"]]
+
+[[task]]
+name = "rehearse"
+line = "The takeover of hero_router's store on a copy, under a test name: do both say the same?"
+after = ["release"]
+run = [["scripts/rehearse.sh"]]
+
+[[task]]
+name = "take-over"
+line = "Put it in the place of hero_router on this account, with what is stored; or a new version of it"
+after = ["release"]
+run = [["scripts/take_over.sh"]]
+
+[[task]]
+name = "give-back"
+line = "Put the kept hero_router in Rust back"
+run = [["scripts/give_back.sh"]]
+
+[[task]]
+name = "test-integration"
+line = "Against the service that runs here"
+run = [["make", "--no-print-directory", "-C", "integration_tests"]]

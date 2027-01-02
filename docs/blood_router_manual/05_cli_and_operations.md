@@ -71,6 +71,6 @@ make docs-build                     # Build PDF and ebook into ~/Downloads/blood
 
 ## macOS Operational Notes
 
-- **Building vs. running:** Compiling on macOS requires `brew install openssl@3` so `make openssl` can copy `libcrypto.a` statically into the binary. Once built, `hrouter` has zero runtime Homebrew dependency.
+- **Building vs. running:** Compiling on macOS requires `brew install openssl@3` so the build can copy `libcrypto.a` statically into the binary. Once built, `hrouter` has zero runtime Homebrew dependency.
 - **Process verification:** Because macOS restricts `SO_PEERCRED`-style socket owner checks on loopback TCP, `hrouter` verifies local TCP callers against the active user's process table (`server/peer.c`). First connection from a new process adds ~4 ms; subsequent connections add ~0.01 ms.
 - **Secure Enclave backups:** Because `<database>.key` is sealed to the local Mac's Secure Enclave, always keep a passphrase-encrypted secret export (`Secrets → Backup…`) before migrating to another machine.
